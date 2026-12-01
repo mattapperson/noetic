@@ -36,11 +36,13 @@ import type { AcpToolWiring } from '../src/tool-bridge';
 import { startToolBridge } from '../src/tool-bridge';
 import {
   allowOnceOption,
+  antigravityBridgedPermission,
   claudeBridgedPermission,
   codexBridgedPermission,
   geminiBridgedPermission,
 } from '../src/tool-permissions';
 import {
+  antigravityToolWiring,
   claudeToolWiring,
   codexToolWiring,
   geminiToolWiring,
@@ -772,6 +774,42 @@ describe('bridged permission checks', () => {
     }
   });
 
+  it('recognizes Antigravity by toolCall.name, never by display title alone', () => {
+    expect(
+      antigravityBridgedPermission(
+        request(
+          frameworkCast<AcpRequestPermissionRequest['toolCall']>({
+            toolCallId: 'call_1',
+            name: 'mcp_noetic_echo',
+            title: 'Run mcp_noetic_echo',
+            kind: 'other',
+          }),
+        ),
+        host,
+        undefined,
+      ),
+    ).toBe(true);
+    for (const toolCall of [
+      {
+        toolCallId: 'call_2',
+        title: 'Run mcp_noetic_echo',
+        kind: 'execute' as const,
+      },
+      frameworkCast<AcpRequestPermissionRequest['toolCall']>({
+        toolCallId: 'call_3',
+        name: 'mcp_noetic_other',
+        title: 'Run mcp_noetic_other',
+      }),
+      frameworkCast<AcpRequestPermissionRequest['toolCall']>({
+        toolCallId: 'call_4',
+        name: 'read_file',
+        title: 'Run mcp_noetic_echo',
+      }),
+    ]) {
+      expect(antigravityBridgedPermission(request(toolCall), host, undefined)).toBe(false);
+    }
+  });
+
   it('prefers allow_once, then allow_always', () => {
     expect(
       allowOnceOption([
@@ -928,6 +966,10 @@ describe('agent tool wiring', () => {
         AcpToolWiring,
       ]
     > = [
+      [
+        PRESET_ENV.antigravity,
+        antigravityToolWiring,
+      ],
       [
         PRESET_ENV['claude-code'],
         claudeToolWiring,

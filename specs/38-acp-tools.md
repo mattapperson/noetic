@@ -1,7 +1,7 @@
 # 38 — Noetic Tools in ACP Agents
 
 > **Depends On:** `02-step-variants` (Lazy, callModel tools), `08-runtime` (events, drains, steering, approval), `11-context-layer-system` (recall, store, after-call hooks), `10-observability` (spans), `26-json-workflow-runtime` (the `acp-agent` node), `27-acp-agent-steps` (ACP steps, sessions, permissions), `34-custom-items` (`decorateResultItem`, item schemas)
-> **Exports:** `AcpTool`, `bridgedToolTitles`, `namesBridgedToolCall`, `geminiToolNameMatches`, `AcpToolCall`, `AcpToolResult`, `AcpToolHost`, `AcpClientHost.tools`, `AcpAgent.refusesTools`, `AcpToolRefusal`, `ToolBridgeAddress`, `StepAcpAgent.tools` (types); `step.acpAgent({ tools })`, `acpAgentTool({ tools })` (core); `AcpToolWiring`, `ToolBridgeAddress`, `ToolBridgeLaunch`, `claudeToolWiring`, `codexToolWiring`, `opencodeToolWiring`, `sessionToolWiring`, `BridgedPermissionCheck`, `claudeBridgedPermission`, `codexBridgedPermission`, `geminiBridgedPermission`, `geminiToolWiring`, `GeminiOptions.trustWorkspace`, `piToolWiring`, `DefineAcpAgentOptions.tools` (acp); the `pi-noetic-tools` extension and `noetic-pi` launcher (acp `src/pi/`)
+> **Exports:** `AcpTool`, `bridgedToolTitles`, `namesBridgedToolCall`, `geminiToolNameMatches`, `AcpToolCall`, `AcpToolResult`, `AcpToolHost`, `AcpClientHost.tools`, `AcpAgent.refusesTools`, `AcpToolRefusal`, `ToolBridgeAddress`, `StepAcpAgent.tools` (types); `step.acpAgent({ tools })`, `acpAgentTool({ tools })` (core); `AcpToolWiring`, `ToolBridgeAddress`, `ToolBridgeLaunch`, `antigravityToolWiring`, `claudeToolWiring`, `codexToolWiring`, `opencodeToolWiring`, `sessionToolWiring`, `BridgedPermissionCheck`, `antigravityBridgedPermission`, `claudeBridgedPermission`, `codexBridgedPermission`, `geminiBridgedPermission`, `geminiToolWiring`, `GeminiOptions.trustWorkspace`, `piToolWiring`, `DefineAcpAgentOptions.tools` (acp); the `pi-noetic-tools` extension and `noetic-pi` launcher (acp `src/pi/`)
 
 ---
 
@@ -193,7 +193,7 @@ turns into a `function_call` named by the agent's display title. After the turn,
 1. the unclaimed `function_call` with the bridge's `callId`;
 2. otherwise the first unclaimed `function_call` whose title is exactly one of
    `bridgedToolTitles(server, wireName)` — `mcp__noetic__<name>`,
-   `mcp.noetic.<name>`, `noetic_<name>`;
+   `mcp.noetic.<name>`, `noetic_<name>`, `Run mcp_noetic_<name>`;
 3. a call the agent never reported is appended.
 
 On the event stream, a bridged `tool_call` is named by its wire name, as the
@@ -220,6 +220,7 @@ bridged tool's name. Each wiring carries its agent's check
 | Claude Code | `_meta.claudeCode.mcpServer.name` is the server and `_meta.claudeCode.toolName` is `mcp__<server>__<tool>` for a listed tool |
 | Codex | the request's `_meta.is_mcp_tool_approval`, and the `tool_call` announced under the same id carrying `_meta.is_mcp_tool_call` and the title `mcp.<server>.<tool>` for a listed tool |
 | Gemini CLI | its `toolCallId`, `mcp_<server>_<tool>__call_<n>`, which Gemini builds from the registered tool name (its title is display text); a long name it shortens with `...` matches by its start and end |
+| Antigravity | temporary workaround for `agy acp` v1.5.20: `toolCall.name` (set by the server from the registered tool name, not display text) equals `mcp_<server>_<tool>` for a listed tool; switch to structured `_meta` once Antigravity adds it |
 | opencode, `customAcpAgent` | nothing: requests go to the step's policy (opencode asks none by default) |
 
 Codex sends only the `toolCallId`, so the client keeps each announced
@@ -283,6 +284,7 @@ remove the agent's own differences from `callModel`:
 | Codex | `launch` | `CODEX_CONFIG.mcp_servers` declares the bridge with `omit_tools_from: ["code_mode", "deferred"]`, `default_tools_approval_mode: "approve"`, no call timeout, and an unbounded `output_token_limit` per tool, plus the user's own MCP servers; `session/new` carries none. `shell_environment_policy.exclude` gains `CODEX_CONFIG`, so the token and server env never reach commands Codex runs |
 | opencode | `session` | `OPENCODE_CONFIG_CONTENT.tool_output` limits lifted |
 | Gemini CLI | `session` | none: tools are listed up front and output arrives whole as is. Gemini starts no MCP server — the bridge included — in a folder it does not trust, so a step with tools needs `gemini({ trustWorkspace: true })`; see below |
+| Antigravity | `session` | temporary workarounds for `agy acp` v1.5.20 (to be removed once fixed upstream): `antigravity()` sets `assumeHttpMcp: true` because `agy acp` accepts HTTP MCP servers in `session/new` without advertising `mcpCapabilities.http` (`google-antigravity/antigravity-cli#1604`); `antigravityToolId` and `antigravityBridgedPermission` read the non-standard top-level `toolCall.name`; `callId` correlation falls back to the `Run mcp_<server>_<tool>` title; MCP timeout and output-cap overrides await upstream support (`google-antigravity/antigravity-cli#1929`) |
 | pi | `launch` | pi has no MCP client and `pi-acp` drops MCP servers, so `PI_ACP_PI_COMMAND` names the `noetic-pi` launcher, which starts pi (`NOETIC_PI_COMMAND`, else the host's `PI_ACP_PI_COMMAND`, else `pi`) with the `pi-noetic-tools` extension. `NOETIC_TOOLS_URL` and `NOETIC_TOOLS_HEADERS` carry the bridge address; On a runner started with `--agent pi` the runner sets `PI_ACP_PI_COMMAND` and `NOETIC_PI_COMMAND` itself (spec 27). MCP servers of the user's own are a `TypeError` |
 
 Codex is `launch` because codex-acp replaces `CODEX_CONFIG.mcp_servers` with the

@@ -442,7 +442,9 @@ export interface AcpToolHost {
 /**
  * The exact titles agents give a call to `wireName` on the MCP server
  * `serverName`: Claude Code's `mcp__<server>__<tool>`, Codex's
- * `mcp.<server>.<tool>`, and opencode's `<server>_<tool>`.
+ * `mcp.<server>.<tool>`, opencode's `<server>_<tool>`, and Antigravity's
+ * `Run mcp_<server>_<tool>` (workaround while `agy acp` sends no `callId` in
+ * MCP `tools/call` `_meta` — revisit once Antigravity propagates `toolCallId`).
  * @public
  */
 export function bridgedToolTitles(serverName: string, wireName: string): ReadonlyArray<string> {
@@ -450,6 +452,7 @@ export function bridgedToolTitles(serverName: string, wireName: string): Readonl
     `mcp__${serverName}__${wireName}`,
     `mcp.${serverName}.${wireName}`,
     `${serverName}_${wireName}`,
+    `Run mcp_${serverName}_${wireName}`,
   ];
 }
 

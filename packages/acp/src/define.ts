@@ -86,6 +86,12 @@ export interface DefineAcpAgentOptions {
    * for a bridge that reports each turn's own figures.
    */
   usageOf?: TurnUsageOf;
+  /**
+   * Temporary workaround for agents that accept `type: 'http'` MCP servers in
+   * `session/new` without advertising `agentCapabilities.mcpCapabilities.http`
+   * (e.g. `agy acp` v1.5.20, `google-antigravity/antigravity-cli#1604`).
+   */
+  assumeHttpMcp?: boolean;
 }
 
 /** How one connection reaches its agent: the stream, and the bridge's way there. */
@@ -151,6 +157,7 @@ export function defineAcpAgent(def: DefineAcpAgentOptions): AcpAgent {
           instructionsMeta: def.instructionsMeta,
           sessionMeta: def.sessionMeta,
           usageOf: def.usageOf,
+          assumeHttpMcp: def.assumeHttpMcp,
           reattach: reattachHandle(transport.reattach, bridge),
         });
       } catch (e) {
@@ -382,6 +389,7 @@ async function reattachTo(
       instructionsMeta: def.instructionsMeta,
       sessionMeta: def.sessionMeta,
       usageOf: def.usageOf,
+      assumeHttpMcp: def.assumeHttpMcp,
       reattach: reattachHandle(transport.reattach ?? handle, bridge),
       reattached: true,
     });

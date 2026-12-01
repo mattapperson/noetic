@@ -8,6 +8,7 @@ import type { AcpMcpServer } from '@noetic-tools/types';
 import { z } from 'zod';
 import type { AcpToolWiring, ToolBridgeLaunch } from './tool-bridge';
 import {
+  antigravityBridgedPermission,
   claudeBridgedPermission,
   codexBridgedPermission,
   geminiBridgedPermission,
@@ -196,6 +197,20 @@ export const opencodeToolWiring: AcpToolWiring = {
 export const geminiToolWiring: AcpToolWiring = {
   declare: 'session',
   permits: geminiBridgedPermission,
+};
+
+/**
+ * Antigravity (`agy acp`) takes the HTTP bridge in `session/new` and asks
+ * permission for bridged tools with `toolCall.name = mcp_<server>_<tool>`.
+ *
+ * Workaround note: `agy acp` v1.5.20 has no `--settings` flag
+ * (`google-antigravity/antigravity-cli#1929`) or env override to lift MCP call
+ * timeouts or output caps. Revisit once Antigravity adds MCP timeout/output
+ * configuration for `agy acp`.
+ */
+export const antigravityToolWiring: AcpToolWiring = {
+  declare: 'session',
+  permits: antigravityBridgedPermission,
 };
 
 /**

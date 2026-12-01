@@ -103,6 +103,24 @@ export const geminiBridgedPermission: BridgedPermissionCheck = (request, host) =
     geminiToolNameMatches(host.serverName, tool.name, request.toolCall.toolCallId),
   );
 
+/**
+ * Antigravity (`agy acp`) populates `toolCall.name` from the registered tool
+ * name (`mcp_<server>_<tool>`), not from model-authored text.
+ *
+ * Workaround for `agy acp` v1.5.20: `session/request_permission` carries no
+ * `_meta` and exposes `name` as a non-standard top-level field on `toolCall`.
+ * Update to read structured `_meta` once Antigravity adds tool/MCP identity
+ * to `toolCall._meta`.
+ * @public
+ */
+export const antigravityBridgedPermission: BridgedPermissionCheck = (request, host) => {
+  const name = Reflect.get(request.toolCall, 'name');
+  if (typeof name !== 'string') {
+    return false;
+  }
+  return host.tools.some((tool) => name === `mcp_${host.serverName}_${tool.name}`);
+};
+
 /** The option that allows the call once, falling back to any allow option. */
 export function allowOnceOption(
   options: ReadonlyArray<AcpPermissionOption>,

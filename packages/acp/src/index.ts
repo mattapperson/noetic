@@ -22,6 +22,7 @@
 export type { AcpPresetOptions, AcpProcessSpec, GeminiOptions } from './agents';
 /** @public */
 export {
+  antigravity,
   claudeCode,
   codex,
   customAcpAgent,
@@ -41,17 +42,19 @@ export type { AcpAgentRegistry } from './registry';
 export { createAcpAgentRegistry } from './registry';
 /** @public */
 export type { AcpToolWiring, ToolBridgeAddress, ToolBridgeLaunch } from './tool-bridge';
-export { claudeToolId, codexToolId } from './tool-ids';
+export { antigravityToolId, claudeToolId, codexToolId } from './tool-ids';
 /** @public */
 export type { BridgedPermissionCheck } from './tool-permissions';
 /** @public */
 export {
+  antigravityBridgedPermission,
   claudeBridgedPermission,
   codexBridgedPermission,
   geminiBridgedPermission,
 } from './tool-permissions';
 /** @public */
 export {
+  antigravityToolWiring,
   claudeToolWiring,
   codexToolWiring,
   geminiToolWiring,
