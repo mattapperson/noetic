@@ -14,8 +14,9 @@ import type { AcpAgent, AcpTransportFactory } from '@noetic-tools/types';
 import type { InstructionsMeta } from './connection';
 import { defineAcpAgent } from './define';
 import type { AcpToolWiring } from './tool-bridge';
-import { claudeToolId, codexToolId } from './tool-ids';
+import { antigravityToolId, claudeToolId, codexToolId } from './tool-ids';
 import {
+  antigravityToolWiring,
   claudeToolWiring,
   codexToolWiring,
   geminiToolWiring,
@@ -47,6 +48,12 @@ const PI_ACP_VERSION = '0.0.32';
  * @public
  */
 export const PRESET_COMMANDS = {
+  antigravity: {
+    command: 'agy',
+    args: [
+      'acp',
+    ],
+  },
   'claude-code': {
     command: 'npx',
     args: [
@@ -89,6 +96,7 @@ export const PRESET_COMMANDS = {
  * @public
  */
 export const PRESET_ENV = {
+  antigravity: [],
   'claude-code': [
     'MCP_TOOL_TIMEOUT',
     'MAX_MCP_OUTPUT_TOKENS',
@@ -153,6 +161,7 @@ function preset({
   instructionsMeta,
   toolIdOf,
   usageOf,
+  assumeHttpMcp,
 }: {
   agentId: string;
   base: AcpProcessSpec;
@@ -161,6 +170,7 @@ function preset({
   instructionsMeta?: InstructionsMeta;
   toolIdOf?: AcpAgent['toolIdOf'];
   usageOf?: TurnUsageOf;
+  assumeHttpMcp?: boolean;
 }): AcpAgent {
   const spec: AcpProcessSpec = {
     command: opts.command ?? base.command,
@@ -192,6 +202,7 @@ function preset({
     sessionMeta: opts.sessionMeta,
     toolIdOf,
     usageOf: opts.usageOf === false ? undefined : (opts.usageOf ?? usageOf),
+    assumeHttpMcp,
   });
 }
 
@@ -207,7 +218,51 @@ const claudeInstructionsMeta: InstructionsMeta = (instructions) => ({
   },
 });
 
+/**
+ * Antigravity (`agy acp`)'s own system prompt extension, advertised under
+ * `_meta.antigravity.systemPrompt.append` rather than
+ * `sessionCapabilities.systemPrompt`.
+ */
+const antigravityInstructionsMeta: InstructionsMeta = (instructions) => ({
+  antigravity: {
+    systemPrompt: {
+      append: instructions,
+    },
+  },
+});
+
 //#region Presets
+
+/**
+ * Google Antigravity CLI (`agy acp`).
+ *
+ * Initial support includes temporary workarounds for `agy acp` v1.5.20 that
+ * will be removed once fixed upstream:
+ * - `assumeHttpMcp: true` — `agy acp` supports HTTP MCP servers in
+ *   `session/new` but omits `mcpCapabilities.http` in `initialize`
+ *   (`google-antigravity/antigravity-cli#1604`).
+ * - {@link antigravityToolId} and {@link antigravityBridgedPermission} read the
+ *   non-standard top-level `toolCall.name` field until Antigravity exposes
+ *   tool/MCP identity in `toolCall._meta`.
+ * - Bridged tool `callId` correlation falls back to matching the
+ *   `Run mcp_<server>_<tool>` title until `agy acp` passes `toolCallId` in MCP
+ *   `tools/call` `_meta`.
+ * - MCP call timeouts and output-size limits cannot yet be lifted at launch
+ *   (`google-antigravity/antigravity-cli#1929`).
+ * @public
+ */
+export function antigravity(opts: AcpPresetOptions = {}): AcpAgent {
+  return preset({
+    agentId: 'antigravity',
+    base: PRESET_COMMANDS.antigravity,
+    opts,
+    wiring: antigravityToolWiring,
+    instructionsMeta: antigravityInstructionsMeta,
+    toolIdOf: antigravityToolId,
+    usageOf: turnUsage,
+    assumeHttpMcp: true,
+  });
+}
 
 /**
  * Claude Code via `@agentclientprotocol/claude-agent-acp`, the ACP bridge over

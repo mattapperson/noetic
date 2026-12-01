@@ -23,6 +23,9 @@ const CLAUDE_MCP = /^mcp__(.+?)__(.+)$/;
 /** Codex names an MCP tool `mcp.<server>.<tool>` in a call's title. */
 const CODEX_MCP = /^mcp\.([^.\s]+)\.([^.\s]+)$/;
 
+/** Antigravity names an MCP tool `mcp_<server>_<tool>` in `toolCall.name`. */
+const ANTIGRAVITY_MCP = /^mcp_([^_\s]+)_(.+)$/;
+
 function mcpIdentity(pattern: RegExp, name: string): ToolIdentity | undefined {
   const match = pattern.exec(name);
   if (!match?.[1] || !match[2]) {
@@ -75,6 +78,28 @@ export function codexToolId(update: AcpToolCallUpdate): ToolIdentity | undefined
   }
   const title = text(update.title);
   return title ? mcpIdentity(CODEX_MCP, title) : undefined;
+}
+
+/**
+ * Antigravity (`agy acp`): reads the tool name (`read_file`, or an MCP tool's
+ * `mcp_<server>_<tool>`).
+ *
+ * Workaround for `agy acp` v1.5.20: Antigravity sends `name` as a non-standard
+ * top-level field on `toolCall` rather than in `_meta`. Update to read
+ * structured `_meta` once Antigravity moves tool/MCP identity into
+ * `toolCall._meta`.
+ * @public
+ */
+export function antigravityToolId(update: AcpToolCallUpdate): ToolIdentity | undefined {
+  const name = text(Reflect.get(update, 'name'));
+  if (!name) {
+    return undefined;
+  }
+  return (
+    mcpIdentity(ANTIGRAVITY_MCP, name) ?? {
+      id: name,
+    }
+  );
 }
 
 //#endregion

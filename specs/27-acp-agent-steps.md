@@ -463,7 +463,9 @@ instead.
 `npx -y @agentclientprotocol/claude-agent-acp` and
 `npx -y @agentclientprotocol/codex-acp` (`PRESET_COMMANDS`); the retired
 `@zed-industries/claude-code-acp` and `@zed-industries/codex-acp` are never
-started. A preset's `args` are appended after the bridge's own, its `env` is
+started. `antigravity()` launches `agy acp` (with temporary workarounds for
+`agy acp` v1.5.20 noted in `38-acp-tools` § Agent wiring, to be removed once
+fixed upstream). A preset's `args` are appended after the bridge's own, its `env` is
 layered onto the process environment (`CODEX_PATH` picks the Codex backend the
 bridge runs), and the session's `cwd` is the process's working directory. A
 `transport` override replaces the launch entirely and still receives the
@@ -798,7 +800,8 @@ They go to the agent when the step opens its session (`session/new`, or
 - as the protocol's `systemPrompt` (`{ mode: 'append', content: [text] }`)
   when the agent advertises `sessionCapabilities.systemPrompt`;
 - otherwise through the adapter's own extension, when it has one:
-  `claudeCode()` sends claude-agent-acp's `_meta.systemPrompt.append`, which
+  `claudeCode()` sends claude-agent-acp's `_meta.systemPrompt.append`, and
+  `antigravity()` sends `_meta.antigravity.systemPrompt.append`, which
   bridges that predate the capability read (`defineAcpAgent({
   instructionsMeta })` declares one for any agent);
 - otherwise the step fails with `NoeticConfigError`

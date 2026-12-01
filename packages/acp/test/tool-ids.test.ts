@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'bun:test';
 import type { AcpToolCallUpdate } from '@noetic-tools/types';
 import { frameworkCast } from '@noetic-tools/types';
-import { claudeCode, codex, gemini } from '../src/agents';
-import { claudeToolId, codexToolId } from '../src/tool-ids';
+import { antigravity, claudeCode, codex, gemini } from '../src/agents';
+import { antigravityToolId, claudeToolId, codexToolId } from '../src/tool-ids';
 
 function call(fields: Partial<AcpToolCallUpdate>): AcpToolCallUpdate {
   return frameworkCast<AcpToolCallUpdate>({
@@ -122,8 +122,47 @@ describe('codexToolId', () => {
   });
 });
 
+describe('antigravityToolId', () => {
+  it("reads Antigravity's built-in tool name and an MCP tool's server and name", () => {
+    expect(
+      antigravityToolId(
+        frameworkCast<AcpToolCallUpdate>({
+          ...call({}),
+          name: 'read_file',
+        }),
+      ),
+    ).toEqual({
+      id: 'read_file',
+    });
+    expect(
+      antigravityToolId(
+        frameworkCast<AcpToolCallUpdate>({
+          ...call({}),
+          name: 'mcp_noetic_ping_tool',
+        }),
+      ),
+    ).toEqual({
+      id: 'ping_tool',
+      server: 'noetic',
+    });
+  });
+
+  it('says nothing when the update has no tool name', () => {
+    expect(antigravityToolId(call({}))).toBeUndefined();
+    expect(
+      antigravityToolId(
+        frameworkCast<AcpToolCallUpdate>({
+          ...call({}),
+          name: '',
+        }),
+      ),
+    ).toBeUndefined();
+  });
+});
+
 describe('presets', () => {
-  it('give Claude Code and Codex their readers, and others none', () => {
+  it('give Antigravity, Claude Code and Codex their readers, and others none', () => {
+    expect(antigravity().toolIdOf).toBe(antigravityToolId);
     expect(claudeCode().toolIdOf).toBe(claudeToolId);
     expect(codex().toolIdOf).toBe(codexToolId);
     expect(gemini().toolIdOf).toBeUndefined();

@@ -13,7 +13,7 @@ import { createLinkSubprocessAdapter } from '@noetic-tools/core';
 import type { AcpClientHost, SubprocessAdapter } from '@noetic-tools/types';
 import { frameworkCast } from '@noetic-tools/types';
 import type { AcpPresetOptions } from '../src/agents';
-import { claudeCode, codex, customAcpAgent, PRESET_COMMANDS } from '../src/agents';
+import { antigravity, claudeCode, codex, customAcpAgent, PRESET_COMMANDS } from '../src/agents';
 import { defineAcpAgent } from '../src/define';
 import { openLocalLink } from '../src/stdio';
 import { loopbackTransport } from '../src/transport-loopback';
@@ -264,4 +264,93 @@ describe('maintained bridge presets', () => {
       expect(seen[0]?.signal).toBe(controller.signal);
     });
   }
+});
+
+describe('antigravity preset', () => {
+  it('launches agy acp, appends instructions via _meta.antigravity, charges per-turn usage, and allows HTTP MCP without mcpCapabilities.http', async () => {
+    expect(PRESET_COMMANDS.antigravity).toEqual({
+      command: 'agy',
+      args: [
+        'acp',
+      ],
+    });
+    let seenMeta: unknown;
+    let seenServers: unknown;
+    const transport = loopbackTransport(() => ({
+      initialize: async () => ({
+        protocolVersion: 1,
+        // Mirrors agy acp v1.5.20: omits mcpCapabilities.http even though
+        // session/new accepts type: 'http' servers (antigravity-cli#1604).
+        agentCapabilities: {},
+      }),
+      authenticate: async () => ({}),
+      newSession: async (params) => {
+        seenMeta = params._meta;
+        seenServers = params.mcpServers;
+        return {
+          sessionId: 'agy-session',
+        };
+      },
+      prompt: async () => ({
+        stopReason: 'end_turn',
+        usage: {
+          inputTokens: 20,
+          outputTokens: 5,
+          cachedReadTokens: 10,
+          totalTokens: 35,
+        },
+      }),
+      cancel: async () => undefined,
+    }));
+
+    const agent = antigravity({
+      transport,
+    });
+    expect(agent.agentId).toBe('antigravity');
+    const connection = await agent.connect({
+      host: host('/workspace'),
+    });
+    const session = await connection.newSession({
+      cwd: '/workspace',
+      instructions: 'Be concise.',
+      mcpServers: [
+        {
+          type: 'http',
+          name: 'ext',
+          url: 'http://127.0.0.1:9999/mcp',
+          headers: [],
+        },
+      ],
+    });
+    const turn = await session.prompt({
+      content: [
+        {
+          type: 'text',
+          text: 'hi',
+        },
+      ],
+    });
+    await connection.close();
+
+    expect(seenMeta).toEqual({
+      antigravity: {
+        systemPrompt: {
+          append: 'Be concise.',
+        },
+      },
+    });
+    expect(seenServers).toEqual([
+      {
+        type: 'http',
+        name: 'ext',
+        url: 'http://127.0.0.1:9999/mcp',
+        headers: [],
+      },
+    ]);
+    expect(turn.usage).toEqual({
+      inputTokens: 30,
+      outputTokens: 5,
+      cachedTokens: 10,
+    });
+  });
 });

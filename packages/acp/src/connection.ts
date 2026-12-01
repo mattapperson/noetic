@@ -70,6 +70,15 @@ export interface OpenAcpConnectionOptions {
   sessionMeta?: Readonly<Record<string, unknown>>;
   /** The tokens each turn cost, from the agent's answer: the turn's `usage`. */
   usageOf?: TurnUsageOf;
+  /**
+   * Allow HTTP MCP servers even when the agent omitted
+   * `agentCapabilities.mcpCapabilities.http` in `initialize`.
+   *
+   * Temporary workaround for agents that support `type: 'http'` in
+   * `session/new` without advertising it (e.g. `agy acp` v1.5.20,
+   * `google-antigravity/antigravity-cli#1604`). Remove once fixed upstream.
+   */
+  assumeHttpMcp?: boolean;
 }
 
 /** @public See {@link OpenAcpConnectionOptions.instructionsMeta}. */
@@ -589,6 +598,7 @@ class AcpAgentConnectionImpl implements AcpAgentConnection {
     instructionsMeta?: InstructionsMeta;
     sessionMeta?: Readonly<Record<string, unknown>>;
     usageOf?: TurnUsageOf;
+    assumeHttpMcp?: boolean;
     /** What `initialize` advertised. */
     capabilities?: acp.ClientCapabilities;
     /**
@@ -1072,7 +1082,7 @@ class AcpAgentConnectionImpl implements AcpAgentConnection {
       if (!('type' in server)) {
         continue;
       }
-      if (server.type === 'http' && mcp?.http !== true) {
+      if (server.type === 'http' && mcp?.http !== true && this.settings.assumeHttpMcp !== true) {
         throw new AcpCapabilityError({
           agentId: this.agentId,
           capability: 'mcpCapabilities.http',
@@ -1176,6 +1186,7 @@ export async function openAcpConnection(
     instructionsMeta: opts.instructionsMeta,
     sessionMeta: opts.sessionMeta,
     usageOf: opts.usageOf,
+    assumeHttpMcp: opts.assumeHttpMcp,
     capabilities: clientCapabilitiesFor(host),
     setup: setupOf(host, opts.tools),
     deliver: (notification) => {
