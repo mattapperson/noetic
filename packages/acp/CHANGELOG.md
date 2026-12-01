@@ -1,3 +1,7 @@
+## @noetic-tools/acp-v2.0.0-next.13 (2026-12-01)
+
+* feat(acp): add initial Antigravity (agy acp) preset (#189) ([5c1255d](https://github.com/mattapperson/noetic/commit/5c1255d)), closes [#189](https://github.com/mattapperson/noetic/issues/189)
+
 ## @noetic-tools/acp-v2.0.0-next.12 (2026-11-27)
 
 * Recover interrupted durable workflows (#186) ([5aba218](https://github.com/mattapperson/noetic/commit/5aba218)), closes [#186](https://github.com/mattapperson/noetic/issues/186)
