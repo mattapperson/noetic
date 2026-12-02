@@ -56,6 +56,8 @@ export interface RestoreContextOptions {
 /** @public Execution context threaded through every step, carrying state, metrics, and channels. */
 export interface Context<TContext = ContextData, TState = unknown> {
   readonly id: string;
+  /** @internal Context layer state selected for this step. */
+  readonly contextNamespace?: string;
   readonly stepCount: number;
   readonly tokens: TokenUsage;
   readonly elapsed: number;

@@ -425,6 +425,21 @@ describe('step ledger retention config', () => {
     await ledger.record(entryOfBytes('under', 31));
     await ledger.record(entryOfBytes('at-cap', 32));
     await ledger.record(entryOfBytes('over', 33));
+    await ledger.record({
+      ...entryOfBytes('over-with-state', 10),
+      namespaceState: {
+        layers: {
+          ':reviewer': [
+            [
+              'note',
+              {
+                state: 'a longer named layer state',
+              },
+            ],
+          ],
+        },
+      },
+    });
 
     expect([
       ...(await store.load('exec')).entries.keys(),
@@ -433,7 +448,7 @@ describe('step ledger retention config', () => {
       'at-cap',
     ]);
     expect(ledger.stats.recorded).toBe(2);
-    expect(ledger.stats.droppedOversize).toBe(1);
+    expect(ledger.stats.droppedOversize).toBe(2);
   });
 
   it('measures UTF-8 bytes, not code units', async () => {

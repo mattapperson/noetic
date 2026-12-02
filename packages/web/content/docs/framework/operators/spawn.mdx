@@ -399,6 +399,8 @@ Use [`withContext`](/docs/framework/operators/with-context) when you want to att
 
 Use `spawn` when you need full context isolation. The child starts with an empty `ItemLog`, and `onSpawn` / `onReturn` hooks control data flow across the boundary.
 
+A [named step](/docs/framework/runtime#context-namespaces) inside `spawn` reads and writes the child's own namespace. Its initial history comes from the items passed in by `onSpawn`.
+
 | | `withContext` | `spawn` |
 |---|---|---|
 | Child context | Shared with parent | Isolated (empty `ItemLog`) |

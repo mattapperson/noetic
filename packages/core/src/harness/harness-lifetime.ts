@@ -21,3 +21,8 @@ export function closeRunAgents(
 ): Promise<void> {
   return acpSessionsOf(harness).closeOwnedBy(executionId);
 }
+
+/** Named ACP sessions belong to the thread even when they outlive a run. */
+export function closeThreadAgents(harness: object, threadId: string): Promise<void> {
+  return acpSessionsOf(harness).closeThread(threadId);
+}

@@ -30,7 +30,6 @@ interface SpawnOpts<TContext, I, O> extends StepReplay<TContext, I> {
 
 ## Design
 
-A stored JSON workflow can name a registered peer context on its spawn. In that case the child runs as a leased session turn with its own history, configured layers, and explicitly passed Items. The caller receives the pinned invocation's reply. Its trail reports the invocation and execution IDs with each observed phase. See [Named context invocations](23a-step-level-resume.md#named-context-invocations).
 
 The child starts with an **empty ItemLog** by default. All context flow across the spawn boundary is controlled by context layers:
 

@@ -168,11 +168,11 @@ async function deliver({ entry, layer, parentState, store, skips }: Delivery): P
       layerId: layer.id,
       hook: 'onParentUpdate',
       timeout: layer.timeouts?.onParentUpdate ?? DEFAULT_TIMEOUT,
-      run: () =>
+      run: (childCtx) =>
         onParentUpdate({
           parentState,
           childState: store.get(ctx.executionId, layer.id),
-          childCtx: ctx,
+          childCtx,
         }),
     });
     // A child cleaned up mid-call has no state left to write into.

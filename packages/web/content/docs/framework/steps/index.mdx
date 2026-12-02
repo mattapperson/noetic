@@ -181,7 +181,7 @@ const crawl = loop({
 
 `emitItems` is separate from the `emit` field on `callModel`, `decide`, and `step.acpAgent`, which filters framework events.
 
-A resumed run replays finished steps and puts their items back on the log without streaming them. Set `emitItemsOnReplay: true` on the [harness](/docs/framework/runtime) to stream emitted items again on replay, even when a whole parent replays without its children running.
+A resumed run replays finished steps and restores their items. Named replay repairs missing display completions. Set `emitItemsOnReplay: true` on the [harness](/docs/framework/runtime) to stream all recorded completions again, including those from children of a replayed step.
 
 ## Next Steps
 

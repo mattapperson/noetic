@@ -3,12 +3,7 @@ import { pendingTasksOf, resumableWaitsOf } from '../interpreter/connection-step
 import type { EnsureContextWake } from '../runtime/durable/invocations';
 import { ContextInvocations, isPeer, runnableInvocation } from '../runtime/durable/invocations';
 import type { ConnectionGate } from './connection-gate';
-import type {
-  PinnedEntry,
-  SessionStore,
-  TurnLeaseOptions,
-  TurnRestoreOptions,
-} from './deps/runtime';
+import type { SessionStore, TurnLeaseOptions, TurnRestoreOptions } from './deps/runtime';
 import {
   cancelSpawn,
   canSwap,
@@ -68,8 +63,7 @@ export class SessionStoreOps {
       storage: StorageAdapter | undefined;
       durable: boolean;
       version(): string | undefined;
-      ownsEntry(threadId: string, entry: PinnedEntry): boolean;
-      ownsTurn(threadId: string, turn: StoredTurnRecord): boolean;
+      ownsTurn(turn: StoredTurnRecord): boolean;
       restore(id: string, opts?: TurnRestoreOptions): Promise<Context | null>;
       clearCheckpoint(id: string): Promise<void>;
       parseItems(raw: unknown[]): Item[];
@@ -187,8 +181,6 @@ export class SessionStoreOps {
             store,
             threadId: id,
             revision: this.host.version(),
-            ownsEntry: (entry) => this.host.ownsEntry(id, entry),
-            now: () => this.host.now(),
           })
         : row?.turn;
     const cancelled =
@@ -216,7 +208,7 @@ export class SessionStoreOps {
         : false;
     }
     // A stuck turn waits for the host to settle it, however the wake was asked for.
-    if (turn.stuck || !this.host.ownsTurn(id, turn)) {
+    if (turn.stuck || !this.host.ownsTurn(turn)) {
       return false;
     }
     const cut = turn.parked ? undefined : this.cuts?.markOf(id, turn);
@@ -291,7 +283,7 @@ export class SessionStoreOps {
       return false;
     }
     const options = scope?.options ?? (await threads.options(id, turn, cut));
-    if (!idle() || !this.host.ownsTurn(id, turn)) {
+    if (!idle() || !this.host.ownsTurn(turn)) {
       return false;
     }
     session.runner.queue.enqueueAll(

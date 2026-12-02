@@ -16,6 +16,9 @@ import type {
 import { frameworkCast } from '@noetic-tools/types';
 import { AgentHarness } from '../../src/harness/agent-harness';
 import { AcpEventBridge } from '../../src/interpreter/acp-events';
+import { ContextImpl } from '../../src/runtime/context-impl';
+import { EventBroadcaster } from '../../src/runtime/event-broadcaster';
+import { ItemStream } from '../../src/runtime/session-streams';
 
 //#region Helpers
 
@@ -86,6 +89,57 @@ function emptyResult(overrides: Partial<AcpTurnResult> = {}): AcpTurnResult {
     ...overrides,
   };
 }
+
+it('completes each accepted named ACP prompt against its own item', async () => {
+  const harness = new AgentHarness({
+    name: 'named',
+    params: {},
+  });
+  const broadcaster = new EventBroadcaster();
+  const ctx = new ContextImpl({
+    harness,
+    _broadcaster: broadcaster,
+  }).enterStep(
+    {
+      stepId: 'review',
+      input: '',
+    },
+    'acp-agent',
+    'reviewer',
+  );
+  ctx.stageNamedItems();
+  try {
+    for (const text of [
+      'first answer',
+      'second answer',
+    ]) {
+      new AcpEventBridge(
+        {
+          id: 'review',
+        },
+        ctx,
+      ).finalize(
+        emptyResult({
+          text,
+        }),
+      );
+    }
+    ctx.acceptNamedItems();
+    const stream = new ItemStream();
+    const replies = broadcaster.getBuffer().flatMap((event) =>
+      [
+        ...stream.push(event),
+      ]
+        .filter((item) => item.type === 'message' && item.isComplete)
+        .map((item) => JSON.stringify(item)),
+    );
+    expect(replies).toHaveLength(2);
+    expect(replies[0]).toContain('first answer');
+    expect(replies[1]).toContain('second answer');
+  } finally {
+    await harness.close();
+  }
+});
 
 const STEP = {
   id: 'review',

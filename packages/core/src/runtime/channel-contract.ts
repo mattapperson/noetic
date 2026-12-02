@@ -1,4 +1,5 @@
 import type { Item, StorageAdapter } from '@noetic-tools/types';
+import { frameworkCast } from '@noetic-tools/types';
 import { Panic, Result, TaggedError } from 'better-result';
 import type { ZodType } from 'zod';
 import { z } from 'zod';
@@ -124,7 +125,7 @@ export function jsonPayload<T>(value: T, limit: number): Result<T, ChannelError>
         message: 'Channel payload exceeds its limit.',
       });
     }
-    return Result.ok(value);
+    return Result.ok(frameworkCast<T>(JSON.parse(text)));
   });
 }
 

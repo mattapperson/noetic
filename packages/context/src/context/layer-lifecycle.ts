@@ -24,6 +24,7 @@ import {
   NoeticErrorImpl,
   SteeringAction,
 } from '@noetic-tools/types';
+import { bindLayerStorage, canSetLayerState, snapshotLayerRead } from './exec-context-factory';
 import { callHook, traceSkipped, withTimeout } from './hook-call';
 import type { LiveChild } from './parent-updates';
 import { createLiveChildren } from './parent-updates';
@@ -94,6 +95,8 @@ interface InitLayersParams {
   ctx: ExecutionContext;
   storage: StorageAdapter;
   store: LayerStateStore;
+  guard?: import('@noetic-tools/types').StorageGuard;
+  active?: () => boolean;
   /**
    * Skip `init` for layers that already hold state for this execution. Set for
    * an execution restored from a checkpoint, whose snapshot state `init` would
@@ -471,8 +474,39 @@ function recallCacheKey(layer: ContextLayer, ctx: ExecutionContext): string {
   return JSON.stringify([
     layer.scope,
     resolveScopeKey(layer.scope, ctx),
+    ctx.contextNamespace ?? null,
     layer.id,
   ]);
+}
+
+/** @internal Remove the recall of a layer whose scope has ended. */
+export function dropLayerRecall(
+  cache: RecallCache,
+  ctx: ExecutionContext,
+  layer: ContextLayer,
+): void {
+  dropRecall(cache, recallCacheKey(layer, ctx));
+}
+
+/** @internal Forget cached named recalls backed by a removed thread's storage scope. */
+export function dropNamedThreadRecalls(cache: RecallCache, threadId: string): void {
+  const active = activeRefreshes.get(cache);
+  for (const key of [
+    ...cache.entries.keys(),
+    ...cache.stale,
+    ...(active?.keys() ?? []),
+  ]) {
+    const [scope, scopeKey, name] = JSON.parse(key);
+    if ((scope === 'thread' || scope === 'resource') && scopeKey === threadId && name !== null) {
+      dropRecall(cache, key);
+    }
+  }
+}
+
+function dropRecall(cache: RecallCache, key: string): void {
+  cache.entries.delete(key);
+  cache.stale.delete(key);
+  activeRefreshes.get(cache)?.delete(key);
 }
 
 function markRecallStale(
@@ -572,6 +606,8 @@ export async function initLayers({
   store,
   keep = false,
   readOnly = false,
+  guard,
+  active,
 }: InitLayersParams): Promise<void> {
   // Sequential, array order
   for (const layer of layers) {
@@ -579,12 +615,20 @@ export async function initLayers({
       continue;
     }
     const init = layer.hooks.init;
-    if (keep && store.has?.(ctx.executionId, layer.id)) {
+    if (keep && store.has?.(ctx.layerStateId ?? ctx.executionId, layer.id)) {
       await traceSkipped(ctx, layer.id, 'init');
       continue;
     }
     const scopeKey = resolveScopeKey(layer.scope, ctx);
-    const scopedStorage = createScopedStorage(storage, layer.id, scopeKey);
+    let open = true;
+    const scopedStorage = createScopedStorage(storage, layer.id, {
+      key: scopeKey,
+      namespace: ctx.contextNamespace,
+      guard: guard && {
+        key: guard.key,
+        check: (value) => open && guard.check(value),
+      },
+    });
     try {
       const result = await callHook({
         ctx,
@@ -595,10 +639,19 @@ export async function initLayers({
           init({
             storage: scopedStorage,
             scopeKey,
-            ctx,
+            ctx: active
+              ? {
+                  ...ctx,
+                  readLayerState: <T>(id: string) =>
+                    open && active() ? snapshotLayerRead(ctx.readLayerState<T>(id)) : undefined,
+                }
+              : ctx,
           }),
       });
-      store.set(ctx.executionId, layer.id, result.state);
+      if (!active || active()) {
+        const state = guard ? structuredClone(result.state) : result.state;
+        store.set(ctx.layerStateId ?? ctx.executionId, layer.id, state);
+      }
     } catch (e) {
       store.diagnostic(layer.id, 'init', e);
       // Fail loud by default: a failed init silently disabling a load-bearing
@@ -607,7 +660,11 @@ export async function initLayers({
       if (layer.onInitError !== 'disable') {
         throw e;
       }
-      store.disable?.(ctx.executionId, layer.id);
+      if (!active || active()) {
+        store.disable?.(ctx.layerStateId ?? ctx.executionId, layer.id);
+      }
+    } finally {
+      open = false;
     }
   }
 
@@ -617,6 +674,7 @@ export async function initLayers({
       ctx,
       storage,
       store,
+      guard,
     });
   }
 }
@@ -636,11 +694,13 @@ function registerDurableTargets({
   ctx,
   storage,
   store,
+  guard,
 }: {
   layers: ContextLayer[];
   ctx: ExecutionContext;
   storage: StorageAdapter;
   store: LayerStateStore;
+  guard?: InitLayersParams['guard'];
 }): void {
   if (!store.registerDurable) {
     return;
@@ -651,9 +711,13 @@ function registerDurableTargets({
     }
     const scopeKey = resolveScopeKey(layer.scope, ctx);
     store.registerDurable(
-      ctx.executionId,
+      ctx.layerStateId ?? ctx.executionId,
       layer.id,
-      createScopedStorage(storage, layer.id, scopeKey),
+      createScopedStorage(storage, layer.id, {
+        key: scopeKey,
+        namespace: ctx.contextNamespace,
+        guard,
+      }),
     );
   }
 }
@@ -678,11 +742,11 @@ export async function recallLayers({
     if (!layer.hooks.recall) {
       continue;
     }
-    const stored = store.get(ctx.executionId, layer.id);
+    const stored = store.get(ctx.layerStateId ?? ctx.executionId, layer.id);
     if (
       isLayerDisabled({
         store,
-        executionId: ctx.executionId,
+        executionId: ctx.layerStateId ?? ctx.executionId,
         layer,
         state: stored,
       })
@@ -711,11 +775,11 @@ export async function recallLayers({
 
     const budget = budgets.get(layer.id) ?? 0;
     const recall = layer.hooks.recall;
-    const run = () =>
+    const run = (view: ExecutionContext) =>
       recall({
         log,
         query,
-        ctx,
+        ctx: view,
         state,
         budget,
       });
@@ -727,7 +791,7 @@ export async function recallLayers({
     });
     try {
       const result = peek
-        ? await withTimeout(run(), timeout)
+        ? await withTimeout(run(bindLayerStorage(ctx, layer.id, true)), timeout)
         : await callHook({
             ctx,
             layerId: layer.id,
@@ -761,8 +825,8 @@ export async function recallLayers({
               tokenCount: result.tokenCount,
               mutatedState: result.state !== undefined,
             };
-      if (typeof result !== 'string' && entry.mutatedState && !peek) {
-        store.set(ctx.executionId, layer.id, result.state);
+      if (typeof result !== 'string' && entry.mutatedState && !peek && canSetLayerState(ctx)) {
+        store.set(ctx.layerStateId ?? ctx.executionId, layer.id, result.state);
       }
       results.push(entry);
       observe?.({
@@ -970,11 +1034,11 @@ export async function storeLayers({
     if (!layer.hooks.store) {
       continue;
     }
-    const state = store.get(ctx.executionId, layer.id);
+    const state = store.get(ctx.layerStateId ?? ctx.executionId, layer.id);
     if (
       isLayerDisabled({
         store,
-        executionId: ctx.executionId,
+        executionId: ctx.layerStateId ?? ctx.executionId,
         layer,
         state,
       })
@@ -997,7 +1061,7 @@ export async function storeLayers({
           layerId: layer.id,
           hook: 'store',
           timeout: layer.timeouts?.store ?? 3e4,
-          run: () =>
+          run: (ctx) =>
             storeFn({
               newItems: response.items,
               log,
@@ -1010,8 +1074,8 @@ export async function storeLayers({
         // clear its state by returning `{ state: undefined }`. The store's
         // durable write-through mirrors the write (clearing deletes the
         // durable key) — no inline mirror needed here.
-        if (result && 'state' in result) {
-          store.set(ctx.executionId, layer.id, result.state);
+        if (result && 'state' in result && canSetLayerState(ctx)) {
+          store.set(ctx.layerStateId ?? ctx.executionId, layer.id, result.state);
           // Invalidate this layer's eventual-recall cache so the next turn
           // re-runs recall() against the freshly stored state.
           markRecallStale(recallCache, layer, ctx);
@@ -1022,7 +1086,7 @@ export async function storeLayers({
     }),
   );
 
-  await store.flush?.(ctx.executionId);
+  await store.flush?.(ctx.layerStateId ?? ctx.executionId);
 }
 
 interface NotifyDecisionParams {
@@ -1052,11 +1116,11 @@ export async function notifyDecision({
     if (!layer.hooks.onDecision) {
       continue;
     }
-    const state = store.get(ctx.executionId, layer.id);
+    const state = store.get(ctx.layerStateId ?? ctx.executionId, layer.id);
     if (
       isLayerDisabled({
         store,
-        executionId: ctx.executionId,
+        executionId: ctx.layerStateId ?? ctx.executionId,
         layer,
         state,
       })
@@ -1071,22 +1135,22 @@ export async function notifyDecision({
         layerId: layer.id,
         hook: 'onDecision',
         timeout: layer.timeouts?.onDecision ?? 5e3,
-        run: () =>
+        run: (ctx) =>
           onDecision({
             state,
             record,
             ctx,
           }),
       });
-      if (result && 'state' in result) {
-        store.set(ctx.executionId, layer.id, result.state);
+      if (result && 'state' in result && canSetLayerState(ctx)) {
+        store.set(ctx.layerStateId ?? ctx.executionId, layer.id, result.state);
         markRecallStale(recallCache, layer, ctx);
       }
     } catch (e) {
       store.diagnostic(layer.id, 'onDecision', e);
     }
   }
-  await store.flush?.(ctx.executionId);
+  await store.flush?.(ctx.layerStateId ?? ctx.executionId);
 }
 
 export async function disposeLayers({
@@ -1103,13 +1167,13 @@ export async function disposeLayers({
     if (!layer.hooks.dispose) {
       continue;
     }
-    const state = store.get(ctx.executionId, layer.id);
+    const state = store.get(ctx.layerStateId ?? ctx.executionId, layer.id);
     // Skip disabled layers (init hook present but no state) — consistent with
     // recall/store; nothing was initialized, so there is nothing to dispose.
     if (
       isLayerDisabled({
         store,
-        executionId: ctx.executionId,
+        executionId: ctx.layerStateId ?? ctx.executionId,
         layer,
         state,
       })
@@ -1134,13 +1198,13 @@ export async function disposeLayers({
     }
   }
   // Settle any in-flight durable mirror writes before dropping registrations.
-  await store.flush?.(ctx.executionId);
+  await store.flush?.(ctx.layerStateId ?? ctx.executionId);
   if (!scoped) {
-    store.cleanup(ctx.executionId);
+    store.cleanup(ctx.layerStateId ?? ctx.executionId);
     return;
   }
   for (const layer of layers) {
-    store.drop?.(ctx.executionId, layer.id);
+    store.drop?.(ctx.layerStateId ?? ctx.executionId, layer.id);
   }
 }
 
@@ -1178,14 +1242,14 @@ export async function spawnLayers({
     if (!layer.hooks.onSpawn) {
       continue;
     }
-    const parentState = store.get(parentCtx.executionId, layer.id);
+    const parentState = store.get(parentCtx.layerStateId ?? parentCtx.executionId, layer.id);
     // Skip only disabled layers (init present but no state). An init-less layer
     // has legitimately undefined state and should still spawn — consistent with
     // how recall treats init-less layers.
     if (
       isLayerDisabled({
         store,
-        executionId: parentCtx.executionId,
+        executionId: parentCtx.layerStateId ?? parentCtx.executionId,
         layer,
         state: parentState,
       })
@@ -1209,12 +1273,12 @@ export async function spawnLayers({
       // A `null` result opts the layer out of this child: every later hook
       // skips it for the child's execution.
       if (!result) {
-        store.disable?.(childCtx.executionId, layer.id);
+        store.disable?.(childCtx.layerStateId ?? childCtx.executionId, layer.id);
         continue;
       }
       // `childState: null` still injects items; the child just gets no state.
       if (result.childState !== null) {
-        store.set(childCtx.executionId, layer.id, result.childState);
+        store.set(childCtx.layerStateId ?? childCtx.executionId, layer.id, result.childState);
       }
       results.push({
         layerId: layer.id,
@@ -1223,7 +1287,7 @@ export async function spawnLayers({
       });
     } catch (e) {
       store.diagnostic(layer.id, 'onSpawn', e);
-      store.disable?.(childCtx.executionId, layer.id);
+      store.disable?.(childCtx.layerStateId ?? childCtx.executionId, layer.id);
     }
   }
   return results;
@@ -1247,7 +1311,7 @@ export async function returnLayers<T>({
 }: ReturnLayersParams<T>): Promise<T> {
   // The child has finished: no more parent updates, and the ones in flight
   // land before its state is merged.
-  await store.release?.(childCtx.executionId);
+  await store.release?.(childCtx.layerStateId ?? childCtx.executionId);
   const sorted = [
     ...layers,
   ].sort((a, b) => a.slot - b.slot);
@@ -1257,8 +1321,8 @@ export async function returnLayers<T>({
     if (!layer.hooks.onReturn) {
       continue;
     }
-    const childState = store.get(childCtx.executionId, layer.id);
-    const parentState = store.get(parentCtx.executionId, layer.id);
+    const childState = store.get(childCtx.layerStateId ?? childCtx.executionId, layer.id);
+    const parentState = store.get(parentCtx.layerStateId ?? parentCtx.executionId, layer.id);
     // Only the child's contribution is required to merge; a parent that never
     // initialized state can still be seeded from the child. Skip only when the
     // child produced nothing.
@@ -1273,7 +1337,7 @@ export async function returnLayers<T>({
         layerId: layer.id,
         hook: 'onReturn',
         timeout: layer.timeouts?.onReturn ?? 1e4,
-        run: () =>
+        run: (childCtx) =>
           onReturn({
             childState,
             childLog,
@@ -1282,8 +1346,12 @@ export async function returnLayers<T>({
             childCtx,
           }),
       });
-      if (returnResult?.parentState !== undefined) {
-        store.set(parentCtx.executionId, layer.id, returnResult.parentState);
+      if (returnResult?.parentState !== undefined && canSetLayerState(parentCtx)) {
+        store.set(
+          parentCtx.layerStateId ?? parentCtx.executionId,
+          layer.id,
+          returnResult.parentState,
+        );
       }
       if (returnResult?.result !== undefined) {
         currentResult = returnResult.result;
@@ -1302,8 +1370,8 @@ export async function returnLayers<T>({
 
   // The child execution's store is typically cleaned up right after onReturn —
   // settle both sides' durable mirror writes before that happens.
-  await store.flush?.(parentCtx.executionId);
-  await store.flush?.(childCtx.executionId);
+  await store.flush?.(parentCtx.layerStateId ?? parentCtx.executionId);
+  await store.flush?.(childCtx.layerStateId ?? childCtx.executionId);
 
   return frameworkCast<T>(currentResult);
 }
@@ -1319,13 +1387,13 @@ export async function completeLayers({
     if (!layer.hooks.onComplete) {
       continue;
     }
-    const state = store.get(ctx.executionId, layer.id);
+    const state = store.get(ctx.layerStateId ?? ctx.executionId, layer.id);
     // Skip disabled layers (init present but no state) — consistent with the
     // rest of the lifecycle; avoids invoking onComplete with undefined state.
     if (
       isLayerDisabled({
         store,
-        executionId: ctx.executionId,
+        executionId: ctx.layerStateId ?? ctx.executionId,
         layer,
         state,
       })
@@ -1340,7 +1408,7 @@ export async function completeLayers({
         layerId: layer.id,
         hook: 'onComplete',
         timeout: layer.timeouts?.onComplete ?? 3e4,
-        run: () =>
+        run: (ctx) =>
           onComplete({
             log,
             ctx,
@@ -1348,15 +1416,15 @@ export async function completeLayers({
             outcome,
           }),
       });
-      if (result && 'state' in result) {
-        store.set(ctx.executionId, layer.id, result.state);
+      if (result && 'state' in result && canSetLayerState(ctx)) {
+        store.set(ctx.layerStateId ?? ctx.executionId, layer.id, result.state);
       }
     } catch (e) {
       store.diagnostic(layer.id, 'onComplete', e);
     }
   }
 
-  await store.flush?.(ctx.executionId);
+  await store.flush?.(ctx.layerStateId ?? ctx.executionId);
 }
 
 export async function beforeToolCallLayers({
@@ -1376,11 +1444,11 @@ export async function beforeToolCallLayers({
     if (!layer.hooks.beforeToolCall) {
       continue;
     }
-    const state = store.get(ctx.executionId, layer.id);
+    const state = store.get(ctx.layerStateId ?? ctx.executionId, layer.id);
     if (
       isLayerDisabled({
         store,
-        executionId: ctx.executionId,
+        executionId: ctx.layerStateId ?? ctx.executionId,
         layer,
         state,
       })
@@ -1395,7 +1463,7 @@ export async function beforeToolCallLayers({
         layerId: layer.id,
         hook: 'beforeToolCall',
         timeout: layer.timeouts?.beforeToolCall ?? 5e3,
-        run: () =>
+        run: (ctx) =>
           beforeToolCall({
             toolName,
             toolArgs,
@@ -1404,8 +1472,8 @@ export async function beforeToolCallLayers({
             state,
           }),
       });
-      if (result.state !== undefined) {
-        store.set(ctx.executionId, layer.id, result.state);
+      if (result.state !== undefined && canSetLayerState(ctx)) {
+        store.set(ctx.layerStateId ?? ctx.executionId, layer.id, result.state);
       }
       if (result.decision.action === SteeringAction.Deny) {
         return result.decision;
@@ -1446,11 +1514,11 @@ export async function afterModelCallLayers({
     if (!layer.hooks.afterModelCall) {
       continue;
     }
-    const state = store.get(ctx.executionId, layer.id);
+    const state = store.get(ctx.layerStateId ?? ctx.executionId, layer.id);
     if (
       isLayerDisabled({
         store,
-        executionId: ctx.executionId,
+        executionId: ctx.layerStateId ?? ctx.executionId,
         layer,
         state,
       })
@@ -1465,15 +1533,15 @@ export async function afterModelCallLayers({
         layerId: layer.id,
         hook: 'afterModelCall',
         timeout: layer.timeouts?.afterModelCall ?? 1e4,
-        run: () =>
+        run: (ctx) =>
           afterModelCall({
             response,
             ctx,
             state,
           }),
       });
-      if (result.state !== undefined) {
-        store.set(ctx.executionId, layer.id, result.state);
+      if (result.state !== undefined && canSetLayerState(ctx)) {
+        store.set(ctx.layerStateId ?? ctx.executionId, layer.id, result.state);
       }
       if (result.decision.action === SteeringAction.Deny) {
         return result.decision;
@@ -1517,11 +1585,11 @@ export async function onSteerLayers({
     if (!layer.hooks.onSteer) {
       continue;
     }
-    const state = store.get(ctx.executionId, layer.id);
+    const state = store.get(ctx.layerStateId ?? ctx.executionId, layer.id);
     if (
       isLayerDisabled({
         store,
-        executionId: ctx.executionId,
+        executionId: ctx.layerStateId ?? ctx.executionId,
         layer,
         state,
       })
@@ -1537,7 +1605,7 @@ export async function onSteerLayers({
         layerId: layer.id,
         hook: 'onSteer',
         timeout: layer.timeouts?.onSteer ?? 5e3,
-        run: () =>
+        run: (ctx) =>
           onSteer({
             steer: {
               id: steer.id,
@@ -1550,8 +1618,8 @@ export async function onSteerLayers({
             state,
           }),
       });
-      if (result.state !== undefined) {
-        store.set(ctx.executionId, layer.id, result.state);
+      if (result.state !== undefined && canSetLayerState(ctx)) {
+        store.set(ctx.layerStateId ?? ctx.executionId, layer.id, result.state);
       }
       verdict = {
         action: result.action ?? current.action,
@@ -1590,11 +1658,11 @@ export async function projectHistoryLayers({
     if (!layer.hooks.projectHistory) {
       continue;
     }
-    const state = store.get(ctx.executionId, layer.id);
+    const state = store.get(ctx.layerStateId ?? ctx.executionId, layer.id);
     if (
       isLayerDisabled({
         store,
-        executionId: ctx.executionId,
+        executionId: ctx.layerStateId ?? ctx.executionId,
         layer,
         state,
       })
@@ -1609,7 +1677,7 @@ export async function projectHistoryLayers({
         layerId: layer.id,
         hook: 'projectHistory',
         timeout: layer.timeouts?.projectHistory ?? 5e3,
-        run: () =>
+        run: (ctx) =>
           projectHistory({
             items: current,
             ctx,
@@ -1657,12 +1725,12 @@ export async function runAppendPipeline({
       break;
     }
 
-    const state = store.get(ctx.executionId, layer.id);
+    const state = store.get(ctx.layerStateId ?? ctx.executionId, layer.id);
     // Skip if layer was disabled (has init but no state)
     if (
       isLayerDisabled({
         store,
-        executionId: ctx.executionId,
+        executionId: ctx.layerStateId ?? ctx.executionId,
         layer,
         state,
       })
@@ -1678,7 +1746,7 @@ export async function runAppendPipeline({
         layerId: layer.id,
         hook: 'onItemAppend',
         timeout: layer.timeouts?.onItemAppend ?? DEFAULT_ON_ITEM_APPEND_TIMEOUT,
-        run: () =>
+        run: (ctx) =>
           onItemAppend({
             items: currentItems,
             log,
@@ -1691,8 +1759,8 @@ export async function runAppendPipeline({
       currentItems = result.items;
 
       // Update state if provided
-      if (result.state !== undefined) {
-        store.set(ctx.executionId, layer.id, result.state);
+      if (result.state !== undefined && canSetLayerState(ctx)) {
+        store.set(ctx.layerStateId ?? ctx.executionId, layer.id, result.state);
       }
 
       // Collect re-render request if present

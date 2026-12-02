@@ -530,14 +530,14 @@ function resolveScopeKey(scope: ContextScope, ctx: ExecutionContext): string {
     case 'thread':    return ctx.threadId;
     case 'resource':  return ctx.resourceId ?? ctx.threadId;
     case 'global':    return '__global__';
-    case 'execution': return ctx.executionId;
+    case 'execution': return ctx.layerStateId ?? ctx.executionId;
   }
 }
 ```
 
 ### `ScopedStorage`
 
-Layers receive a `ScopedStorage` wrapper that namespaces all keys: `layers/${layerId}/${scopeKey}/${userKey}`.
+Unnamed layers address individual keys at `layers/${layerId}/${scopeKey}/${userKey}`. Named layers group their keys in one row keyed by layer ID, scope key, and namespace name, so a guarded write can update or delete a field atomically. Execution-scoped named layers use the namespace owner's state key. Sibling branches selecting that name use the same execution-scoped row.
 
 ```typescript
 interface ScopedStorage {
@@ -769,6 +769,7 @@ interface ExecutionContext {
     addEvent(name: string, attributes?: Record<string, string | number | boolean>): void;
     createSpan?(name: string): ExecutionSpan;
   };
+  layerStorage?: ScopedStorage;
   readLayerState<T>(layerId: string): T | undefined;
 }
 ```
@@ -781,7 +782,7 @@ interface ExecutionContext {
 
 **The generic `T` is an author-assertion — it is NOT runtime-validated.** Any layer may register under the queried id with an arbitrary state shape (including `unknown` where the reader expected a specific object), so callers MUST add a runtime shape guard (e.g. `Array.isArray`, a Zod parse, or a narrow `typeof` check) before dereferencing fields. The canonical pattern is a small type-predicate function (`function hasX(v: unknown): v is { x: ... }`) used immediately after the `readLayerState` call.
 
-Note what is NOT on `ExecutionContext`: no `storage` (captured in `init`), no `itemLog` mutation, no `setRenderingHint()`.
+In a leased named step, the hook's `layerStorage` addresses its own layer and scope. Each root write checks the originating step and lease at commit. Inside an ordinary spawn, the handle writes to the active child's private storage, which becomes durable with the child's fenced receipt. The `storage` passed to `init` supports writes during initialization. Hooks can return managed state to record it with the step's completion.
 
 ---
 

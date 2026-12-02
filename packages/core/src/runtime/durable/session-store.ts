@@ -14,12 +14,12 @@
 
 import type { StorageAdapter, StorageGuard } from '@noetic-tools/types';
 import { z } from 'zod';
-import { WorkflowContextScopeSchema } from '../../builders/workflow-contexts';
 
 //#region Schema
 
 const TranscriptSchema = z.object({
   provider: z.string(),
+  namespace: z.string().optional(),
   binding: z.string(),
   generation: z.string(),
   executionId: z.string(),
@@ -31,24 +31,11 @@ const TranscriptSchema = z.object({
 /** @internal What a provider has acknowledged through a completed prompt. */
 export type Transcript = z.infer<typeof TranscriptSchema>;
 
-const PinnedEntrySchema = z.object({
-  key: z.string(),
-  generation: z.string(),
-  source: z.unknown(),
-  argument: z.string(),
-});
-
-/** The child entry and context generation accepted together with its input. */
-export type PinnedEntry = z.infer<typeof PinnedEntrySchema>;
-
 const InvocationSchema = z.object({
   id: z.string(),
   fence: z.number().int().nonnegative(),
   executionId: z.string(),
   revision: z.string(),
-  caller: z.string().optional(),
-  entry: PinnedEntrySchema.optional(),
-  until: z.number().optional(),
   completedAt: z.number().optional(),
   input: z.array(z.unknown()).optional(),
   digest: z.string().optional(),
@@ -75,6 +62,8 @@ export const SessionRecordSchema = z.object({
   term: z.number().int().nonnegative().optional(),
   /** The thread's history after its last finished turn. */
   items: z.array(z.unknown()),
+  responseItems: z.array(z.unknown()).optional(),
+  namespaceItems: z.record(z.string(), z.array(z.unknown())).optional(),
   invocations: z.array(InvocationSchema).optional(),
   transcripts: z.array(TranscriptSchema).optional(),
   retired: z.literal(true).optional(),
@@ -93,8 +82,6 @@ export const SessionRecordSchema = z.object({
     .object({
       executionId: z.string(),
       invocationId: z.string().optional(),
-      entry: PinnedEntrySchema.optional(),
-      pinned: WorkflowContextScopeSchema.optional(),
       answerReady: z.literal(true).optional(),
       /** The ids of the messages the turn delivers, in order. */
       messageIds: z.array(z.string()),

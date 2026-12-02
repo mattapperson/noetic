@@ -20,7 +20,7 @@ import {
 import { executeDecide } from './execute-decide';
 import { executeInvokeTool } from './execute-invoke-tool';
 import { executeRunCode } from './execute-run-code';
-import { dispatchNamedSpawn, executeSpawn } from './execute-spawn';
+import { executeSpawn } from './execute-spawn';
 import { executeVerify } from './execute-verify';
 import { executeWait } from './execute-wait';
 import { executeWithContext } from './execute-with-context';
@@ -98,10 +98,7 @@ export function executeLocally<TContext, I, O>(
     case 'runCode':
       return executeRunCode(step, input, ctx);
     case 'spawn':
-      return (
-        dispatchNamedSpawn(step, input, ctx) ??
-        executeSpawn(step, input, ctx, executeStep, buildSpawnOpts(ctx))
-      );
+      return executeSpawn(step, input, ctx, executeStep, buildSpawnOpts(ctx));
     default:
       // Kinds that don't currently route through the adapter (callModel,
       // invokeTool, conditional, inParallel, withContext, loop, schedule).
@@ -129,13 +126,13 @@ export async function dispatchStepKind<TContext, I, O>(
         executor: (attempts) => executeRunCode(step, input, stepCtx, attempts),
       });
     case 'callModel':
-      return executeCallModel(step, input, stepCtx, baseCtx.layers);
+      return executeCallModel(step, input, stepCtx, stepCtx.layers);
     case 'acp-agent':
       return executeAcpAgent(step, input, scope);
     case 'invokeTool':
       return executeInvokeTool(step, input, stepCtx, baseCtx.harness, baseCtx.layers);
     case 'decide':
-      return executeDecide(step, input, stepCtx, baseCtx.layers);
+      return executeDecide(step, input, stepCtx, stepCtx.layers);
     case 'conditional':
       return executeConditional(step, input, stepCtx, executeStep);
     case 'inParallel':
@@ -146,10 +143,6 @@ export async function dispatchStepKind<TContext, I, O>(
         itemSchemas: baseCtx.itemSchemas,
       });
     case 'spawn': {
-      const named = dispatchNamedSpawn(step, input, stepCtx);
-      if (named) {
-        return named;
-      }
       // Allocated here so the adapter request names the child it runs.
       const childId = crypto.randomUUID();
       return dispatchViaAdapter({

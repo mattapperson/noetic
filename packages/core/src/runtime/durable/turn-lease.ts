@@ -540,6 +540,8 @@ export class TurnLease implements LedgerFence {
     const { record } = await readLease(this.opts.storage, this.threadId);
     if (!sameLease(record, this.record)) {
       this.markLost('another harness took the lease');
+    } else if (record.heldUntil <= this.opts.now()) {
+      this.markLost('the lease expired');
     }
     this.assert();
   }

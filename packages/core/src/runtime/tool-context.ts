@@ -1,25 +1,32 @@
+import { layerStateId, snapshotLayerRead } from '@noetic-tools/context';
 import type {
   AgentHarnessContract,
   Context,
   ToolContext,
   ToolExecutionContext,
 } from '@noetic-tools/types';
-
-function rootIdOf(ctx: Context): string {
-  let node: Context = ctx;
-  while (node.parent) {
-    node = node.parent;
-  }
-  return node.id;
-}
+import { ContextImpl, rootIdOf } from './context-impl';
 
 function buildToolContext(harness: AgentHarnessContract, ctx: Context): ToolContext {
+  const stateId = layerStateId(ctx);
+  const open = () =>
+    ctx.contextNamespace === undefined || (ctx instanceof ContextImpl && ctx.ownsLayerState());
   return {
     get<T>(layerId: string): T | undefined {
-      return harness.getLayerState(ctx.id, layerId);
+      if (!open()) {
+        return undefined;
+      }
+      const state = harness.getLayerState<T>(stateId, layerId);
+      return ctx.contextNamespace === undefined ? state : snapshotLayerRead(state);
     },
     set<T>(layerId: string, state: T): void {
-      harness.setLayerState(ctx.id, layerId, state);
+      if (open()) {
+        harness.setLayerState(
+          stateId,
+          layerId,
+          ctx.contextNamespace === undefined ? state : snapshotLayerRead(state),
+        );
+      }
     },
   };
 }

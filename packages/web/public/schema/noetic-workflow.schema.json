@@ -355,6 +355,10 @@
                 "additionalProperties": false
               }
             },
+            "context": {
+              "type": "string",
+              "pattern": "\\S"
+            },
             "model": {
               "type": "string"
             },
@@ -1399,6 +1403,10 @@
                 "additionalProperties": false
               }
             },
+            "context": {
+              "type": "string",
+              "pattern": "\\S"
+            },
             "projection": {
               "type": "object",
               "properties": {
@@ -1854,6 +1862,10 @@
                     ],
                     "additionalProperties": false
                   }
+                },
+                "context": {
+                  "type": "string",
+                  "pattern": "\\S"
                 },
                 "projection": {
                   "type": "object",
@@ -2398,10 +2410,6 @@
             },
             "child": {
               "$ref": "#/$defs/WorkflowNode"
-            },
-            "context": {
-              "type": "string",
-              "minLength": 1
             },
             "timeout": {
               "type": "number",
@@ -3425,6 +3433,10 @@
                 ],
                 "additionalProperties": false
               }
+            },
+            "context": {
+              "type": "string",
+              "pattern": "\\S"
             },
             "agent": {
               "type": "string",
@@ -5131,6 +5143,10 @@
                 ],
                 "additionalProperties": false
               }
+            },
+            "context": {
+              "type": "string",
+              "pattern": "\\S"
             },
             "projection": {
               "type": "object",

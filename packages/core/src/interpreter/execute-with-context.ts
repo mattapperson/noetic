@@ -1,5 +1,9 @@
+import type { RecallCache } from '@noetic-tools/context';
+import { dropLayerRecall, layerStateId } from '@noetic-tools/context';
 import { frameworkCast } from '@noetic-tools/types';
+import { ContextImpl } from '../runtime/context-impl';
 import { watchLayerPlans } from '../runtime/layer-plans';
+import { harnessInternal } from '../util/harness-internals';
 import type { LayerStateStore } from './action-deps';
 import {
   contextToExecCtx,
@@ -104,6 +108,10 @@ export async function executeWithContext<TContext, I, O>(
 
   const layerStore = opts?.layerStore;
   const execCtx = contextToExecCtx(baseCtx);
+  const scoped =
+    layerStore && ctx instanceof ContextImpl && newLayers.length > 0
+      ? ctx.holdScopedLayers(scopedLayers, previousLayers ?? [])
+      : undefined;
   try {
     if (layerStore && opts?.storage && scopedLayers.length > 0) {
       watchLayerPlans(baseCtx, scopedLayers);
@@ -119,18 +127,115 @@ export async function executeWithContext<TContext, I, O>(
     // Restore previous layers and unified tools so siblings are not affected
     baseCtx.layers = previousLayers;
     baseCtx.unifiedTools = previousUnifiedTools;
-    if (scopedLayers.length > 0) {
-      if (layerStore) {
-        await disposeLayers({
-          layers: scopedLayers,
-          ctx: execCtx,
-          store: layerStore,
-          scoped: true,
-        });
-      }
-      if (baseCtx.harness.contextCache) {
-        unpinLayers(baseCtx.harness.contextCache, lineageKey(execCtx), scopedLayers);
+    if (layerStore && scopedLayers.length > 0) {
+      await disposeLayers({
+        layers: scopedLayers,
+        ctx: execCtx,
+        store: layerStore,
+        scoped: true,
+      });
+    }
+    const done = scoped?.release();
+    if (layerStore && done?.size && ctx instanceof ContextImpl) {
+      await Promise.all(
+        [
+          ...done,
+        ].map(([name, ids]) =>
+          disposeNamedLayers({
+            ctx,
+            name,
+            ids,
+            store: layerStore,
+          }),
+        ),
+      );
+    }
+    if (baseCtx.harness.contextCache && scopedLayers.length > 0) {
+      unpinLayers(baseCtx.harness.contextCache, lineageKey(execCtx), scopedLayers);
+      for (const key of scoped?.lineages ?? []) {
+        unpinLayers(baseCtx.harness.contextCache, key, scopedLayers);
       }
     }
+  }
+}
+
+async function disposeNamedLayers({
+  ctx,
+  name,
+  ids,
+  store,
+}: {
+  ctx: ContextImpl;
+  name: string;
+  ids: ReadonlySet<string>;
+  store: LayerStateStore;
+}): Promise<void> {
+  const owner = ctx.namespaceOwner();
+  const entry = owner.layerNamespaces.get(name);
+  if (
+    !entry ||
+    ![
+      ...ids,
+    ].some((id) => entry.layers.has(id))
+  ) {
+    return;
+  }
+  const dispose = ctx.writeNamespace(name, async () => {
+    if (owner.layerNamespaces.get(name) !== entry) {
+      return;
+    }
+    const view = entry.view;
+    const stateKey = layerStateId({
+      id: owner.id,
+      contextNamespace: name,
+      namespaceBoundaryId: owner.namespaceBoundaryId,
+    });
+    const closed = new Set<string>();
+    const layers = [
+      ...ids,
+    ].flatMap((id) => {
+      const layer = entry.layers.get(id);
+      if (!entry.layers.has(id) || ctx.scopedLayerCount(name, id) > 0) {
+        return [];
+      }
+      entry.layers.delete(id);
+      closed.add(id);
+      if (!layer || !view) {
+        store.drop?.(stateKey, id);
+        return [];
+      }
+      return [
+        layer,
+      ];
+    });
+    if (closed.size) {
+      ctx.closeNamespaceLayers(name, closed);
+    }
+    if (!view || layers.length === 0) {
+      return;
+    }
+    const exec = contextToExecCtx(view);
+    const cache = harnessInternal<(ctx: Context) => RecallCache>(
+      view.harness,
+      'recallCacheFor',
+    )?.(view);
+    if (cache) {
+      for (const layer of layers) {
+        dropLayerRecall(cache, exec, layer);
+      }
+    }
+    await disposeLayers({
+      layers,
+      ctx: exec,
+      store,
+      scoped: true,
+    });
+  });
+  if (entry.view?.aborted) {
+    void dispose.catch((error: unknown) => {
+      console.warn(`[noetic] context '${name}' scope cleanup failed:`, error);
+    });
+  } else {
+    await dispose;
   }
 }

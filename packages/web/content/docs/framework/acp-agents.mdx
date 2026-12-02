@@ -7,8 +7,6 @@ description: Run any coding agent that speaks the Agent Client Protocol — Clau
 
 An adapter can opt in to `session.transcript` on a typed ACP step. Supply a policy binding and an ordered Item projection for the named context. Change the projection generation on compaction or redaction. The provider connection must offer `loadCompletedSession()` and a step-owned keeper. A compatible completed prefix lets the next prompt send the unseen suffix. Plain-text, tool-free turns without rendered recall are eligible.
 
-For a stored JSON workflow, register the same policy in the named context entry's `transcripts` map, keyed by the ACP adapter's `agentId`. Noetic reads the live registration when the peer runs an `acp-agent` node.
-
 Set the host and worktree identity and effective mode, model, instructions and grants in the binding. Keep transcript storage in an adapter-owned namespace with its own retention, separately from per-job credentials and scratch. The current built-in adapters use the cold path for this option until a host supplies that capability. Existing keeper reattach still collects interrupted prompts by ID and reports an unknown outcome when recovery cannot establish it.
 
 ```ts
@@ -19,6 +17,7 @@ declare function projectAllowedHistory(items: readonly Item[]): readonly Item[];
 
 const review = step.acpAgent({
   id: 'review',
+  context: 'reviewer',
   agent: keptAgent,
   prompt: 'Summarize the review',
   session: {

@@ -53,8 +53,6 @@ import {
 } from './workflow-connection-nodes';
 import type { ConnectionManifestEntries, ConnectionUses } from './workflow-connections';
 import { checkDocumentConnections, compileArgs } from './workflow-connections';
-import type { WorkflowContexts } from './workflow-contexts';
-import { checkSpawnCycles } from './workflow-contexts';
 import {
   hydrateConditionalNode,
   hydrateDecideNode,
@@ -94,12 +92,6 @@ export interface HydrationContext {
   tools: ReadonlyMap<string, Tool>;
   executeStep: ExecuteStepFn;
   layers?: ReadonlyMap<string, ContextLayer>;
-  /** Named persistent peers available to `spawn.context`. */
-  contexts?: WorkflowContexts;
-  /** @internal The document that owns the node being hydrated. */
-  document?: WorkflowDocument;
-  /** @internal Step id of a stored workflow wrapper. */
-  wrapper?: string;
   /**
    * ACP agent adapters keyed by `agentId`, resolving an `acp-agent` node's
    * `agent` field. An OPEN registry — supporting a new agent needs no schema
@@ -233,6 +225,7 @@ function hydrateCallModelNode(
   return withCeiling(
     callModel({
       id: node.id,
+      context: node.context,
       model: lazyOption<string | undefined>(
         node,
         'model',
@@ -573,13 +566,9 @@ export function hydrateDocument(
   ctx: HydrationContext,
   customItems?: CustomItemMap,
 ): Step<ContextData, string, string> {
-  if (ctx.contexts) {
-    checkSpawnCycles(doc, ctx.workflows);
-  }
   const connectionUses = checkDocumentConnections(doc);
   const root = hydrateNode(doc.root, {
     ...ctx,
-    document: doc,
     documentScope: {},
     customItems: documentScope(doc, ctx.customItems, customItems),
     connections: doc.connections ?? {},

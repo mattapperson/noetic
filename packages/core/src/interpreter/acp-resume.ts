@@ -35,6 +35,8 @@ import { pendingEntryKey, runRootOf } from './connection-steps';
 const AcpSessionRecordSchema = z.object({
   sessionId: z.string(),
   agentId: z.string(),
+  contextNamespace: z.string().optional(),
+  namespaceOwner: z.string().optional(),
   /** Written before the first prompt. Older records precede this guarantee. */
   sent: z.literal(true).optional(),
   promptId: z.string().optional(),
@@ -228,17 +230,21 @@ export function acpSessionRecords(
   path: string | undefined,
 ): AcpSessionRecords | undefined {
   const storage = storageOf(ctx);
-  const ledger = ctx instanceof ContextImpl ? ctx.ledger : undefined;
+  const impl = ctx instanceof ContextImpl ? ctx : undefined;
+  const ledger = impl?.ledger;
   if (!storage || !ledger || path === undefined) {
     return undefined;
   }
   // With the run's pending entries, so clearing the run clears it.
   const executionId = runRootOf(ctx).id;
   const positional = stepPathOf(ctx);
+  const namespaceOwner = ctx.contextNamespace === undefined ? undefined : impl?.namespacePath();
+  const guard = impl?.namedWriterGuard();
   const intent = new StepIntent(
     storage,
     pendingEntryKey(executionId, `${path}/acp-session`),
     ledger,
+    guard,
   );
   return {
     async load() {
@@ -259,7 +265,12 @@ export function acpSessionRecords(
         }
       }
       const parsed = AcpSessionRecordSchema.safeParse(prior);
-      if (prior !== null && !parsed.success) {
+      if (
+        prior !== null &&
+        (!parsed.success ||
+          parsed.data.contextNamespace !== ctx.contextNamespace ||
+          parsed.data.namespaceOwner !== namespaceOwner)
+      ) {
         throw new NoeticErrorImpl({
           kind: 'acp_outcome_unknown',
           stepId: path,
@@ -272,6 +283,7 @@ export function acpSessionRecords(
         storage,
         pendingEntryKey(executionId, `${path}/steering:${promptId}`),
         ledger,
+        guard,
       );
       const stored = await decision.read();
       if (stored !== null) {
@@ -298,7 +310,11 @@ export function acpSessionRecords(
       await intent.clear().catch(() => undefined);
     },
     async write(record) {
-      await intent.write(record);
+      await intent.write({
+        ...record,
+        contextNamespace: ctx.contextNamespace,
+        namespaceOwner,
+      });
     },
   };
 }
@@ -342,7 +358,8 @@ export class BridgedCallRecords {
     const otherPrompts = this.mode === 'collect' && !opts.attributed;
     const scope = prompt === undefined ? step : `${step}/prompt:${prompt}`;
     const call = `${wireName}:${inputHash ?? 'unhashed'}`;
-    const ledger = ctx instanceof ContextImpl ? ctx.ledger : undefined;
+    const impl = ctx instanceof ContextImpl ? ctx : undefined;
+    const ledger = impl?.ledger;
     const pathAt = (n: number): string => `${scope}/bridged:${call}#${n}`;
     let order = this.seen.get(call) ?? 0;
     const prior =
@@ -405,6 +422,8 @@ export class BridgedCallRecords {
           id: stepId,
           kind: BRIDGED_KIND,
           inputHash,
+          contextNamespace: ctx.contextNamespace,
+          namespaceOwner: impl?.namespacePath(),
         });
         const parsed = entry ? BridgedOutputSchema.safeParse(entry.output) : undefined;
         return parsed?.success ? parsed.data : undefined;
@@ -416,36 +435,42 @@ export class BridgedCallRecords {
         if (tool?.durable === true) {
           ledger.noteEffect(path);
         }
-        return ledger.record({
-          path,
-          stepId,
-          kind: BRIDGED_KIND,
-          inputHash,
-          output: {
-            ...(prompt === undefined
-              ? {}
-              : {
-                  prompt,
-                }),
-            ...(agentCallId === undefined
-              ? {}
-              : {
-                  agentCallId,
-                }),
-            output: result.output,
-            ...(result.result === undefined
-              ? {}
-              : {
-                  result: result.result,
-                }),
-            ...(result.error === undefined
-              ? {}
-              : {
-                  error: result.error,
-                }),
+        return ledger.record(
+          {
+            path,
+            stepId,
+            kind: BRIDGED_KIND,
+            inputHash,
+            contextNamespace: ctx.contextNamespace,
+            namespaceOwner: impl?.namespacePath(),
+            output: {
+              ...(prompt === undefined
+                ? {}
+                : {
+                    prompt,
+                  }),
+              ...(agentCallId === undefined
+                ? {}
+                : {
+                    agentCallId,
+                  }),
+              output: result.output,
+              ...(result.result === undefined
+                ? {}
+                : {
+                    result: result.result,
+                  }),
+              ...(result.error === undefined
+                ? {}
+                : {
+                    error: result.error,
+                  }),
+            },
+            completedAt: new Date().toISOString(),
           },
-          completedAt: new Date().toISOString(),
-        });
+          undefined,
+          impl?.namedWriterGuard(),
+        );
       },
     };
   }
@@ -475,8 +500,9 @@ export class BridgedCallRecords {
     if (!storage) {
       return;
     }
+    const guard = ctx instanceof ContextImpl ? ctx.namedWriterGuard() : undefined;
     const intent = (path: string) =>
-      new StepIntent(storage, pendingEntryKey(runRootOf(ctx).id, `${path}/tool`), ledger);
+      new StepIntent(storage, pendingEntryKey(runRootOf(ctx).id, `${path}/tool`), ledger, guard);
     const identity = intent(path);
     const saved = await identity.read();
     if (otherPrompts && saved === null) {

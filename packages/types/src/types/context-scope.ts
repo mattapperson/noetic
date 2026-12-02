@@ -2,6 +2,7 @@ import type { LLMResponse } from './common';
 import type { FsAdapter } from './fs-adapter';
 import type { AdapterSets } from './harness-platform';
 import type { Item } from './items';
+import type { ScopedStorage } from './scoped-storage';
 import type { ShellAdapter } from './shell-adapter';
 import type { SteeringDecision } from './steering';
 
@@ -31,6 +32,10 @@ export interface ExecutionSpan {
 /** @public Runtime metadata available to context layer hooks during each lifecycle phase. */
 export interface ExecutionContext {
   executionId: string;
+  /** @internal Namespace for context layer state. */
+  contextNamespace?: string;
+  /** @internal State key when a step selects a namespace. */
+  layerStateId?: string;
   threadId: string;
   resourceId?: string;
   depth: number;
@@ -69,6 +74,8 @@ export interface ExecutionContext {
      */
     createSpan?(name: string): ExecutionSpan;
   };
+  /** This layer's storage, bound to the current named step's writer fence. */
+  layerStorage?: ScopedStorage;
   /** Snapshot a sibling context layer's state by its `layer.id`. */
   readLayerState<T>(layerId: string): T | undefined;
 }

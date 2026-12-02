@@ -452,7 +452,13 @@ async function forgetLayerState(
       const rest = key.slice(scope.length - threadId.length - 1);
       return !nested.some((other) => rest.startsWith(other));
     });
-    await deleteAll(storage, keys);
+    const namespaced = await storage.list(
+      `layer-contexts/${encodeURIComponent(JSON.stringify(layerId))}/${encodeURIComponent(JSON.stringify(threadId))}/`,
+    );
+    await deleteAll(storage, [
+      ...keys,
+      ...namespaced,
+    ]);
   }
 }
 

@@ -63,14 +63,19 @@ export class NativeRequests<T, R> {
       return channelRefused('wake');
     }
     await ctx.ledger.verifyHeld();
-    const admitted = await this.mailbox.admit(input, {
-      caller: {
-        threadId,
-        executionId: ctx.id,
+    const writer = ctx.writerGuard();
+    const admitted = await this.mailbox.admit(
+      input,
+      {
+        caller: {
+          threadId,
+          executionId: ctx.id,
+        },
+        deadline: input.deadline,
+        ready: false,
       },
-      deadline: input.deadline,
-      ready: false,
-    });
+      writer,
+    );
     if (admitted.isErr()) {
       return Result.err(admitted.error);
     }
@@ -91,7 +96,7 @@ export class NativeRequests<T, R> {
       keepAnswer: true,
       opened: async () => {
         await ctx.ledger?.verifyHeld();
-        const ready = await this.mailbox.markReady(id);
+        const ready = await this.mailbox.markReady(id, writer);
         if (ready.isErr()) {
           throw new NoeticErrorImpl({
             kind: 'ledger_write_failed',

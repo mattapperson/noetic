@@ -4,15 +4,11 @@
  * can build the old one again and resume the turn on it.
  */
 
-import type { ContextLayer, FlowRebuildFailure, Step, StorageAdapter } from '@noetic-tools/types';
-import { FlowRebuildReason, frameworkCast, NoeticConfigError } from '@noetic-tools/types';
+import type { FlowRebuildFailure, Step, StorageAdapter } from '@noetic-tools/types';
+import { FlowRebuildReason, frameworkCast } from '@noetic-tools/types';
 import { z } from 'zod';
 import type { FlowSource } from '../builders/flow-source';
 import { flowFrom, flowSourceOf } from '../builders/flow-source';
-import type { ContextBindings, WorkflowContextScope } from '../builders/workflow-contexts';
-import { sameScope } from '../builders/workflow-contexts';
-import { contextThread } from '../runtime/durable/invocations';
-import type { PinnedEntry, SessionRecord } from '../runtime/durable/session-store';
 import { flowVersionOf } from './flow-version';
 
 //#region Types
@@ -36,9 +32,6 @@ export interface TurnFlow {
   readonly version: string | undefined;
   /** What the turn stores of it. Undefined for a flow with no source. */
   readonly stored: StoredFlow | undefined;
-  readonly pinned?: WorkflowContextScope;
-  readonly entry?: PinnedEntry;
-  readonly layers?: ContextLayer[];
 }
 
 //#endregion
@@ -49,7 +42,6 @@ export class StoredFlows {
   /** The harness's own flow. */
   readonly own: TurnFlow;
   private readonly build: FlowSource['build'] | undefined;
-  private readonly bindings: ContextBindings | undefined;
   /** Flows rebuilt in this process, by hash and version: a flow is built once. */
   private readonly rebuilt = new Map<string, Step>();
 
@@ -62,13 +54,9 @@ export class StoredFlows {
     // No hash: a source in the tree cannot be encoded, so it cannot be stored either.
     const hash = flowVersionOf(graph);
     this.build = flow?.build;
-    this.bindings = flow?.bindings;
     this.own = {
       graph,
       version,
-      pinned: this.bindings?.contexts && {
-        ...this.bindings.contexts.scope,
-      },
       stored:
         flow && hash !== undefined && storage
           ? {
@@ -81,90 +69,8 @@ export class StoredFlows {
     };
   }
 
-  get supportsSpawn(): boolean {
-    return this.build !== undefined && this.bindings?.contexts !== undefined;
-  }
-
-  ownsEntry(threadId: string, pin: PinnedEntry): boolean {
-    const scope = this.bindings?.contexts?.scope;
-    return (
-      scope !== undefined &&
-      this.supportsSpawn &&
-      contextThread({
-        ...scope,
-        key: pin.key,
-        generation: pin.generation,
-      }) === threadId
-    );
-  }
-
-  ownsScope(scope: WorkflowContextScope): boolean {
-    const live = this.bindings?.contexts?.scope;
-    return live !== undefined && this.supportsSpawn && sameScope(scope, live);
-  }
-
-  hasGeneration(entry: PinnedEntry): boolean {
-    return this.bindings?.contexts?.entries.get(entry.key)?.generation === entry.generation;
-  }
-
-  transcript(threadId: string, provider: string) {
-    const config = this.bindings?.contexts;
-    if (config) {
-      for (const [key, entry] of config.entries) {
-        if (
-          contextThread({
-            ...config.scope,
-            key,
-            generation: entry.generation,
-          }) === threadId
-        ) {
-          return entry.transcripts?.get(provider);
-        }
-      }
-    }
-  }
-
-  ownsTurn(
-    threadId: string,
-    turn: Pick<NonNullable<SessionRecord['turn']>, 'entry' | 'pinned' | 'invocationId' | 'version'>,
-  ): boolean {
-    if (turn.entry) {
-      return this.ownsEntry(threadId, turn.entry);
-    }
-    if (turn.invocationId !== undefined) {
-      return turn.version === this.own.version;
-    }
-    return turn.pinned === undefined || this.ownsScope(turn.pinned);
-  }
-
-  /** Resolve only the accepted entry in its original context generation. */
-  peer(threadId: string, version: string | undefined, pin: PinnedEntry | undefined): TurnFlow {
-    const bindings = this.bindings;
-    const config = bindings?.contexts;
-    const named = pin && config?.entries.get(pin.key);
-    if (
-      !pin ||
-      !this.build ||
-      !config ||
-      named?.generation !== pin.generation ||
-      !this.ownsEntry(threadId, pin)
-    ) {
-      throw noPeer();
-    }
-    const layers = named.layers.map((id) => {
-      const layer = bindings?.layers?.get(id);
-      if (!layer) {
-        throw noPeer();
-      }
-      return layer;
-    });
-    return {
-      graph: frameworkCast<Step>(flowFrom(pin.source, this.build, bindings)),
-      version,
-      stored: undefined,
-      entry: pin,
-      layers,
-    };
+  ownsTurn(turn: { invocationId?: string; version?: string }): boolean {
+    return turn.invocationId === undefined || turn.version === this.own.version;
   }
 
   /**
@@ -234,7 +140,7 @@ export class StoredFlows {
     let graph = this.rebuilt.get(cacheKey);
     if (!graph) {
       try {
-        graph = frameworkCast<Step>(flowFrom(stored.source, build, this.bindings));
+        graph = frameworkCast<Step>(flowFrom(stored.source, build));
       } catch (error) {
         return fail(
           FlowRebuildReason.BuildFailed,
@@ -269,14 +175,6 @@ export function isRebuildFailure(
 /** The key the turn on `executionId` stores its flow under. */
 export function flowKey(executionId: string): string {
   return `execution:${executionId}:flow`;
-}
-
-function noPeer(): NoeticConfigError {
-  return new NoeticConfigError({
-    code: 'CONTEXT_ENTRY_UNAVAILABLE',
-    message: 'The stored workflow entry has no matching context generation and bindings.',
-    hint: 'Register the saved context generation before admitting work for it.',
-  });
 }
 
 //#endregion

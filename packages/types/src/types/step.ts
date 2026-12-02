@@ -550,6 +550,8 @@ export interface StepCallModel<TContext = ContextData, I = unknown, O = unknown>
     StepEmitItems<TContext, I, O> {
   kind: 'callModel';
   id: string;
+  /** Namespace for context layer state. */
+  context?: string;
   /** Model id: an eager string or a `(ctx) => string` getter. Falls back to `harness.config.model`. */
   model?: Lazy<string | undefined, TContext>;
   /** System instructions. Eager string or `(ctx) => string | undefined` getter. */
@@ -601,6 +603,8 @@ export interface StepAcpAgent<TContext = ContextData, I = unknown, O = unknown>
     StepEmitItems<TContext, I, O> {
   kind: 'acp-agent';
   id: string;
+  /** Namespace for context layer state. */
+  context?: string;
   /**
    * The ACP agent adapter that runs the turn. Eager or `(ctx) => AcpAgent`.
    * Programmatic builders take it inline; the JSON hydrator resolves it from
@@ -695,7 +699,9 @@ export interface StepDecide<TContext = ContextData, I = unknown, O = unknown>
   /** Which part of the assembled view the model sees. */
   view: DecideView;
   /** Typed state read from context layers, sent as named state entries. */
-  context?: (ctx: Context<TContext>) => Record<string, unknown> | Promise<Record<string, unknown>>;
+  context?:
+    | string
+    | ((ctx: Context<TContext>) => Record<string, unknown> | Promise<Record<string, unknown>>);
   /** Budget for the decision's view. Defaults to `DECISION_PROJECTION`. */
   projection?: ProjectionPolicy;
   /** Runs averaged on the estimated path. Ignored on the native path. */

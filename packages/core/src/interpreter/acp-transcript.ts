@@ -7,12 +7,11 @@ import type {
   StorageAdapter,
 } from '@noetic-tools/types';
 import { frameworkCast, NoeticConfigError, NoeticErrorImpl } from '@noetic-tools/types';
-import { ContextImpl } from '../runtime/context-impl';
-import { contextRunHost } from '../runtime/durable/invocations';
+import { ContextImpl, rootIdOf } from '../runtime/context-impl';
 import type { SessionStore, Transcript } from '../runtime/durable/session-store';
 import { createSessionStore } from '../runtime/durable/session-store';
 
-import { jsonDigest } from '../util/json-digest';
+import { jsonDigest } from '../util/json';
 
 import type { renderLayerContext } from './acp-layers';
 import type { AcpSessionRecord, AcpSessionRecords } from './acp-resume';
@@ -23,17 +22,7 @@ type Selected = Policy & {
   current(): boolean;
 };
 
-export function selectTranscript(
-  ctx: Context,
-  provider: string,
-  explicit: Policy | undefined,
-): Selected | undefined {
-  const find = () =>
-    explicit ??
-    (ctx instanceof ContextImpl && ctx.invocationId !== undefined && !ctx.parent
-      ? contextRunHost(ctx.harness)?.transcript(ctx.threadId, provider)
-      : undefined);
-  const policy = find();
+export function selectTranscript(policy: Policy | undefined): Selected | undefined {
   if (!policy) {
     return undefined;
   }
@@ -43,7 +32,7 @@ export function selectTranscript(
     generation,
     project,
     current() {
-      const live = find();
+      const live = policy;
       return (
         live?.binding === binding && live.generation === generation && live.project === project
       );
@@ -176,7 +165,8 @@ async function takeTranscript(opts: {
     !(ctx instanceof ContextImpl) ||
     !ctx.ledger ||
     !storage?.swapGuarded ||
-    ctx.invocationId === undefined
+    ctx.namespaceBoundaryId !== undefined ||
+    (ctx.invocationId === undefined && ctx.contextNamespace === undefined)
   ) {
     return undefined;
   }
@@ -185,9 +175,11 @@ async function takeTranscript(opts: {
   if (!textHistory(history)) {
     return undefined;
   }
+  const matches = (row: Transcript) =>
+    row.provider === provider && row.namespace === ctx.contextNamespace;
   const prior = await edit(ctx, store, policy, (saved, receipt) => ({
-    rows: saved.filter((row) => row.provider !== provider),
-    value: saved.find((row) => row.provider === provider && receipt(row.executionId)),
+    rows: saved.filter((row) => !matches(row)),
+    value: saved.find((row) => matches(row) && receipt(row.executionId)),
   }));
   const warm =
     prior &&
@@ -207,16 +199,17 @@ async function takeTranscript(opts: {
       }
       const cursor: Transcript = {
         provider,
+        namespace: ctx.contextNamespace,
         binding,
         generation: policy.generation,
-        executionId: ctx.id,
+        executionId: rootIdOf(ctx),
         sessionId,
         boundary: projected.length,
         digest: await jsonDigest(projected),
       };
       await edit(ctx, store, policy, (saved) => ({
         rows: [
-          ...saved.filter((row) => row.provider !== provider),
+          ...saved.filter((row) => !matches(row)),
           cursor,
         ],
       }));
@@ -246,8 +239,7 @@ async function edit<T>(
     const { raw, record } = await store.read(ctx.threadId);
     await ctx.ledger?.verifyHeld();
     if (
-      !record?.turn?.invocationId ||
-      record.turn.executionId !== ctx.id ||
+      record?.turn?.executionId !== rootIdOf(ctx) ||
       record.term !== ctx.ledger?.writerTerm ||
       record.retired
     ) {
@@ -256,8 +248,9 @@ async function edit<T>(
     const next = change(
       record.transcripts ?? [],
       (id) =>
+        record.done?.some((row) => row.executionId === id) === true ||
         record.invocations?.some((row) => row.executionId === id && row.status === 'completed') ===
-        true,
+          true,
     );
     if (
       await store.swapGuarded?.({

@@ -11,9 +11,9 @@ import { frameworkCast, SpendKind, SteerPoint } from '@noetic-tools/types';
 import type * as OpenRouterAgent from '@openrouter/agent';
 import type { OpenRouter } from '@openrouter/agent';
 import { extractUsage, toolsOnWire } from '../adapters/openrouter';
+import type { EventSink } from '../runtime/broadcaster-utils';
 import { emitFrameworkEvent } from '../runtime/broadcaster-utils';
 import type { drainsOf } from '../runtime/drain';
-import type { EventBroadcaster } from '../runtime/event-broadcaster';
 import type { CallSpanCollector } from './call-span-collector';
 import type { CallSpend } from './call-spend';
 import type { buildTextFormat, prepareModelRequest } from './model-request';
@@ -437,7 +437,7 @@ interface PipeStreamOpts {
   stream: AsyncIterable<unknown>;
   /** Optional: when provided, each SDK event is emitted into it. Absent in
    *  headless/test harness runs that still need the idle watchdog to reset. */
-  broadcaster?: EventBroadcaster;
+  broadcaster?: EventSink;
   agentName: string;
   signal?: AbortSignal;
   /** Invoked once per SDK event received — used by the idle watchdog to bump

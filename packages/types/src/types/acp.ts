@@ -867,7 +867,7 @@ export interface AcpSessionPolicy {
    */
   load?: string;
   /**
-   * Opt in to completed transcript reuse in a durable context invocation.
+   * Opt in to completed transcript reuse in a durable named context or recipient invocation.
    * The binding covers the host, worktree, mode, and effective access policy.
    * Change the generation when the projected history is compacted or redacted.
    */

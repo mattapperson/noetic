@@ -71,6 +71,8 @@ Authoring documents by hand or reviewing LLM-generated ones, reference the schem
 
 `WorkflowNode` is a discriminated union on `kind`. Each variant maps to an existing `Step` builder. All nodes share a required `id`, optional `fromParams` (§ Options from params), optional `execution` settings for durability, replay identity and retry, optional `emitItems` (§ Emitting items), and optional `customItems` (spec 34). The hydrator compiles declarative replay keys into functions (§ Replay keys). An existing top-level durability or replay key field still applies when its equivalent is absent from `execution`. The `acp-agent` node kind is specified in `27-acp-agent-steps`.
 
+In a host-supplied workflow, `callModel`, `decide`, and `acp-agent` can select a namespace with `context`. Each namespace has its own message log and layer state. The harness supplies the same layer definitions to every namespace, including the unnamed one. Durable named context writes and checkpoints use the turn's lease and guarded storage. Ordinary `spawn` gives its child temporary namespaces seeded with the child's `onSpawn` items.
+
 ```typescript
 type WorkflowNode =
   | CallModelWorkflowNode
@@ -171,7 +173,7 @@ Custom items are declared in JSON Schema, in the document's root `customItems` m
 }
 ```
 
-A resumed run that replays a node, or replays any node above it, puts its emitted items back on the log quietly. The harness option `emitItemsOnReplay` also streams them again (`01-step-type` § On resume). A document has no per-node setting for this.
+A resumed run that replays a node, or replays any node above it, restores its recorded items and repairs missing named display completions. Set `emitItemsOnReplay` on the harness to stream all recorded completions again (`01-step-type` § On resume).
 
 A `decide` node emits its answers object: `true` emits its JSON, and `onDone` reads it (`"stop.value ? 'done' : 'again'"`). Used as a loop's `until`, it emits after every iteration's verdict. A structural node (`sequence`, `loop`, `subflow`, …) emits its own output once it finishes, after its children have emitted. A `callModel` node's model output is already in the conversation, so `emitItems` on one adds a second message.
 
@@ -435,13 +437,11 @@ interface SpawnWorkflowNode {
 | Field     | Required | Description                                          |
 |-----------|----------|------------------------------------------------------|
 | `child`   | Yes      | The workflow subtree to execute in the child context. |
-| `context` | No       | A named peer in the workflow contexts registry. Its history and layer set belong to the peer. |
 | `timeout` | No       | Maximum wall-clock milliseconds for the child.       |
 | `subprocess` | No    | Named subprocess adapter the child runs through. The name is one `HydrationContext.resolveSubprocess` knows, resolved when the document hydrates (unknown name → `UNKNOWN_SUBPROCESS_REFERENCE`); it is the host's own code and needs no grant. A `runCode` node whose `execute` is a function (§ Options from params) resolves its `subprocess` the same way. Omit for the harness adapter. |
 | `layers`  | No       | Context layer names resolved from the hydration context registry, same resolution as `withContext` (unknown name → `UNKNOWN_LAYER_REFERENCE`). Omit to inherit the parent's layers, which is the default `spawn` behaviour (spec 04); naming layers **replaces** the inherited set for the child. |
 | `steers`  | No       | `'forward'` lets the child apply steers sent to the session while it runs; default `'hold'` keeps them queued until the child returns (spec 04). |
 
-Named spawns run through the leased session runner. Their registered peer supplies the layers and execution environment. The node must omit `layers`, `subprocess`, and `steers: 'forward'`. The saved input argument and any explicitly supplied Items are the only input from the caller. Register each named subflow before creating the workflow so it can save the source it runs. JSON workflows reject cycles in their named spawn graph and refuse a nested spawn into a busy peer.
 
 ### `withContext`
 
@@ -703,7 +703,6 @@ interface HydrationContext {
 | `tools`              | Yes      | Registry mapping tool names to live `Tool` objects.                      |
 | `executeStep`        | Yes      | The interpreter's `execute` function, threaded for recursive calls.      |
 | `layers`             | No       | Named context layers for `withContext` nodes and `spawn.layers`.              |
-| `contexts`           | No       | The owner scope, named context generations and layers, and durable wake hook for named spawns. |
 | `acpAgents`          | No       | ACP agent adapters keyed by `agentId` (`claude-code`, `codex`, …). Open set. |
 | `bindings`           | No       | Document connection name → harness connection name, when they differ (spec 35). Connection nodes resolve connections through the harness registry when they run. |
 | `uiLibraries`        | No       | Output codecs for `callModel` nodes' `output` codec references.                |

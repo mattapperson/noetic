@@ -10,7 +10,7 @@ export { stopNestedAgent } from '../../runtime/nested-agents';
 export type { OutputSnapshot } from '../../runtime/output-store';
 export { OutputStore } from '../../runtime/output-store';
 export { awaitApproval } from '../../runtime/tool-approval';
-export { closeHarness, closeRunAgents } from '../harness-lifetime';
+export { closeHarness, closeRunAgents, closeThreadAgents } from '../harness-lifetime';
 export { buildItemSchemaRegistry, harnessItemSchemas } from '../model-schema';
 export type { ReadDecision } from '../read-decision';
 export { readDecision } from '../read-decision';

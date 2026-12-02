@@ -1,8 +1,4 @@
-import {
-  contextInvocations,
-  contextThread,
-  invocationId,
-} from '../../src/runtime/durable/invocations';
+import { contextInvocations, contextThread } from '../../src/runtime/durable/invocations';
 // Parked turns under real conditions: storage that takes time, turns that took more
 // than one message, flows that catch what a wait throws. Each of these lost or
 // stranded a parked turn before. See specs/23-durable-execution § Parked turns.
@@ -12,6 +8,7 @@ import assert from 'node:assert';
 import type { StorageAdapter } from '@noetic-tools/context';
 import type { CallModelRequest, ContextData, LLMResponse } from '@noetic-tools/types';
 import { z } from 'zod';
+import { inParallel } from '../../src/builders/control-flow-builders';
 import { callModel, invokeTool, runCode, step } from '../../src/builders/step-builders';
 import { tool } from '../../src/builders/tool-builder';
 import { createInMemoryConnection } from '../../src/connections/in-memory-connection';
@@ -588,7 +585,7 @@ describe('abort() on a thread whose turn is parked', () => {
     const journal = contextInvocations(old, async () => true);
     const ticket = {
       threadId,
-      id: invocationId('caller', '/review', version),
+      id: 'review-call',
       fence: 1,
     };
     (await journal.prepare(ticket, version, [])).unwrap();
@@ -1067,7 +1064,7 @@ describe('abort() on a thread whose turn is parked', () => {
     const journal = contextInvocations(a, async () => true);
     const ticket = {
       threadId,
-      id: invocationId('caller', '/review', version),
+      id: 'review-call',
       fence: 1,
     };
     (await journal.prepare(ticket, version, [])).unwrap();
@@ -1498,4 +1495,78 @@ describe('an answer that lands while the turn is parking', () => {
       await harness.close();
     }
   });
+});
+
+it('lets a sibling park after a named branch cancels in its after-step hook', async () => {
+  const waiting = Promise.withResolvers<void>();
+  const harness = new AgentHarness({
+    name: 'named-parking',
+    model: 'test',
+    params: {},
+    agentGraph: inParallel<ContextData, string, string>({
+      id: 'parallel',
+      mode: 'settle',
+      merge: () => 'done',
+      paths: () => [
+        callModel<ContextData, string, string>({
+          id: 'named',
+          context: 'reviewer',
+        }),
+        runCode<ContextData, string, string>({
+          id: 'await-reply',
+          async execute(input, ctx) {
+            await ctx.harness.run(
+              step.wait({
+                id: 'wait',
+                connection: 'inbox',
+                event: 'reply',
+                timeoutMs: 30_000,
+              }),
+              input,
+              ctx,
+            );
+            return input;
+          },
+        }),
+      ],
+    }),
+    connections: {
+      inbox: inbox([]),
+    },
+    hooks: {
+      async beforeStep(step) {
+        if (step.id === 'wait') {
+          waiting.resolve();
+        }
+      },
+      async afterStep(step, _result, ctx) {
+        if (step.id === 'named') {
+          await waiting.promise;
+          ctx.abort('stop named branch');
+        }
+      },
+    },
+    environment: {
+      storage: {
+        adapter: createInMemoryStorage({
+          swap: true,
+        }),
+        park: {
+          graceMs: 1,
+          autoWake: false,
+        },
+      },
+    },
+    _testCallModel: model('draft').call,
+  });
+  try {
+    await harness.execute('input', THREAD);
+    const parked = await Promise.race([
+      harness.getAgentResponse(THREAD).then((response) => response.parked !== undefined),
+      Bun.sleep(1000).then(() => false),
+    ]);
+    expect(parked).toBe(true);
+  } finally {
+    await harness.close();
+  }
 });

@@ -142,7 +142,7 @@ Declare custom items in JSON Schema, in the document's root `customItems` (any n
 
 #### On resume
 
-A resumed run replays finished nodes from the ledger instead of running them, and puts the items they emitted back on the log without streaming them. To stream them again, for example so a client that reconnects mid-run sees the progress it missed, set `emitItemsOnReplay: true` on the [harness](/docs/framework/runtime). It also covers nodes inside a parent that replays as a whole, such as the iterations of a finished loop.
+A resumed run replays finished nodes from the ledger and restores their items. Named replay repairs missing display completions. To stream all recorded completions again, set `emitItemsOnReplay: true` on the [harness](/docs/framework/runtime). This also covers nodes inside a parent that replays as a whole, such as the iterations of a finished loop.
 
 #### Notes
 

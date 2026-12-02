@@ -6,9 +6,11 @@ import type {
   StepSubprocessRequest,
   SubprocessAdapter,
 } from '@noetic-tools/types';
+import { ContextImpl } from '../runtime/context-impl';
 import { ChildAdapterSource, spawnLinked } from '../runtime/durable/child-links';
 import { DetachedHandleImpl } from '../util/detached-handle';
 import { executeNoAdapter } from './execute';
+import { closeChildNamespaces } from './execute-spawn';
 
 //#region Adapter resolution
 
@@ -117,6 +119,9 @@ export function dispatchStepThroughAdapter<I, O>(
     resourceId: overrides?.resourceId ?? parentCtx.resourceId,
     cwdInit: overrides?.cwdInit,
   });
+  if (childCtx instanceof ContextImpl) {
+    childCtx.isolateNamespaces = true;
+  }
   const adapter = resolveStepAdapter(s, overrides?.subprocess, h.subprocess);
   const request: StepSubprocessRequest = {
     kind: 'step',
@@ -129,7 +134,15 @@ export function dispatchStepThroughAdapter<I, O>(
       resourceId: overrides?.resourceId ?? parentCtx.resourceId,
       cwdInit: overrides?.cwdInit,
     },
-    _localExecutor: () => executeNoAdapter(s, input, childCtx),
+    _localExecutor: async () => {
+      try {
+        return await executeNoAdapter(s, input, childCtx);
+      } finally {
+        if (childCtx instanceof ContextImpl) {
+          await closeChildNamespaces(childCtx);
+        }
+      }
+    },
   };
   return new DetachedHandleImpl<O>({
     id: childCtx.id,

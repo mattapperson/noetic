@@ -7,8 +7,14 @@ import type {
   Tool,
   ToolExecutionContext,
 } from '@noetic-tools/types';
-import { frameworkCast } from '@noetic-tools/types';
-import { contextToExecCtx } from './exec-context-factory';
+import { frameworkCast, NoeticErrorImpl } from '@noetic-tools/types';
+import {
+  bindLayerStorage,
+  canSetLayerState,
+  contextToExecCtx,
+  snapshotLayerRead,
+} from './exec-context-factory';
+import { layerStateId } from './scope';
 
 //#region Helpers
 
@@ -22,12 +28,20 @@ interface ExecLayerFnParams {
 
 function executeLayerFn(params: ExecLayerFnParams): Promise<unknown> {
   const { fn, args, layerId, harness, ctx } = params;
+  const exec = contextToExecCtx(ctx);
+  if (!canSetLayerState(exec)) {
+    return Promise.reject(
+      new NoeticErrorImpl({
+        kind: 'cancelled',
+        reason: 'named layer writer closed',
+      }),
+    );
+  }
   const validated = fn.input.parse(args);
-  const state = harness.getLayerState(ctx.id, layerId);
-  const execCtx = contextToExecCtx(ctx);
-  return fn.execute(validated, state, execCtx).then((outcome) => {
-    if (outcome.state !== undefined) {
-      harness.setLayerState(ctx.id, layerId, outcome.state);
+  const state = harness.getLayerState(layerStateId(ctx), layerId);
+  return fn.execute(validated, state, bindLayerStorage(exec, layerId)).then((outcome) => {
+    if (outcome.state !== undefined && canSetLayerState(exec)) {
+      harness.setLayerState(layerStateId(ctx), layerId, outcome.state);
     }
     return outcome.result;
   });
@@ -47,8 +61,11 @@ function buildLayerHandle(layer: ContextLayer, ctx: Context): Readonly<Record<st
     if (decl.kind === 'data') {
       Object.defineProperty(handle, name, {
         get(): unknown {
-          const state = harness.getLayerState(ctx.id, layerId);
-          return decl.read(state);
+          if (ctx.contextNamespace !== undefined && !canSetLayerState(contextToExecCtx(ctx))) {
+            return undefined;
+          }
+          const state = harness.getLayerState(layerStateId(ctx), layerId);
+          return decl.read(ctx.contextNamespace === undefined ? state : snapshotLayerRead(state));
         },
         enumerable: true,
       });
@@ -124,7 +141,7 @@ export function resolveLayerTools(
             args,
             layerId,
             harness,
-            ctx,
+            ctx: _toolCtx.ctx.contextNamespace === undefined ? ctx : _toolCtx.ctx,
           }),
       });
     }

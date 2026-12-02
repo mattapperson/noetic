@@ -2021,9 +2021,11 @@ Cancellation reaches inside the work in flight: blocked `recv` / parked `send` r
 
 ## Named Contexts and Durable Channels
 
-- A stored JSON `spawn` selects a peer by setting `context` to a name registered in `workflow({ contexts })`. Use `withContext` to scope layers within a turn. Call `harness.execute()` as usual. For durable channel routes, `contextInvocations(harness, ensureWake)` accepts stable `InvocationTicket` values and returns receipts.
-- `StorageAdapter.swapGuarded` is optional. Child admission requires it to check the caller's lease and queue the invocation under one storage owner. Core's in-memory adapter with `swap` enabled and Durable Object SQLite support it.
-- `new DurableChannel(channel, options)` adds durable intake to a queue. `publish` installs a pinned host-authorized route, `send` admits it, `dispatch` hands off to an invocation, and `revoke` fences further admissions. Native `ask`, `reply`, `cancel`, and `deliverReplies` use the same mailbox and the held-call ledger.
+- In a host workflow, set `context` on `callModel`, `decide`, or `acp-agent` to select a named message log and layer state. Define the layers once in `AgentHarness.contextLayers`. Use `withContext` to scope layers within a turn. A named step inside ordinary `spawn` uses its child's local history and state. Call `harness.execute()` as usual.
+- `StorageAdapter.swapGuarded` is optional. Durable named contexts use it to fence writes against the current turn lease. A custom checkpoint store must implement `saveGuarded` under the same storage owner. Core's in-memory adapter with `swap` enabled and Durable Object SQLite support guarded writes.
+- In a leased, named step, a layer hook can use `ctx.layerStorage` for raw writes under the active writer's fence. The storage passed to `init` accepts writes during initialization. Return updated hook state for changes that should commit with the step.
+- For durable channel routes, `contextInvocations(harness, ensureWake)` accepts stable `InvocationTicket` values and returns receipts. Keep the mailbox, recipient lease and invocation under one storage owner.
+- `new DurableChannel(channel, options)` adds durable intake to a queue. `publish` installs a pinned host-authorized route, `send(entry, ctx)` fences workflow admission against the caller's lease and cancellation, and `dispatch` hands accepted work to a persistent peer. `revoke` fences further admissions. Native `ask`, `reply`, `cancel`, and `deliverReplies` use the same mailbox and the held-call ledger.
 - `session.transcript` enables a completed ACP transcript cursor on a named context when the connection supports `loadCompletedSession` in a step-owned keeper.
 
 ## Subprocess Adapters and Durable Execution

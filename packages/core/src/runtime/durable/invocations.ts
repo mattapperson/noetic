@@ -1,10 +1,7 @@
-import type { AcpSessionPolicy, Context, Item, StorageGuard } from '@noetic-tools/types';
+import type { Item, StorageGuard } from '@noetic-tools/types';
 import { Panic, Result, TaggedError } from 'better-result';
-import type { EnsureContextWake, WorkflowContextScope } from '../../builders/workflow-contexts';
-import { jsonDigest } from '../../util/json-digest';
-import { ContextImpl, rootIdOf } from '../context-impl';
-import type { Invocation, PinnedEntry, SessionRecord, SessionStore } from './session-store';
-import { leaseKey } from './turn-lease';
+import { jsonDigest } from '../../util/json';
+import type { Invocation, SessionRecord, SessionStore } from './session-store';
 
 const PREFIX = 'noetic:context:v1:';
 
@@ -29,7 +26,11 @@ export function isPeer(record: SessionRecord | undefined): boolean {
 }
 
 /** @public A context's owner and the generation of its name. */
-export interface ContextAddress extends WorkflowContextScope {
+export interface ContextAddress {
+  account: string;
+  workspace: string;
+  agent: string;
+  conversation: string;
   key: string;
   generation: string;
 }
@@ -53,16 +54,7 @@ export function contextThread(address: ContextAddress): string {
   );
 }
 
-/** @public Create an invocation ID from the full parent path, including loop and branch positions. */
-export function invocationId(executionId: string, path: string, revision: string): string {
-  return JSON.stringify([
-    executionId,
-    path,
-    revision,
-  ]);
-}
-
-/** @public A handoff ticket. The host must advance the fence when it replaces the parent writer. */
+/** @public A handoff ticket. The mailbox advances the fence when it replaces an intake claim. */
 export interface InvocationTicket {
   threadId: string;
   id: string;
@@ -71,7 +63,7 @@ export interface InvocationTicket {
 }
 
 /** @public Receipt kept across executor restarts. */
-export type InvocationReceipt = Omit<Invocation, 'input' | 'digest' | 'caller' | 'entry'>;
+export type InvocationReceipt = Omit<Invocation, 'input' | 'digest'>;
 
 /** @public A refused or unavailable durable handoff. */
 export class InvocationError extends TaggedError('InvocationError')<{
@@ -79,23 +71,16 @@ export class InvocationError extends TaggedError('InvocationError')<{
   message: string;
 }> {}
 
-export type { EnsureContextWake } from '../../builders/workflow-contexts';
+/** @public Ensure a durable sweep can wake accepted work. */
+export type EnsureContextWake = (threadId: string) => Promise<boolean>;
 
 interface ContextRunHost {
   journal(wake: EnsureContextWake): ContextInvocations;
-  wake(threadId: string): Promise<unknown>;
-  now(): number;
-  supportsSpawn(): boolean;
-  transcript(threadId: string, provider: string): AcpSessionPolicy['transcript'];
 }
 
 const contextHosts = new WeakMap<object, ContextRunHost>();
 export function bindContextRunHost(harness: object, host: ContextRunHost): void {
   contextHosts.set(harness, host);
-}
-
-export function contextRunHost(harness: object): ContextRunHost | undefined {
-  return contextHosts.get(harness);
 }
 
 /** @public Open durable intake for a channel route backed by a context session. */
@@ -117,47 +102,6 @@ export class ContextInvocations {
     private readonly now: () => number = Date.now,
   ) {}
 
-  /** @internal Journal a handoff from the current parent step and its writer term. */
-  async prepareChild(
-    parent: Context,
-    threadId: string,
-    revision: string,
-    input: readonly Item[] | (() => readonly Item[]),
-    pin?: {
-      entry: PinnedEntry;
-      timeout?: number;
-      current?: () => boolean;
-    },
-  ): Promise<Result<InvocationTicket, InvocationError>> {
-    if (!(parent instanceof ContextImpl) || parent.threadId === threadId || parent.aborted) {
-      return refused('conflict');
-    }
-    const fence = parent.ledger?.writerTerm;
-    if (!parent.currentDispatch() || fence === undefined || !this.store?.swapGuarded) {
-      return refused('unavailable');
-    }
-    const ticket = {
-      threadId,
-      id: childId(parent, revision),
-      fence,
-    };
-    return (
-      await this.stage({
-        ticket,
-        revision,
-        input,
-        caller: parent.threadId,
-        guard: this.callerGuard(parent, ticket, pin?.current),
-        needsIdle: parent.inInvocation,
-        entry: pin?.entry,
-        until: pin?.timeout === undefined ? undefined : this.now() + pin.timeout,
-      })
-    ).map((receipt) => ({
-      ...ticket,
-      until: receipt.until,
-    }));
-  }
-
   /** Read the revision and identity of a thread's next runnable or in-flight invocation. */
   async next(threadId: string): Promise<InvocationReceipt | undefined> {
     const record = (await this.store?.read(threadId))?.record;
@@ -168,171 +112,41 @@ export class ContextInvocations {
     return next && receiptOf(next);
   }
 
-  /** Save the resolved input and revision before attempting the handoff. */
-  prepare(
+  /** Save resolved route input and revision before attempting intake. */
+  async prepare(
     ticket: InvocationTicket,
     revision: string,
     input: readonly Item[],
   ): Promise<Result<InvocationReceipt, InvocationError>> {
-    return this.stage({
-      ticket,
-      revision,
-      input,
+    const items = structuredClone([
+      ...input,
+    ]);
+    const digest = await jsonDigest(items);
+    return this.change(ticket, (prior) => {
+      if (prior && (prior.revision !== revision || (prior.digest && prior.digest !== digest))) {
+        return refused('conflict');
+      }
+      return Result.ok(
+        prior
+          ? {
+              ...prior,
+              fence: ticket.fence,
+            }
+          : {
+              ...identity(ticket),
+              revision,
+              digest,
+              input: items,
+              status: 'pending',
+            },
+      );
     });
-  }
-
-  private async stage({
-    ticket,
-    revision,
-    input,
-    caller,
-    guard,
-    entry,
-    needsIdle,
-    until,
-  }: {
-    ticket: InvocationTicket;
-    revision: string;
-    input: readonly Item[] | (() => readonly Item[]);
-    caller?: string;
-    guard?: StorageGuard;
-    entry?: PinnedEntry;
-    needsIdle?: boolean;
-    until?: number;
-  }): Promise<Result<InvocationReceipt, InvocationError>> {
-    let draft:
-      | {
-          digest: string;
-          input: readonly Item[];
-        }
-      | undefined;
-    return this.change(
-      ticket,
-      async (prior) => {
-        if (
-          prior &&
-          (prior.revision !== revision || (prior.status !== 'withdrawn' && prior.caller !== caller))
-        ) {
-          return refused('conflict');
-        }
-        if (prior && caller !== undefined) {
-          return Result.ok({
-            ...prior,
-            fence: ticket.fence,
-          });
-        }
-        if (!draft) {
-          const items = typeof input === 'function' ? input() : input;
-          draft = {
-            digest: await jsonDigest(
-              entry
-                ? {
-                    input: items,
-                    entry,
-                  }
-                : items,
-            ),
-            input: items,
-          };
-        }
-        if (prior?.digest && prior.digest !== draft.digest) {
-          return refused('conflict');
-        }
-        return Result.ok(
-          prior
-            ? {
-                ...prior,
-                fence: ticket.fence,
-              }
-            : {
-                ...identity(ticket),
-                revision,
-                caller,
-                entry,
-                until,
-                digest: draft.digest,
-                input: [
-                  ...draft.input,
-                ],
-                status: 'pending',
-              },
-        );
-      },
-      {
-        guard,
-        needsIdle,
-      },
-    );
   }
 
   /** Make the prepared input durably runnable. A replay repairs wake scheduling. */
-  accept(
+  async accept(
     ticket: InvocationTicket,
     guard?: StorageGuard,
-  ): Promise<Result<InvocationReceipt, InvocationError>> {
-    return this.admit(ticket, {
-      guard,
-    });
-  }
-
-  /** @internal Accept a child only while the parent still owns the step that prepared it. */
-  async acceptChild(
-    parent: Context,
-    ticket: InvocationTicket,
-    current?: () => boolean,
-  ): Promise<Result<InvocationReceipt, InvocationError>> {
-    if (!(parent instanceof ContextImpl) || !parent.ledger || parent.threadId === ticket.threadId) {
-      return refused('conflict');
-    }
-    if (!this.store?.swapGuarded) {
-      return refused('unavailable');
-    }
-    return this.admit(ticket, {
-      caller: parent.threadId,
-      guard: this.callerGuard(parent, ticket, current),
-      allowed: (prior) =>
-        !parent.aborted && prior !== undefined && ticket.id === childId(parent, prior.revision),
-      needsIdle: parent.inInvocation,
-    });
-  }
-
-  private callerGuard(
-    parent: ContextImpl,
-    ticket: InvocationTicket,
-    current?: () => boolean,
-  ): StorageGuard {
-    const ledger = parent.ledger;
-    const guard = parent.writerGuard();
-    return {
-      key: guard.key,
-      check: (stored) =>
-        guard.check(stored) &&
-        (current?.() ?? true) &&
-        (ticket.until === undefined || this.now() < ticket.until) &&
-        ledger?.writerTerm === ticket.fence,
-    };
-  }
-
-  /** @internal Check the caller's current lease before publishing a saved child result. */
-  async canReceive(parent: ContextImpl, ticket: InvocationTicket): Promise<boolean> {
-    return (
-      (await this.store?.allows(
-        this.callerGuard(parent, {
-          ...ticket,
-          until: undefined,
-        }),
-      )) === true
-    );
-  }
-
-  private async admit(
-    ticket: InvocationTicket,
-    scope: {
-      caller?: string;
-      guard?: StorageGuard;
-      allowed?: (prior: Invocation | undefined) => boolean;
-      needsIdle?: boolean;
-    },
   ): Promise<Result<InvocationReceipt, InvocationError>> {
     if (!this.store?.swap) {
       return refused('unavailable');
@@ -353,9 +167,6 @@ export class ContextInvocations {
         if (!prior) {
           return refused('missing');
         }
-        if (scope.caller !== prior.caller) {
-          return refused('conflict');
-        }
         if (prior.fence !== ticket.fence) {
           return refused('stale');
         }
@@ -368,7 +179,7 @@ export class ContextInvocations {
             : prior,
         );
       },
-      scope,
+      guard,
     );
   }
 
@@ -391,7 +202,6 @@ export class ContextInvocations {
           fence: ticket.fence,
           status: 'withdrawn',
           input: undefined,
-          entry: undefined,
         });
       }
       return Result.ok(prior);
@@ -413,7 +223,7 @@ export class ContextInvocations {
     });
   }
 
-  /** Drop the result after the parent can no longer replay it, leaving its admission fence. */
+  /** Drop the result after the mailbox can no longer replay it, leaving its admission fence. */
   prune(ticket: InvocationTicket): Promise<Result<InvocationReceipt, InvocationError>> {
     return this.change(ticket, (prior) => {
       if (!prior) {
@@ -431,14 +241,8 @@ export class ContextInvocations {
 
   private async change(
     ticket: InvocationTicket,
-    change: (
-      prior: Invocation | undefined,
-    ) => Result<Invocation, InvocationError> | Promise<Result<Invocation, InvocationError>>,
-    check?: {
-      guard?: StorageGuard;
-      allowed?(prior: Invocation | undefined): boolean;
-      needsIdle?: boolean;
-    },
+    change: (prior: Invocation | undefined) => Result<Invocation, InvocationError>,
+    guard?: StorageGuard,
   ): Promise<Result<InvocationReceipt, InvocationError>> {
     const store = this.store;
     if (!store?.swap || !isContextThread(ticket.threadId)) {
@@ -448,7 +252,6 @@ export class ContextInvocations {
       return refused('stale');
     }
     const swap = store.swap.bind(store);
-    const guard = check?.guard;
     return Result.gen(async function* (this: ContextInvocations) {
       for (let attempt = 0; attempt < 12; attempt += 1) {
         const { raw, record } = yield* Result.await(
@@ -471,17 +274,10 @@ export class ContextInvocations {
         }
         const invocations = record?.invocations ?? [];
         const prior = invocations.find((row) => row.id === ticket.id);
-        if ((prior && ticket.fence < prior.fence) || (check?.allowed && !check.allowed(prior))) {
+        if (prior && ticket.fence < prior.fence) {
           return refused('stale');
         }
-        if (
-          check?.needsIdle &&
-          (!prior || prior.status === 'pending') &&
-          (record?.turn || invocations.some((row) => row.status === 'queued'))
-        ) {
-          return refused('conflict');
-        }
-        const next = yield* Result.await(Promise.resolve(change(prior)));
+        const next = yield* change(prior);
         const updated = {
           items: [],
           ...record,
@@ -518,21 +314,13 @@ export class ContextInvocations {
 /** Promote one invocation only while the thread is idle. Wake replays the saved input. */
 export function queuedInvocation(
   record: SessionRecord | undefined,
-  {
-    revision,
-    ownsEntry,
-  }: {
-    revision: string | undefined;
-    ownsEntry(entry: PinnedEntry): boolean;
-  },
+  revision: string | undefined,
 ): Invocation | undefined {
   if (!record || record.turn || record.retired) {
     return undefined;
   }
   const head = record.invocations?.find((row) => row.status === 'queued');
-  return head && (head.entry ? ownsEntry(head.entry) : head.revision === revision)
-    ? head
-    : undefined;
+  return head?.revision === revision ? head : undefined;
 }
 
 /** Promote one invocation only while the thread is idle. Wake replays the saved input. */
@@ -540,63 +328,38 @@ export async function runnableInvocation({
   store,
   threadId,
   revision,
-  now,
-  ownsEntry,
 }: {
   store: SessionStore;
   threadId: string;
   revision: string | undefined;
-  now(): number;
-  ownsEntry(entry: PinnedEntry): boolean;
 }): Promise<SessionRecord['turn']> {
   const { raw, record } = await store.read(threadId);
-  const ready = queuedInvocation(record, {
-    revision,
-    ownsEntry,
-  });
+  const ready = queuedInvocation(record, revision);
   if (!record || !ready || !store.swap) {
     return record?.turn;
   }
-  const due = ready.until;
-  const expired = due !== undefined && due <= now();
-  const turn: SessionRecord['turn'] = expired
-    ? undefined
-    : {
-        executionId: ready.executionId,
-        invocationId: ready.id,
-        entry: ready.entry,
-        messageIds: [
-          ready.id,
-        ],
-        inputItems: ready.input,
-        version: ready.revision,
-      };
-  const updated: SessionRecord = {
+  const turn = {
+    executionId: ready.executionId,
+    invocationId: ready.id,
+    messageIds: [
+      ready.id,
+    ],
+    inputItems: ready.input,
+    version: ready.revision,
+  };
+  const saved = await store.swap(threadId, raw, {
     ...record,
     turn,
     invocations: record.invocations?.map((row) =>
       row === ready
         ? {
             ...row,
-            status: expired ? 'withdrawn' : 'running',
+            status: 'running' as const,
             input: undefined,
-            entry: undefined,
           }
         : row,
     ),
-  };
-  const saved =
-    !expired && due !== undefined
-      ? await store.swapGuarded?.({
-          key: threadId,
-          prev: raw,
-          next: updated,
-          guard: {
-            key: leaseKey(threadId),
-            check: () => now() < due,
-          },
-        })
-      : await store.swap(threadId, raw, updated);
+  });
   return saved ? turn : (await store.load(threadId))?.turn;
 }
 
@@ -632,17 +395,7 @@ function identity(ticket: InvocationTicket) {
   };
 }
 
-export function childId(parent: ContextImpl, revision: string): string {
-  return invocationId(rootIdOf(parent), JSON.stringify(parent.dispatchPath()), revision);
-}
-
-function receiptOf({
-  input: _input,
-  digest: _digest,
-  caller: _caller,
-  entry: _entry,
-  ...receipt
-}: Invocation): InvocationReceipt {
+function receiptOf({ input: _input, digest: _digest, ...receipt }: Invocation): InvocationReceipt {
   return receipt;
 }
 

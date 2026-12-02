@@ -5,6 +5,10 @@ import type { ContextScope, ExecutionContext, ExecutionOutcome } from './context
 import type { LayerRecallEvent } from './context-window';
 import type { DecisionRecord } from './decide';
 import type { Item, ItemSchemaExtensions } from './items';
+import type { ScopedStorage } from './scoped-storage';
+
+export type { ScopedStorage } from './scoped-storage';
+
 import type {
   AfterModelCallParams,
   AfterModelCallResult,
@@ -210,21 +214,6 @@ export interface StorageAdapter {
     next: T;
     guard: StorageGuard;
   }): Promise<boolean>;
-}
-
-/** @public Scope-namespaced storage interface provided to context layer init hooks. */
-export interface ScopedStorage {
-  get<T>(key: string): Promise<T | null>;
-  set<T>(key: string, value: T): Promise<void>;
-  delete(key: string): Promise<void>;
-  list(prefix?: string): Promise<string[]>;
-  /**
-   * Batch read, always available — the scoped wrapper supplies the fallback so a
-   * layer never has to check. Returned keys are scope-relative (the namespace
-   * prefix is stripped, as with `list`), and missing keys are absent rather than
-   * null.
-   */
-  getMany<T>(keys: string[]): Promise<Map<string, T>>;
 }
 
 /** @public Parameters passed to a context layer's `init` hook. */

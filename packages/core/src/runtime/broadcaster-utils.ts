@@ -1,5 +1,10 @@
 import type { AgentScope, Context } from '@noetic-tools/types';
+import { ContextImpl } from './context-impl';
 import type { EventBroadcaster } from './event-broadcaster';
+
+export type EventSink = Pick<EventBroadcaster, 'emit'> & {
+  discardCompletions?(): (() => void) | undefined;
+};
 
 //#region Types
 
@@ -62,11 +67,19 @@ function hasBroadcaster(ctx: Context): ctx is Context & {
  * Uses property check rather than instanceof to support mock contexts in tests.
  * @internal
  */
-export function getBroadcaster(ctx?: Context): EventBroadcaster | undefined {
+export function getBroadcaster(ctx?: Context, replay = false): EventSink | undefined {
+  const writer =
+    !replay && ctx instanceof ContextImpl && ctx.contextNamespace !== undefined ? ctx : undefined;
   let current: Context | null | undefined = ctx;
   while (current) {
     if (hasBroadcaster(current)) {
-      return current._broadcaster;
+      const broadcaster = current._broadcaster;
+      return writer
+        ? {
+            emit: (event) => writer.emitFromWriter(broadcaster, event),
+            discardCompletions: () => writer.discardCompletions(),
+          }
+        : broadcaster;
     }
     current = current.parent ?? null;
   }
@@ -78,7 +91,7 @@ export function getBroadcaster(ctx?: Context): EventBroadcaster | undefined {
  * @internal
  */
 export function emitFrameworkEvent(opts: {
-  broadcaster: EventBroadcaster | undefined;
+  broadcaster: EventSink | undefined;
   agentName: string;
   eventType: string;
   data: Record<string, unknown>;

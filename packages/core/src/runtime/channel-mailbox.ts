@@ -1,7 +1,7 @@
 import type { Channel, Item, StorageGuard } from '@noetic-tools/types';
 import { frameworkCast } from '@noetic-tools/types';
 import { Result } from 'better-result';
-import { jsonDigest } from '../util/json-digest';
+import { jsonDigest } from '../util/json';
 import type {
   ChannelError,
   ChannelReceipt,
@@ -66,7 +66,10 @@ export class ChannelMailbox<T, R> {
   }
 
   /** Register a host-authorized route. A version may never change its meaning. */
-  async publish(route: ChannelRoute): Promise<Result<ChannelRoute, ChannelError>> {
+  async publish(input: ChannelRoute): Promise<Result<ChannelRoute, ChannelError>> {
+    const route = {
+      ...input,
+    };
     if (!isContextThread(route.to)) {
       return channelRefused('unsupported');
     }
@@ -98,7 +101,15 @@ export class ChannelMailbox<T, R> {
     });
   }
 
-  admit(input: ChannelSend, request?: Request<R>): Promise<Result<ChannelReceipt, ChannelError>> {
+  admit(
+    input: ChannelSend,
+    request?: Request<R>,
+    writer?: StorageGuard,
+  ): Promise<Result<ChannelReceipt, ChannelError>> {
+    const { issuedAt, executionId, callId } = input;
+    const route = {
+      ...input.route,
+    };
     return Result.gen(async function* () {
       if (!this.ready) {
         return channelRefused('unsupported');
@@ -109,11 +120,10 @@ export class ChannelMailbox<T, R> {
       }
       const payload = yield* jsonPayload(parsed.data, this.host.maxPayloadBytes);
       const digest = await jsonDigest(payload);
-      const { route, issuedAt } = input;
       const id = JSON.stringify([
         this.key,
-        input.executionId,
-        input.callId,
+        executionId,
+        callId,
       ]);
       const replay =
         request && (yield* Result.await(this.read())).entries.some((row) => row.receipt.id === id);
@@ -209,9 +219,9 @@ export class ChannelMailbox<T, R> {
             ],
           },
           receipt,
-          request && this.before(request.deadline),
+          request && this.before(request.deadline, writer),
         );
-      });
+      }, writer);
     }, this);
   }
 
@@ -262,24 +272,39 @@ export class ChannelMailbox<T, R> {
 
   /** Prune receipts after the last authorized replay; earlier IDs can never enter again. */
   prune(before: number): Promise<Result<number, ChannelError>> {
-    return this.edit((box) => {
-      if (!Number.isSafeInteger(before) || before > this.now()) {
-        return channelRefused('stale');
-      }
-      const cutoff = Math.max(box.cutoff, before);
-      const entries = box.entries.filter(
-        (entry) =>
-          live(entry) || (entry.request && !entry.request.delivered) || entry.issuedAt >= cutoff,
-      );
-      return stored(
-        {
-          ...box,
-          cutoff,
-          entries,
-        },
-        box.entries.length - entries.length,
-      );
-    });
+    return this.edit((box) =>
+      Result.gen(async function* () {
+        if (!Number.isSafeInteger(before) || before > this.now()) {
+          return channelRefused('stale');
+        }
+        const cutoff = Math.max(box.cutoff, before);
+        const entries: Entry<R>[] = [];
+        const requests = this.host.requests;
+        for (const entry of box.entries) {
+          const { request } = entry;
+          if (live(entry) || entry.issuedAt >= cutoff) {
+            entries.push(entry);
+          } else if (request) {
+            const { threadId, executionId } = request.caller;
+            if (
+              !request.delivered ||
+              !requests ||
+              !(yield* Result.await(channelIO(() => requests.callerClosed(threadId, executionId))))
+            ) {
+              entries.push(entry);
+            }
+          }
+        }
+        return stored(
+          {
+            ...box,
+            cutoff,
+            entries,
+          },
+          box.entries.length - entries.length,
+        );
+      }, this),
+    );
   }
 
   /** Destinations with outstanding work, in admission order. Reading never consumes a message. */
@@ -361,7 +386,7 @@ export class ChannelMailbox<T, R> {
     return undefined;
   }
 
-  markReady(id: string): Promise<Result<boolean, ChannelError>> {
+  markReady(id: string, writer?: StorageGuard): Promise<Result<boolean, ChannelError>> {
     return this.edit((box) => {
       const row = box.entries.find((entry) => entry.receipt.id === id);
       if (!row?.request) {
@@ -369,6 +394,9 @@ export class ChannelMailbox<T, R> {
       }
       if (row.request.ready) {
         return stored(box, true);
+      }
+      if (row.request.terminal || row.request.deadline <= this.now()) {
+        return stored(box, false);
       }
       return stored(
         replace(box, row, {
@@ -379,8 +407,9 @@ export class ChannelMailbox<T, R> {
           },
         }),
         true,
+        this.before(row.request.deadline, writer),
       );
-    });
+    }, writer);
   }
 
   settle(
@@ -496,18 +525,14 @@ export class ChannelMailbox<T, R> {
   }
 
   private raw() {
-    return channelIO(() => this.host.storage.get<Mailbox<R>>(this.key));
+    return channelIO(async () =>
+      structuredClone(await this.host.storage.get<Mailbox<R>>(this.key)),
+    );
   }
 
   async edit<V>(
-    change: (box: Mailbox<R>) => Result<
-      {
-        box: Mailbox<R>;
-        value: V;
-        guard?: StorageGuard;
-      },
-      ChannelError
-    >,
+    change: (box: Mailbox<R>) => Edit<R, V> | Promise<Edit<R, V>>,
+    writer?: StorageGuard,
   ): Promise<Result<V, ChannelError>> {
     const { storage } = this.host;
     const swap = storage.swap?.bind(storage);
@@ -522,7 +547,7 @@ export class ChannelMailbox<T, R> {
       }
       const raw = read.value;
       const box = raw ?? empty<R>();
-      const result = change(box);
+      const result = await change(box);
       if (result.isErr()) {
         return Result.err(result.error);
       }
@@ -530,27 +555,46 @@ export class ChannelMailbox<T, R> {
       if (box === next.box) {
         return Result.ok(next.value);
       }
-      const guard = next.guard;
-      const saved = await channelIO(() =>
-        guard
+      const guard = next.guard ?? writer;
+      const saved = await channelIO(() => {
+        const snapshot = structuredClone(next.box);
+        return guard
           ? swapGuarded({
               key: this.key,
               prev: raw,
-              next: next.box,
+              next: snapshot,
               guard,
             })
-          : swap(this.key, raw, next.box),
-      );
+          : swap(this.key, raw, snapshot);
+      });
       if (saved.isErr()) {
         return Result.err(saved.error);
       }
       if (saved.value) {
         return Result.ok(next.value);
       }
+      if (writer) {
+        const owner = await channelIO(() => storage.get(writer.key));
+        if (owner.isErr()) {
+          return Result.err(owner.error);
+        }
+        if (!writer.check(owner.value)) {
+          return channelRefused('stale');
+        }
+      }
     }
     return channelRefused('busy');
   }
 }
+
+type Edit<R, V> = Result<
+  {
+    box: Mailbox<R>;
+    value: V;
+    guard?: StorageGuard;
+  },
+  ChannelError
+>;
 
 function empty<R>(): Mailbox<R> {
   return {
@@ -561,18 +605,7 @@ function empty<R>(): Mailbox<R> {
   };
 }
 
-export function stored<R, V>(
-  box: Mailbox<R>,
-  value: V,
-  guard?: StorageGuard,
-): Result<
-  {
-    box: Mailbox<R>;
-    value: V;
-    guard?: StorageGuard;
-  },
-  ChannelError
-> {
+export function stored<R, V>(box: Mailbox<R>, value: V, guard?: StorageGuard): Edit<R, V> {
   return Result.ok({
     box,
     value,

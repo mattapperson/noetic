@@ -196,7 +196,30 @@ A deferred steer is offered again at the next point. `SteerAction.Drop` discards
 
 ### Recall can be a peek
 
-A decide step renders your layer's `recall()` as a **peek** (`RecallOptions.peek`): your hook gets a deep copy of its state, the output is used, any `state` your `recall()` returns is dropped, and an eventual layer's output is not cached. Your hook is not told it is a peek. A layer that drains a queue as it renders, as the steering layer does, may change the copy in place and still has the queue for the next `callModel` step. The copy uses `structuredClone`, so a layer whose state holds functions cannot be copied and is left out of a peek. Side effects outside the returned `state` (a write to storage, a network call) still happen, so keep them out of `recall()`.
+A decide step renders your layer's `recall()` as a **peek** (`RecallOptions.peek`): your hook gets a deep copy of its state, the output is used, any `state` your `recall()` returns is dropped, and an eventual layer's output is not cached. A named peek also reads copies through `ctx.readLayerState()` and leaves `ctx.layerStorage` undefined. A layer that drains a queue as it renders, as the steering layer does, may change the copy in place and still has the queue for the next `callModel` step. The copy uses `structuredClone`, so a layer whose state holds functions cannot be copied and is left out of a peek. Other side effects, such as a network call, still happen, so keep them out of `recall()`.
+
+### Storage in leased named steps
+
+Use the `storage` passed to `init` while initializing a layer. In a later hook, use `ctx.layerStorage` for a handle scoped to that layer and bound to the active named step. It returns `undefined` when the step has no leased named writer. Writes take effect immediately in the active context. Inside an ordinary spawn, writes stay in the child and persist with its step receipt. Return updated `state` when you want managed changes recorded with the completed step.
+
+```ts
+import type { ContextLayer } from '@noetic-tools/core';
+
+const notes = {
+  id: 'notes',
+  slot: 100,
+  scope: 'thread',
+  hooks: {
+    async init() {
+      return { state: 0 };
+    },
+    async store({ ctx, state }) {
+      await ctx.layerStorage?.set('lastSeen', Date.now());
+      return { state: state + 1 };
+    },
+  },
+} satisfies ContextLayer<number>;
+```
 
 ## Step 6: Set Timeouts (Optional)
 

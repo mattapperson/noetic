@@ -6,7 +6,6 @@
  */
 
 import { frameworkCast } from '@noetic-tools/types';
-import type { ContextBindings } from './workflow-contexts';
 
 //#region Types
 
@@ -22,8 +21,6 @@ export interface FlowSource {
   readonly source: unknown;
   /** Builds a step from a source, the one in hand or one read back from storage. */
   build(source: unknown): StepLike;
-  /** Live registered bindings, outside the stored JSON source. */
-  readonly bindings?: ContextBindings;
 }
 
 //#endregion
@@ -44,17 +41,12 @@ export interface FlowSource {
  *
  * @returns `build(source)`.
  */
-export function flowFrom<S, T extends StepLike>(
-  source: S,
-  build: (source: S) => T,
-  bindings?: ContextBindings,
-): T {
+export function flowFrom<S, T extends StepLike>(source: S, build: (source: S) => T): T {
   const step = build(source);
   flowSources.set(step, {
     source,
     // A stored source is checked by `build`, not by its type.
     build: (stored) => build(frameworkCast<S>(stored)),
-    bindings,
   });
   return step;
 }

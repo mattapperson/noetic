@@ -32,6 +32,117 @@ const route: ChannelRoute = {
 };
 
 test.each([
+  'expired',
+  'cancelled',
+  'accepted',
+])('fences workflow send at mailbox admission (%s)', async (mode) => {
+  const disk = createInMemoryStorage({
+    swap: true,
+  });
+  let now = 100;
+  let stop = () => {};
+  const adapter: typeof disk = {
+    ...disk,
+    async swapGuarded(write) {
+      if (
+        write.key.startsWith('channel:') &&
+        JSON.stringify(write.next).includes('"status":"pending"')
+      ) {
+        if (mode === 'expired') {
+          now += 60_000;
+        } else if (mode === 'cancelled') {
+          stop();
+        }
+      }
+      return disk.swapGuarded?.(write) ?? false;
+    },
+  };
+  const destination = new AgentHarness({
+    name: 'peer',
+    params: {},
+    version: revision,
+    now: () => now,
+    environment: {
+      storage: {
+        adapter,
+      },
+    },
+  });
+  const mailbox = new DurableChannel(
+    channel('send', {
+      mode: 'queue',
+      schema: z.string(),
+    }),
+    {
+      owner: 'session',
+      storage: adapter,
+      intake: contextInvocations(destination, async () => true),
+      ensureWake: async () => true,
+      allowed: async () => true,
+      items: ({ payload }) => [
+        createMessage(payload, 'user'),
+      ],
+      now: () => now,
+      leaseMs: 100,
+      maxAttempts: 2,
+      maxPayloadBytes: 100,
+      maxReceipts: 20,
+    },
+  );
+  const sent = Promise.withResolvers<string>();
+  const sender = new AgentHarness({
+    name: 'sender',
+    params: {},
+    environment: {
+      storage: {
+        adapter,
+        lease: {
+          now: () => now,
+        },
+      },
+    },
+    agentGraph: runCode({
+      id: 'send',
+      async execute(_input: string, ctx) {
+        stop = () => ctx.abort('cancelled during send');
+        const result = await mailbox.send(
+          {
+            route,
+            executionId: ctx.id,
+            callId: 'stable-send',
+            issuedAt: now,
+            payload: 'peer input',
+          },
+          ctx,
+        );
+        sent.resolve(result.isOk() ? result.value.status : result.error.reason);
+        if (mode === 'accepted') {
+          stop();
+        }
+        return '';
+      },
+    }),
+  });
+  try {
+    expect((await mailbox.publish(route)).isOk()).toBe(true);
+    await sender.execute('send', {
+      threadId: route.from,
+    });
+    await sender
+      .getAgentResponse({
+        threadId: route.from,
+      })
+      .catch(() => undefined);
+    expect(await sent.promise).toBe(mode === 'accepted' ? 'pending' : 'stale');
+    const receipt = (await mailbox.dispatch(route.to)).unwrap();
+    expect(receipt?.status).toBe(mode === 'accepted' ? 'accepted' : undefined);
+  } finally {
+    await sender.close();
+    await destination.close();
+  }
+});
+
+test.each([
   'never',
   'before intake',
   'before denied intake',
@@ -140,12 +251,15 @@ test.each([
     callId: '1',
     payload: 'first',
   };
-  await old.publish(route);
+  const published = (await old.publish(route)).unwrap();
+  published.to = 'other';
   const duplicate = await Promise.all([
     old.send(send),
     old.send(send),
   ]);
   expect(duplicate[0].unwrap()).toEqual(duplicate[1].unwrap());
+  duplicate[0].unwrap().status = 'withdrawn';
+  expect((await old.send(send)).unwrap().status).toBe('pending');
   expect(
     (
       await old.send({
@@ -256,6 +370,7 @@ test.each([
   'cancelled',
   'writer replaced',
   'revoked during reply read',
+  'reply',
 ] as const)('a restarted ask settles after %s', async (scenario) => {
   const replaced = scenario === 'writer replaced';
   const revoking = scenario === 'revoked during reply read';
@@ -274,14 +389,6 @@ test.each([
     ...disk,
     async swap<T>(key: string, before: T | null, after: T): Promise<boolean> {
       if (
-        loseReadiness &&
-        key.startsWith('channel:') &&
-        JSON.stringify(after).includes('"ready":true')
-      ) {
-        loseReadiness = false;
-        throw new Error('readiness write lost');
-      }
-      if (
         loseWake &&
         key === 'session:' + route.from &&
         JSON.stringify(after).includes('"answerReady":true')
@@ -292,6 +399,14 @@ test.each([
       return disk.swap?.(key, before, after) ?? false;
     },
     async swapGuarded(write) {
+      if (
+        loseReadiness &&
+        write.key.startsWith('channel:') &&
+        JSON.stringify(write.next).includes('"ready":true')
+      ) {
+        loseReadiness = false;
+        throw new Error('readiness write lost');
+      }
       if (
         (expireReply || replaceWriter) &&
         write.key.startsWith('channel:') &&
@@ -479,13 +594,30 @@ test.each([
     expect((await mailbox.cancel(messageId)).unwrap().status).toBe('cancelled');
   }
 
-  permitted = revoking;
+  permitted = revoking || scenario === 'reply';
   const second = caller();
+  const wake = second.wake.bind(second);
+  if (scenario === 'reply') {
+    second.wake = async () => [];
+  }
   if (!replaced) {
     expect((await mailbox.deliverReplies(second)).unwrap()).toBe(0);
     expect((await second.getStoredThread(route.from))?.turn).toBeDefined();
   }
   expect((await mailbox.deliverReplies(second)).unwrap()).toBe(1);
+  if (scenario === 'reply') {
+    expect(await disk.get('session:' + route.from)).toMatchObject({
+      turn: {
+        answerReady: true,
+      },
+    });
+    now = 2;
+    expect((await mailbox.prune(now)).unwrap()).toBe(0);
+    second.wake = wake;
+    await second.wake({
+      threadId: route.from,
+    });
+  }
   if (revoking) {
     await reading.promise;
     expect((await mailbox.revoke(route)).isOk()).toBe(true);
@@ -500,6 +632,10 @@ test.each([
   ).toMatchObject({
     text: expected,
   });
+  if (scenario === 'reply') {
+    callerClosed = true;
+    expect((await mailbox.prune(now)).unwrap()).toBe(1);
+  }
   await second.close();
   await callee.close();
 });

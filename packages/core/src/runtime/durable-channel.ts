@@ -13,6 +13,7 @@ import { channelIO, channelRefused, intakeIO } from './channel-contract';
 import type { Entry } from './channel-mailbox';
 import { awaitingIntake, ChannelMailbox } from './channel-mailbox';
 import { NativeRequests } from './channel-requests';
+import { ContextImpl, rootIdOf } from './context-impl';
 import type { InvocationError, InvocationReceipt } from './durable/invocations';
 import type { HoldHost } from './held-calls';
 
@@ -40,13 +41,27 @@ export class DurableChannel<T, R = unknown> {
   }
 
   /** Enqueue and journal dispatch in one write. Retries return the same receipt. */
-  send(input: ChannelSend): Promise<Result<ChannelReceipt, ChannelError>> {
-    return this.mailbox.admit(input);
+  send(input: ChannelSend, ctx?: Context): Promise<Result<ChannelReceipt, ChannelError>> {
+    if (ctx === undefined) {
+      return this.mailbox.admit(input);
+    }
+    if (!(ctx instanceof ContextImpl) || ctx.ledger?.writerTerm === undefined) {
+      return Promise.resolve(channelRefused('unsupported'));
+    }
+    if (ctx.aborted || ctx.threadId !== input.route.from || rootIdOf(ctx) !== input.executionId) {
+      return Promise.resolve(channelRefused('denied'));
+    }
+    return this.mailbox.admit(input, undefined, ctx.writerGuard());
   }
 
   /** Reserve and hold a call until its designated receiver supplies a terminal result. */
   ask(ctx: Context, input: ChannelAsk): Promise<Result<ChannelReply<R>, ChannelError>> {
-    return this.requests.ask(ctx, input);
+    return this.requests.ask(ctx, {
+      ...input,
+      route: {
+        ...input.route,
+      },
+    });
   }
 
   /** Settle a request as the authenticated destination execution. */

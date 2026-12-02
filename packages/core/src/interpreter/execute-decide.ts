@@ -57,7 +57,7 @@ export async function executeDecide<TContext, I, O>(
   layers?: ContextLayer[],
 ): Promise<O> {
   const baseCtx = frameworkCast<Context<ContextData>>(ctx);
-  const key = memoKey(step.id, input, baseCtx.itemLog.items.length);
+  const key = memoKey(step.id, input, baseCtx);
   const seen = key === undefined ? undefined : answered(baseCtx).get(key);
   if (seen) {
     return frameworkCast<O>(seen);
@@ -75,7 +75,7 @@ export async function executeDecide<TContext, I, O>(
     const state = [
       ...inputState(input),
       ...(await viewState(step, input, baseCtx, layers ?? [], observation)),
-      ...contextState(step.context ? await step.context(ctx) : undefined),
+      ...contextState(typeof step.context === 'function' ? await step.context(ctx) : undefined),
     ];
     response = await askHarness(step, baseCtx, {
       model,
@@ -190,9 +190,9 @@ export function forgetAnswers(ctx: Context<ContextData>, stepId: string): void {
 }
 
 /** `undefined` when the input cannot be keyed (it does not survive JSON), so it is never reused. */
-function memoKey(stepId: string, input: unknown, logLength: number): string | undefined {
+function memoKey(stepId: string, input: unknown, ctx: Context): string | undefined {
   try {
-    return `${stepId}\u0000${logLength}\u0000${hashString(JSON.stringify(input) ?? 'undefined')}`;
+    return `${stepId}\u0000${ctx.itemLog.items.length}\u0000${JSON.stringify(ctx.contextNamespace ?? null)}\u0000${hashString(JSON.stringify(input) ?? 'undefined')}`;
   } catch {
     return undefined;
   }

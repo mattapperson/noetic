@@ -120,6 +120,18 @@ export const ChannelSnapshotSchema = z.discriminatedUnion('mode', [
 /** @public One channel's stored state inside a checkpoint snapshot. */
 export type ChannelSnapshot = z.infer<typeof ChannelSnapshotSchema>;
 
+export const NamespaceLayersSchema = z.record(
+  z.string(),
+  z.array(
+    z.tuple([
+      z.string(),
+      z.object({
+        state: z.unknown().optional(),
+      }),
+    ]),
+  ),
+);
+
 /**
  * @public
  * Top-level checkpoint payload persisted through a `CheckpointStore`. Carries
@@ -133,6 +145,21 @@ export const CheckpointSnapshotSchema = z.object({
   resourceId: z.string().optional(),
   frontier: z.array(FrontierFrameSchema),
   layers: z.record(z.string(), z.unknown()),
+  responseItems: z.array(z.unknown()).optional(),
+  namespaceItems: z.record(z.string(), z.array(z.unknown())).optional(),
+  namespaceInput: z.array(z.unknown()).optional(),
+  layerNamespaces: NamespaceLayersSchema.optional(),
+  namespaceMarks: z.record(z.string(), z.number().int().nonnegative()).optional(),
+  childNamespaces: z
+    .record(
+      z.string(),
+      z.object({
+        layers: NamespaceLayersSchema,
+        marks: z.record(z.string(), z.number().int().nonnegative()).optional(),
+        storage: z.record(z.string(), z.unknown()).optional(),
+      }),
+    )
+    .optional(),
   cwd: CwdSnapshotSchema.nullable(),
   askUser: z.array(PendingAskUserSnapshotSchema),
   itemLog: ItemLogSnapshotSchema,

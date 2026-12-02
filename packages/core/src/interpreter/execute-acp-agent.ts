@@ -115,10 +115,7 @@ export async function executeAcpAgent<TContext, I, O>(
   input: I,
   scope: StepKindScope<TContext>,
 ): Promise<O> {
-  const {
-    stepCtx: ctx,
-    baseCtx: { layers },
-  } = scope;
+  const { stepCtx: ctx } = scope;
   const baseCtx = frameworkCast<Context<ContextData>>(ctx);
   assertReuseIsKeptAlive(step);
   const agent = await resolveAgent(step, ctx);
@@ -135,7 +132,6 @@ export async function executeAcpAgent<TContext, I, O>(
       step,
       input,
       ctx,
-      layers,
       agent,
       questions,
       scope,
@@ -162,13 +158,13 @@ async function runAcpStep<TContext, I, O>(params: {
   step: StepAcpAgent<TContext, I, O>;
   input: I;
   ctx: Context<TContext>;
-  layers: ContextLayer[] | undefined;
   agent: AcpAgent;
   questions: QuestionAsker;
   scope: StepKindScope<TContext>;
 }): Promise<O> {
-  const { step, input, ctx, layers, agent, questions, scope } = params;
+  const { step, input, ctx, agent, questions, scope } = params;
   const baseCtx = frameworkCast<Context<ContextData>>(ctx);
+  const { layers } = baseCtx;
   const resolvedPrompt = await resolveLazy(step.prompt, ctx);
   const blocks = await resolveLazy(step.content, ctx);
   const promptText =
@@ -203,7 +199,7 @@ async function runAcpStep<TContext, I, O>(params: {
     input: promptText,
   });
 
-  const policy = selectTranscript(baseCtx, agent.agentId, step.session?.transcript);
+  const policy = selectTranscript(step.session?.transcript);
   const selection = policy
     ? {
         mode: await resolveLazy(step.mode, ctx),

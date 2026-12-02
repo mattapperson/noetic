@@ -9,13 +9,13 @@ import { frameworkCast, NoeticConfigError, ToolChoiceMode } from '@noetic-tools/
 import type * as OpenRouterAgent from '@openrouter/agent';
 import { serverTool } from '@openrouter/agent';
 import { convertTools, extractSystemInstruction } from '../adapters/openrouter';
+import type { EventSink } from '../runtime/broadcaster-utils';
 import {
   emitFrameworkEvent,
   emitOn,
   getBroadcaster,
   shouldEmit,
 } from '../runtime/broadcaster-utils';
-import type { EventBroadcaster } from '../runtime/event-broadcaster';
 import { resolveWireJsonSchema } from '../runtime/tool-call';
 import { sanitizeToolNameForWire } from '../util/tool-name';
 
@@ -53,7 +53,7 @@ export function buildTextFormat(
 export interface PreparedModelRequest {
   instructions?: string;
   remaining: ReadonlyArray<Item>;
-  broadcaster?: EventBroadcaster;
+  broadcaster?: EventSink;
   sdkTools?: ReturnType<typeof convertTools>;
   /**
    * The wire tool choice, by round. A forcing choice (`required`, `{ tool }`)

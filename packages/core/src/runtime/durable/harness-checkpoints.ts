@@ -8,13 +8,22 @@ import type {
 } from '@noetic-tools/types';
 import type { CheckpointSnapshot, FrontierFrame } from '../../types/checkpoint';
 import { CheckpointSchemaVersion } from '../../types/checkpoint';
+import { jsonCopy } from '../../util/json';
 import type { ChannelStore } from '../channel-store';
 import { ContextImpl, rootIdOf } from '../context-impl';
 import type { EventBroadcaster } from '../event-broadcaster';
 import { customItemGates } from '../item-gates';
 import type { CheckpointStore } from './checkpoint-store';
+import { childNamespaces, namespaceStateOf, restoreNamespaces } from './namespace-checkpoints';
 import type { StepLedgerRetention, StepLedgerStore, StepLedgerWindow } from './step-ledger';
 import { StepLedger } from './step-ledger';
+
+export {
+  clearNamedRecall,
+  rewindNamespaceState,
+  seedNamespaceBaseline,
+  snapshotNamespace,
+} from './namespace-checkpoints';
 
 //#region Handle interface
 
@@ -36,6 +45,9 @@ export type RestoreCheckpointOptions = RestoreContextOptions & {
     items: Item[];
     threadId: string;
     resourceId?: string;
+    namespaceInput?: readonly Item[];
+    responseItems?: Item[];
+    namespaceItems?: Record<string, Item[]>;
   } | null;
 };
 
@@ -111,6 +123,9 @@ export async function captureCheckpoint(
     occurrences: {},
   };
   const state = jsonCopy(ctx.state);
+  const namespaceState = impl?.namespaceCommits.size
+    ? namespaceStateOf(impl.namespaceCommits)
+    : undefined;
   const snapshot: CheckpointSnapshot = {
     schemaVersion: CheckpointSchemaVersion,
     executionId: ctx.id,
@@ -118,6 +133,25 @@ export async function captureCheckpoint(
     resourceId: ctx.resourceId,
     frontier,
     layers,
+    ...(baseline.responseItems && {
+      responseItems: baseline.responseItems,
+    }),
+    ...(baseline.namespaceItems &&
+      Object.keys(baseline.namespaceItems).length > 0 && {
+        namespaceItems: baseline.namespaceItems,
+      }),
+    ...(impl?.namespaceInput.length && {
+      namespaceInput: [
+        ...impl.namespaceInput,
+      ],
+    }),
+    ...(namespaceState && {
+      layerNamespaces: namespaceState.layers,
+      namespaceMarks: namespaceState.marks,
+    }),
+    ...(impl && {
+      childNamespaces: childNamespaces(impl),
+    }),
     cwd: {
       current: ctx.cwdState.cwd,
       previous: ctx.cwdState.previousCwd,
@@ -153,6 +187,10 @@ export async function captureCheckpoint(
     capturedAt: new Date().toISOString(),
   };
   try {
+    const guard = impl?.ledger?.checkpointGuard();
+    if (guard && store.saveGuarded) {
+      return await store.saveGuarded(snapshot, guard);
+    }
     await store.save(snapshot);
     return true;
   } catch (err) {
@@ -161,32 +199,6 @@ export async function captureCheckpoint(
       err,
     );
     return false;
-  }
-}
-
-/** A JSON round-trip copy of `value`, or `ok: false` when it does not survive one. */
-function jsonCopy(value: unknown):
-  | {
-      ok: true;
-      value: unknown;
-    }
-  | {
-      ok: false;
-    } {
-  try {
-    const json = JSON.stringify(value);
-    return json === undefined
-      ? {
-          ok: false,
-        }
-      : {
-          ok: true,
-          value: JSON.parse(json),
-        };
-  } catch {
-    return {
-      ok: false,
-    };
   }
 }
 
@@ -261,6 +273,9 @@ export async function restoreFromCheckpoint(
       executionId,
       recovered,
     });
+    if (snapshot) {
+      restoreNamespaces(ctx, h.layerStateStore, snapshot);
+    }
   }
   return {
     ctx,
@@ -280,11 +295,16 @@ function contextFromBaseline(
       items: [],
     }),
   });
-  if (opts._itemSchemas && ctx instanceof ContextImpl) {
-    ctx.extendItemSchemas(opts._itemSchemas.extensions);
-    for (const item of baseline?.items ?? []) {
-      ctx.itemLog.append(item);
+  if (ctx instanceof ContextImpl) {
+    if (opts._itemSchemas) {
+      ctx.extendItemSchemas(opts._itemSchemas.extensions);
+      for (const item of baseline?.items ?? []) {
+        ctx.itemLog.append(item);
+      }
     }
+    ctx.namespaceInput = baseline?.namespaceInput ?? [];
+    ctx.loadResponseHistory(baseline?.responseItems);
+    ctx.loadNamespaceItems(baseline?.namespaceItems ?? {});
   }
   return ctx;
 }
@@ -323,11 +343,23 @@ function contextFromSnapshot(
       ctx.extendItemSchemas(opts._itemSchemas.extensions);
     }
     ctx.allowItemTypes(customItemTypes);
+    const parse = ctx.itemSchemas ?? h.itemSchemas;
+    ctx.namespaceInput = parse.parseMany(snapshot.namespaceInput ?? []);
+    ctx.loadNamespaceItems(
+      Object.fromEntries(
+        Object.entries(snapshot.namespaceItems ?? {}).map(([name, items]) => [
+          name,
+          parse.parseMany(items),
+        ]),
+      ),
+    );
   }
   for (const item of items) {
     ctx.itemLog.append(item);
   }
   if (ctx instanceof ContextImpl) {
+    const parse = ctx.itemSchemas ?? h.itemSchemas;
+    ctx.loadResponseHistory(snapshot.responseItems && parse.parseMany(snapshot.responseItems));
     ctx.restoreOccurrences(snapshot.occurrences);
     if (snapshot.usage) {
       ctx.tokens = {

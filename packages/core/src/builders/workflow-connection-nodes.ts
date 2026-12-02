@@ -327,6 +327,7 @@ export function hydrateAcpAgentNode(
   const bounded = ctx.acpBounds ? boundedAcpSettings(node, ctx.acpBounds) : node;
   const built: Step<ContextData, string, string> = step.acpAgent({
     id: node.id,
+    context: node.context,
     agent,
     // An empty prompt makes the step's input the prompt.
     prompt: lazyOption(node, 'prompt', node.prompt ?? ''),

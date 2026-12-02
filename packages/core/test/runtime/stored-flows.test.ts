@@ -631,12 +631,12 @@ it.each([
   let interrupted = false;
   const storage: StorageAdapter = {
     ...backing,
-    async set(key, value) {
-      if (!interrupted && lost === 'baseline' && key.endsWith(':snapshot')) {
+    async swapGuarded(write) {
+      if (!interrupted && lost === 'baseline' && write.key.endsWith(':snapshot')) {
         interrupted = true;
         throw new Error('baseline write failed');
       }
-      await backing.set(key, value);
+      return (await backing.swapGuarded?.(write)) ?? false;
     },
     async swap(key, prior, next) {
       if (

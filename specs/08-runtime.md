@@ -1073,7 +1073,7 @@ its events, and pass the step's `emit` filter.
 | Event | Description |
 |-------|-------------|
 | `{name}:turn_started` | Emitted when the session runner starts a turn. Data: `{ turnId, messageIds }` |
-| `{name}:item_appended` | Emitted whenever a framework-authored item enters the session log — turn input messages (after `turn_started`), between-rounds inbox injections, tool result items, and the items a step with `emitItems` adds when it finishes, or streams again on replay under `emitItemsOnReplay` (`01-step-type` § Emitting items). Data: `{ item }`. Backs `getItemStream` for everything the SDK stream cannot carry, so it is emitted unconditionally — never filtered by `step.emit`. |
+| `{name}:item_appended` | Carries turn input messages, between-rounds inbox injections, tool results, and items added through `emitItems` to `getItemStream`. Named steps publish completed items on acceptance and repair missing display completions on replay. Set `emitItemsOnReplay` to re-emit every recorded completion. The event carries `{ item }` and bypasses the `step.emit` filter. |
 | `{name}:custom_item_event` | One event of a declared custom item, as a step yields it (`34-custom-items`). Data: `{ id, type, event }`; `id` is the one its final item takes. Emitted unconditionally, like `item_appended`. |
 | `{name}:turn_completed` | Emitted when a turn completes. Data: `{ turnId, durationMs, stopReason? }` — `stopReason` is the turn's last step's `lastStepMeta.stopReason` (`end_turn`, `max_tokens`, `max_turn_requests`), when it recorded one |
 | `{name}:tool_call_held` | Emitted when a tool call is held for a person (§ Held tool calls). Never scoped. Data: the `HeldCall`: `{ callId, name, args, argsHash, reason, dueAt?, onDue?, request?, question?, scope? }` — `scope` names the nested agent asking |
@@ -1607,8 +1607,8 @@ interface AgentConfig<TParams extends Record<string, unknown> = Record<string, u
   model?: string;
 
   /**
-   * Whether a resumed run streams again, as `item_appended`, the items its replayed
-   * steps emitted through `emitItems`. Default `false`: replay rebuilds the log quietly.
+   * Re-emit recorded completed items as `item_appended` on replay. Default `false`.
+   * Named replay repairs missing display completions even with the default.
    * See `01-step-type` § Emitting items.
    */
   emitItemsOnReplay?: boolean;

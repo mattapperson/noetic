@@ -27,6 +27,7 @@ import type {
   AcpSessionStore,
 } from '../runtime/acp-session-store';
 import { acpSessionsOf } from '../runtime/acp-session-store';
+import { ContextImpl } from '../runtime/context-impl';
 import type { AcpToolRunner } from './acp-tools';
 import { resolveLazy } from './action-tools';
 import { abortSignalOf } from './typeguards';
@@ -261,12 +262,25 @@ export async function openSession<TContext, I, O>(opts: {
   let reattached = false;
   let loaded = false;
   const store = sessionStore(opts.baseCtx);
-  const keepAlive = keepAliveOf(opts.step.session);
+  const boundary =
+    opts.baseCtx.contextNamespace !== undefined && opts.baseCtx instanceof ContextImpl
+      ? opts.baseCtx.namespaceBoundaryId
+      : undefined;
+  const requested = keepAliveOf(opts.step.session);
+  const keepAlive: AcpKeepAlive = boundary && requested === 'harness' ? 'run' : requested;
   const reuseKey = opts.step.session?.reuse;
   const parts = {
     keepAlive,
-    rootId: rootContextId(opts.baseCtx),
+    rootId: boundary ?? rootContextId(opts.baseCtx),
     reuseKey,
+    ...(opts.baseCtx.contextNamespace === undefined
+      ? {}
+      : {
+          namespace: [
+            opts.baseCtx.threadId,
+            opts.baseCtx.contextNamespace,
+          ] as const,
+        }),
     adapters: opts.adapters,
   };
   // Registered under a key even without `session.reuse`: anything kept past

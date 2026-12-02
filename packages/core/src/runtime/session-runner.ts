@@ -706,7 +706,7 @@ function cancelledPark(signal: AbortSignal): NoeticErrorImpl {
 
 function buildResponse(text: string, ctx: Context): HarnessResponse {
   return {
-    items: ctx.itemLog.items,
+    items: ctx instanceof ContextImpl ? ctx.responseItems() : ctx.itemLog.items,
     usage: {
       inputTokens: ctx.tokens.input,
       outputTokens: ctx.tokens.output,

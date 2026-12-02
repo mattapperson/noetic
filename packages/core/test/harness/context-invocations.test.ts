@@ -1,15 +1,18 @@
 import { expect, test } from 'bun:test';
-import type { ContextData, StorageAdapter } from '../../src/index';
+import { z } from 'zod';
+import type { Context, ContextData, StorageAdapter } from '../../src/index';
 import {
   AgentHarness,
+  channel,
   contextInvocations,
   contextThread,
   createInMemoryStorage,
   createMessage,
-  invocationId,
+  DurableChannel,
   runCode,
   spawn,
 } from '../../src/index';
+import { rootIdOf } from '../../src/runtime/context-impl';
 
 const revision = 'r1';
 const address = {
@@ -23,7 +26,7 @@ const address = {
 const threadId = contextThread(address);
 const ticket = {
   threadId,
-  id: invocationId('parent', '/loop#1/planner', revision),
+  id: 'planner-call',
   fence: 1,
 };
 
@@ -122,7 +125,7 @@ test('a harness on another revision leaves a queued invocation withdrawable', as
   await harness.close();
 });
 
-test('a newer parent fence withdraws a delayed handoff and an unscheduled wake refuses intake', async () => {
+test('a newer intake fence withdraws a delayed handoff and an unscheduled wake refuses intake', async () => {
   const storage = createInMemoryStorage({
     swap: true,
   });
@@ -202,33 +205,9 @@ test('replays the child ledger after a crash before committing its outcome', asy
     });
   const first = target();
   const intake = contextInvocations(first, async () => true);
-  const parent = new AgentHarness({
-    name: 'parent',
-    params: {},
-    environment: {
-      storage: {
-        adapter: storage,
-      },
-    },
-    agentGraph: runCode({
-      id: 'handoff',
-      execute: async (_input: string, ctx) => {
-        const ticket = (await intake.prepareChild(ctx, threadId, revision, [])).unwrap();
-        expect((await intake.acceptChild(ctx, ticket)).unwrap().status).toBe('queued');
-        return ticket.id;
-      },
-    }),
-  });
-  await parent.execute('delegate', {
-    threadId: 'parent',
-  });
-  await parent.waitForIdle();
-  const receipt = await intake.next(threadId);
-  expect(receipt?.status).toBe('queued');
-  const child = {
-    threadId,
-    id: receipt?.id ?? '',
-  };
+  expect((await intake.prepare(ticket, revision, [])).isOk()).toBe(true);
+  expect((await intake.accept(ticket)).unwrap().status).toBe('queued');
+  const child = ticket;
   await first.wake({
     threadId,
   });
@@ -250,103 +229,6 @@ test('replays the child ledger after a crash before committing its outcome', asy
   });
   expect(effects).toBe(1);
   await second.close();
-  await parent.close();
-});
-
-test.each([
-  'cancelled',
-  'past its deadline',
-  'expired',
-  'replaced',
-  'from another storage owner',
-] as const)('refuses a caller that is %s at the guarded write', async (reason) => {
-  const disk = createInMemoryStorage({
-    swap: true,
-  });
-  const write = disk.swapGuarded;
-  if (!write) {
-    throw new Error('Test storage needs guarded writes.');
-  }
-  // An empty thread ID still names a caller and must require its lease.
-  const caller = reason === 'cancelled' ? '' : 'parent';
-  let beforeWrite = async () => {};
-  let now = 100;
-  const storage: StorageAdapter = {
-    ...disk,
-    async swapGuarded(args) {
-      await beforeWrite();
-      return write(args);
-    },
-  };
-  const harness = new AgentHarness({
-    name: 'parent',
-    params: {},
-    now: () => now,
-    environment: {
-      storage: {
-        adapter: storage,
-        lease: {
-          now: () => now,
-        },
-      },
-    },
-    agentGraph: runCode({
-      id: 'spawn',
-      execute: async (_input: string, ctx) => {
-        const child = (await intake.prepareChild(ctx, threadId, revision, [])).unwrap();
-        expect((await intake.accept(child)).isErr()).toBe(true);
-        beforeWrite = async () => {
-          beforeWrite = async () => {};
-          if (reason === 'cancelled') {
-            ctx.abort('cancel before admission');
-          } else if (reason === 'past its deadline') {
-            now += 2;
-          } else if (reason === 'expired') {
-            now += 60_000;
-          } else {
-            const key = 'turn-lease:' + caller;
-            const lease = await disk.get<{
-              id: string;
-              term: number;
-              holder: string;
-              heldUntil: number;
-            }>(key);
-            if (lease) {
-              await disk.set(key, {
-                ...lease,
-                ...(reason === 'replaced'
-                  ? {
-                      term: lease.term + 1,
-                    }
-                  : {
-                      id: 'other lease',
-                    }),
-              });
-            }
-          }
-        };
-        const ticket =
-          reason === 'past its deadline'
-            ? {
-                ...child,
-                until: now + 1,
-              }
-            : child;
-        expect((await intake.acceptChild(ctx, ticket)).isErr()).toBe(true);
-        expect((await intake.receipt(child)).unwrap().status).toBe('pending');
-        checked = true;
-        return '';
-      },
-    }),
-  });
-  const intake = contextInvocations(harness, async () => true);
-  let checked = false;
-  await harness.execute('start', {
-    threadId: caller,
-  });
-  await harness.waitForIdle();
-  expect(checked).toBe(true);
-  await harness.close();
 });
 
 test.each([
@@ -355,8 +237,7 @@ test.each([
   'step inside a spawn',
   'step after a failed cancellation write',
   'thread with interrupt reason',
-  'thread before prepare',
-])('recovery cannot admit a pending spawn after cancellation from the %s', async (source) => {
+])('recovery cannot send to a peer after cancellation from the %s', async (source) => {
   const disk = createInMemoryStorage({
     swap: true,
   });
@@ -389,7 +270,7 @@ test.each([
       return disk.swap?.(key, prev, next) ?? false;
     },
   };
-  const ready = Promise.withResolvers<typeof ticket | undefined>();
+  const ready = Promise.withResolvers<void>();
   const finish = Promise.withResolvers<void>();
   let runs = 0;
   const make = () => {
@@ -397,19 +278,8 @@ test.each([
       id: 'handoff',
       execute: async (_input, ctx) => {
         runs += 1;
-        if (runs === 1 && source === 'thread before prepare') {
-          ready.resolve(undefined);
-          await finish.promise;
-          throw new Error('exit before preparing a spawn');
-        }
-        const prepared = await intake.prepareChild(ctx, threadId, revision, []);
-        if (nested && runs > 1) {
-          expect(prepared.isErr()).toBe(true);
-          return 'branch refused';
-        }
-        const child = prepared.unwrap();
         if (runs === 1) {
-          ready.resolve(child);
+          ready.resolve();
           await finish.promise;
           if (source === 'step after a failed cancellation write') {
             await expect(harness.cancel(ctx)).rejects.toThrow(
@@ -421,8 +291,9 @@ test.each([
           }
           throw new Error('the cancelled dispatch unwound');
         }
-        await intake.acceptChild(ctx, child);
-        return '';
+        const receipt = await peer.send(ctx);
+        expect(receipt.isErr()).toBe(true);
+        return 'branch refused';
       },
     });
     const harness = new AgentHarness({
@@ -440,17 +311,17 @@ test.each([
           })
         : handoff,
     });
-    const intake = contextInvocations(harness, async () => true);
+    const peer = peerRoute(harness, storage, caller);
     return {
       harness,
-      intake,
+      peer,
     };
   };
   const first = make();
   await first.harness.execute('start', {
     threadId: caller,
   });
-  const child = await ready.promise;
+  await ready.promise;
   aborting = true;
   const aborted = !fromStep
     ? first.harness.abort({
@@ -501,15 +372,11 @@ test.each([
       ).text,
     ).toBe('branch refused');
   }
-  if (child) {
-    expect((await restarted.intake.receipt(child)).unwrap().status).toBe('pending');
-  } else {
-    expect(await restarted.intake.next(threadId)).toBeUndefined();
-  }
+  expect((await restarted.peer.destinations()).unwrap()).toEqual([]);
   await restarted.harness.close();
 });
 
-test('another harness can cancel the current turn before it prepares its first spawn', async () => {
+test('another harness can cancel the current turn before its first peer send', async () => {
   const storage = createInMemoryStorage({
     swap: true,
   });
@@ -533,21 +400,21 @@ test('another harness can cancel the current turn before it prepares its first s
         execute: async (_input: string, ctx) => {
           started.resolve();
           await resume.promise;
-          const child = await intake.prepareChild(ctx, threadId, revision, []);
-          prepared.resolve(child.isOk());
+          const sent = await peer.send(ctx);
+          prepared.resolve(sent.isOk());
           return '';
         },
       }),
     });
   const first = make();
-  const intake = contextInvocations(first, async () => true);
+  const peer = peerRoute(first, storage, caller.threadId);
   const other = make();
   await first.execute('start', caller);
   await started.promise;
   await other.abort(caller);
   resume.resolve();
   expect(await prepared.promise).toBe(false);
-  expect(await intake.next(threadId)).toBeUndefined();
+  expect((await peer.destinations()).unwrap()).toEqual([]);
   await first.close();
   await other.close();
 });
@@ -574,8 +441,7 @@ test('cancels actual descendants without blocking a sibling whose ID contains pa
       id: 'handoff',
       execute: async (_input, ctx): Promise<string> => {
         await marked.promise;
-        const child = (await intake.prepareChild(ctx, threadId, revision, [])).unwrap();
-        return (await intake.acceptChild(ctx, child)).unwrap().status;
+        return (await mailbox.send(ctx)).unwrap().status;
       },
     }),
   });
@@ -601,9 +467,17 @@ test('cancels actual descendants without blocking a sibling whose ID contains pa
       },
     }),
   });
-  const intake = contextInvocations(harness, async () => true);
-  await harness.execute('start');
-  expect((await harness.getAgentResponse()).text).toBe('queued');
+  const mailbox = peerRoute(harness, storage, 'parent');
+  await harness.execute('start', {
+    threadId: 'parent',
+  });
+  expect(
+    (
+      await harness.getAgentResponse({
+        threadId: 'parent',
+      })
+    ).text,
+  ).toBe('pending');
   await harness.close();
 });
 
@@ -616,7 +490,7 @@ test('a startup abort cannot cancel the next delivery', async () => {
   };
   const taking = Promise.withResolvers<void>();
   const start = Promise.withResolvers<void>();
-  const staged = Promise.withResolvers<typeof ticket>();
+  const staged = Promise.withResolvers<void>();
   let firstRead = true;
   let crashed = false;
   const storage: StorageAdapter = {
@@ -648,20 +522,19 @@ test('a startup abort cannot cancel the next delivery', async () => {
       agentGraph: runCode({
         id: 'handoff',
         execute: async (_input: string, ctx): Promise<string> => {
-          const child = (await intake.prepareChild(ctx, threadId, revision, [])).unwrap();
           if (!crashed) {
-            staged.resolve(child);
+            staged.resolve();
             crashed = true;
             throw new Error('exit while the replacement spawn is pending');
           }
-          return (await intake.acceptChild(ctx, child)).unwrap().status;
+          return (await peer.send(ctx)).unwrap().status;
         },
       }),
     });
-    const intake = contextInvocations(harness, async () => true);
+    const peer = peerRoute(harness, storage, caller.threadId);
     return {
       harness,
-      intake,
+      peer,
     };
   };
   const first = make();
@@ -673,21 +546,23 @@ test('a startup abort cannot cancel the next delivery', async () => {
   });
   const abort = first.harness.abort(caller);
   start.resolve();
-  const child = await staged.promise;
+  await staged.promise;
   await abort;
   await first.harness.close();
 
   const next = make();
   await next.harness.wake(caller);
-  expect((await next.harness.getAgentResponse(caller)).text).toBe('queued');
-  expect((await next.intake.receipt(child)).unwrap().status).toBe('queued');
+  expect((await next.harness.getAgentResponse(caller)).text).toBe('pending');
+  expect((await next.peer.destinations()).unwrap()).toEqual([
+    threadId,
+  ]);
   await next.harness.close();
 });
 
 test.each([
   'before storing the new turn',
   'before a replacement fails to start',
-  'after preparing a spawn',
+  'before sending to a peer',
 ])('an old parked abort cannot take a replacement lease %s', async (when) => {
   const disk = createInMemoryStorage({
     swap: true,
@@ -711,7 +586,7 @@ test.each([
   const admit = Promise.withResolvers<void>();
   const leased = Promise.withResolvers<void>();
   const begin = Promise.withResolvers<void>();
-  const early = when !== 'after preparing a spawn';
+  const early = when !== 'before sending to a peer';
   const failing = when === 'before a replacement fails to start';
   let pause = early;
   let fail = failing;
@@ -768,14 +643,13 @@ test.each([
     agentGraph: runCode({
       id: 'handoff',
       execute: async (_input: string, ctx): Promise<string> => {
-        const child = (await intake.prepareChild(ctx, threadId, revision, [])).unwrap();
         staged.resolve();
         await admit.promise;
-        return (await intake.acceptChild(ctx, child)).unwrap().status;
+        return (await mailbox.send(ctx)).unwrap().status;
       },
     }),
   });
-  const intake = contextInvocations(next, async () => true);
+  const mailbox = peerRoute(next, disk, caller.threadId);
   const abort = stopped.abort(caller);
   await taking.promise;
   await next.execute('replacement', {
@@ -794,7 +668,7 @@ test.each([
       deliveryMode: 'next-turn',
     });
   }
-  expect((await next.getAgentResponse(caller)).text).toBe('queued');
+  expect((await next.getAgentResponse(caller)).text).toBe('pending');
   await stopped.close();
   await next.close();
 });
@@ -881,55 +755,6 @@ test.each([
 });
 
 test.each([
-  'read',
-  'write',
-] as const)('returns a typed result when spawn preparation cannot %s storage', async (operation) => {
-  const disk = createInMemoryStorage({
-    swap: true,
-  });
-  const storage: StorageAdapter = {
-    ...disk,
-    get: <T>(key: string) =>
-      operation === 'read' && key === `session:${threadId}`
-        ? Promise.reject(new Error('destination read failed'))
-        : disk.get<T>(key),
-    async swapGuarded(args) {
-      if (operation === 'write') {
-        throw new Error('destination write failed');
-      }
-      return disk.swapGuarded?.(args) ?? false;
-    },
-  };
-  const harness = new AgentHarness({
-    name: 'parent',
-    params: {},
-    environment: {
-      storage: {
-        adapter: storage,
-      },
-    },
-    agentGraph: runCode({
-      id: 'handoff',
-      execute: async (_input: string, ctx): Promise<string> => {
-        const prepared = await intake.prepareChild(ctx, threadId, revision, []);
-        return prepared.isErr() ? prepared.error.reason : 'prepared';
-      },
-    }),
-  });
-  const caller = {
-    threadId: 'parent',
-  };
-  const intake = contextInvocations(harness, async () => true);
-  await harness.execute('start', caller);
-  expect((await harness.getAgentResponse(caller)).text).toBe('unavailable');
-  if (operation === 'read') {
-    const receipt = await intake.receipt(ticket);
-    expect(receipt.isErr() && receipt.error.reason).toBe('unavailable');
-  }
-  await harness.close();
-});
-
-test.each([
   'parked',
   'starting',
   'redelivery',
@@ -1003,7 +828,7 @@ test.each([
       return saved;
     },
   };
-  const staged = Promise.withResolvers<typeof ticket>();
+  const staged = Promise.withResolvers<void>();
   const make = () => {
     const harness = new AgentHarness({
       name: 'parent',
@@ -1019,25 +844,23 @@ test.each([
       agentGraph: runCode({
         id: 'handoff',
         execute: async (_input: string, ctx) => {
-          const child = (await intake.prepareChild(ctx, threadId, revision, [])).unwrap();
           if (!recovering) {
-            staged.resolve(child);
+            staged.resolve();
             throw new Error('exit while the spawn is pending');
           }
-          await intake.acceptChild(ctx, child);
-          return '';
+          return (await peer.send(ctx)).unwrap().status;
         },
       }),
     });
-    const intake = contextInvocations(harness, async () => true);
+    const peer = peerRoute(harness, storage, caller.threadId);
     return {
       harness,
-      intake,
+      peer,
     };
   };
   const first = make();
   await first.harness.execute('start', caller);
-  const child = await staged.promise;
+  await staged.promise;
   if (when === 'lease release') {
     await paused.promise;
     const abort = first.harness.abort(caller);
@@ -1083,9 +906,112 @@ test.each([
   await second.harness.waitForIdle();
   await other.harness.wake(caller);
   await other.harness.waitForIdle();
-  expect((await other.intake.receipt(child)).unwrap().status).toBe(
-    when === 'redelivery' ? 'queued' : 'pending',
+  expect((await other.peer.destinations()).unwrap()).toEqual(
+    when === 'redelivery'
+      ? [
+          threadId,
+        ]
+      : [],
   );
   await second.harness.close();
   await other.harness.close();
 });
+
+test('plain input cannot interrupt an accepted recipient invocation', async () => {
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const harness = new AgentHarness({
+    name: 'recipient',
+    params: {},
+    version: revision,
+    agentGraph: runCode({
+      id: 'receive',
+      execute: async (_input: string, ctx) => {
+        entered.resolve();
+        await release.promise;
+        return ctx.aborted ? 'aborted' : 'received';
+      },
+    }),
+    environment: {
+      storage: {
+        adapter: createInMemoryStorage({
+          swap: true,
+        }),
+      },
+    },
+  });
+  const intake = contextInvocations(harness, async () => true);
+  const scope = {
+    threadId,
+  };
+  try {
+    (
+      await intake.prepare(ticket, revision, [
+        createMessage('message', 'user'),
+      ])
+    ).unwrap();
+    (await intake.accept(ticket)).unwrap();
+    await harness.wake(scope);
+    await entered.promise;
+    await expect(
+      harness.execute('interrupt', {
+        ...scope,
+        deliveryMode: 'interrupt',
+      }),
+    ).rejects.toMatchObject({
+      code: 'CONTEXT_INVOCATION_REQUIRED',
+    });
+    release.resolve();
+    expect((await harness.getAgentResponse(scope)).text).toBe('received');
+    expect((await intake.receipt(ticket)).unwrap().status).toBe('completed');
+  } finally {
+    release.resolve();
+    await harness.close();
+  }
+});
+
+function peerRoute(harness: AgentHarness, storage: StorageAdapter, from: string) {
+  const route = {
+    id: 'peer',
+    version: '1',
+    from,
+    to: threadId,
+    revision,
+  };
+  const mailbox = new DurableChannel(
+    channel('peer', {
+      mode: 'queue',
+      schema: z.string(),
+    }),
+    {
+      owner: from,
+      storage,
+      intake: contextInvocations(harness, async () => true),
+      ensureWake: async () => true,
+      allowed: async () => true,
+      items: ({ payload }) => [
+        createMessage(payload, 'user'),
+      ],
+      leaseMs: 100,
+      maxAttempts: 2,
+      maxPayloadBytes: 100,
+      maxReceipts: 100,
+    },
+  );
+  return {
+    async send(ctx: Context) {
+      expect((await mailbox.publish(route)).isOk()).toBe(true);
+      return mailbox.send(
+        {
+          route,
+          executionId: rootIdOf(ctx),
+          callId: 'handoff',
+          issuedAt: 0,
+          payload: 'peer input',
+        },
+        ctx,
+      );
+    },
+    destinations: () => mailbox.destinations(),
+  };
+}

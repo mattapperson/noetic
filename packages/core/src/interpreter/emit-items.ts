@@ -29,6 +29,8 @@ type Hook = (value: unknown, ctx: Context<unknown>) => unknown;
 
 /** Open emissions, by the lane the dispatch runs on (one per dispatch). */
 const emissions = new WeakMap<object, Emission>();
+const displayed = new WeakMap<ContextImpl, Promise<Set<string>>>();
+const DISPLAY_READ_MS = 100;
 
 //#endregion
 
@@ -159,28 +161,123 @@ export function collectCustomItems(step: Step): CustomItem[] {
 }
 
 /**
- * Puts a replayed entry's items back on the log. The ones at `emitted` (the entry's
- * `streamed` indices) keep their mark, so a parent that records on this resumed run
- * carries it on, and stream again as `item_appended` when the harness sets
- * `emitItemsOnReplay`. The rest go back quietly, as all of them do by default.
+ * Restores a replayed entry's items and carries its display marks to enclosing
+ * receipts. Named replay repairs missing completions. `emitItemsOnReplay`
+ * re-emits every recorded completion as `item_appended`.
  */
 export function appendReplayed<TContext>(
   ctx: Context<TContext>,
-  items: ReadonlyArray<Item>,
-  emitted: ReadonlyArray<number>,
-): void {
+  {
+    items,
+    displayItems = [],
+    emitted,
+    namespaces,
+  }: {
+    items: ReadonlyArray<Item>;
+    displayItems?: ReadonlyArray<Item>;
+    emitted: ReadonlyArray<number>;
+    namespaces?: ReadonlyArray<
+      | [
+          string,
+          string,
+        ]
+      | null
+    >;
+  },
+): Promise<void> | undefined {
   const marked = new Set(emitted);
   const stream = ctx.harness.config.emitItemsOnReplay === true;
+  const recover: Item[] = [];
   items.forEach((item, i) => {
+    if (namespaces && ctx instanceof ContextImpl) {
+      const named = namespaces[i];
+      if (named) {
+        ctx.replayNamedItem(named, item, marked.has(i));
+        if (!stream && marked.has(i)) {
+          recover.push(item);
+        }
+      } else {
+        ctx.appendToLog(item, undefined, marked.has(i));
+      }
+      if (stream && marked.has(i)) {
+        streamItem(ctx, item, true);
+      }
+      return;
+    }
     if (!marked.has(i)) {
       ctx.itemLog.append(item);
       return;
     }
     appendEmitted(ctx, item);
     if (stream) {
-      streamItem(ctx, item);
+      streamItem(ctx, item, true);
     }
   });
+  if (ctx instanceof ContextImpl) {
+    for (const item of displayItems) {
+      ctx.carryDisplay(item);
+      if (stream) {
+        streamItem(ctx, item, true);
+      } else {
+        recover.push(item);
+      }
+    }
+  }
+  if (recover.length && ctx instanceof ContextImpl) {
+    return recoverDisplay(ctx, recover);
+  }
+}
+
+/** A committed receipt can survive before its live completion made it to display storage. */
+async function recoverDisplay(ctx: ContextImpl, items: readonly Item[]): Promise<void> {
+  const owner = ctx.checkpointOwner();
+  let loading = displayed.get(owner);
+  if (!loading) {
+    const host = frameworkCast<{
+      getSessionOutput?(scope: { threadId: string }): Promise<
+        readonly {
+          id?: unknown;
+          isComplete?: unknown;
+        }[]
+      >;
+    }>(ctx.harness);
+    const read = Promise.resolve()
+      .then(() =>
+        host.getSessionOutput?.({
+          threadId: ctx.threadId,
+        }),
+      )
+      .then(
+        (output) =>
+          new Set(
+            output?.flatMap((item) =>
+              item.isComplete === true && typeof item.id === 'string'
+                ? [
+                    item.id,
+                  ]
+                : [],
+            ),
+          ),
+        () => new Set<string>(),
+      );
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const elapsed = new Promise<Set<string>>((resolve) => {
+      timer = setTimeout(() => resolve(new Set()), DISPLAY_READ_MS);
+    });
+    // Display storage is optional. On a stalled read, replay the stable IDs.
+    loading = Promise.race([
+      read,
+      elapsed,
+    ]).finally(() => clearTimeout(timer));
+    displayed.set(owner, loading);
+  }
+  const ids = await loading;
+  for (const item of items) {
+    if ('id' in item && typeof item.id === 'string' && !ids.has(item.id)) {
+      ids.add(item.id);
+      streamItem(ctx, item, true);
+    }
+  }
 }
 
 //#endregion
@@ -247,6 +344,9 @@ async function emitEvent<TContext>(
   if (!checked.success) {
     throw invalid(emission.item.type, 'event', checked.issues);
   }
+  if (!canEmit(ctx)) {
+    return;
+  }
   emitFrameworkEvent({
     broadcaster: getBroadcaster(frameworkCast<Context>(ctx)),
     agentName: ctx.harness.config.name,
@@ -273,8 +373,7 @@ async function emitFinal<TContext>(
   }
   emission.final = true;
   const item = await finalItem(emission.item, emission.id, fields);
-  appendEmitted(ctx, item);
-  streamItem(ctx, item);
+  appendAndStream(ctx, item);
 }
 
 /** `emitItems: true`: the output is the final item, of a custom type when its `type` names one. */
@@ -290,8 +389,7 @@ async function emitOutput<TContext, I, O>(
   }
   const { id: _id, type: _type, ...fields } = custom.value;
   const item = await finalItem(custom.item, `item-${crypto.randomUUID()}`, fields);
-  appendEmitted(ctx, item);
-  streamItem(ctx, item);
+  appendAndStream(ctx, item);
 }
 
 async function finalItem(item: CustomItem, id: string, fields: unknown): Promise<Item> {
@@ -315,9 +413,21 @@ async function finalItem(item: CustomItem, id: string, fields: unknown): Promise
 
 function appendAll<TContext>(ctx: Context<TContext>, items: ReadonlyArray<Item>): void {
   for (const item of items) {
+    appendAndStream(ctx, item);
+  }
+}
+
+function appendAndStream<TContext>(ctx: Context<TContext>, item: Item): void {
+  if (canEmit(ctx)) {
     appendEmitted(ctx, item);
     streamItem(ctx, item);
   }
+}
+
+function canEmit<TContext>(ctx: Context<TContext>): boolean {
+  return (
+    !(ctx instanceof ContextImpl) || ctx.contextNamespace === undefined || ctx.ownsLayerState()
+  );
 }
 
 function appendEmitted<TContext>(ctx: Context<TContext>, item: Item): void {
@@ -328,9 +438,9 @@ function appendEmitted<TContext>(ctx: Context<TContext>, item: Item): void {
   ctx.itemLog.append(item);
 }
 
-function streamItem<TContext>(ctx: Context<TContext>, item: Item): void {
+function streamItem<TContext>(ctx: Context<TContext>, item: Item, replay = false): void {
   emitFrameworkEvent({
-    broadcaster: getBroadcaster(frameworkCast<Context>(ctx)),
+    broadcaster: getBroadcaster(frameworkCast<Context>(ctx), replay),
     agentName: ctx.harness.config.name,
     eventType: 'item_appended',
     data: {

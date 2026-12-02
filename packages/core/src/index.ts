@@ -80,8 +80,6 @@ export type {
 /** @public */
 export { verify } from './builders/verify-builder';
 /** @public */
-export type { WorkflowContextScope, WorkflowContexts } from './builders/workflow-contexts';
-/** @public */
 export type { HydrationContext } from './builders/workflow-hydrator';
 /** @public */
 export { hydrateNode, hydrateStepList } from './builders/workflow-hydrator';
@@ -326,7 +324,6 @@ export {
   InvocationError,
   type InvocationReceipt,
   type InvocationTicket,
-  invocationId,
 } from './runtime/durable/invocations';
 /** @public */
 export { DEFAULT_PARK_GRACE_MS } from './runtime/durable/parking';
