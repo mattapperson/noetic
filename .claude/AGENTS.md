@@ -14,6 +14,10 @@
 - Wait for user confirmation before committing
 - If the user says "commit" or "push", then proceed with those operations
 
+### Testing
+- Never write unit tests after you write code.
+- Highly prefer E2E tests as the sole testing mechanism. Use them to verify complex features work. At the end of E2E tests, produce a verifiable and repeatable artifact.
+
 ### Communication
 - Confirm approach before implementing complex changes
 - Ask for clarification if requirements are ambiguous
