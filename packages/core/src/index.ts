@@ -93,6 +93,19 @@ export type {
 } from './builders/workflow-step';
 /** @public */
 export { workflow } from './builders/workflow-step';
+/** @public */
+export type { ChannelAsk, ChannelReply, ChannelRequests } from './runtime/channel-contract';
+/** @public */
+export {
+  type ChannelEnvelope,
+  ChannelError,
+  type ChannelReceipt,
+  type ChannelRoute,
+  type ChannelSend,
+  type DurableChannelOptions,
+} from './runtime/channel-contract';
+/** @public */
+export { DurableChannel } from './runtime/durable-channel';
 
 //#endregion
 
@@ -301,6 +314,17 @@ export {
   runnableLoop,
   seedFromItems,
 } from './runtime/durable';
+/** @public */
+export {
+  type ContextAddress,
+  type ContextInvocations,
+  contextInvocations,
+  contextThread,
+  type EnsureContextWake,
+  InvocationError,
+  type InvocationReceipt,
+  type InvocationTicket,
+} from './runtime/durable/invocations';
 /** @public */
 export { DEFAULT_PARK_GRACE_MS } from './runtime/durable/parking';
 /** @public */
@@ -567,6 +591,7 @@ export type {
   SpawnParams,
   SpawnResult,
   StorageAdapter,
+  StorageGuard,
   StoreParams,
   StoreResult,
 } from '@noetic-tools/context';

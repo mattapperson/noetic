@@ -1,3 +1,4 @@
+import { contextInvocations, contextThread } from '../../src/runtime/durable/invocations';
 // Parked turns under real conditions: storage that takes time, turns that took more
 // than one message, flows that catch what a wait throws. Each of these lost or
 // stranded a parked turn before. See specs/23-durable-execution § Parked turns.
@@ -7,10 +8,13 @@ import assert from 'node:assert';
 import type { StorageAdapter } from '@noetic-tools/context';
 import type { CallModelRequest, ContextData, LLMResponse } from '@noetic-tools/types';
 import { z } from 'zod';
+import { inParallel } from '../../src/builders/control-flow-builders';
 import { callModel, invokeTool, runCode, step } from '../../src/builders/step-builders';
 import { tool } from '../../src/builders/tool-builder';
+import { createInMemoryConnection } from '../../src/connections/in-memory-connection';
 import { defineSource } from '../../src/connections/sources';
 import { AgentHarness } from '../../src/harness/agent-harness';
+
 import { createInMemoryStorage } from '../../src/runtime/in-memory-storage';
 import { assistantMessage, slowStorage } from '../_helpers';
 
@@ -118,6 +122,8 @@ const answer = callModel<ContextData, string, string>({
 });
 
 interface Rig {
+  version?: string;
+  fail?: boolean;
   storage: StorageAdapter;
   mailbox: Mailbox;
   m: Model;
@@ -125,6 +131,8 @@ interface Rig {
   body?: 'answer' | 'catch';
   filter?: () => Promise<boolean>;
   graceMs?: number;
+  holder?: string;
+  leaseNow?: () => number;
 }
 
 function harnessOn(rig: Rig): AgentHarness {
@@ -151,11 +159,15 @@ function harnessOn(rig: Rig): AgentHarness {
         return 'replied';
       }
       const waited = WaitedSchema.parse(await execCtx.harness.run(wait, undefined, execCtx));
+      if (rig.fail) {
+        throw new Error('remote resume failed');
+      }
       return String(await execCtx.harness.run(answer, waited.event.payload.text, execCtx));
     },
   });
   return new AgentHarness({
     name: 'races',
+    version: rig.version,
     params: {},
     agentGraph: flow,
     connections: {
@@ -166,6 +178,8 @@ function harnessOn(rig: Rig): AgentHarness {
         adapter: rig.storage,
         lease: {
           waitMs: 0,
+          holder: rig.holder,
+          now: rig.leaseNow,
         },
         park: {
           graceMs: rig.graceMs ?? 0,
@@ -187,6 +201,64 @@ interface StoredTurn {
 
 function storedTurn(storage: StorageAdapter): Promise<StoredTurn['turn']> {
   return storage.get<StoredTurn>('session:t').then((record) => record?.turn);
+}
+
+async function orphanedSteer(): Promise<StorageAdapter> {
+  const disk = createInMemoryStorage({
+    swap: true,
+  });
+  const a = harnessOn({
+    mailbox: [],
+    m: model('a'),
+    storage: disk,
+  });
+  await a.execute('park me', THREAD);
+  expect((await a.getAgentResponse(THREAD)).parked).toBeDefined();
+  await a.close();
+  const sender = harnessOn({
+    mailbox: [],
+    m: model('a'),
+    storage: {
+      ...disk,
+      async swapGuarded(args) {
+        const saved = (await disk.swapGuarded?.(args)) ?? false;
+        if (
+          saved &&
+          args.key === 'session:t' &&
+          JSON.stringify(args.next).includes('must-be-dropped')
+        ) {
+          throw new Error('crash before waking the steer');
+        }
+        return saved;
+      },
+    },
+  });
+  await expect(
+    sender.execute('must-be-dropped', {
+      ...THREAD,
+      deliveryMode: 'between-rounds',
+      messageId: 'old-steer',
+    }),
+  ).rejects.toThrow('crash before waking the steer');
+  await sender.close();
+
+  const stopper = harnessOn({
+    mailbox: [],
+    m: model('b'),
+    storage: {
+      ...disk,
+      async swap(key, prev, next) {
+        const saved = (await disk.swap?.(key, prev, next)) ?? false;
+        if (saved && key === 'session:t' && !(await storedTurn(disk))) {
+          throw new Error('crash after removing the park');
+        }
+        return saved;
+      },
+    },
+  });
+  await expect(stopper.abort(THREAD)).rejects.toThrow('crash after removing the park');
+  await stopper.close();
+  return disk;
 }
 
 //#endregion
@@ -355,6 +427,961 @@ describe('a wait whose filter takes longer than the grace', () => {
 });
 
 describe('abort() on a thread whose turn is parked', () => {
+  it('clears a park committed just before an abort reaches the live runner', async () => {
+    const disk = createInMemoryStorage({
+      swap: true,
+    });
+    const parked = Promise.withResolvers<void>();
+    const stopped = Promise.withResolvers<void>();
+    const reply = Promise.withResolvers<void>();
+    const storage: StorageAdapter = {
+      ...disk,
+      async swap<T>(key: string, prev: T | null, next: T) {
+        const saved = (await disk.swap?.(key, prev, next)) ?? false;
+        if (saved && key === 'turn-lease:t' && JSON.stringify(next).includes('"cancelled":{')) {
+          stopped.resolve();
+        }
+        return saved;
+      },
+      async swapGuarded(args) {
+        const saved = (await disk.swapGuarded?.(args)) ?? false;
+        if (saved && args.key === 'session:t' && JSON.stringify(args.next).includes('"parked"')) {
+          parked.resolve();
+          await reply.promise;
+        }
+        return saved;
+      },
+    };
+    const harness = harnessOn({
+      storage,
+      mailbox: [],
+      m: model('a'),
+    });
+    await harness.execute('first', THREAD);
+    await parked.promise;
+    const abort = harness.abort(THREAD);
+    await stopped.promise;
+    const response = harness.getAgentResponse(THREAD).catch((error: unknown) => error);
+    reply.resolve();
+    await abort;
+    expect(await storedTurn(disk)).toBeUndefined();
+    expect(await harness.getNextWakeTime()).toBeUndefined();
+    const cancelled = {
+      noeticError: {
+        kind: 'cancelled',
+      },
+    };
+    expect(await response).toMatchObject(cancelled);
+    await expect(harness.getAgentResponse(THREAD)).rejects.toMatchObject(cancelled);
+    await harness.close();
+  });
+
+  it.each([
+    'before',
+    'after',
+  ])('runs a queued follow-up when cancellation lands %s the park write', async (when) => {
+    const disk = createInMemoryStorage({
+      swap: true,
+    });
+    const running = Promise.withResolvers<void>();
+    const listen = Promise.withResolvers<void>();
+    const parking = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const storage: StorageAdapter = {
+      ...disk,
+      async swapGuarded(args) {
+        if (args.key !== 'session:t' || !JSON.stringify(args.next).includes('"parked"')) {
+          return disk.swapGuarded?.(args) ?? false;
+        }
+        if (when === 'after') {
+          const saved = (await disk.swapGuarded?.(args)) ?? false;
+          parking.resolve();
+          await resume.promise;
+          return saved;
+        }
+        parking.resolve();
+        await resume.promise;
+        return disk.swapGuarded?.(args) ?? false;
+      },
+    };
+    const wait = step.wait({
+      id: 'wait',
+      connection: 'inbox',
+      event: 'reply',
+      timeoutMs: DAY,
+    });
+    let first = true;
+    const harness = new AgentHarness({
+      name: 'park',
+      params: {},
+      connections: {
+        inbox: inbox([]),
+      },
+      environment: {
+        storage: {
+          adapter: storage,
+          park: {
+            graceMs: 0,
+            autoWake: false,
+          },
+        },
+      },
+      agentGraph: runCode({
+        id: 'flow',
+        execute: async (_input: string, ctx): Promise<string> => {
+          if (first) {
+            first = false;
+            running.resolve();
+            await listen.promise;
+            await ctx.harness.run(wait, undefined, ctx);
+          }
+          return 'follow-up ran';
+        },
+      }),
+    });
+    await harness.execute('first', THREAD);
+    await running.promise;
+    await harness.execute('follow-up', {
+      ...THREAD,
+      deliveryMode: 'next-turn',
+    });
+    listen.resolve();
+    await parking.promise;
+    const stopper = harnessOn({
+      storage: disk,
+      mailbox: [],
+      m: model('a'),
+    });
+    await stopper.abort(THREAD);
+    resume.resolve();
+    await harness.waitForIdle();
+    expect((await harness.getAgentResponse(THREAD)).text).toBe('follow-up ran');
+    await stopper.close();
+    await harness.close();
+  });
+
+  it('cleans a cancelled park when the current runner has another revision', async () => {
+    const storage = createInMemoryStorage({
+      swap: true,
+    });
+    const threadId = contextThread({
+      account: 'a',
+      workspace: 'w',
+      agent: 'a',
+      conversation: 't',
+      key: 'reviewer',
+      generation: '1',
+    });
+    const version = 'v1';
+    const rig = {
+      storage,
+      mailbox: [],
+      m: model('a'),
+    };
+    const old = harnessOn({
+      ...rig,
+      version,
+    });
+    const journal = contextInvocations(old, async () => true);
+    const ticket = {
+      threadId,
+      id: 'review-call',
+      fence: 1,
+    };
+    (await journal.prepare(ticket, version, [])).unwrap();
+    (await journal.accept(ticket)).unwrap();
+    expect(
+      await old.wake({
+        threadId,
+      }),
+    ).toEqual([
+      threadId,
+    ]);
+    assert(
+      (
+        await old.getAgentResponse({
+          threadId,
+        })
+      ).parked,
+    );
+    await old.close();
+
+    const stopper = harnessOn({
+      ...rig,
+      version,
+      storage: {
+        ...storage,
+        async swap(key, prev, next) {
+          if (key === `session:${threadId}`) {
+            throw new Error('crash before removing cancelled park');
+          }
+          return storage.swap?.(key, prev, next) ?? false;
+        },
+      },
+    });
+    await expect(
+      stopper.abort({
+        threadId,
+      }),
+    ).rejects.toThrow('crash before removing cancelled park');
+    await stopper.close();
+
+    const current = harnessOn({
+      ...rig,
+      version: 'v2',
+    });
+    expect(await current.getNextWakeTime()).toBeLessThanOrEqual(Date.now());
+    expect(await current.wake()).toEqual([]);
+    expect(await current.getNextWakeTime()).toBeUndefined();
+    expect((await journal.receipt(ticket)).unwrap().status).toBe('withdrawn');
+    await current.close();
+  });
+
+  it.each([
+    'a concurrent wake',
+    'a sender retry',
+  ])('wakes a saved follow-up once despite %s', async (race) => {
+    const storage = createInMemoryStorage({
+      swap: true,
+    });
+    const rig = {
+      storage,
+      mailbox: [],
+      m: model('a'),
+    };
+    const first = harnessOn(rig);
+    await first.execute('park me', THREAD);
+    assert((await first.getAgentResponse(THREAD)).parked);
+    await first.execute('follow-up', {
+      ...THREAD,
+      messageId: 'follow-up',
+    });
+    await first.close();
+
+    const stopper = harnessOn({
+      ...rig,
+      storage: {
+        ...storage,
+        async swap(key, prev, next) {
+          const saved = (await storage.swap?.(key, prev, next)) ?? false;
+          if (saved && key === 'session:t' && !(await storedTurn(storage))) {
+            throw new Error('crash after removing cancelled park');
+          }
+          return saved;
+        },
+      },
+    });
+    await expect(stopper.abort(THREAD)).rejects.toThrow('crash after removing cancelled park');
+    await stopper.close();
+
+    const seen: Array<{
+      text: string;
+      resourceId?: string;
+    }> = [];
+    const started = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    const worker = (wait = false) =>
+      new AgentHarness({
+        name: 'worker',
+        params: {},
+        environment: {
+          storage: {
+            adapter: storage,
+          },
+        },
+        agentGraph: runCode({
+          id: 'follow-up',
+          execute: async (_input: string, ctx) => {
+            const item = ctx.itemLog.items.at(-1);
+            const part = item?.type === 'message' ? item.content.at(-1) : undefined;
+            const text = part?.type === 'input_text' ? part.text : '';
+            seen.push({
+              text,
+              resourceId: ctx.resourceId,
+            });
+            if (wait) {
+              started.resolve();
+              await finish.promise;
+            }
+            return text;
+          },
+        }),
+      });
+    const a = worker(true);
+    const b = worker();
+    expect(await a.getNextWakeTime()).toBeLessThanOrEqual(Date.now());
+    await a.wake({
+      ...THREAD,
+      options: {
+        resourceId: 'wake-scope',
+      },
+    });
+    await started.promise;
+    if (race === 'a concurrent wake') {
+      await b.wake();
+    } else {
+      await b.execute('follow-up', {
+        ...THREAD,
+        messageId: 'follow-up',
+      });
+    }
+    finish.resolve();
+    await Promise.all([
+      a.waitForIdle(),
+      b.waitForIdle(),
+    ]);
+    expect(seen).toEqual([
+      {
+        text: 'follow-up',
+        resourceId: 'wake-scope',
+      },
+    ]);
+    if (race === 'a sender retry') {
+      expect(await b.getAgentResponse(THREAD)).toMatchObject({
+        text: 'follow-up',
+        replayed: true,
+      });
+    }
+    expect(await a.getNextWakeTime()).toBeUndefined();
+    await Promise.all([
+      a.close(),
+      b.close(),
+    ]);
+  });
+
+  it.each([
+    'cancelled',
+    'completed',
+  ])('reports the recorded outcome when another worker has %s the parked turn', async (outcome) => {
+    const disk = createInMemoryStorage({
+      swap: true,
+    });
+    const checking = Promise.withResolvers<void>();
+    const read = Promise.withResolvers<void>();
+    const mailbox: Mailbox = [];
+    let released = false;
+    const first = harnessOn({
+      mailbox,
+      m: model('old'),
+      storage: {
+        ...disk,
+        async get<T>(key: string) {
+          if (key === 'turn-lease:t' && released) {
+            checking.resolve();
+            await read.promise;
+          }
+          return disk.get<T>(key);
+        },
+        async swap(key, prev, next) {
+          const saved = (await disk.swap?.(key, prev, next)) ?? false;
+          if (saved && key === 'turn-lease:t' && JSON.stringify(next).includes('"heldUntil":0')) {
+            released = true;
+          }
+          return saved;
+        },
+      },
+    });
+    await first.execute('old park', THREAD);
+    const response = first.getAgentResponse(THREAD).catch((error: unknown) => error);
+    await checking.promise;
+
+    if (outcome === 'completed') {
+      const second = harnessOn({
+        mailbox,
+        storage: disk,
+        m: model('remote'),
+      });
+      mailbox.push('answer');
+      expect(await second.wake(THREAD)).toEqual([
+        't',
+      ]);
+      expect((await second.getAgentResponse(THREAD)).text).toBe('remote-1');
+      mailbox.push('next answer');
+      await second.execute('later input', THREAD);
+      expect((await second.getAgentResponse(THREAD)).text).toBe('remote-2');
+      read.resolve();
+      expect(await response).toMatchObject({
+        text: 'remote-1',
+        replayed: true,
+      });
+      expect(JSON.stringify(await response)).not.toContain('later input');
+      await Promise.all([
+        first.close(),
+        second.close(),
+      ]);
+      return;
+    }
+
+    const started = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    const newer = new AgentHarness({
+      name: 'newer',
+      params: {},
+      environment: {
+        storage: {
+          adapter: disk,
+        },
+      },
+      agentGraph: runCode({
+        id: 'newer',
+        execute: async () => {
+          started.resolve();
+          await finish.promise;
+          return 'done';
+        },
+      }),
+    });
+    await newer.abort(THREAD);
+    expect(await storedTurn(disk)).toBeUndefined();
+    await newer.execute('newer run', THREAD);
+    await started.promise;
+    const stop = newer.abort(THREAD);
+    finish.resolve();
+    await stop;
+    read.resolve();
+    expect(await response).toMatchObject({
+      noeticError: {
+        kind: 'cancelled',
+      },
+    });
+    await Promise.all([
+      first.close(),
+      newer.close(),
+    ]);
+  });
+
+  it.each([
+    'drop',
+    'stale drop',
+    'stale apply',
+  ])('uses the live lease to decide a saved steer on %s', async (action) => {
+    const disk = await orphanedSteer();
+    let forwards = 0;
+    let now = Date.now();
+    const dropping = Promise.withResolvers<void>();
+    const drop = Promise.withResolvers<void>();
+    const sweeper = new AgentHarness({
+      name: 'sweeper',
+      params: {},
+      environment: {
+        storage: {
+          adapter: {
+            ...disk,
+            async swapGuarded(args) {
+              if (action !== 'drop' && args.key === 'session:t') {
+                dropping.resolve();
+                await drop.promise;
+              }
+              return disk.swapGuarded?.(args) ?? false;
+            },
+          },
+          lease: {
+            ttlMs: 300,
+            now: () => now,
+          },
+        },
+      },
+      agentGraph: runCode({
+        id: 'new',
+        execute: async () => {
+          forwards += 1;
+          return 'forwarded';
+        },
+      }),
+    });
+    await sweeper.wake({
+      ...THREAD,
+      options: {
+        keptSteers: action === 'stale apply' ? 'apply' : 'drop',
+      },
+    });
+    if (action !== 'drop') {
+      await dropping.promise;
+      now += 1000;
+      const taken = Promise.withResolvers<void>();
+      const resume = Promise.withResolvers<void>();
+      const newer = new AgentHarness({
+        name: 'newer',
+        params: {},
+        environment: {
+          storage: {
+            adapter: {
+              ...disk,
+              async swap<T>(key: string, prev: T | null, next: T) {
+                const saved = (await disk.swap?.(key, prev, next)) ?? false;
+                if (key === 'turn-lease:t' && saved) {
+                  taken.resolve();
+                  await resume.promise;
+                }
+                return saved;
+              },
+            },
+            lease: {
+              ttlMs: 300,
+              now: () => now,
+            },
+          },
+        },
+        agentGraph: runCode({
+          id: 'newer',
+          execute: async () => {
+            forwards += 1;
+            return 'forwarded';
+          },
+        }),
+      });
+      await newer.wake({
+        ...THREAD,
+        options: {
+          keptSteers: action === 'stale apply' ? 'drop' : 'apply',
+        },
+      });
+      await taken.promise;
+      if (action === 'stale apply') {
+        resume.resolve();
+        await newer.waitForIdle();
+        drop.resolve();
+      } else {
+        drop.resolve();
+        await sweeper.waitForIdle();
+        resume.resolve();
+        await newer.waitForIdle();
+      }
+      await newer.close();
+    }
+    await sweeper.waitForIdle();
+    expect(await sweeper.getNextWakeTime()).toBeUndefined();
+    expect(await storedTurn(disk)).toBeUndefined();
+    expect(forwards).toBe(action === 'stale drop' ? 1 : 0);
+    await sweeper.close();
+  });
+
+  it('cannot put a discarded steer behind a replacement park after losing the lease', async () => {
+    const disk = await orphanedSteer();
+    const paused = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    let now = Date.now();
+    let leased = false;
+    let reads = 0;
+    const stale = harnessOn({
+      mailbox: [],
+      m: model('stale'),
+      leaseNow: () => now,
+      storage: {
+        ...disk,
+        async get<T>(key: string) {
+          const value = await disk.get<T>(key);
+          // Let the stale worker see the saved input before the new owner drops it.
+          if (leased && key === 'session:t' && ++reads === 2) {
+            paused.resolve();
+            await resume.promise;
+          }
+          return value;
+        },
+        async swap(key, prev, next) {
+          const saved = (await disk.swap?.(key, prev, next)) ?? false;
+          if (saved && key === 'turn-lease:t') {
+            leased = true;
+          }
+          return saved;
+        },
+      },
+    });
+    await stale.wake({
+      ...THREAD,
+      options: {
+        keptSteers: 'apply',
+      },
+    });
+    await paused.promise;
+    now += 60_000;
+    const newer = harnessOn({
+      storage: disk,
+      mailbox: [],
+      m: model('newer'),
+      leaseNow: () => now,
+    });
+    await newer.execute('replacement', {
+      ...THREAD,
+      keptSteers: 'drop',
+    });
+    assert((await newer.getAgentResponse(THREAD)).parked);
+    resume.resolve();
+    await stale.waitForIdle();
+    expect(JSON.stringify(await disk.get('session:t'))).not.toContain('old-steer');
+    await Promise.all([
+      newer.close(),
+      stale.close(),
+    ]);
+  });
+
+  it('distinguishes a parked invocation failing on a new worker from cancellation', async () => {
+    const disk = createInMemoryStorage({
+      swap: true,
+    });
+    const checking = Promise.withResolvers<void>();
+    const read = Promise.withResolvers<void>();
+    const mailbox: Mailbox = [];
+    let released = false;
+    const version = 'v1';
+    const threadId = contextThread({
+      account: 'a',
+      workspace: 'w',
+      agent: 'a',
+      conversation: 't',
+      key: 'reviewer',
+      generation: '1',
+    });
+    const scope = {
+      threadId,
+    };
+    const a = harnessOn({
+      mailbox,
+      version,
+      m: model('a'),
+      storage: {
+        ...disk,
+        async get<T>(key: string) {
+          if (key === `turn-lease:${threadId}` && released) {
+            checking.resolve();
+            await read.promise;
+          }
+          return disk.get<T>(key);
+        },
+        async swap<T>(key: string, prev: T | null, next: T) {
+          const saved = (await disk.swap?.(key, prev, next)) ?? false;
+          if (
+            saved &&
+            key === `turn-lease:${threadId}` &&
+            JSON.stringify(next).includes('"heldUntil":0')
+          ) {
+            released = true;
+          }
+          return saved;
+        },
+      },
+    });
+    const journal = contextInvocations(a, async () => true);
+    const ticket = {
+      threadId,
+      id: 'review-call',
+      fence: 1,
+    };
+    (await journal.prepare(ticket, version, [])).unwrap();
+    (await journal.accept(ticket)).unwrap();
+    expect(await a.wake(scope)).toEqual([
+      threadId,
+    ]);
+    const response = a.getAgentResponse(scope).catch((error: unknown) => error);
+    await checking.promise;
+    const b = harnessOn({
+      mailbox,
+      version,
+      storage: disk,
+      m: model('b'),
+      fail: true,
+    });
+    mailbox.push('answer');
+    expect(await b.wake(scope)).toEqual([
+      threadId,
+    ]);
+    await expect(b.getAgentResponse(scope)).rejects.toThrow('remote resume failed');
+    expect((await journal.receipt(ticket)).unwrap().status).toBe('failed');
+    read.resolve();
+    const result = await response;
+    expect(result).toMatchObject({
+      message: 'The resumed turn failed.',
+    });
+    await Promise.all([
+      a.close(),
+      b.close(),
+    ]);
+  });
+
+  it('clears a replayed input kept behind a cancelled park', async () => {
+    const storage = createInMemoryStorage({
+      swap: true,
+    });
+    const first = harnessOn({
+      storage,
+      mailbox: [
+        'reply',
+      ],
+      m: model('first'),
+    });
+    await first.execute('finish', {
+      ...THREAD,
+      messageId: 'done',
+    });
+    expect((await first.getAgentResponse(THREAD)).text).toBe('first-1');
+    await first.close();
+
+    const second = harnessOn({
+      storage,
+      mailbox: [],
+      m: model('second'),
+    });
+    await second.execute('park', THREAD);
+    assert((await second.getAgentResponse(THREAD)).parked);
+    await second.execute('retry', {
+      ...THREAD,
+      messageId: 'done',
+    });
+    await second.abort(THREAD);
+    await second.waitForIdle();
+    expect(await second.getAgentResponse(THREAD)).toMatchObject({
+      text: 'first-1',
+      replayed: true,
+    });
+    expect(await second.getNextWakeTime()).toBeUndefined();
+    expect(await second.wake()).toEqual([]);
+    await second.close();
+  });
+
+  it.each([
+    'before taking a lease',
+    'before saving the resume',
+    'after saving the resume',
+  ])('keeps a cancelled turn from recreating its park %s', async (when) => {
+    const storage = createInMemoryStorage({
+      swap: true,
+    });
+    const rig = {
+      storage,
+      mailbox: [],
+      m: model('a'),
+    };
+    const first = harnessOn(rig);
+    await first.execute('hello', THREAD);
+    assert((await first.getAgentResponse(THREAD)).parked);
+    await first.close();
+
+    const saving = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const captured = Promise.withResolvers<void>();
+    const finishAbort = Promise.withResolvers<void>();
+    const after = when === 'after saving the resume';
+    const before = when === 'before taking a lease';
+    let pause = before;
+    let capture = after;
+    const waking = harnessOn({
+      ...rig,
+      storage: {
+        ...storage,
+        async get<T>(key: string) {
+          if (pause && key === 'turn-lease:t' && waking.getStatus(THREAD).kind === 'generating') {
+            pause = false;
+            saving.resolve();
+            await resume.promise;
+          }
+          return storage.get<T>(key);
+        },
+        async swap<T>(key: string, prev: T | null, next: T) {
+          if (
+            !before &&
+            key === 'session:t' &&
+            JSON.stringify(prev).includes('"parked"') &&
+            !JSON.stringify(next).includes('"parked"')
+          ) {
+            const saved = after ? await storage.swap?.(key, prev, next) : undefined;
+            saving.resolve();
+            await resume.promise;
+            if (after) {
+              return saved ?? false;
+            }
+          }
+          return storage.swap?.(key, prev, next) ?? false;
+        },
+      },
+    });
+    const stopper = harnessOn({
+      ...rig,
+      storage: {
+        ...storage,
+        async get<T>(key: string) {
+          const row = await storage.get<T>(key);
+          if (capture && key === 'session:t') {
+            capture = false;
+            captured.resolve();
+            await finishAbort.promise;
+          }
+          return row;
+        },
+      },
+    });
+    const abort = after ? stopper.abort(THREAD) : undefined;
+    if (after) {
+      await captured.promise;
+    }
+    const connection = createInMemoryConnection({
+      name: 'turn-connection',
+      instance: 'turn',
+      operations: {},
+    });
+    const wake = waking.wake(
+      after
+        ? {
+            ...THREAD,
+            options: {
+              connections: [
+                connection,
+              ],
+            },
+          }
+        : THREAD,
+    );
+    await saving.promise;
+    finishAbort.resolve();
+    await (abort ?? stopper.abort(THREAD));
+    resume.resolve();
+    await wake;
+    await waking.waitForIdle();
+    expect((await storedTurn(storage))?.parked).toBeUndefined();
+    if (after) {
+      expect(connection.connection.released).toBe(true);
+    }
+    if (!after) {
+      expect(await storedTurn(storage)).toBeUndefined();
+    }
+    await waking.close();
+    await stopper.close();
+  });
+
+  it.each([
+    2,
+    4,
+  ])('does not change a replacement turn when an old wake pauses at read %i', async (pauseAt) => {
+    const storage = createInMemoryStorage({
+      swap: true,
+    });
+    const rig = {
+      storage,
+      mailbox: [],
+      m: model('a'),
+      holder: 'scope',
+    };
+    const first = harnessOn(rig);
+    await first.execute('old', {
+      ...THREAD,
+      messageId: 'old-wake',
+    });
+    assert((await first.getAgentResponse(THREAD)).parked);
+    const old = await storedTurn(storage);
+    await first.close();
+
+    const reading = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    let reads = 0;
+    const waking = harnessOn({
+      ...rig,
+      storage: {
+        ...storage,
+        async get<T>(key: string) {
+          const value = await storage.get<T>(key);
+          if (
+            key === 'session:t' &&
+            waking.getStatus(THREAD).kind === 'generating' &&
+            ++reads === pauseAt
+          ) {
+            reading.resolve();
+            await resume.promise;
+          }
+          return value;
+        },
+      },
+    });
+    const wake = waking.wake(THREAD);
+    await reading.promise;
+    const replacement = harnessOn(rig);
+    await replacement.execute('new', {
+      ...THREAD,
+      deliveryMode: 'interrupt',
+    });
+    assert((await replacement.getAgentResponse(THREAD)).parked);
+    const next = await storedTurn(storage);
+    expect(next?.executionId).not.toBe(old?.executionId);
+    resume.resolve();
+    await wake;
+    await waking.waitForIdle();
+    expect((await storedTurn(storage))?.executionId).toBe(next?.executionId);
+    expect(JSON.stringify(await storage.get('session:t'))).not.toContain('old-wake');
+    await waking.close();
+    await replacement.close();
+  });
+
+  it('recovers an acknowledged follow-up after cancelling a crashed resume', async () => {
+    const disk = createInMemoryStorage({
+      swap: true,
+    });
+    const original = harnessOn({
+      storage: disk,
+      mailbox: [],
+      m: model('old'),
+    });
+    await original.execute('park', THREAD);
+    expect((await original.getAgentResponse(THREAD)).parked).toBeDefined();
+    const parked = await storedTurn(disk);
+    await original.execute('run-next', {
+      ...THREAD,
+      deliveryMode: 'next-turn',
+      messageId: 'next',
+    });
+    await original.close();
+    const crashed = harnessOn({
+      storage: {
+        ...disk,
+        async swap(key, prev, next) {
+          const saved = (await disk.swap?.(key, prev, next)) ?? false;
+          const turn = await storedTurn(disk);
+          if (
+            saved &&
+            key === 'session:t' &&
+            turn?.executionId === parked?.executionId &&
+            !turn?.parked
+          ) {
+            throw new Error('crash after resume became running');
+          }
+          return saved;
+        },
+      },
+      mailbox: [],
+      m: model('crash'),
+    });
+    expect(await crashed.wake(THREAD)).toEqual([
+      't',
+    ]);
+    await expect(crashed.getAgentResponse(THREAD)).rejects.toThrow(
+      'crash after resume became running',
+    );
+    await crashed.close();
+    let followed = 0;
+    const recovering = new AgentHarness({
+      name: 'recovering',
+      params: {},
+      environment: {
+        storage: {
+          adapter: disk,
+        },
+      },
+      agentGraph: runCode({
+        id: 'flow',
+        execute: async (_input, ctx) => {
+          if (JSON.stringify(ctx.itemLog.items).includes('run-next')) {
+            followed += 1;
+          }
+          return 'done';
+        },
+      }),
+    });
+    await recovering.abort(THREAD);
+    await recovering.wake();
+    await recovering.waitForIdle();
+    expect(await recovering.getNextWakeTime()).toBeUndefined();
+    expect(await recovering.wake()).toEqual([]);
+    await recovering.close();
+    expect(followed).toBe(1);
+  });
+
   it('drops the turn, so a later wake finds nothing', async () => {
     const storage = createInMemoryStorage({
       swap: true,
@@ -468,4 +1495,78 @@ describe('an answer that lands while the turn is parking', () => {
       await harness.close();
     }
   });
+});
+
+it('lets a sibling park after a named branch cancels in its after-step hook', async () => {
+  const waiting = Promise.withResolvers<void>();
+  const harness = new AgentHarness({
+    name: 'named-parking',
+    model: 'test',
+    params: {},
+    agentGraph: inParallel<ContextData, string, string>({
+      id: 'parallel',
+      mode: 'settle',
+      merge: () => 'done',
+      paths: () => [
+        callModel<ContextData, string, string>({
+          id: 'named',
+          context: 'reviewer',
+        }),
+        runCode<ContextData, string, string>({
+          id: 'await-reply',
+          async execute(input, ctx) {
+            await ctx.harness.run(
+              step.wait({
+                id: 'wait',
+                connection: 'inbox',
+                event: 'reply',
+                timeoutMs: 30_000,
+              }),
+              input,
+              ctx,
+            );
+            return input;
+          },
+        }),
+      ],
+    }),
+    connections: {
+      inbox: inbox([]),
+    },
+    hooks: {
+      async beforeStep(step) {
+        if (step.id === 'wait') {
+          waiting.resolve();
+        }
+      },
+      async afterStep(step, _result, ctx) {
+        if (step.id === 'named') {
+          await waiting.promise;
+          ctx.abort('stop named branch');
+        }
+      },
+    },
+    environment: {
+      storage: {
+        adapter: createInMemoryStorage({
+          swap: true,
+        }),
+        park: {
+          graceMs: 1,
+          autoWake: false,
+        },
+      },
+    },
+    _testCallModel: model('draft').call,
+  });
+  try {
+    await harness.execute('input', THREAD);
+    const parked = await Promise.race([
+      harness.getAgentResponse(THREAD).then((response) => response.parked !== undefined),
+      Bun.sleep(1000).then(() => false),
+    ]);
+    expect(parked).toBe(true);
+  } finally {
+    await harness.close();
+  }
 });

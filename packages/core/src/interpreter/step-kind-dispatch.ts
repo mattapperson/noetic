@@ -126,13 +126,13 @@ export async function dispatchStepKind<TContext, I, O>(
         executor: (attempts) => executeRunCode(step, input, stepCtx, attempts),
       });
     case 'callModel':
-      return executeCallModel(step, input, stepCtx, baseCtx.layers);
+      return executeCallModel(step, input, stepCtx, stepCtx.layers);
     case 'acp-agent':
       return executeAcpAgent(step, input, scope);
     case 'invokeTool':
       return executeInvokeTool(step, input, stepCtx, baseCtx.harness, baseCtx.layers);
     case 'decide':
-      return executeDecide(step, input, stepCtx, baseCtx.layers);
+      return executeDecide(step, input, stepCtx, stepCtx.layers);
     case 'conditional':
       return executeConditional(step, input, stepCtx, executeStep);
     case 'inParallel':

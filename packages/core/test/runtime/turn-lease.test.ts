@@ -149,6 +149,99 @@ describe('StorageAdapter.swap (in-memory)', () => {
 });
 
 describe('TurnLease', () => {
+  it('preserves the cancellation of the stored turn when a different execution claims a lease', async () => {
+    const storage = createInMemoryStorage(SWAP);
+    const clock = {
+      t: 0,
+    };
+    const opts = leaseOptions(storage, 'scope', clock);
+    await storage.set('session:thread', {
+      items: [],
+      turn: {
+        executionId: 'current',
+        messageIds: [
+          'input',
+        ],
+      },
+    });
+    const current = await TurnLease.take(opts, 'thread');
+    current.bind('current');
+    await current.cancel();
+    await current.release();
+
+    const stale = await TurnLease.take(opts, 'thread');
+    stale.bind('stale');
+    await expect(stale.cancel()).rejects.toThrow('previous cancelled turn is still on record');
+    await stale.release();
+
+    const next = await TurnLease.take(opts, 'thread');
+    expect(next.wasCancelled('current')).toBe(true);
+    await next.release();
+  });
+
+  it('keeps a renewal that lands before a cancellation reply comes back', async () => {
+    const disk = createInMemoryStorage(SWAP);
+    const marked = Promise.withResolvers<void>();
+    const reply = Promise.withResolvers<void>();
+    let delay = true;
+    const storage: StorageAdapter = {
+      ...disk,
+      async swap<T>(key: string, prev: T | null, next: T) {
+        const won = (await disk.swap?.(key, prev, next)) ?? false;
+        if (won && delay && JSON.stringify(next).includes('"cancelled":{')) {
+          delay = false;
+          marked.resolve();
+          await reply.promise;
+        }
+        return won;
+      },
+    };
+    const clock = {
+      t: 0,
+    };
+    const lease = await TurnLease.take(leaseOptions(storage, 'first', clock), 'thread');
+    lease.bind('execution');
+    const cancel = lease.cancel([
+      'branch',
+    ]);
+    await marked.promise;
+    clock.t = TTL / 2;
+    await lease.renew();
+    await lease.renew();
+    reply.resolve();
+    await cancel;
+    clock.t = TTL + 1;
+    expect(() => lease.assert()).not.toThrow();
+    await lease.release();
+  });
+
+  it('hands the lease back after concurrent branch cancellations', async () => {
+    const disk = createInMemoryStorage(SWAP);
+    let lease: TurnLease;
+    let changes = 0;
+    const storage: StorageAdapter = {
+      ...disk,
+      async swap<T>(key: string, prev: T | null, next: T) {
+        if (JSON.stringify(next).includes('"heldUntil":0') && changes < 2) {
+          changes += 1;
+          await lease.cancel([
+            `branch-${changes}`,
+          ]);
+        }
+        return disk.swap?.(key, prev, next) ?? false;
+      },
+    };
+    const clock = {
+      t: 100,
+    };
+    lease = await TurnLease.take(leaseOptions(storage, 'first', clock), 'thread');
+    lease.bind('execution');
+    await lease.release();
+    expect(changes).toBe(2);
+    const next = await TurnLease.take(leaseOptions(storage, 'second', clock), 'thread');
+    await next.release();
+  });
+
   it('gives the first taker term 1 and refuses a second holder while it is held', async () => {
     const storage = createInMemoryStorage(SWAP);
     const clock: Clock = {

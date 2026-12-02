@@ -69,6 +69,10 @@ export class StoredFlows {
     };
   }
 
+  ownsTurn(turn: { invocationId?: string; version?: string }): boolean {
+    return turn.invocationId === undefined || turn.version === this.own.version;
+  }
+
   /**
    * Store `flow` for the turn on `executionId`. Resolves whether it is stored.
    * Best-effort: a turn whose flow could not be stored still runs, and resumes

@@ -273,10 +273,9 @@ export interface AgentHarnessOpts<
   /** Default model for `decide` steps. */
   decisionModel?: string;
   /**
-   * Whether a resumed run streams again the items its replayed steps emitted
-   * (`step.emitItems`), as `item_appended`. Defaults to `false`: a replay rebuilds the
-   * log quietly. Set it when a client that reconnects to a resumed run should see
-   * the progress it missed.
+   * Whether a resumed run re-emits completed items as `item_appended`.
+   * Defaults to `false`. Named replay repairs missing display completions
+   * even with the default.
    */
   emitItemsOnReplay?: boolean;
   /**

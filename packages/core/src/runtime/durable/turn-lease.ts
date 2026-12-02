@@ -13,19 +13,30 @@
  * writes count.
  */
 
-import type { StorageAdapter } from '@noetic-tools/context';
+import type { StorageAdapter, StorageGuard } from '@noetic-tools/context';
 import { NoeticErrorImpl } from '@noetic-tools/types';
+import { Panic, Result } from 'better-result';
 import { z } from 'zod';
+import { SessionRecordSchema, sessionKey } from './session-store';
 
 //#region Types
 
 const LeaseRecordSchema = z.object({
+  /** Distinguishes leases even when stores use the same holder and term. */
+  id: z.string().optional(),
   /** Goes up by one on every take. */
   term: z.number().int().nonnegative(),
   /** The harness that holds it. */
   holder: z.string(),
   /** Epoch ms after which another harness may take over. `0` once released. */
   heldUntil: z.number(),
+  /** A stop covers the whole execution unless it names branch paths. */
+  cancelled: z
+    .object({
+      executionId: z.string(),
+      paths: z.array(z.array(z.string())).optional(),
+    })
+    .optional(),
 });
 
 /** @internal The stored lease of one thread. */
@@ -65,6 +76,16 @@ export interface LedgerFence {
    * term settles it. Costs one read, so it guards what must not be repeated.
    */
   verify(): Promise<void>;
+  /** Test the current stored lease inside the storage owner. */
+  owns?(
+    stored: unknown,
+    caller: {
+      executionId: string;
+      path: readonly string[];
+    },
+  ): boolean;
+  writeGuard?(executionId?: string, allowCancelled?: boolean): StorageGuard | undefined;
+  cancel?(path?: readonly string[]): Promise<void> | undefined;
   /** Marks the lease lost and returns the error to throw. */
   lose(reason: string): NoeticErrorImpl;
 }
@@ -96,7 +117,7 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
-/** True when a harness other than `holder` holds the lease and its time has not run out. */
+/** True when an unexpired lease belongs to someone other than the allowed holder. */
 function isHeldBy(record: LeaseRecord | null, holder: string, now: number): boolean {
   return record !== null && record.holder !== holder && record.heldUntil > now;
 }
@@ -172,6 +193,105 @@ export async function heldElsewhere(opts: TurnLeaseOptions, threadId: string): P
   return record !== null && record.holder !== opts.holder && record.heldUntil > opts.now();
 }
 
+/** Read a whole-turn stop without taking the writer's lease. */
+export async function storedCancellation(
+  opts: TurnLeaseOptions,
+  threadId: string,
+  executionId: string,
+): Promise<boolean> {
+  if (!opts.storage.swapGuarded) {
+    return false;
+  }
+  const { record } = await readLease(opts.storage, threadId);
+  return record?.cancelled?.executionId === executionId && record.cancelled.paths === undefined;
+}
+
+export function uncancelledGuard(threadId: string, executionId: string): StorageGuard {
+  return {
+    key: leaseKey(threadId),
+    check: (stored) => {
+      const mark = LeaseRecordSchema.safeParse(stored).data?.cancelled;
+      return mark?.executionId !== executionId || mark.paths !== undefined;
+    },
+  };
+}
+
+/** Order a stop against spawn admission even when the turn is handing back its lease. */
+export async function cancelSpawn(
+  opts: TurnLeaseOptions,
+  {
+    threadId,
+    executionId,
+    leaseId,
+    path,
+  }: {
+    threadId: string;
+    executionId: string;
+    leaseId?: string;
+    path?: readonly string[];
+  },
+): Promise<void> {
+  const { storage } = opts;
+  const guarded = storage.swapGuarded?.bind(storage);
+  if (!guarded) {
+    return;
+  }
+  const key = leaseKey(threadId);
+  const session = sessionKey(threadId);
+  const saved = await Result.tryPromise({
+    try: async () => {
+      for (let attempt = 0; attempt < 12; attempt += 1) {
+        const { raw, record } = await readLease(storage, threadId);
+        const mark = record?.cancelled?.executionId === executionId ? record.cancelled : undefined;
+        const stopped = stopSpawn(mark, executionId, path);
+        if (stopped === mark) {
+          return;
+        }
+        const owns = leaseId !== undefined && record?.id === leaseId;
+        const direct = mark !== undefined || (owns && record?.cancelled === undefined);
+        const guard = cancellationGuard(
+          session,
+          executionId,
+          owns ? record?.cancelled?.executionId : undefined,
+        );
+        if (!direct && !guard.check(await storage.get(session))) {
+          if (owns) {
+            throw new Error('The previous cancelled turn is still on record.');
+          }
+          return;
+        }
+        if (!record && raw !== null) {
+          throw new Error('The stored lease cannot be read.');
+        }
+        const next: LeaseRecord = {
+          ...(record ?? {
+            term: 0,
+            holder: '',
+            heldUntil: 0,
+          }),
+          cancelled: stopped,
+        };
+        const won = direct
+          ? await storage.swap(key, raw, next)
+          : await guarded({
+              key,
+              prev: raw,
+              next,
+              guard,
+            });
+        if (won) {
+          return;
+        }
+      }
+      throw new Error('The lease kept changing.');
+    },
+    catch: (error) => spawnWriteError(error, executionId, key),
+  });
+  if (saved.isErr()) {
+    throw saved.error;
+  }
+}
+
 //#endregion
 
 //#region TurnLease
@@ -241,9 +361,11 @@ export class TurnLease implements LedgerFence {
       now = opts.now();
     }
     const next: LeaseRecord = {
+      id: opts.storage.swapGuarded ? crypto.randomUUID() : undefined,
       term: Math.max(nextTerm(stored, now), (wait?.above ?? 0) + 1),
       holder: opts.holder,
       heldUntil: now + opts.ttlMs,
+      cancelled: stored.record?.cancelled,
     };
     const won = await opts.storage.swap(leaseKey(threadId), stored.raw, next);
     if (!won) {
@@ -268,6 +390,49 @@ export class TurnLease implements LedgerFence {
   /** Name the execution this lease serves, for the errors it raises. */
   bind(executionId: string): void {
     this.boundTo = executionId;
+  }
+
+  get cancelled(): boolean {
+    return this.boundTo !== undefined && this.wasCancelled(this.boundTo);
+  }
+
+  wasCancelled(executionId: string): boolean {
+    const mark = this.record.cancelled;
+    return mark !== undefined && mark.executionId === executionId && mark.paths === undefined;
+  }
+
+  async cancelledNow(): Promise<boolean> {
+    if (this.cancelled) {
+      return true;
+    }
+    return this.boundTo !== undefined && storedCancellation(this.opts, this.threadId, this.boundTo);
+  }
+
+  writeGuard(executionId?: string, allowCancelled?: boolean): StorageGuard | undefined {
+    if (this.opts.storage.swapGuarded) {
+      return {
+        key: leaseKey(this.threadId),
+        check: (stored) =>
+          this.owns(stored, {
+            executionId,
+            path: [],
+            allowCancelled,
+          }),
+      };
+    }
+  }
+
+  /** Save a cancellation before releasing the lease or acknowledging an abort. */
+  cancel(path?: readonly string[]): Promise<void> | undefined {
+    const executionId = this.boundTo;
+    if (executionId !== undefined && this.opts.storage.swapGuarded) {
+      return cancelSpawn(this.opts, {
+        threadId: this.threadId,
+        executionId,
+        leaseId: this.record.id,
+        path,
+      });
+    }
   }
 
   /** True once this harness is known not to hold the lease. */
@@ -333,7 +498,7 @@ export class TurnLease implements LedgerFence {
       // a later `heldUntil` than this harness remembers, under its own name and term.
       const stored = await readLease(this.opts.storage, this.threadId).catch(() => undefined);
       const own = stored?.record;
-      if (own && own.term === this.record.term && own.holder === this.record.holder) {
+      if (sameLease(own, this.record)) {
         this.record = own;
         return;
       }
@@ -343,11 +508,40 @@ export class TurnLease implements LedgerFence {
     this.record = next;
   }
 
+  owns(
+    stored: unknown,
+    {
+      executionId,
+      path,
+      allowCancelled,
+    }: {
+      executionId: string | undefined;
+      path: readonly string[];
+      allowCancelled?: boolean;
+    },
+  ): boolean {
+    const current = LeaseRecordSchema.safeParse(stored).data;
+    const mark = current?.cancelled;
+    return (
+      this.opts.storage.swapGuarded !== undefined &&
+      !this.lost &&
+      this.boundTo === executionId &&
+      sameLease(current, this.record) &&
+      current.heldUntil > this.opts.now() &&
+      (allowCancelled ||
+        mark === undefined ||
+        mark.executionId !== executionId ||
+        !blocksSpawn(mark, path))
+    );
+  }
+
   async verify(): Promise<void> {
     this.assert();
     const { record } = await readLease(this.opts.storage, this.threadId);
-    if (record?.term !== this.record.term || record.holder !== this.record.holder) {
+    if (!sameLease(record, this.record)) {
       this.markLost('another harness took the lease');
+    } else if (record.heldUntil <= this.opts.now()) {
+      this.markLost('the lease expired');
     }
     this.assert();
   }
@@ -360,18 +554,34 @@ export class TurnLease implements LedgerFence {
 
   /** Hand the lease back so the next turn need not wait for it to run out. */
   async release(): Promise<void> {
-    this.stopTimer();
-    // A renewal in flight would otherwise land after this and keep the lease held.
-    await this.renewing;
+    await this.stop();
     if (this.lostReason !== undefined) {
       return;
     }
-    const released: LeaseRecord = {
-      ...this.record,
-      heldUntil: 0,
+    const key = leaseKey(this.threadId);
+    const held = this.record;
+    let current: StoredLease = {
+      raw: held,
+      record: held,
     };
     try {
-      await this.opts.storage.swap(leaseKey(this.threadId), this.record, released);
+      for (let attempt = 0; attempt < 12 && sameLease(current.record, held); attempt += 1) {
+        const record = current.record;
+        if (
+          record.heldUntil === 0 ||
+          (await this.opts.storage.swap(key, current.raw, {
+            ...record,
+            heldUntil: 0,
+          }))
+        ) {
+          break;
+        }
+        if (!this.opts.storage.swapGuarded) {
+          break;
+        }
+        // A cancellation may have updated this lease while it was being released.
+        current = await readLease(this.opts.storage, this.threadId);
+      }
     } catch {
       // The lease runs out on its own.
     }
@@ -405,3 +615,75 @@ export class TurnLease implements LedgerFence {
 }
 
 //#endregion
+
+function sameLease(
+  record: LeaseRecord | null | undefined,
+  held: LeaseRecord,
+): record is LeaseRecord {
+  return (
+    record !== null &&
+    record !== undefined &&
+    record.id === held.id &&
+    record.term === held.term &&
+    record.holder === held.holder
+  );
+}
+
+function blocksSpawn(
+  mark: NonNullable<LeaseRecord['cancelled']>,
+  path?: readonly string[],
+): boolean {
+  return (
+    mark.paths === undefined ||
+    (path !== undefined && mark.paths.some((cancelled) => covers(cancelled, path)))
+  );
+}
+
+function stopSpawn(
+  mark: LeaseRecord['cancelled'],
+  executionId: string,
+  path?: readonly string[],
+): NonNullable<LeaseRecord['cancelled']> {
+  if (mark && blocksSpawn(mark, path)) {
+    return mark;
+  }
+  return path === undefined
+    ? {
+        executionId,
+      }
+    : {
+        executionId,
+        paths: [
+          ...(mark?.paths ?? []).filter((prior) => !covers(path, prior)),
+          [
+            ...path,
+          ],
+        ],
+      };
+}
+
+function covers(prefix: readonly string[], path: readonly string[]): boolean {
+  return prefix.every((segment, index) => segment === path[index]);
+}
+
+function cancellationGuard(key: string, executionId: string, previous?: string): StorageGuard {
+  return {
+    key,
+    check: (stored) => {
+      const turn = SessionRecordSchema.safeParse(stored).data?.turn?.executionId;
+      return turn === executionId || (previous !== undefined && turn !== previous);
+    },
+  };
+}
+
+function spawnWriteError(error: unknown, executionId: string, key: string): NoeticErrorImpl {
+  if (Panic.is(error)) {
+    throw error;
+  }
+  return new NoeticErrorImpl({
+    kind: 'ledger_write_failed',
+    executionId,
+    path: key,
+    cause: error instanceof Error ? error : new Error(String(error)),
+  });
+}

@@ -5,11 +5,18 @@ export { snapshotCwdState } from '../../runtime/cwd-helpers';
 export { Drains } from '../../runtime/drain';
 export type { CheckpointStore } from '../../runtime/durable/checkpoint-store';
 export { createCheckpointStore } from '../../runtime/durable/checkpoint-store';
-export type { RestoreCheckpointOptions } from '../../runtime/durable/harness-checkpoints';
+export type {
+  RestoreCheckpointOptions,
+  TurnRestoreOptions,
+} from '../../runtime/durable/harness-checkpoints';
 export {
   captureCheckpoint,
   clearCheckpoint,
+  clearNamedRecall,
   restoreFromCheckpoint,
+  rewindNamespaceState,
+  seedNamespaceBaseline,
+  snapshotNamespace,
 } from '../../runtime/durable/harness-checkpoints';
 export { DEFAULT_PARK_GRACE_MS, PARK_REASON } from '../../runtime/durable/parking';
 export type { SessionStore } from '../../runtime/durable/session-store';
@@ -27,16 +34,18 @@ export {
 } from '../../runtime/durable/step-ledger';
 export type { TurnLeaseOptions } from '../../runtime/durable/turn-lease';
 export {
+  cancelSpawn,
   canSwap,
   DEFAULT_LEASE_TTL_MS,
   heldElsewhere,
   heldElsewhereUntil,
+  storedCancellation,
   TurnLease,
 } from '../../runtime/durable/turn-lease';
 export type { EventBroadcaster } from '../../runtime/event-broadcaster';
 export { createInMemoryStorage } from '../../runtime/in-memory-storage';
 export type { QueuedMessage, SessionCtxExtension } from '../../runtime/message-queue';
-export { INTERRUPT_REASON, isSteer } from '../../runtime/message-queue';
+export { INTERRUPT_REASON, inputToItems, isSteer } from '../../runtime/message-queue';
 export {
   buildItemStream,
   filterReasoningStream,

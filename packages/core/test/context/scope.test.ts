@@ -33,6 +33,26 @@ describe('resolveScopeKey', () => {
 });
 
 describe('createScopedStorage', () => {
+  it('rejects a guard without a namespace or guarded storage', async () => {
+    const storage = makeStorage();
+    const guard = {
+      key: 'lease',
+      check: () => false,
+    };
+    expect(() =>
+      createScopedStorage(storage, 'notes', {
+        key: 'thread',
+        guard,
+      }),
+    ).toThrow('requires a context name');
+    const scoped = createScopedStorage(storage, 'notes', {
+      key: 'thread',
+      namespace: 'review',
+      guard,
+    });
+    await expect(scoped.set('note', 'value')).rejects.toThrow('requires guarded storage');
+    expect(await scoped.get('note')).toBeNull();
+  });
   it('namespaces keys', async () => {
     const rawStore = makeStorage();
     const scoped = createScopedStorage(rawStore, 'working-context', 'thread-1');

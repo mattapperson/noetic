@@ -318,6 +318,7 @@ interface ExecutionContext {
     addEvent(name: string, attributes?: Record<string, string | number | boolean>): void;
     createSpan?(name: string): ExecutionSpan;
   };
+  layerStorage?: ScopedStorage;
   readLayerState<T>(layerId: string): T | undefined;
 }
 
@@ -435,7 +436,7 @@ interface StorageAdapter {
 
 ## ScopedStorage
 
-Same interface as `StorageAdapter` but scoped to a specific layer and scope key.
+Storage for one layer and scope. Leased named steps expose the layer's writer-bound handle through `ExecutionContext.layerStorage`.
 
 ```ts validate=none
 interface ScopedStorage {
@@ -443,6 +444,7 @@ interface ScopedStorage {
   set<T>(key: string, value: T): Promise<void>;
   delete(key: string): Promise<void>;
   list(prefix?: string): Promise<string[]>;
+  getMany<T>(keys: string[]): Promise<Map<string, T>>;
 }
 ```
 

@@ -1010,6 +1010,14 @@ creating a new one. The agent replays the loaded conversation as
 `session/update` notifications before it answers; see § Output → harness events
 for how that replay is told apart from the new turn.
 
+### Completed transcripts in a named context
+
+The host can set `session.transcript` on a TypeScript ACP step. Its binding names the adapter placement, host, worktree, execution mode, and effective access and model policy. Core adds the resolved adapter, cwd, selection, capabilities, and instructions to the match. The host supplies a typed projection of allowed history and changes its generation on compaction or redaction. A provider cursor stores the ordered prefix length and its digest, and becomes eligible only when the session commits the invocation's completed outcome.
+
+Core consumes the prior cursor before load. A step-owned keeper can use `loadCompletedSession()` to restore an eligible transcript and prompt with the unseen suffix. The method returns undefined only for a safe pre-dispatch cold start. The first implementation reuses plain-text turns with no attached media, bridged tools, or rendered recall. The host owns the provider-approved transcript namespace, its revocation and expiry, and cleanup of job credentials and scratch.
+
+An in-flight prompt keeps the keeper handle, prompt ID, and policy binding. Recovery collects that prompt through reattach. If the keeper or binding can no longer establish its outcome, core reports `acp_outcome_unknown`. Existing adapter reattach and explicit live-session settings retain their behavior.
+
 ### Resuming a step
 
 On a durable run, the step saves its intent before sending a prompt. The

@@ -14,6 +14,7 @@ import type {
   SecretResolver,
   WorkflowDocument,
 } from '@noetic-tools/types';
+import { NoeticConfigError, walkWorkflow } from '@noetic-tools/types';
 import { acpPrompt, checkAcpAgents } from './workflow-acp-grants';
 import { checkConnectionAllowlist } from './workflow-connections';
 import { checkMcpServers, mcpPrompt } from './workflow-mcp-servers';
@@ -70,6 +71,15 @@ export function checkGrants(
   grants: Grants,
   secrets: SecretResolver | undefined,
 ): void {
+  for (const node of walkWorkflow(doc.root)) {
+    if ('context' in node && node.context !== undefined) {
+      throw new NoeticConfigError({
+        code: 'WORKFLOW_VALIDATION_FAILED',
+        message: `Step '${node.id}' cannot select a named context in this document.`,
+        hint: 'Select the context in a workflow supplied by the host.',
+      });
+    }
+  }
   checkConnectionAllowlist(doc, grants.connections);
   checkToolConnections(doc, grants.connections);
   checkAcpAgents(doc, grants.acp, grants.cwd);

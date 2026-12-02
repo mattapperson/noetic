@@ -531,6 +531,7 @@ export type WorkflowToolEntry = WorkflowTypedToolEntry | WorkflowStepConnectionE
 
 export interface CallModelWorkflowNode extends WorkflowNodeBase {
   kind: 'callModel';
+  context?: string;
   fromParams?: WorkflowFromParams<'model' | 'instructions' | 'tools' | 'emit'>;
   model?: string;
   instructions?: string;
@@ -625,6 +626,7 @@ export interface ConditionalWorkflowNode extends WorkflowNodeBase {
 /** A node that asks typed questions of a decision model. See spec 32. */
 export interface DecideWorkflowNode extends WorkflowNodeBase {
   kind: 'decide';
+  context?: string;
   fromParams?: WorkflowFromParams<'model' | 'instructions' | 'context' | 'emit'>;
   /** How this call's context window is fitted; overrides the harness default. */
   projection?: WorkflowProjection;
@@ -758,6 +760,7 @@ export interface ScheduleWorkflowNode extends WorkflowNodeBase {
  */
 export interface AcpAgentWorkflowNode extends WorkflowNodeBase {
   kind: 'acp-agent';
+  context?: string;
   fromParams?: WorkflowFromParams<
     | 'prompt'
     | 'content'
@@ -1210,6 +1213,7 @@ const OutputSchemaSchema = z
 const CallModelNodeSchema = z.object({
   kind: z.literal('callModel'),
   ...SHARED_FIELDS,
+  context: z.string().trim().regex(/\S/).optional(),
   fromParams: fromParams([
     'model',
     'instructions',
@@ -1284,6 +1288,7 @@ const ConditionalNodeSchema = z.object({
 const DecideNodeSchema = z.object({
   kind: z.literal('decide'),
   ...SHARED_FIELDS,
+  context: z.string().trim().regex(/\S/).optional(),
   fromParams: fromParams([
     'model',
     'instructions',
@@ -1538,6 +1543,7 @@ const AcpContentBlockSchema = z.looseObject({
 const AcpAgentNodeSchema = z.object({
   kind: z.literal('acp-agent'),
   ...SHARED_FIELDS,
+  context: z.string().trim().regex(/\S/).optional(),
   fromParams: fromParams([
     'prompt',
     'content',

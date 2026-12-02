@@ -1,4 +1,4 @@
-import type { StorageAdapter } from '@noetic-tools/core';
+import type { StorageAdapter, StorageGuard } from '@noetic-tools/core';
 
 //#region Types
 
@@ -275,14 +275,33 @@ class Spill {
     return (await this.spilledText(row)) === json ? row : undefined;
   }
 
-  async swapRows(key: string, held: unknown, placed: Placed): Promise<boolean> {
+  async swapRows(
+    key: string,
+    held: unknown,
+    placed: Placed,
+    guard?: StorageGuard,
+  ): Promise<boolean> {
     const inner = this.storage.swap;
     if (!inner) {
       throw new Error('spillStorage: the storage underneath has no swap.');
     }
     try {
+      if (guard) {
+        return (
+          (await this.storage.swapGuarded?.({
+            key,
+            prev: held,
+            next: placed.row,
+            guard,
+          })) ?? false
+        );
+      }
       return await inner.call(this.storage, key, held, placed.row);
     } catch (error) {
+      // An inline match cannot prove that this write passed the guard.
+      if (guard && placed.object === undefined) {
+        throw error;
+      }
       // A swap that threw may still have landed, and the row then holds what this
       // call wrote: calling that a loss would tell a lease's holder it was replaced.
       let now: unknown;
@@ -300,7 +319,7 @@ class Spill {
     }
   }
 
-  async swap<T>(key: string, prev: T | null, next: T): Promise<boolean> {
+  async swap<T>(key: string, prev: T | null, next: T, guard?: StorageGuard): Promise<boolean> {
     let held: unknown = prev;
     if (prev !== null) {
       held = await this.rowHolding(key, prev);
@@ -308,15 +327,16 @@ class Spill {
         return false;
       }
     }
+    const check = guard && (await this.readGuard(guard));
     const placed = await this.place(key, next);
-    let won = await this.swapRows(key, held, placed);
+    let won = await this.swapRows(key, held, placed, check);
     if (!won && prev !== null && this.pointee(held) === undefined) {
       // `prev` was matched as a row value, and the key may hold it spilled instead:
       // written under a smaller `maxBytes`.
       const row = await this.storage.get<unknown>(key);
       if ((await this.spilledText(row)) === JSON.stringify(prev)) {
         held = row;
-        won = await this.swapRows(key, held, placed);
+        won = await this.swapRows(key, held, placed, check);
       }
     }
     const stale = won ? this.pointee(held) : placed.object;
@@ -324,6 +344,19 @@ class Spill {
       await dropObject(this.blobs, stale);
     }
     return won;
+  }
+
+  private async readGuard(guard: StorageGuard): Promise<StorageGuard> {
+    const row = await this.storage.get<unknown>(guard.key);
+    const value = this.pointee(row) === undefined ? row : await this.resolve(guard.key, row);
+    return {
+      key: guard.key,
+      // A new pointer takes a fresh read before we may test its value.
+      check: (current) =>
+        this.pointee(current) === undefined
+          ? guard.check(current)
+          : JSON.stringify(current) === JSON.stringify(row) && guard.check(value),
+    };
   }
 
   async get<T>(key: string): Promise<T | null> {
@@ -415,6 +448,9 @@ function wrapSpill(storage: StorageAdapter, spill: Spill): StorageAdapter {
   }
   if (storage.swap) {
     spilling.swap = (key, prev, next) => spill.swap(key, prev, next);
+  }
+  if (storage.swap && storage.swapGuarded) {
+    spilling.swapGuarded = ({ key, prev, next, guard }) => spill.swap(key, prev, next, guard);
   }
   return spilling;
 }

@@ -491,6 +491,12 @@ async function callOnFreshView<TContext, I, O>(
     rerenderRequests,
     observation,
   });
+  if (baseCtx.contextNamespace !== undefined && baseCtx.aborted) {
+    throw new NoeticErrorImpl({
+      kind: 'cancelled',
+      reason: baseCtx.abortReason ?? 'context aborted',
+    });
+  }
 
   // Split recall output into the cache-stable anchor band and the live band,
   // replaying pinned anchors and gathering any changes into one supersede
@@ -576,6 +582,7 @@ async function callOnFreshView<TContext, I, O>(
       request._contextOrigins = origins;
     }
     spanAttributes = undefined;
+    const discardCompletions = isContextImpl(baseCtx) ? baseCtx.discardCompletions() : undefined;
     const response = await baseCtx.harness.callModel(request).catch((e: unknown) => {
       chargeSpent(baseCtx, e);
       throw wrapModelError(e, step.id, baseCtx);
@@ -594,7 +601,11 @@ async function callOnFreshView<TContext, I, O>(
     // Judged once per assembly, not once per call: a steering retry re-sends
     // the same view, so counting its response again would reach the give-up
     // threshold inside a single turn and blind the lineage for good.
-    if (banded.epoch && !cacheJudged) {
+    if (
+      banded.epoch &&
+      !cacheJudged &&
+      (baseCtx.contextNamespace === undefined || !baseCtx.aborted)
+    ) {
       cacheJudged = true;
       noteCacheOutcome({
         store: cacheStore,
@@ -629,6 +640,7 @@ async function callOnFreshView<TContext, I, O>(
       }
 
       if (decision.action === SteeringAction.Guide && retries < MAX_STEERING_RETRIES) {
+        discardCompletions?.();
         const guidance = createMessage(
           decision.guidance ?? 'Please adjust your response.',
           'developer',

@@ -12,6 +12,7 @@
  */
 
 import type { LayerStateStore } from '@noetic-tools/context';
+import { layerStateId } from '@noetic-tools/context';
 import type { AgentPlan, Context, ContextLayer } from '@noetic-tools/types';
 import { hashString } from '@noetic-tools/types';
 import { harnessInternal } from '../util/harness-internals';
@@ -38,7 +39,7 @@ interface HeldContext {
  * the context does, or when the execution's layers are cleaned up.
  */
 interface Watched {
-  readonly ctx: HeldContext;
+  ctx: HeldContext;
   readonly layers: Map<string, ContextLayer>;
   readonly told: Map<string, Told>;
 }
@@ -111,13 +112,14 @@ export class LayerPlanReporter {
     if (planned.length === 0) {
       return;
     }
-    const entry = this.entryFor(ctx);
+    const key = layerStateId(ctx);
+    const entry = this.entryFor(ctx, key);
     for (const layer of planned) {
       if (entry.layers.has(layer.id)) {
         continue;
       }
       entry.layers.set(layer.id, layer);
-      this.changed(ctx.id, layer.id, ctx.harness.getLayerState(ctx.id, layer.id));
+      this.changed(key, layer.id, ctx.harness.getLayerState(key, layer.id));
     }
   }
 
@@ -165,9 +167,10 @@ export class LayerPlanReporter {
   }
 
   /** The execution's entry, for this context: a new context under a known id starts afresh. */
-  private entryFor(ctx: Context): Watched {
-    const existing = this.watched.get(ctx.id);
-    if (existing && existing.ctx.deref() === ctx) {
+  private entryFor(ctx: Context, key: string): Watched {
+    const existing = this.watched.get(key);
+    if (existing && (existing.ctx.deref() === ctx || ctx.contextNamespace !== undefined)) {
+      existing.ctx = holdWeakly(ctx);
       return existing;
     }
     // A new execution is the moment to let go of the ones whose context is gone.
@@ -177,7 +180,7 @@ export class LayerPlanReporter {
       layers: new Map(),
       told: new Map(),
     };
-    this.watched.set(ctx.id, entry);
+    this.watched.set(key, entry);
     return entry;
   }
 

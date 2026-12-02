@@ -1,3 +1,9 @@
+import type { RecallCache } from '@noetic-tools/context';
+import { createScopedStorage, layerStateId, resolveScopeKey } from '@noetic-tools/context';
+import type { ScopedStorage, StorageAdapter, StorageGuard, StreamEvent } from '@noetic-tools/types';
+import { frameworkCast, ItemSchema, NoeticConfigError } from '@noetic-tools/types';
+import type { CheckpointSnapshot } from '../types/checkpoint';
+import type { EventSink } from './broadcaster-utils';
 import type {
   AgentHarnessContract,
   Channel,
@@ -19,10 +25,46 @@ import type {
   Tool,
 } from './context-deps';
 import { buildContextData, defaultItemSchemaRegistry } from './context-deps';
-import type { StepLedger } from './durable/step-ledger';
+import type { StepLedger, StepLedgerEntry } from './durable/step-ledger';
 import { hashStepInput } from './durable/step-ledger';
+import { leaseKey } from './durable/turn-lease';
+import { completeItemId, markDeferredItem } from './event-broadcaster';
 import { customItemGates } from './item-gates';
 import { ItemLogImpl } from './item-log-impl';
+
+export interface NamespaceCommit {
+  seq: number;
+  layers: NonNullable<CheckpointSnapshot['layerNamespaces']>[string];
+  storage?: Record<string, unknown>;
+  targets?: Array<
+    [
+      layer: string,
+      scope: string,
+    ]
+  >;
+}
+
+/** Records from the same step can only remove scoped state as their scopes close. */
+export function mergeNamespaceCommit(
+  prior: NamespaceCommit | undefined,
+  next: NamespaceCommit,
+): NamespaceCommit {
+  if (!prior || prior.seq < next.seq) {
+    return next;
+  }
+  if (prior.seq > next.seq) {
+    return prior;
+  }
+  const kept = new Set(next.layers.map(([id]) => id));
+  const layers = prior.layers.filter(([id]) => kept.has(id));
+  return layers.length === prior.layers.length
+    ? prior
+    : {
+        ...prior,
+        layers,
+        targets: prior.targets?.filter(([id]) => kept.has(id)),
+      };
+}
 
 const EMPTY_CONTEXT: ContextData = Object.freeze({});
 
@@ -175,6 +217,38 @@ export class ContextImpl implements Context<ContextData> {
    * @internal
    */
   readonly ledger?: StepLedger;
+  /** Turn input copied into each named log when first used. */
+  namespaceInput: readonly Item[] = [];
+  private readonly logs = new Map<string, ItemLogImpl>();
+  private readonly namespaceWriters = new Map<string, Promise<void>>();
+  private readonly scopedLayerUsers = new Map<string, number>();
+  isolateNamespaces: boolean;
+  namespaceStorage?: StorageAdapter;
+  namespaceRecallCache?: RecallCache;
+  readonly namespaceCommits = new Map<string, NamespaceCommit>();
+  savedChildNamespaces?: CheckpointSnapshot['childNamespaces'];
+  private readonly fed = new Set<string>();
+  private presentation?: Item[];
+  private namedHistory?: Map<string, Item>;
+  private hiddenHistory?: Set<Item>;
+
+  readonly layerNamespaces = new Map<
+    string,
+    {
+      layers: Map<string, ContextLayer | undefined>;
+      ready?: Promise<void>;
+      initialized?: boolean;
+      baselinePending?: boolean;
+      view?: ContextImpl;
+    }
+  >();
+
+  get contextNamespace(): string | undefined {
+    return this._lane?.namespace;
+  }
+
+  /** The accepted invocation this session turn is delivering, if any. */
+  invocationId?: string;
 
   /**
    * The dispatch this view belongs to. Undefined on the context itself; a lane (see
@@ -196,6 +270,7 @@ export class ContextImpl implements Context<ContextData> {
   constructor(opts: {
     harness: AgentHarnessContract;
     parent?: Context;
+    isolateNamespaces?: boolean;
     /** Charge this context's usage to `parent` as it is spent. Default `true`. */
     rollUpUsage?: boolean;
     items?: Item[];
@@ -228,6 +303,7 @@ export class ContextImpl implements Context<ContextData> {
     this.harness = opts.harness;
     this.state = opts.state ?? {};
     this.parent = opts.parent ?? null;
+    this.isolateNamespaces = opts.isolateNamespaces ?? false;
     this.usageParent = opts.rollUpUsage === false ? null : this.parent;
     this.depth = this.parent ? this.parent.depth + 1 : 0;
     this.span = opts.span ?? new NoopSpan();
@@ -245,12 +321,13 @@ export class ContextImpl implements Context<ContextData> {
     };
     this._broadcaster = opts._broadcaster;
 
-    const log = new ItemLogImpl(this.itemSchemas);
+    const log = new ItemLogImpl(this.itemSchemas, (item) => this.presentation?.push(item));
     if (opts.items) {
       for (const item of opts.items) {
         log.append(item);
       }
     }
+    this.namespaceInput = opts.items ?? [];
     this.itemLog = log;
     this.log = log;
 
@@ -324,6 +401,9 @@ export class ContextImpl implements Context<ContextData> {
   }
 
   get context(): ContextData {
+    if (this.contextNamespace !== undefined) {
+      return this.layers ? buildContextData(this.layers, this) : EMPTY_CONTEXT;
+    }
     if (!this._contextData) {
       this._contextData = this.layers ? buildContextData(this.layers, this) : EMPTY_CONTEXT;
     }
@@ -428,22 +508,35 @@ export class ContextImpl implements Context<ContextData> {
    * step dispatches hang under its path no matter how other dispatches on this context
    * interleave. The occurrence ordinal is taken here, at dispatch, never at settle.
    */
-  enterStep(frame: FrontierFrame): ContextImpl {
+  enterStep(frame: FrontierFrame, kind?: string, namespace?: string): ContextImpl {
     const parent = this._node;
     parent.noteChild();
     const occurrence = parent.counts.get(frame.stepId) ?? this.takeRestored(parent, frame.stepId);
     parent.counts.set(frame.stepId, occurrence + 1);
     this._counted.add(parent);
     this._inFlight.add(frame);
+    const outer =
+      this.parent instanceof ContextImpl && this.parent.threadId === this.threadId
+        ? this.parent
+        : undefined;
+    const enclosing = outer?._lane?.appended;
     return laneOf(this, {
-      node: new PathNode(parent, `/${frame.stepId}#${occurrence}`),
+      node: new PathNode(parent, `/${frame.stepId}#${occurrence}`, namespace !== undefined),
       parent,
       occurrence,
       slot: parent.nextSlot++,
       stepId: frame.stepId,
+      kind,
+      namespace,
       inputHash: this.ledger ? hashStepInput(frame.input) : undefined,
       recorded: true,
-      appended: new AppendRecord(this._lane?.appended),
+      appended: new AppendRecord(
+        this._lane?.appended,
+        this.isolateNamespaces ? undefined : enclosing,
+        this.isolateNamespaces && this.ledger && outer?.ledger === this.ledger
+          ? enclosing
+          : undefined,
+      ),
     });
   }
 
@@ -481,6 +574,11 @@ export class ContextImpl implements Context<ContextData> {
       : undefined;
   }
 
+  /** The step whose native or ACP handler is running on this lane. */
+  currentKind(): string | undefined {
+    return this._lane?.kind;
+  }
+
   /** The dispatch's place among its parent's children, independent of step id. */
   dispatchSlot(): string | undefined {
     const lane = this._lane;
@@ -495,6 +593,76 @@ export class ContextImpl implements Context<ContextData> {
    */
   currentPath(): string {
     return this._node.path;
+  }
+
+  /** Keep step IDs with path punctuation distinct from actual branch boundaries. */
+  dispatchPath(): readonly string[] {
+    return this._node.segments();
+  }
+
+  /** Use the exact live writer and cancellation path in a storage-side check. */
+  writerGuard(): StorageGuard {
+    const executionId = rootIdOf(this);
+    const path = this.dispatchPath();
+    return {
+      key: leaseKey(this.threadId),
+      check: (stored) =>
+        !this.aborted && this.ledger?.ownsWriter(stored, executionId, path) === true,
+    };
+  }
+
+  namedWriterGuard(): StorageGuard | undefined {
+    return this.contextNamespace === undefined ? undefined : this.writerGuard();
+  }
+
+  ownsLayerState(): boolean {
+    const lane = this._lane;
+    return lane?.draft !== undefined && !lane.sealed && !this.aborted;
+  }
+
+  layerStorage(id: string): ScopedStorage | undefined {
+    const lane = this._lane;
+    const name = lane?.namespace;
+    const owner = this.namespaceOwner();
+    const layer = this.layers?.find((layer) => layer.id === id);
+    const { storage: backing } = frameworkCast<{
+      storage?: StorageAdapter;
+    }>(this.harness.config);
+    const storage = owner.namespaceStorage ?? backing;
+    if (
+      name === undefined ||
+      !layer ||
+      !storage?.swapGuarded ||
+      !this.ownsLayerState() ||
+      this.ledger?.writerTerm === undefined
+    ) {
+      return undefined;
+    }
+    return createScopedStorage(storage, id, {
+      key: resolveScopeKey(this.baseLayer(layer).scope, {
+        executionId: this.id,
+        layerStateId: layerStateId(this),
+        threadId: this.threadId,
+        resourceId: this.resourceId,
+      }),
+      namespace: name,
+      guard: this.layerWriterGuard(() => this.ownsLayerState()),
+    });
+  }
+
+  layerWriterGuard(open: () => boolean = () => true): StorageGuard {
+    const writer = this.writerGuard();
+    if (this.namespaceOwner().isolateNamespaces) {
+      // Private rows reach durable storage only through the fenced step receipt.
+      return {
+        key: writer.key,
+        check: () => open() && !this.aborted,
+      };
+    }
+    return {
+      key: writer.key,
+      check: (value) => open() && writer.check(value),
+    };
   }
 
   /** Mark a child sent through an adapter, where it may run outside this context. */
@@ -512,8 +680,8 @@ export class ContextImpl implements Context<ContextData> {
    * A path node under this lane's path, for an inParallel/spawn child context to hang
    * its steps under. The child's path string is built only if something reads it.
    */
-  branchPath(segment: string): PathNode {
-    return new PathNode(this._node, segment);
+  branchPath(segment: string, namespaceBoundary = false): PathNode {
+    return new PathNode(this._node, segment, false, namespaceBoundary);
   }
 
   /**
@@ -521,6 +689,454 @@ export class ContextImpl implements Context<ContextData> {
    * Items appended to the item log through this lane, including by steps it
    * dispatched on the same context. Empty on the context itself.
    */
+  itemNamespaces(): NonNullable<StepLedgerEntry['itemNamespaces']> {
+    return this._lane?.appended.namespaces ?? [];
+  }
+
+  namespaceStates(): ReadonlyMap<string, NamespaceCommit> | undefined {
+    return this._lane?.appended.states;
+  }
+
+  namespaceStateMissing(): boolean {
+    return this._lane?.appended.missingState === true;
+  }
+
+  skipNamespaceState(): void {
+    this._lane?.appended.miss();
+  }
+
+  carryNamespace(name: string, commit: NamespaceCommit): void {
+    this._lane?.appended.carry(name, commit);
+  }
+
+  closeNamespaceLayers(name: string, ids: ReadonlySet<string>): void {
+    const prior = this.namespaceOwner().namespaceCommits.get(name);
+    if (prior) {
+      this._lane?.appended.stage(name, {
+        ...prior,
+        layers: prior.layers.filter(([id]) => !ids.has(id)),
+        targets: prior.targets?.filter(([id]) => !ids.has(id)),
+      });
+    }
+  }
+
+  namespaceOwner(): ContextImpl {
+    let owner = laneTargets.get(this) ?? this;
+    while (
+      !owner.isolateNamespaces &&
+      owner.parent instanceof ContextImpl &&
+      owner.parent.threadId === this.threadId
+    ) {
+      owner = laneTargets.get(owner.parent) ?? owner.parent;
+    }
+    return owner;
+  }
+
+  namespacePath(): string | undefined {
+    const owner = this.namespaceOwner();
+    return owner.isolateNamespaces ? JSON.stringify(owner.dispatchPath()) : undefined;
+  }
+
+  get namespaceBoundaryId(): string | undefined {
+    const owner = this.namespaceOwner();
+    if (!owner.isolateNamespaces) {
+      return undefined;
+    }
+    return owner.ledger?.writerTerm === undefined
+      ? owner.id
+      : JSON.stringify([
+          rootIdOf(owner),
+          owner.dispatchPath(),
+        ]);
+  }
+
+  get hasNamedContext(): boolean {
+    return this.logs.size > 0 || this.layerNamespaces.size > 0;
+  }
+
+  /** The inline child checkpoints to the execution whose ledger it shares. */
+  checkpointOwner(): ContextImpl {
+    let owner = laneTargets.get(this) ?? this;
+    while (
+      this.ledger &&
+      owner.parent instanceof ContextImpl &&
+      owner.parent.ledger === this.ledger
+    ) {
+      owner = laneTargets.get(owner.parent) ?? owner.parent;
+    }
+    return owner;
+  }
+
+  /** Serialize writers of a named log and its layer state. Nested steps cannot wait on a writer. */
+  async writeNamespace<T>(name: string, run: () => Promise<T>): Promise<T> {
+    const writers = this.namespaceOwner().namespaceWriters;
+    const prior = writers.get(name);
+    if (prior && this._node.insideNamespace()) {
+      throw new NoeticConfigError({
+        code: 'WORKFLOW_VALIDATION_FAILED',
+        message: `A nested step cannot wait for context '${name}'.`,
+        hint: 'Run the named step after its caller finishes.',
+      });
+    }
+    const { promise: done, resolve } = Promise.withResolvers<void>();
+    const tail = prior ? prior.then(() => done) : done;
+    writers.set(name, tail);
+    try {
+      await prior;
+      return await run();
+    } finally {
+      resolve();
+      if (writers.get(name) === tail) {
+        writers.delete(name);
+      }
+    }
+  }
+
+  pendingNamespace(name: string): Promise<void> | undefined {
+    return this.namespaceOwner().namespaceWriters.get(name);
+  }
+
+  /** Keep named layer state while a scope using that name is open. */
+  holdScopedLayers(
+    layers: readonly ContextLayer[],
+    prior: readonly ContextLayer[],
+  ): {
+    lineages: ReadonlySet<string>;
+    release(): Map<string, Set<string>>;
+  } {
+    const users = this.namespaceOwner().scopedLayerUsers;
+    const scope = {
+      layers,
+      prior,
+      names: new Set<string>(),
+      lineages: new Set<string>(),
+    };
+    this._node.layerScope = scope;
+    return {
+      lineages: scope.lineages,
+      release: () => {
+        this._node.layerScope = undefined;
+        const done = new Map<string, Set<string>>();
+        for (const name of scope.names) {
+          const ids = new Set<string>();
+          for (const { id } of layers) {
+            const key = scopedLayerKey(name, id);
+            const count = users.get(key) ?? 0;
+            if (count <= 1) {
+              users.delete(key);
+              ids.add(id);
+            } else {
+              users.set(key, count - 1);
+            }
+          }
+          if (ids.size) {
+            done.set(name, ids);
+          }
+        }
+        return done;
+      },
+    };
+  }
+
+  useScopedLayers(name: string): void {
+    const users = this.namespaceOwner().scopedLayerUsers;
+    for (const scope of this._node.layerScopes()) {
+      if (scope.names.has(name)) {
+        continue;
+      }
+      scope.names.add(name);
+      for (const { id } of scope.layers) {
+        const key = scopedLayerKey(name, id);
+        users.set(key, (users.get(key) ?? 0) + 1);
+      }
+    }
+  }
+
+  noteScopedLineage(key: string): void {
+    for (const scope of this._node.layerScopes()) {
+      scope.lineages.add(key);
+    }
+  }
+
+  baseLayer(layer: ContextLayer): ContextLayer {
+    let base = layer;
+    for (const scope of this._node.layerScopes()) {
+      base = scope.prior.find(({ id }) => id === layer.id) ?? base;
+    }
+    return base;
+  }
+
+  scopedLayerCount(name: string, id: string): number {
+    return this.namespaceOwner().scopedLayerUsers.get(scopedLayerKey(name, id)) ?? 0;
+  }
+
+  setNamespaceLayers(layers: ContextLayer[]): void {
+    if (this._lane) {
+      this._lane.layers = layers;
+    }
+  }
+
+  logFor(namespace: string | undefined): ItemLogImpl {
+    if (namespace === undefined) {
+      return this.log;
+    }
+    const owner = this.namespaceOwner();
+    owner.presentation ??= [
+      ...owner.log.items,
+    ];
+    let log = owner.logs.get(namespace);
+    if (!log) {
+      log = new ItemLogImpl(this.itemSchemas, (item) => owner.presentation?.push(item), true);
+      owner.logs.set(namespace, log);
+    }
+    if (!owner.fed.has(namespace)) {
+      owner.fed.add(namespace);
+      log.replace([
+        ...log.items,
+        ...owner.namespaceInput,
+      ]);
+    }
+    return log;
+  }
+
+  responseItems(): readonly Item[] {
+    return this.presentation ? Object.freeze(this.responseHistory() ?? []) : this.itemLog.items;
+  }
+
+  responseHistory(): Item[] | undefined {
+    return this.presentation?.filter((item) => !this.hiddenHistory?.has(item));
+  }
+
+  loadResponseHistory(items: readonly Item[] | undefined): void {
+    this.presentation = items && [
+      ...items,
+    ];
+    this.hiddenHistory?.clear();
+  }
+
+  namespaceItems(): Record<string, Item[]> {
+    return Object.fromEntries(
+      [
+        ...this.logs,
+      ].map(([name, log]) => [
+        `:${name}`,
+        [
+          ...log.items,
+        ],
+      ]),
+    );
+  }
+
+  loadNamespaceItems(items: Record<string, Item[]>): void {
+    this.logs.clear();
+    this.fed.clear();
+    this.namedHistory?.clear();
+    for (const [key, saved] of Object.entries(items)) {
+      const log = new ItemLogImpl(this.itemSchemas, (item) => this.presentation?.push(item), true);
+      log.replace(saved);
+      this.logs.set(key.slice(1), log);
+    }
+  }
+
+  appendToLog(item: Item, namespace: string | undefined, emitted = false): void {
+    const lane = this._lane;
+    if (namespace !== undefined && lane?.namespace === namespace && !this.ownsLayerState()) {
+      return;
+    }
+    const log =
+      lane?.namespace === namespace
+        ? (lane?.draft ?? this.logFor(namespace))
+        : this.logFor(namespace);
+    log.useSchemas(this.itemSchemas ?? defaultItemSchemaRegistry);
+    log.append(item);
+    const saved = log.items[log.items.length - 1];
+    lane?.appended.add(saved, namespace);
+    if (emitted) {
+      lane?.appended.markEmitted(saved, namespace);
+    }
+  }
+
+  /** A branch may finish the turn before a losing sibling's hooks return. */
+  stageNamedItems(): void {
+    const lane = this._lane;
+    if (lane?.namespace === undefined) {
+      return;
+    }
+    lane.draft = new ItemLogImpl(this.itemSchemas, undefined, true);
+    lane.appended.hold(lane.namespace);
+  }
+
+  closeNamedItems(): void {
+    if (this._lane) {
+      this._lane.draft = undefined;
+      this._lane.events = undefined;
+    }
+  }
+
+  /** Progress stays live. A named writer publishes completion only on acceptance. */
+  emitFromWriter(sink: EventSink, event: StreamEvent): void {
+    const final =
+      event.source === 'sdk'
+        ? event.type.endsWith('.done') ||
+          event.type === 'response.completed' ||
+          event.type === 'response.incomplete' ||
+          event.type === 'response.failed'
+        : event.type.endsWith(':item_appended');
+    if (!final) {
+      sink.emit(event);
+    } else if (this._lane && this.ownsLayerState()) {
+      this._lane.events ??= [];
+      this._lane.events.push({
+        sink,
+        event,
+      });
+    }
+  }
+
+  /** A rejected model attempt can drop its completions without touching earlier work. */
+  discardCompletions(): (() => void) | undefined {
+    const lane = this._lane;
+    if (lane?.namespace === undefined) {
+      return undefined;
+    }
+    const from = lane.events?.length ?? 0;
+    return () => {
+      if (lane.events) {
+        lane.events.length = from;
+      }
+    };
+  }
+
+  /** Save the point to which a retry may discard speculative named items. */
+  markNamedItems(): () => void {
+    const lane = this._lane;
+    const draft = lane?.draft;
+    const name = lane?.namespace;
+    const end = draft?.items.length ?? 0;
+    const from = lane?.appended.items.length ?? 0;
+    const discard = this.discardCompletions();
+    return () => {
+      if (name !== undefined && draft && lane) {
+        draft.truncate(end);
+        lane.appended.dropSince(name, from);
+        discard?.();
+      }
+    };
+  }
+
+  sealNamedState(): void {
+    const lane = this._lane;
+    if (lane?.draft) {
+      lane.sealed = true;
+      const events = lane.events ?? [];
+      const ready = new Set(events.map(({ event }) => completeItemId(event)));
+      for (const item of lane.appended.items) {
+        if ('id' in item && typeof item.id === 'string' && ready.delete(item.id)) {
+          lane.appended.markEmitted(item, lane.namespace);
+        }
+      }
+      if (lane.kind === 'acp-agent') {
+        // The ACP bridge gives streamed items their own display IDs.
+        for (const { event } of events) {
+          const id = completeItemId(event);
+          if (id !== undefined && ready.delete(id)) {
+            const item = ItemSchema.safeParse(event.data.item);
+            if (item.success) {
+              lane.appended.addDisplay(id, item.data);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  acceptNamedItems(): void {
+    const lane = this._lane;
+    if (!lane?.draft) {
+      return;
+    }
+    const items = new Map(lane.appended.display);
+    for (const [index, item] of lane.appended.items.entries()) {
+      const named = lane.appended.namespaces[index];
+      if (named && named[0] === lane.namespace) {
+        const saved = this.putNamedHistory(named, item);
+        if ('id' in saved && typeof saved.id === 'string') {
+          items.set(saved.id, saved);
+        }
+      }
+    }
+    lane.draft = undefined;
+    lane.appended.release();
+    const events = lane.events;
+    lane.events = undefined;
+    for (const { sink, event } of events ?? []) {
+      if (event.source === 'sdk') {
+        const id = completeItemId(event);
+        markDeferredItem(event, id === undefined ? undefined : items.get(id));
+      }
+      sink.emit(event);
+    }
+  }
+
+  displayItems(): Item[] | undefined {
+    const items = this._lane?.appended.display;
+    return (
+      items && [
+        ...items.values(),
+      ]
+    );
+  }
+
+  carryDisplay(item: Item): void {
+    if ('id' in item && typeof item.id === 'string') {
+      this._lane?.appended.addDisplay(item.id, item);
+    }
+  }
+
+  /** Keep one copy of the item even when several ledger receipts carry it. */
+  putNamedHistory(
+    [name, id]: [
+      string,
+      string,
+    ],
+    item: Item,
+    hidden = false,
+  ): Item {
+    const owner = this.namespaceOwner();
+    owner.namedHistory ??= new Map();
+    let saved = owner.namedHistory.get(id);
+    if (!saved) {
+      const log = this.logFor(name);
+      log.useSchemas(this.itemSchemas ?? defaultItemSchemaRegistry);
+      log.append(item);
+      saved = log.items[log.items.length - 1];
+      owner.namedHistory.set(id, saved);
+      if (hidden) {
+        owner.hiddenHistory ??= new Set();
+        owner.hiddenHistory.add(saved);
+      }
+    }
+    if (!hidden) {
+      owner.hiddenHistory?.delete(saved);
+    }
+    return saved;
+  }
+
+  replayNamedItem(
+    named: [
+      string,
+      string,
+    ],
+    item: Item,
+    emitted: boolean,
+  ): void {
+    const saved = this.putNamedHistory(named, item);
+    this._lane?.appended.add(saved, named[0], named[1]);
+    if (emitted) {
+      this._lane?.appended.markEmitted(saved, named[0]);
+    }
+  }
+
   appendedItems(): Item[] {
     return [
       ...(this._lane?.appended.items ?? []),
@@ -561,9 +1177,13 @@ export class ContextImpl implements Context<ContextData> {
     for (const type of added) {
       this._customItemTypes.add(type);
     }
-    const registry = (this.itemSchemas ?? defaultItemSchemaRegistry).extend({
+    this.extendItemSchemas({
       items: customItemGates(added),
     });
+  }
+
+  extendItemSchemas(extensions: ItemSchemaRegistry['extensions']): void {
+    const registry = (this.itemSchemas ?? defaultItemSchemaRegistry).extend(extensions);
     this.itemSchemas = registry;
     this.log.useSchemas(registry);
   }
@@ -584,7 +1204,7 @@ export class ContextImpl implements Context<ContextData> {
   appendEmitted(item: Item): void {
     this.itemLog.append(item);
     const items = this.itemLog.items;
-    this._lane?.appended.markEmitted(items[items.length - 1]);
+    this._lane?.appended.markEmitted(items[items.length - 1], this.contextNamespace);
   }
 
   /**
@@ -643,6 +1263,8 @@ export class ContextImpl implements Context<ContextData> {
         ...this.itemLog.items,
       ],
       occurrences: this.liveCounts(),
+      namespaceItems: this.namespaceItems(),
+      responseItems: this.responseHistory(),
     };
   }
 
@@ -665,6 +1287,8 @@ export class ContextImpl implements Context<ContextData> {
           ...this.itemLog.items,
         ],
         occurrences: this.liveCounts(),
+        namespaceItems: this.namespaceItems(),
+        responseItems: this.responseHistory(),
       }
     );
   }
@@ -686,6 +1310,8 @@ export class ContextImpl implements Context<ContextData> {
    */
   rebase(baseline: RunBaseline): void {
     this.log.replace(baseline.items);
+    this.loadNamespaceItems(baseline.namespaceItems ?? {});
+    this.loadResponseHistory(baseline.responseItems);
     for (const node of this._counted) {
       node.counts.clear();
     }
@@ -753,6 +1379,8 @@ export class ContextImpl implements Context<ContextData> {
 
 /** @internal Item log and dispatch counts at the start of a run — see `ContextImpl._baseline`. */
 export interface RunBaseline {
+  responseItems?: Item[];
+  namespaceItems?: Record<string, Item[]>;
   items: Item[];
   occurrences: Record<string, number>;
 }
@@ -771,11 +1399,39 @@ export class PathNode {
   private text?: string;
   hasChild = false;
   nextSlot = 0;
+  layerScope?: LayerScope;
 
   constructor(
     private readonly parent: PathNode | undefined,
     private readonly segment: string,
+    private readonly named = false,
+    private readonly namespaceBoundary = false,
   ) {}
+
+  insideNamespace(): boolean {
+    for (
+      let node: PathNode | undefined = this;
+      node && !node.namespaceBoundary;
+      node = node.parent
+    ) {
+      if (node.named) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  *layerScopes(): Iterable<LayerScope> {
+    for (
+      let node: PathNode | undefined = this;
+      node && !node.namespaceBoundary;
+      node = node.parent
+    ) {
+      if (node.layerScope) {
+        yield node.layerScope;
+      }
+    }
+  }
 
   noteChild(): void {
     for (let node: PathNode | undefined = this; node && !node.hasChild; node = node.parent) {
@@ -790,6 +1446,30 @@ export class PathNode {
     }
     return this.text;
   }
+
+  segments(): string[] {
+    const segments: string[] = [];
+    for (let node: PathNode | undefined = this; node; node = node.parent) {
+      if (node.segment) {
+        segments.push(node.segment);
+      }
+    }
+    return segments.reverse();
+  }
+}
+
+interface LayerScope {
+  layers: readonly ContextLayer[];
+  prior: readonly ContextLayer[];
+  names: Set<string>;
+  lineages: Set<string>;
+}
+
+function scopedLayerKey(name: string, id: string): string {
+  return JSON.stringify([
+    name,
+    id,
+  ]);
 }
 
 /** One dispatch's view data. */
@@ -801,6 +1481,15 @@ interface Lane {
   occurrence: number;
   slot: number;
   stepId: string;
+  kind?: string;
+  namespace?: string;
+  draft?: ItemLogImpl;
+  events?: Array<{
+    sink: EventSink;
+    event: StreamEvent;
+  }>;
+  sealed?: true;
+  layers?: ContextLayer[];
   /** `hashStepInput` of the step's input, taken only when the context has a ledger. */
   inputHash: string | undefined;
   /** False once the interpreter keeps this step out of the ledger — see `skipLedger`. */
@@ -816,17 +1505,121 @@ class AppendRecord {
   readonly items: Item[] = [];
   /** The items among `items` a step emitted through `emitItems`. */
   readonly emitted = new Set<Item>();
+  readonly namespaces: NonNullable<StepLedgerEntry['itemNamespaces']> = [];
+  display?: Map<string, Item>;
+  states?: Map<string, NamespaceCommit>;
+  missingState = false;
+  private held?: string;
 
-  constructor(private readonly parent?: AppendRecord) {}
+  constructor(
+    private readonly parent?: AppendRecord,
+    private readonly namedParent?: AppendRecord,
+    private readonly displayParent?: AppendRecord,
+  ) {}
 
-  add(item: Item): void {
-    this.items.push(item);
-    this.parent?.add(item);
+  private upstream(namespace?: string): AppendRecord | undefined {
+    return this.parent ?? (namespace === undefined ? undefined : this.namedParent);
   }
 
-  markEmitted(item: Item): void {
+  hold(name: string): void {
+    this.held = name;
+  }
+
+  dropSince(name: string, start: number): void {
+    for (let index = this.items.length - 1; index >= start; index--) {
+      if (this.namespaces[index]?.[0] === name) {
+        this.emitted.delete(this.items[index]);
+        this.items.splice(index, 1);
+        this.namespaces.splice(index, 1);
+      }
+    }
+  }
+
+  release(): void {
+    const name = this.held;
+    if (name === undefined) {
+      return;
+    }
+    const parent = this.upstream(name);
+    this.held = undefined;
+    for (const [index, item] of this.items.entries()) {
+      const named = this.namespaces[index];
+      if (named?.[0] === name) {
+        parent?.add(item, name, named[1]);
+        if (this.emitted.has(item)) {
+          this.forwardEmitted(item, name);
+        }
+      }
+    }
+    for (const [id, item] of this.display ?? []) {
+      (parent ?? this.displayParent)?.addDisplay(id, item);
+    }
+  }
+
+  addDisplay(id: string, item: Item): void {
+    this.display ??= new Map();
+    this.display.set(id, item);
+    if (this.held === undefined) {
+      (this.parent ?? this.namedParent ?? this.displayParent)?.addDisplay(id, item);
+    }
+  }
+
+  miss(): void {
+    if (!this.missingState) {
+      this.missingState = true;
+      (this.parent ?? this.namedParent)?.miss();
+    }
+  }
+
+  stage(name: string, commit: NamespaceCommit): void {
+    this.states ??= new Map();
+    this.states.set(name, mergeNamespaceCommit(this.states.get(name), commit));
+  }
+
+  carry(name: string, commit: NamespaceCommit): void {
+    this.stage(name, commit);
+    this.upstream(name)?.carry(name, commit);
+  }
+
+  add(item: Item, namespace?: string, id?: string): void {
+    const named =
+      namespace === undefined
+        ? null
+        : ([
+            namespace,
+            id ?? crypto.randomUUID(),
+          ] as const);
+    this.items.push(item);
+    this.namespaces.push(
+      named && [
+        named[0],
+        named[1],
+      ],
+    );
+    if (this.held === undefined || this.held !== namespace) {
+      this.upstream(namespace)?.add(item, namespace, named?.[1]);
+    }
+  }
+
+  markEmitted(item: Item, namespace?: string): void {
     this.emitted.add(item);
-    this.parent?.markEmitted(item);
+    if (this.held === undefined || this.held !== namespace) {
+      this.forwardEmitted(item, namespace);
+    }
+  }
+
+  private forwardEmitted(item: Item, namespace?: string): void {
+    const parent = this.upstream(namespace);
+    if (parent) {
+      parent.markEmitted(item, namespace);
+    } else if (
+      namespace !== undefined &&
+      this.displayParent &&
+      'id' in item &&
+      typeof item.id === 'string'
+    ) {
+      this.displayParent.addDisplay(item.id, item);
+    }
   }
 }
 
@@ -836,20 +1629,24 @@ const laneTargets = new WeakMap<ContextImpl, ContextImpl>();
 /**
  * A view of `ctx` that reads `lane` as its dispatch and forwards every other read and
  * write to the context itself, so state, usage, abort, and the in-flight set stay
- * shared. Its item log appends to the shared log and notes each item in the lane's
- * record. A Proxy rather than a subclass: steps assign `ctx.state` and friends
+ * shared. Its item log tracks each append for the ledger. Named writes wait in
+ * the lane until the step commits. A Proxy rather than a subclass: steps assign `ctx.state` and friends
  * directly, and a copy would keep those writes to itself.
  */
 function laneOf(ctx: ContextImpl, lane: Lane): ContextImpl {
   const target = laneTargets.get(ctx) ?? ctx;
   const itemLog: ItemLog = {
     get items() {
-      return target.itemLog.items;
+      const items = target.logFor(lane.namespace).items;
+      return lane.draft?.items.length
+        ? [
+            ...items,
+            ...lane.draft.items,
+          ]
+        : items;
     },
     append(item: Item) {
-      target.itemLog.append(item);
-      const items = target.itemLog.items;
-      lane.appended.add(items[items.length - 1]);
+      view.appendToLog(item, lane.namespace);
     },
   };
   const view = new Proxy(target, {
@@ -862,6 +1659,9 @@ function laneOf(ctx: ContextImpl, lane: Lane): ContextImpl {
       }
       if (prop === 'itemLog') {
         return itemLog;
+      }
+      if (prop === 'layers' && lane.layers) {
+        return lane.layers;
       }
       return Reflect.get(base, prop, receiver);
     },

@@ -27,9 +27,17 @@ import type {
   AcpSessionStore,
 } from '../runtime/acp-session-store';
 import { acpSessionsOf } from '../runtime/acp-session-store';
+import { ContextImpl } from '../runtime/context-impl';
 import type { AcpToolRunner } from './acp-tools';
 import { resolveLazy } from './action-tools';
 import { abortSignalOf } from './typeguards';
+
+export {
+  bindTranscript,
+  checkTranscript,
+  prepareTranscript,
+  selectTranscript,
+} from './acp-transcript';
 
 //#region Session settings
 
@@ -220,6 +228,7 @@ export interface SessionResolution {
    * running instead of prompting.
    */
   reattached: boolean;
+  loaded?: boolean;
 }
 
 //#endregion
@@ -241,18 +250,37 @@ export async function openSession<TContext, I, O>(opts: {
   reattach?: AcpReattachHandle;
   /** The fingerprint that earlier attempt's session was opened with. */
   fingerprint?: string;
+  completed?: {
+    sessionId: string;
+    binding: string;
+    check(): Promise<void>;
+  };
   settings: SessionSettings;
   /** The harness adapters the step uses. */
   adapters: AcpAdapterNames;
 }): Promise<SessionResolution> {
   let reattached = false;
+  let loaded = false;
   const store = sessionStore(opts.baseCtx);
-  const keepAlive = keepAliveOf(opts.step.session);
+  const boundary =
+    opts.baseCtx.contextNamespace !== undefined && opts.baseCtx instanceof ContextImpl
+      ? opts.baseCtx.namespaceBoundaryId
+      : undefined;
+  const requested = keepAliveOf(opts.step.session);
+  const keepAlive: AcpKeepAlive = boundary && requested === 'harness' ? 'run' : requested;
   const reuseKey = opts.step.session?.reuse;
   const parts = {
     keepAlive,
-    rootId: rootContextId(opts.baseCtx),
+    rootId: boundary ?? rootContextId(opts.baseCtx),
     reuseKey,
+    ...(opts.baseCtx.contextNamespace === undefined
+      ? {}
+      : {
+          namespace: [
+            opts.baseCtx.threadId,
+            opts.baseCtx.contextNamespace,
+          ] as const,
+        }),
     adapters: opts.adapters,
   };
   // Registered under a key even without `session.reuse`: anything kept past
@@ -313,12 +341,27 @@ export async function openSession<TContext, I, O>(opts: {
         ...opts.settings,
       };
       const loadId = opts.step.session?.load;
-      const session = loadId
-        ? await connection.loadSession({
-            sessionId: loadId,
-            ...settings,
-          })
-        : await connection.newSession(settings);
+      const completed = opts.completed;
+      if (completed) {
+        await completed.check();
+      }
+      const warm =
+        completed && connection.reattach && connection.detach
+          ? await connection.loadCompletedSession?.({
+              ...settings,
+              sessionId: completed.sessionId,
+              binding: completed.binding,
+            })
+          : undefined;
+      loaded = warm !== undefined;
+      const session =
+        warm ??
+        (loadId
+          ? await connection.loadSession({
+              sessionId: loadId,
+              ...settings,
+            })
+          : await connection.newSession(settings));
       return {
         connection,
         session,
@@ -363,6 +406,7 @@ export async function openSession<TContext, I, O>(opts: {
     keepAlive,
     fresh,
     reattached,
+    loaded,
   };
 }
 
@@ -563,13 +607,17 @@ export async function applySessionSelection<TContext, I, O>(
   ctx: Context<TContext>,
   resolution: SessionResolution,
   baseCtx: Context<ContextData>,
+  selected?: {
+    mode: string | undefined;
+    model: string | undefined;
+  },
 ): Promise<string | undefined> {
   try {
-    const mode = await resolveLazy(step.mode, ctx);
+    const mode = selected ? selected.mode : await resolveLazy(step.mode, ctx);
     if (mode) {
       await resolution.live.session.setMode(mode);
     }
-    const model = await resolveLazy(step.model, ctx);
+    const model = selected ? selected.model : await resolveLazy(step.model, ctx);
     if (model) {
       await resolution.live.session.setModel(model);
     }

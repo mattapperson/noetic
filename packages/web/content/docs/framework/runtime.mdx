@@ -77,7 +77,7 @@ const harness = new AgentHarness({
 | `triggers` | `ConnectionTrigger[]` | `undefined` | Connection events that start or join a turn. See [Triggers](/docs/framework/connections#triggers). |
 | `verification` | `Verifier` | `undefined` | The verifier `step.verify` uses — `verifier()` from `@noetic-tools/verify`. See [Verification](/docs/framework/verification). |
 | `killAgentsOnExit` | `boolean` | `false` | Stop every ACP agent this harness starts when its host goes away without closing it (a crash, Ctrl-C). By default a local agent keeps working and a resumed run reattaches to it. See [ACP agents](/docs/framework/acp-agents#when-your-host-process-dies). |
-| `emitItemsOnReplay` | `boolean` | `false` | When a resumed run replays a finished step, also stream the items that step emitted (`emitItems`) again as `item_appended`, so a client that reconnects mid-run sees the progress it missed. Without it, replay puts them back on the log quietly. See [Emitting Items Early](/docs/framework/steps#emitting-items-early). |
+| `emitItemsOnReplay` | `boolean` | `false` | Re-emit recorded completed items as `item_appended` when a resumed run replays a step. Named replay repairs missing display completions by default. See [Emitting Items Early](/docs/framework/steps#emitting-items-early). |
 
 ### Environment
 
@@ -225,6 +225,37 @@ await harness.execute('follow-up', { threadId: 'thread-1' });
 | `options` | `ExecuteOptions` | Optional `threadId`, `resourceId`, `state`, `contextLayers`, `connections`, `tools`, `deliveryMode`, `messageId`. `tools` are offered to this turn only, ahead of the harness's own: one with a name already offered replaces it. `connections` attaches connections for this turn only: connected when it starts, released when it ends (see [Attaching](/docs/framework/connections#attaching-at-the-harness-a-turn-or-a-step)). |
 
 Rejects with `NoeticConfigError` code `NO_STEP_CONFIGURED` if no `agentGraph` was provided in the constructor.
+
+## Context namespaces
+
+A `callModel`, `decide`, or `acp-agent` node can set `context` to a name in a workflow supplied by the host. The name selects its own message log and layer state. All namespaces run the same [context layers](/docs/framework/context-layers). A step without a name uses the unnamed log and state. The turn's inputs reach each namespace when it is first used. Step output still follows the workflow's normal data flow. Caller-supplied and model-generated documents can use the unnamed context or invoke a host workflow through an explicitly registered subflow.
+
+Durable named contexts use a session turn lease and an adapter with `swapGuarded`, such as Durable Object SQLite storage. The default checkpoint store uses that guard when it saves a leased turn. A custom checkpoint store must implement `saveGuarded` under the same storage owner. Steps using the same name in one turn write in order. Steps using different names can run concurrently.
+
+When a named step fails, the next step sees the previous conversation and managed hook state. In a leased named step, layer hooks can use `ctx.layerStorage` for immediate effects under the current writer fence. The `storage` handle passed to `init` accepts writes during initialization. Return updated hook state to tie an update to step completion.
+
+A committed reply remains in its named history if a restart changes the input to that step. The workflow runs the step on the new input and uses the new result. Named steps stream progress as it happens and publish complete items when their write is accepted.
+
+An ordinary `spawn` keeps its existing boundary. A name selected inside the child refers to its own temporary namespace, seeded by the items its `onSpawn` hooks pass in. Use a [durable channel route](/docs/framework/operators/channels#durable-mailboxes) to start work in a persistent peer session.
+
+```ts
+import { AgentHarness, history, scratchpad, workflow } from '@noetic-tools/core';
+
+const harness = new AgentHarness({
+  name: 'review',
+  params: {},
+  contextLayers: [history(), scratchpad()],
+  agentGraph: workflow({
+    id: 'review-flow',
+    document: {
+      version: 1,
+      root: { id: 'review', kind: 'callModel', context: 'reviewer' },
+    },
+  }),
+});
+
+await harness.execute('Review this draft.', { threadId: 'chat' });
+```
 
 ## Session Accessors
 

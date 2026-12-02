@@ -7,6 +7,7 @@ import type {
 import type { TriggerOutcome } from '../connections/trigger-outcomes';
 import type { HeldAnswerRequest } from '../runtime/held-calls';
 import { heldCallsOf, toHeldCall } from '../runtime/held-calls';
+import { setHarnessInternals } from '../util/harness-internals';
 import { ConnectionGate } from './connection-gate';
 import { previewContext } from './context-preview';
 import { ContextStreams } from './context-stream';
@@ -21,8 +22,12 @@ import {
   createRecallCache,
   DEFAULT_PROJECTION,
   disposeLayers,
+  dropNamedThreadLineages,
+  dropNamedThreadRecalls,
   executeRerender,
   initLayers,
+  layerStateId,
+  lineageKey,
   notifyDecision,
   onSteerLayers,
   projectHistoryLayers,
@@ -59,6 +64,7 @@ import {
   ContextImpl,
   captureCheckpoint,
   clearCheckpoint,
+  clearNamedRecall,
   collectContextTree,
   createInMemoryStorage,
   createSpendLog,
@@ -69,11 +75,15 @@ import {
   heldElsewhereUntil,
   INTERRUPT_REASON,
   isSteer,
+  laneBase,
   resolveStepLedgerRetention,
   restoreFromCheckpoint,
+  rewindNamespaceState,
   rootIdOf,
   StepLedger,
+  seedNamespaceBaseline,
   snapshotCwdState,
+  snapshotNamespace,
 } from './deps/runtime';
 import type {
   OutputSnapshot,
@@ -83,20 +93,26 @@ import type {
   TurnTools,
 } from './deps/turns';
 import {
+  answerRecorded,
   awaitApproval,
+  bindContextRunHost,
   buildItemSchemaRegistry,
   closeHarness,
   closeRunAgents,
+  closeThreadAgents,
   createSession,
   harnessItemSchemas,
+  isContextThread,
   keepForLater,
   LEASE_WAIT_MARGIN_MS,
   OutputStore,
+  queuedInvocation,
   readDecision,
   SessionStoreOps,
   StoredFlows,
   stopNestedAgent,
   storedTurnOf,
+  wakeKept,
 } from './deps/turns';
 import type {
   AgentConfig,
@@ -185,7 +201,7 @@ import {
   NoeticErrorImpl,
   SteeringAction,
 } from './deps/types';
-import { unknownFlowParam } from './flow-version';
+import { hasNamedContext, unknownFlowParam } from './flow-version';
 import type { ForgetHost } from './forget';
 import { forgetExecution, forgetThread, listStoredExecutions, listStoredThreads } from './forget';
 import type { AgentHarnessOpts, WakeTimeListener } from './harness-options';
@@ -439,6 +455,7 @@ export class AgentHarness<
         storage: this.config.storage,
         durable: this.checkpointStore !== undefined,
         version: () => this.version,
+        ownsTurn: (turn) => this.flows.ownsTurn(turn),
         restore: (id, opts) => this.restore(id, opts),
         clearCheckpoint: (id) => this.clearCheckpoint(id),
         parseItems: (raw) => this.itemSchemas.parseMany(raw),
@@ -454,6 +471,9 @@ export class AgentHarness<
       },
       storageEnv?.park,
     );
+    bindContextRunHost(this, {
+      journal: (ensureWake) => this.storedSessions.contextInvocations(ensureWake),
+    });
     this.turnOptionsFor = opts.turnOptions;
     this.spend = this.checkpointStore
       ? this.createSpend(this.config.storage ?? createInMemoryStorage())
@@ -484,6 +504,11 @@ export class AgentHarness<
     const layers = harnessLayerStore(this, storageEnv?.layerStateStore, this.durableLayerIds);
     this.layerStateStore = layers.store;
     this.layerPlans = layers.plans;
+    setHarnessInternals(this, {
+      initLayerNamespace: this.initLayerNamespace.bind(this),
+      disposeNamespaces: this.disposeNamespaces.bind(this),
+      recallCacheFor: this.recallCacheFor.bind(this),
+    });
 
     this.recallCache = createRecallCache();
     this.recallCache.onStale = (layer, ctx) => {
@@ -599,7 +624,7 @@ export class AgentHarness<
       if (busy.length === 0) {
         return;
       }
-      await Promise.allSettled(busy.map((session) => session.runner.getAgentResponse()));
+      await Promise.all(busy.map((session) => session.runner.whenIdle()));
     }
   }
 
@@ -798,14 +823,23 @@ export class AgentHarness<
       enqueuedAt: Date.now(),
     };
 
-    if (deliveryMode === 'interrupt' && session.runner.getStatus().kind === 'generating') {
-      session.runner.queue.prepend(message);
-      // Abort kicks the runner via queue subscription after the in-flight turn settles.
-      void session.runner.abort(INTERRUPT_REASON);
+    if ((!session.record || !isContextThread(threadId)) && this.interruptInput(session, message)) {
       return Promise.resolve();
     }
 
     return this.deliver(session, message);
+  }
+
+  private interruptInput(session: Session, message: QueuedMessage): boolean {
+    if (message.deliveryMode !== 'interrupt' || session.runner.getStatus().kind !== 'generating') {
+      return false;
+    }
+    session.runner.queue.prepend(message);
+    // Abort kicks the runner via queue subscription after the in-flight turn settles.
+    void session.runner.abort(INTERRUPT_REASON, {
+      interrupt: true,
+    });
+    return true;
   }
 
   /**
@@ -826,6 +860,18 @@ export class AgentHarness<
   }
 
   private async deliverOne(session: Session, message: QueuedMessage): Promise<void> {
+    if (session.record && isContextThread(session.runner.threadId)) {
+      if (!(await session.record.claimPlain())) {
+        throw new NoeticConfigError({
+          code: 'CONTEXT_INVOCATION_REQUIRED',
+          message: 'Recipient input requires a durable invocation.',
+          hint: 'Route input through contextInvocations() or a durable channel.',
+        });
+      }
+      if (this.interruptInput(session, message)) {
+        return;
+      }
+    }
     if (await this.deliverToParked(session, message)) {
       return;
     }
@@ -985,14 +1031,21 @@ export class AgentHarness<
     const { runner } = session;
     const ctx = runner.context;
     if (!ctx) {
-      await runner.abort(scope?.reason);
-      // Nothing is running, but a parked turn is still the thread's turn: drop it,
-      // or the next wake would bring back what the host just cancelled.
-      await runner.whenIdle();
-      if ((await session.record?.turn())?.parked) {
-        this.storedSessions.parkWatchers?.stop(threadId);
-        await session.record?.drop();
-        await this.announceWakeTimeQuietly();
+      const delivery = runner.delivery;
+      if (delivery) {
+        await runner.abort(scope?.reason);
+      }
+      // A startup abort may have raced a queued replacement. Only stop its own delivery.
+      const turn = delivery
+        ? await session.record?.redelivered(delivery.ids)
+        : await session.record?.turn();
+      if (delivery?.resumeId !== undefined && turn?.executionId !== delivery.resumeId) {
+        return undefined;
+      }
+      if (turn?.parked) {
+        await this.dropCancelledPark(threadId, turn.executionId);
+      } else if (turn) {
+        await this.storedSessions.cancelSpawn(threadId, turn.executionId);
       }
       return undefined;
     }
@@ -1001,16 +1054,40 @@ export class AgentHarness<
       return draining;
     }
     if (!scope?.drainMs) {
-      await runner.abort(scope?.reason);
+      await this.abortLive(session, ctx, scope?.reason);
       return undefined;
     }
     // The drained turn may end on its own; then the runner has moved on and
     // there is nothing left to abort.
     return this.drains.run(ctx, scope.drainMs, async () => {
       if (runner.context === ctx) {
-        await runner.abort(scope.reason);
+        await this.abortLive(session, ctx, scope.reason);
       }
     });
+  }
+
+  private async abortLive(session: Session, ctx: Context, reason?: string): Promise<void> {
+    await session.runner.abort(reason);
+    if (this.storedSessions.leaseOptions?.storage.swapGuarded) {
+      await this.finishCancelledPark(ctx);
+    }
+  }
+
+  private async finishCancelledPark(ctx: Context): Promise<void> {
+    const turn = await this.sessions.get(ctx.threadId)?.record?.turn();
+    if (turn?.executionId === ctx.id && turn.parked) {
+      await this.dropCancelledPark(ctx.threadId, ctx.id);
+    }
+  }
+
+  private async dropCancelledPark(threadId: string, executionId: string): Promise<void> {
+    await this.storedSessions.dropParked(threadId, executionId);
+    this.storedSessions.parkWatchers?.stop(threadId, executionId);
+    const session = this.sessions.get(threadId);
+    if (session && this.storedSessions.leaseOptions?.storage.swapGuarded) {
+      await wakeKept(session);
+    }
+    await this.announceWakeTimeQuietly();
   }
 
   getStatus(scope: ExecutionScope): ExecutionStatus;
@@ -1099,6 +1176,7 @@ export class AgentHarness<
     session.accumulatedItems = [
       ...items,
     ];
+    session.responseItems = undefined;
   }
 
   private getOrCreateSession(threadId: string): Session {
@@ -1114,6 +1192,15 @@ export class AgentHarness<
         flows: this.flows,
         connections: this.#connections,
         createContext: (opts) => this.createContext(opts),
+        turnSchemas: (graph, layers, extra) =>
+          buildItemSchemaRegistry({
+            base: this.itemSchemas,
+            graph,
+            layers: [
+              ...(layers ?? this._contextLayers ?? []),
+              ...extra,
+            ],
+          }),
         start: () => this.start(),
         run: (graph, ctx) => this.runTurnGraph(graph, ctx),
         setTurnTools: (ctx, tools) => this.setTurnTools(ctx, tools),
@@ -1125,6 +1212,7 @@ export class AgentHarness<
         holds: heldCallsOf(this),
         announceWakeTime: () => this.announceWakeTime(),
         announceWakeTimeQuietly: () => this.announceWakeTimeQuietly(),
+        disposeNamespaces: (ctx) => this.disposeNamespaces(ctx),
         wakeIfAnswered: (id, executionId) => this.wakeIfAnswered(id, executionId),
         wake: (opts) => this.wake(opts),
         now: () => this.now(),
@@ -1247,18 +1335,36 @@ export class AgentHarness<
    * now: the time to come back if the process running it is gone.
    */
   private async turnDueAt(threadId: string, now: number): Promise<number | undefined> {
-    const turn = (await this.storedSessions.store?.load(threadId))?.turn;
-    if (!turn || turn.stuck || (turn.stopped && !turn.parked)) {
+    const row = await this.storedSessions.store?.load(threadId);
+    const turn = row?.turn;
+    if (!turn) {
+      if (queuedInvocation(row, this.version)) {
+        return this.wakeAfterLease(threadId, now);
+      }
+      return row?.steers?.length ? this.keptDueAt(threadId, now) : undefined;
+    }
+    if (!this.flows.ownsTurn(turn)) {
+      return (turn.invocationId !== undefined || turn.parked) &&
+        (await this.storedSessions.wasCancelled(threadId, turn.executionId))
+        ? this.wakeAfterLease(threadId, now)
+        : undefined;
+    }
+    if (turn.stuck) {
       return undefined;
     }
-    if (turn.parked && turn.parked.until === undefined) {
-      return undefined;
+    if (turn.stopped && !turn.parked) {
+      return row?.steers?.length
+        ? this.cancelledKeptDue(threadId, turn.executionId, now)
+        : undefined;
+    }
+    if (turn.parked) {
+      return this.parkDueAt(threadId, turn, now);
     }
     // A turn with no park on record is cut off, unless it is simply running here.
     // (One that is parked, or cut, may still be closing out in this process: it counts.)
     const runner = this.sessions.get(threadId)?.runner;
     const closingCut = runner?.context !== undefined && this.cutOfContext.has(runner.context);
-    if (!turn.parked && runner && runner.getStatus().kind !== 'idle' && !closingCut) {
+    if (runner && runner.getStatus().kind !== 'idle' && !closingCut) {
       // Running here. Should this process die, the turn is cut off, and it can be
       // picked up once the lease it held has run out: that is when to look again.
       // The turn ending, or parking, replaces this time with the real one.
@@ -1266,14 +1372,44 @@ export class AgentHarness<
         ? now + this.storedSessions.leaseOptions.ttlMs + LEASE_WAIT_MARGIN_MS
         : undefined;
     }
-    const cut = turn.parked ? undefined : this.storedSessions.cuts?.markOf(threadId, turn);
-    const due =
-      turn.parked?.until ??
-      (cut && this.storedSessions.cuts ? this.storedSessions.cuts.dueAt(cut) : now);
-    const heldUntil = this.storedSessions.leaseOptions
-      ? await heldElsewhereUntil(this.storedSessions.leaseOptions, threadId)
+    const cuts = this.storedSessions.cuts;
+    const cut = cuts?.markOf(threadId, turn);
+    const due = cut && cuts ? cuts.dueAt(cut) : now;
+    return this.wakeAfterLease(threadId, due);
+  }
+
+  private async parkDueAt(
+    threadId: string,
+    turn: StoredTurnRecord,
+    now: number,
+  ): Promise<number | undefined> {
+    if (await this.storedSessions.wasCancelled(threadId, turn.executionId)) {
+      return now;
+    }
+    const until = turn.parked?.until;
+    return until === undefined ? undefined : this.wakeAfterLease(threadId, until);
+  }
+
+  private keptDueAt(threadId: string, now: number): Promise<number> | undefined {
+    if (this.storedSessions.leaseOptions?.storage.swapGuarded) {
+      return this.wakeAfterLease(threadId, now);
+    }
+  }
+
+  private async cancelledKeptDue(
+    threadId: string,
+    executionId: string,
+    now: number,
+  ): Promise<number | undefined> {
+    return (await this.storedSessions.wasCancelled(threadId, executionId))
+      ? this.keptDueAt(threadId, now)
       : undefined;
-    return heldUntil === undefined ? due : Math.max(due, heldUntil);
+  }
+
+  private async wakeAfterLease(threadId: string, at: number): Promise<number> {
+    const lease = this.storedSessions.leaseOptions;
+    const heldUntil = lease ? await heldElsewhereUntil(lease, threadId) : undefined;
+    return Math.max(at, heldUntil ?? at);
   }
 
   /**
@@ -1301,7 +1437,9 @@ export class AgentHarness<
       return [];
     }
     const records = await heldCallsOf(this).list(executionId);
-    return records.filter((record) => record.resolution === undefined).map(toHeldCall);
+    return records
+      .filter((record) => !record.private && record.resolution === undefined)
+      .map(toHeldCall);
   }
 
   /**
@@ -1362,12 +1500,25 @@ export class AgentHarness<
       callId: answer.callId,
       argsHash: answer.argsHash,
       resolution: answer.resolution,
+      private: answer.durableWake === true,
     });
     if (answer.threadId === undefined) {
       return;
     }
     if ((await this.turnExecutionId(answer.threadId)) !== answer.executionId) {
       return;
+    }
+    if (answer.durableWake) {
+      const record =
+        this.sessions.get(answer.threadId)?.record ?? this.storedSessions.record(answer.threadId);
+      if (!record) {
+        throw new NoeticErrorImpl({
+          kind: 'hold_refused',
+          callId: answer.callId,
+          reason: 'durable reply delivery needs a stored caller turn',
+        });
+      }
+      await record.readyAfterAnswer(answer.executionId);
     }
     await this.wakeAnswered(answer.threadId);
   }
@@ -1569,7 +1720,11 @@ export class AgentHarness<
       forgetting.catch(() => undefined),
     );
     try {
-      return await forgetting;
+      const report = await forgetting;
+      dropNamedThreadRecalls(this.recallCache, threadId);
+      dropNamedThreadLineages(this.contextCache, threadId);
+      await closeThreadAgents(this, threadId);
+      return report;
     } finally {
       this.forgetting.delete(threadId);
       this.storedSessions.cuts?.forget(threadId);
@@ -1739,18 +1894,12 @@ export class AgentHarness<
     if (text === undefined) {
       return false;
     }
-    session.runner.answerWith(
-      {
-        items: await record.history(),
-        usage: {
-          inputTokens: 0,
-          outputTokens: 0,
-        },
-        text,
-        replayed: true,
-      },
-      message.id,
-    );
+    await answerRecorded({
+      session,
+      record,
+      id: message.id,
+      text,
+    });
     return true;
   }
 
@@ -1814,10 +1963,22 @@ export class AgentHarness<
       return false;
     }
     const turn = await record.turn();
+    if (turn && !this.flows.ownsTurn(turn)) {
+      return false;
+    }
     if (!turn?.parked || turn.messageIds.includes(message.id)) {
       return false;
     }
-    await keepForLater(session, record, message);
+    if (
+      !(await keepForLater({
+        session,
+        record,
+        message,
+        parked: turn.executionId,
+      }))
+    ) {
+      return false;
+    }
     if (isSteer(message)) {
       await this.wake({
         threadId: session.runner.threadId,
@@ -1928,7 +2089,7 @@ export class AgentHarness<
         record,
         ctx: this.toExecCtx(ctx),
         store: this.layerStateStore,
-        recallCache: this.recallCache,
+        recallCache: this.recallCacheFor(ctx),
       }),
     );
   }
@@ -2067,6 +2228,12 @@ export class AgentHarness<
     graph: Step<ContextData, string, string>,
     ctx: Context,
   ): Promise<string> {
+    if (this.storedSessions.store) {
+      this.requireNamedStorage(
+        ctx instanceof ContextImpl && ctx.ledger?.writerTerm !== undefined,
+        frameworkCast<Step>(graph),
+      );
+    }
     if (graph !== this.agentGraph) {
       this.#connections.negotiateRoot(frameworkCast<Step>(graph));
     }
@@ -2233,6 +2400,7 @@ export class AgentHarness<
   private async rebuildFromStorage(ctx: ContextImpl): Promise<void> {
     await this.pendingCheckpoints.get(ctx.id);
     const snapshot = await this.checkpointStore?.load(ctx.id).catch(() => null);
+    ctx.savedChildNamespaces = snapshot?.childNamespaces;
     ctx.allowItemTypes(snapshot?.customItemTypes ?? []);
     const itemSchemas = ctx.itemSchemas ?? this.itemSchemas;
     ctx.rebase(
@@ -2240,6 +2408,13 @@ export class AgentHarness<
         ? {
             items: itemSchemas.parseMany(snapshot.itemLog.items),
             occurrences: snapshot.occurrences,
+            responseItems: snapshot.responseItems && itemSchemas.parseMany(snapshot.responseItems),
+            namespaceItems: Object.fromEntries(
+              Object.entries(snapshot.namespaceItems ?? {}).map(([name, items]) => [
+                name,
+                itemSchemas.parseMany(items),
+              ]),
+            ),
           }
         : ctx.runBaseline(),
     );
@@ -2513,6 +2688,143 @@ export class AgentHarness<
     });
   }
 
+  /** Load the active layer set once per namespace in this execution. */
+  private async initLayerNamespace(ctx: ContextImpl): Promise<void> {
+    const { contextNamespace, layers } = ctx;
+    const owner = ctx.namespaceOwner();
+    if (owner.isolateNamespaces) {
+      owner.namespaceStorage ??= createInMemoryStorage({
+        swap: true,
+      });
+    }
+    const storage = owner.namespaceStorage ?? this.config.storage;
+    if (contextNamespace === undefined || !storage) {
+      return;
+    }
+    const leased = ctx.ledger?.writerTerm !== undefined;
+    if (leased || (!owner.isolateNamespaces && this.storedSessions.store)) {
+      this.requireNamedStorage(leased);
+    }
+    if (!layers?.length) {
+      return;
+    }
+    const active = layers.filter((layer) => {
+      for (let view: Context | null = ctx; view; view = view.parent) {
+        if (view.id === owner.id && !owner.isolateNamespaces) {
+          break;
+        }
+        if (this.layerStateStore.isDisabled?.(view.id, layer.id)) {
+          return false;
+        }
+        if (view.id === owner.id) {
+          break;
+        }
+      }
+      return true;
+    });
+    if (active.length !== layers.length) {
+      ctx.setNamespaceLayers(active);
+    }
+    const namespaces = owner.layerNamespaces;
+    const entry = namespaces.get(contextNamespace) ?? {
+      layers: new Map<string, ContextLayer>(),
+      initialized: false,
+    };
+    const conflict = active.find((layer) => {
+      const loaded = entry.layers.get(layer.id);
+      return loaded && loaded !== layer && owner.scopedLayerCount(contextNamespace, layer.id) > 1;
+    });
+    if (conflict) {
+      throw new NoeticConfigError({
+        code: 'WORKFLOW_VALIDATION_FAILED',
+        message: `Context '${contextNamespace}' has overlapping scoped layers named '${conflict.id}'.`,
+        hint: 'Use distinct layer IDs for different definitions in overlapping withContext scopes.',
+      });
+    }
+    entry.view = ctx;
+    const exec = this.toExecCtx(ctx);
+    ctx.noteScopedLineage(lineageKey(exec));
+    namespaces.set(contextNamespace, entry);
+    this.layerPlans.watch(ctx, active);
+    const ready = (entry.ready ?? Promise.resolve()).then(async () => {
+      const unseen = entry.initialized
+        ? active.filter((layer) => entry.layers.get(layer.id) === undefined)
+        : active;
+      if (unseen.length > 0) {
+        try {
+          for (const activeLayer of unseen) {
+            const layer = ctx.baseLayer(activeLayer);
+            const before =
+              leased && owner.isolateNamespaces ? await snapshotNamespace(ctx) : undefined;
+            try {
+              await initLayers({
+                layers: [
+                  layer,
+                ],
+                ctx: exec,
+                storage,
+                store: this.layerStateStore,
+                keep: true,
+                readOnly: leased,
+                guard: leased ? ctx.layerWriterGuard() : undefined,
+                active: () => !ctx.aborted,
+              });
+              if (ctx.aborted) {
+                throw new NoeticErrorImpl({
+                  kind: 'cancelled',
+                  reason: ctx.abortReason ?? 'context aborted',
+                });
+              }
+              entry.layers.set(layer.id, layer);
+            } catch (error) {
+              if (before) {
+                await rewindNamespaceState(ctx, before);
+              }
+              throw error;
+            }
+          }
+        } finally {
+          const seeded = leased && !ctx.aborted && (await seedNamespaceBaseline(ctx));
+          entry.baselinePending ||= seeded;
+        }
+      }
+      if (entry.baselinePending && !(await this.saveCheckpoint(ctx.checkpointOwner()))) {
+        await ctx.ledger?.verifyHeld();
+        throw new NoeticErrorImpl({
+          kind: 'ledger_write_failed',
+          executionId: rootIdOf(ctx),
+          path: 'snapshot',
+          cause: new Error('The named layer baseline could not be saved.'),
+        });
+      }
+      entry.baselinePending = false;
+      entry.initialized = true;
+    });
+    entry.ready = ready;
+    try {
+      await ready;
+    } finally {
+      if (entry.ready === ready) {
+        entry.ready = undefined;
+      }
+    }
+  }
+
+  private requireNamedStorage(leased: boolean, graph?: Step): void {
+    if (
+      (leased && this.config.storage?.swapGuarded && this.checkpointStore?.saveGuarded) ||
+      (graph && !hasNamedContext(graph))
+    ) {
+      return;
+    }
+    throw new NoeticConfigError({
+      code: 'WORKFLOW_VALIDATION_FAILED',
+      message:
+        'Durable named contexts require a turn lease, guarded storage and guarded checkpoints.',
+      hint: 'Run the workflow with harness.execute() using a storage adapter with swapGuarded and its default checkpoint store.',
+    });
+  }
+
   async initLayers(layers: ContextLayer[], ctx: Context, storage: StorageAdapter): Promise<void> {
     this.layerPlans.watch(ctx, layers);
     await initLayers({
@@ -2600,10 +2912,21 @@ export class AgentHarness<
         store: this.layerStateStore,
         itemSchemas: this.itemSchemas,
         forceAtomic: this.config.forceAtomicRecall,
-        cache: this.recallCache,
+        cache: this.recallCacheFor(ctx),
         ...opts,
       }),
     );
+  }
+
+  private recallCacheFor(ctx: Context): RecallCache {
+    if (ctx.contextNamespace !== undefined && ctx instanceof ContextImpl) {
+      const owner = ctx.namespaceOwner();
+      if (owner.isolateNamespaces) {
+        owner.namespaceRecallCache ??= createRecallCache();
+        return owner.namespaceRecallCache;
+      }
+    }
+    return this.recallCache;
   }
 
   /** Render a read-only preview and return its projected items. */
@@ -2626,7 +2949,7 @@ export class AgentHarness<
         log: ctx.itemLog,
         store: this.layerStateStore,
         storage,
-        recallCache: this.recallCache,
+        recallCache: this.recallCacheFor(ctx),
       }),
     );
   }
@@ -2641,6 +2964,66 @@ export class AgentHarness<
       store: this.layerStateStore,
     });
     this.layerPlans.forget(ctx.id);
+  }
+
+  private async disposeNamespaces(ctx: Context, aborted = false): Promise<void> {
+    if (!(ctx instanceof ContextImpl)) {
+      return;
+    }
+    const owner = ctx.namespaceOwner();
+    if (owner.id !== ctx.id) {
+      return;
+    }
+    for (const [contextNamespace, entry] of owner.layerNamespaces) {
+      if (entry.view?.aborted) {
+        clearNamedRecall(entry.view);
+      }
+      const writer =
+        !aborted && entry.view?.aborted ? owner.pendingNamespace(contextNamespace) : undefined;
+      // Take the entry before awaiting so cancellation and turn cleanup cannot both dispose it.
+      owner.layerNamespaces.delete(contextNamespace);
+      const dispose = async () => {
+        await writer;
+        await entry.ready?.catch(() => undefined);
+        const view = entry.view;
+        if (view) {
+          const layers = [
+            ...entry.layers.values(),
+          ].filter((layer) => layer !== undefined);
+          const exec = this.toExecCtx(view);
+          if (aborted) {
+            await completeLayers({
+              layers,
+              ctx: exec,
+              log: view.itemLog,
+              outcome: 'aborted',
+              store: this.layerStateStore,
+            });
+          }
+          await disposeLayers({
+            layers,
+            ctx: exec,
+            store: this.layerStateStore,
+          });
+        } else {
+          this.layerStateStore.cleanup(
+            layerStateId({
+              id: ctx.id,
+              contextNamespace,
+              namespaceBoundaryId: ctx.namespaceBoundaryId,
+            }),
+          );
+        }
+      };
+      if (writer) {
+        // A losing branch can finish its hook after the winner releases the turn lease.
+        void dispose().catch((error: unknown) => {
+          console.warn(`[noetic] context '${contextNamespace}' cleanup failed:`, error);
+        });
+      } else {
+        await dispose();
+      }
+    }
   }
 
   //#region Checkpoint boundaries
@@ -2886,6 +3269,7 @@ export class AgentHarness<
       return draining;
     }
     if (ctx.aborted) {
+      await this.saveCancellation(ctx);
       return undefined;
     }
     if (drainMs) {
@@ -2898,19 +3282,37 @@ export class AgentHarness<
   /** Abort `ctx`'s tree and tear its layers down. The abort happens before the first `await`. */
   private async cancelNow(ctx: Context, reason: string | undefined): Promise<void> {
     if (ctx.aborted) {
+      await this.saveCancellation(ctx);
       return;
     }
     // Snapshot the tree first: `abort()` cascades and clears each context's
     // child registry, so collecting afterwards would find nothing.
     const tree = collectContextTree(ctx);
+    const saved = this.saveCancellation(ctx);
     ctx.abort(reason);
-    for (const node of tree.reverse()) {
-      await this.teardownCancelledContext(node);
+    try {
+      if (saved) {
+        await saved;
+      }
+    } finally {
+      for (const node of tree.reverse()) {
+        await this.teardownCancelledContext(node);
+      }
+      // Cancellation completes the root execution (spec 06 Lifecycle): close
+      // its external channels so handles flip `closed` and streams end.
+      if (ctx.parent === null) {
+        this.channelStore.closeExecution(ctx.id);
+      }
     }
-    // Cancellation completes the root execution (spec 06 Lifecycle): close
-    // its external channels so handles flip `closed` and streams end.
-    if (ctx.parent === null) {
-      this.channelStore.closeExecution(ctx.id);
+  }
+
+  private saveCancellation(ctx: Context): Promise<void> | undefined {
+    const scope = laneBase(ctx);
+    if (scope instanceof ContextImpl && scope.harness === this) {
+      if (scope.parent !== null) {
+        return scope.ledger?.cancelSpawn(scope.dispatchPath());
+      }
+      return scope.ledger?.cancelSpawn()?.then(() => this.finishCancelledPark(scope));
     }
   }
 
@@ -2925,7 +3327,8 @@ export class AgentHarness<
     if (layers.length === 0) {
       return;
     }
-    await Promise.allSettled(this.runningHooks.get(ctx) ?? []);
+    await Promise.allSettled(this.runningHooks.get(laneBase(ctx)) ?? []);
+    await this.disposeNamespaces(ctx, true);
     await completeLayers({
       layers: [
         ...layers,
@@ -3026,10 +3429,14 @@ export class AgentHarness<
 
   /** Record `hook` as running on `ctx` until it settles (see `runningHooks`). */
   private trackHook<T>(ctx: Context, hook: Promise<T>): Promise<T> {
-    let running = this.runningHooks.get(ctx);
+    const owner =
+      ctx instanceof ContextImpl && ctx.contextNamespace !== undefined
+        ? ctx.namespaceOwner()
+        : laneBase(ctx);
+    let running = this.runningHooks.get(owner);
     if (!running) {
       running = new Set();
-      this.runningHooks.set(ctx, running);
+      this.runningHooks.set(owner, running);
     }
     running.add(hook);
     const forget = (): void => {

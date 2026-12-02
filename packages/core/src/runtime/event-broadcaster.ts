@@ -1,4 +1,35 @@
-import type { StreamEvent } from '@noetic-tools/types';
+import type { Item, SdkStreamEvent, StreamEvent } from '@noetic-tools/types';
+
+const deferredItems = new WeakMap<SdkStreamEvent, Item | null>();
+
+/** Record deferred completions without changing the SDK event delivered to consumers. */
+export function markDeferredItem(event: SdkStreamEvent, item?: Item): void {
+  deferredItems.set(event, item ?? null);
+}
+
+export function deferredItemOf(event: SdkStreamEvent): Item | null | undefined {
+  return deferredItems.get(event);
+}
+
+export function streamItemId(event: StreamEvent): string | undefined {
+  const { itemId, item } = event.data;
+  if (typeof itemId === 'string') {
+    return itemId;
+  }
+  return item && typeof item === 'object' && 'id' in item && typeof item.id === 'string'
+    ? item.id
+    : undefined;
+}
+
+/** An item completion, as opposed to an end of text, arguments or a response. */
+export function completeItemId(event: StreamEvent): string | undefined {
+  if (
+    !event.scope &&
+    (event.type === 'response.output_item.done' || event.type.endsWith(':item_appended'))
+  ) {
+    return streamItemId(event);
+  }
+}
 
 //#region Types
 

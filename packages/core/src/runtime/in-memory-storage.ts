@@ -1,4 +1,4 @@
-import type { StorageAdapter } from '@noetic-tools/context';
+import type { StorageAdapter, StorageGuard } from '@noetic-tools/types';
 import { frameworkCast } from '@noetic-tools/types';
 
 //#region Public API
@@ -26,19 +26,26 @@ export function createInMemoryStorage(options?: CreateInMemoryStorageOptions): S
   if (!options?.swap) {
     return base;
   }
+  // Single-threaded: nothing runs between the checks and the write.
+  async function swap<T>(
+    key: string,
+    prev: T | null,
+    next: T,
+    guard?: StorageGuard,
+  ): Promise<boolean> {
+    const stored = store.get(key);
+    const matches =
+      prev === null ? stored === undefined : JSON.stringify(stored) === JSON.stringify(prev);
+    if (!matches || (guard && !guard.check(store.get(guard.key) ?? null))) {
+      return false;
+    }
+    store.set(key, next);
+    return true;
+  }
   return {
     ...base,
-    // Single-threaded: nothing runs between the compare and the write.
-    async swap<T>(key: string, prev: T | null, next: T): Promise<boolean> {
-      const stored = store.get(key);
-      const matches =
-        prev === null ? stored === undefined : JSON.stringify(stored) === JSON.stringify(prev);
-      if (!matches) {
-        return false;
-      }
-      store.set(key, next);
-      return true;
-    },
+    swap,
+    swapGuarded: ({ key, prev, next, guard }) => swap(key, prev, next, guard),
   };
 }
 

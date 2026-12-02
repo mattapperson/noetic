@@ -39,7 +39,7 @@ import type {
   ToolIdentity,
 } from '@noetic-tools/types';
 import { createMessage, frameworkCast, toolIdentityData } from '@noetic-tools/types';
-import type { EmitOption } from '../runtime/broadcaster-utils';
+import type { EmitOption, EventSink } from '../runtime/broadcaster-utils';
 import {
   emitFrameworkEvent,
   emitOn,
@@ -47,7 +47,6 @@ import {
   shouldEmit,
 } from '../runtime/broadcaster-utils';
 import { ContextImpl } from '../runtime/context-impl';
-import type { EventBroadcaster } from '../runtime/event-broadcaster';
 import { offerStop } from '../runtime/nested-agents';
 import { errorMessage } from '../util/error-message';
 import type { ToolCallUpdate } from './acp-activity';
@@ -277,7 +276,7 @@ function blockText(
 }
 
 export class AcpEventBridge {
-  private readonly broadcaster?: EventBroadcaster;
+  private readonly broadcaster?: EventSink;
   private readonly agentName: string;
   private readonly stepId: string;
   private readonly emitOption: EmitOption | undefined;

@@ -12,12 +12,49 @@
  * resumes on a new harness still applies the steers it had not applied yet.
  */
 
-import type { StorageAdapter } from '@noetic-tools/context';
+import type { StorageAdapter, StorageGuard } from '@noetic-tools/types';
 import { z } from 'zod';
 
 //#region Schema
 
-const SessionRecordSchema = z.object({
+const TranscriptSchema = z.object({
+  provider: z.string(),
+  namespace: z.string().optional(),
+  binding: z.string(),
+  generation: z.string(),
+  executionId: z.string(),
+  sessionId: z.string(),
+  boundary: z.number().int().nonnegative(),
+  digest: z.string(),
+});
+
+/** @internal What a provider has acknowledged through a completed prompt. */
+export type Transcript = z.infer<typeof TranscriptSchema>;
+
+const InvocationSchema = z.object({
+  id: z.string(),
+  fence: z.number().int().nonnegative(),
+  executionId: z.string(),
+  revision: z.string(),
+  completedAt: z.number().optional(),
+  input: z.array(z.unknown()).optional(),
+  digest: z.string().optional(),
+  status: z.enum([
+    'pending',
+    'queued',
+    'running',
+    'completed',
+    'failed',
+    'withdrawn',
+  ]),
+  text: z.string().optional(),
+});
+
+/** @internal A durable handoff and its receipt. */
+export type Invocation = z.infer<typeof InvocationSchema>;
+
+/** @internal */
+export const SessionRecordSchema = z.object({
   /**
    * The lease term of the last turn that wrote this record (spec 23 § One writer per
    * turn). A turn holding a lower term was replaced, and its writes are refused.
@@ -25,6 +62,11 @@ const SessionRecordSchema = z.object({
   term: z.number().int().nonnegative().optional(),
   /** The thread's history after its last finished turn. */
   items: z.array(z.unknown()),
+  responseItems: z.array(z.unknown()).optional(),
+  namespaceItems: z.record(z.string(), z.array(z.unknown())).optional(),
+  invocations: z.array(InvocationSchema).optional(),
+  transcripts: z.array(TranscriptSchema).optional(),
+  retired: z.literal(true).optional(),
   /** What the thread's turns have spent, summed as each turn settles. */
   usage: z
     .object({
@@ -39,6 +81,8 @@ const SessionRecordSchema = z.object({
   turn: z
     .object({
       executionId: z.string(),
+      invocationId: z.string().optional(),
+      answerReady: z.literal(true).optional(),
       /** The ids of the messages the turn delivers, in order. */
       messageIds: z.array(z.string()),
       /** The delivered items, kept even if the first checkpoint write fails. */
@@ -194,6 +238,13 @@ export interface SessionStore {
    * Absent on storage that cannot compare-and-set.
    */
   swap?: (threadId: string, prev: unknown, next: SessionRecord) => Promise<boolean>;
+  swapGuarded?: (write: {
+    key: string;
+    prev: unknown;
+    next: SessionRecord;
+    guard: StorageGuard;
+  }) => Promise<boolean>;
+  allows(guard: StorageGuard): Promise<boolean>;
   /** The ids of every thread with a stored record. */
   threads(): Promise<string[]>;
 }
@@ -201,6 +252,7 @@ export interface SessionStore {
 /** @internal */
 export function createSessionStore(storage: StorageAdapter): SessionStore {
   const swap = storage.swap?.bind(storage);
+  const guarded = storage.swapGuarded?.bind(storage);
   return {
     load: async (threadId) => {
       const raw = await storage.get<unknown>(sessionKey(threadId));
@@ -219,6 +271,7 @@ export function createSessionStore(storage: StorageAdapter): SessionStore {
     save: async (threadId, record) => {
       await storage.set(sessionKey(threadId), record);
     },
+    allows: async (guard) => guard.check(await storage.get(guard.key)),
     read: async (threadId) => {
       const raw = await storage.get<unknown>(sessionKey(threadId));
       const parsed = raw === null ? undefined : SessionRecordSchema.safeParse(raw);
@@ -230,6 +283,15 @@ export function createSessionStore(storage: StorageAdapter): SessionStore {
     ...(swap
       ? {
           swap: (threadId, prev, next) => swap(sessionKey(threadId), prev, next),
+        }
+      : {}),
+    ...(guarded
+      ? {
+          swapGuarded: (write) =>
+            guarded({
+              ...write,
+              key: sessionKey(write.key),
+            }),
         }
       : {}),
     threads: async () =>

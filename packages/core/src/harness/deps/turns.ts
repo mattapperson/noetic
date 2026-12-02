@@ -1,14 +1,21 @@
 // Dependencies for starting, running, and closing a harness turn.
+
+export type { ContextInvocations, EnsureContextWake } from '../../runtime/durable/invocations';
+export {
+  bindContextRunHost,
+  isContextThread,
+  queuedInvocation,
+} from '../../runtime/durable/invocations';
 export { stopNestedAgent } from '../../runtime/nested-agents';
 export type { OutputSnapshot } from '../../runtime/output-store';
 export { OutputStore } from '../../runtime/output-store';
 export { awaitApproval } from '../../runtime/tool-approval';
-export { closeHarness, closeRunAgents } from '../harness-lifetime';
+export { closeHarness, closeRunAgents, closeThreadAgents } from '../harness-lifetime';
 export { buildItemSchemaRegistry, harnessItemSchemas } from '../model-schema';
 export type { ReadDecision } from '../read-decision';
 export { readDecision } from '../read-decision';
 export type { Session, TurnTools } from '../session';
-export { createSession, keepForLater } from '../session';
+export { answerRecorded, createSession, keepForLater, wakeKept } from '../session';
 export { LEASE_WAIT_MARGIN_MS, SessionStoreOps, storedTurnOf } from '../session-store-ops';
 export { StoredFlows } from '../stored-flows';
 export type { StoredTurnRecord } from '../thread-record';

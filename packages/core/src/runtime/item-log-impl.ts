@@ -5,7 +5,11 @@ export class ItemLogImpl implements ItemLog {
   private readonly _items: Item[] = [];
   private _frozenCache: ReadonlyArray<Item> | null = null;
 
-  constructor(private itemSchemas: ItemSchemaRegistry = defaultItemSchemaRegistry) {}
+  constructor(
+    private itemSchemas: ItemSchemaRegistry = defaultItemSchemaRegistry,
+    private readonly onAppend?: (item: Item) => void,
+    private readonly freezeItems = false,
+  ) {}
 
   /**
    * @internal
@@ -37,13 +41,40 @@ export class ItemLogImpl implements ItemLog {
   replace(items: ReadonlyArray<Item>): void {
     this._items.length = 0;
     for (const item of items) {
-      this._items.push(this.itemSchemas.parse(item));
+      this._items.push(this.save(item));
     }
     this._frozenCache = null;
   }
 
   append(item: Item): void {
-    this._items.push(this.itemSchemas.parse(item));
+    const saved = this.save(item);
+    this._items.push(saved);
     this._frozenCache = null;
+    this.onAppend?.(saved);
+  }
+
+  truncate(length: number): void {
+    this._items.length = length;
+    this._frozenCache = null;
+  }
+
+  private save(item: Item): Item {
+    const parsed = this.itemSchemas.parse(item);
+    if (!this.freezeItems) {
+      return parsed;
+    }
+    const copy = structuredClone(parsed);
+    freezeItem(copy);
+    return copy;
+  }
+}
+
+/** Named history is append-only, including nested message content. */
+function freezeItem(value: unknown): void {
+  if (value && typeof value === 'object' && !Object.isFrozen(value)) {
+    Object.freeze(value);
+    for (const child of Object.values(value)) {
+      freezeItem(child);
+    }
   }
 }

@@ -1,3 +1,4 @@
+import { bindLayerStorage, snapshotLayerRead } from '@noetic-tools/context';
 import type {
   AnchorPin,
   ContextCacheConfig,
@@ -138,7 +139,9 @@ export async function prepareBandedView(params: PrepareBandedViewParams): Promis
   const overPressure =
     deltaTokens > Math.max(MIN_PRESSURE_TOKENS, config.deltaBudgetFraction * anchorTokens);
 
-  if (!params.readOnly && (undescribed || overPressure)) {
+  const current =
+    params.execCtx.contextNamespace === undefined || params.store.epochs.get(key) === epoch;
+  if (current && !params.readOnly && (undescribed || overPressure)) {
     return rebuildOnFreshEpoch({
       ...params,
       config,
@@ -695,13 +698,15 @@ async function tryRenderDelta(entry: StaleAnchor, ctx: ExecutionContext): Promis
   }
   try {
     const timeout = entry.layer.timeouts?.recall ?? 5e3;
+    const view = bindLayerStorage(ctx, entry.layer.id);
+    const named = ctx.contextNamespace !== undefined;
     const rendered = await withTimeout(
       hook({
-        prev: entry.prev,
-        next: entry.next,
-        prevState: entry.prevState,
-        state: ctx.readLayerState(entry.layer.id),
-        ctx,
+        prev: named ? structuredClone(entry.prev) : entry.prev,
+        next: named ? structuredClone(entry.next) : entry.next,
+        prevState: named ? snapshotLayerRead(entry.prevState) : entry.prevState,
+        state: view.readLayerState(entry.layer.id),
+        ctx: view,
         budget: entry.budget,
       }),
       timeout,

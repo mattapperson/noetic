@@ -1,8 +1,15 @@
-import { frameworkCast, isNoeticError, NoeticConfigError } from '@noetic-tools/types';
+import {
+  frameworkCast,
+  isNoeticError,
+  NoeticConfigError,
+  NoeticErrorImpl,
+} from '@noetic-tools/types';
+import { ZodError } from 'zod';
 import { turnEndingIn } from '../interpreter/turn-ending';
 import { emitFrameworkEvent } from '../runtime/broadcaster-utils';
 import type { HeldCalls } from '../runtime/held-calls';
 import { toHeldCall } from '../runtime/held-calls';
+import type { ParkResult } from '../runtime/session-runner';
 import { SessionRunner } from '../runtime/session-runner';
 import type { ConnectionGate } from './connection-gate';
 import type { QueuedMessage, SessionCtxExtension, TurnLeaseOptions } from './deps/runtime';
@@ -10,17 +17,21 @@ import {
   ContextImpl,
   heldElsewhereUntil,
   INTERRUPT_REASON,
+  inputToItems,
   isSteer,
   PARK_REASON,
   rootIdOf,
+  storedCancellation,
   TurnLease,
 } from './deps/runtime';
 import type {
   Context,
   ContextData,
+  ContextLayer,
   ExecuteOptions,
   FlowRebuildFailure,
   Item,
+  ItemSchemaRegistry,
   KeptSteers,
   Step,
   Tool,
@@ -42,6 +53,8 @@ export interface Session {
   readonly runner: SessionRunner;
   /** The thread's history between turns. Used only when durability is off. */
   accumulatedItems: Item[];
+  namespaceItems?: Record<string, Item[]>;
+  responseItems?: Item[];
   /** The thread's stored session, when durability is on — then the only record. */
   readonly record?: ThreadRecord;
   /** The lease the turn in flight runs under, when storage can compare-and-set. */
@@ -51,7 +64,7 @@ export interface Session {
   /** The `execute()` options of the turn in flight, to resume it with if it parks. */
   turnOptions?: ExecuteOptions;
   /** The flow the turn in flight runs: the harness's, or the stored one it began under. */
-  turnGraph?: Step<ContextData, string, string>;
+  turnFlow?: TurnFlow;
   /** The message ids of the turn in flight: what its cuts are counted by. */
   turnMessageIds?: ReadonlyArray<string>;
   /**
@@ -63,13 +76,22 @@ export interface Session {
 }
 
 /** Keep `message` in storage for after the thread's parked turn, with its options. */
-export function keepForLater(
-  session: Session,
-  record: ThreadRecord,
-  message: QueuedMessage,
-): Promise<void> {
-  session.keptOptions.set(message.id, message.options);
-  return record.keepQueued(message);
+export async function keepForLater({
+  session,
+  record,
+  message,
+  parked,
+}: {
+  session: Session;
+  record: ThreadRecord;
+  message: QueuedMessage;
+  parked?: string;
+}): Promise<boolean> {
+  const kept = await record.keepQueued(message, parked);
+  if (kept) {
+    session.keptOptions.set(message.id, message.options);
+  }
+  return kept;
 }
 
 /** Keep queued messages with a paused turn. An interrupt still starts a replacement. */
@@ -80,7 +102,11 @@ async function keepQueuedMessages(session: Session, record: ThreadRecord): Promi
       interrupts.push(queued);
       continue;
     }
-    await keepForLater(session, record, queued);
+    await keepForLater({
+      session,
+      record,
+      message: queued,
+    });
   }
   // An interrupt replaces the turn, parked or not: it stays for the runner to start.
   for (const interrupt of interrupts.reverse()) {
@@ -113,6 +139,11 @@ interface SessionHost {
     _connectionViews: ReturnType<ConnectionGate['turnViews']>['layers'];
     _broadcaster: SessionRunner['broadcaster'];
   }): Context;
+  turnSchemas(
+    graph: Step | undefined,
+    layers: readonly ContextLayer[] | undefined,
+    extra: readonly ContextLayer[],
+  ): ItemSchemaRegistry;
   start(): Promise<void>;
   run(graph: Step<ContextData, string, string>, ctx: Context): Promise<string>;
   setTurnTools(ctx: Context, tools: TurnTools): void;
@@ -124,6 +155,7 @@ interface SessionHost {
   holds: HeldCalls;
   announceWakeTime(): Promise<void>;
   announceWakeTimeQuietly(): Promise<void>;
+  disposeNamespaces(ctx: Context): Promise<void>;
   wakeIfAnswered(threadId: string, executionId: string): Promise<void>;
   wake(opts: { threadId: string; options?: ExecuteOptions }): Promise<string[]>;
   now(): number;
@@ -138,6 +170,7 @@ export function createSession(
   threadId: string,
   record: ThreadRecord | undefined,
 ): Session {
+  const guarded = host.leaseOptions?.storage.swapGuarded ? host.leaseOptions : undefined;
   const session: Session = {
     accumulatedItems: [],
     keptOptions: new Map(),
@@ -145,50 +178,27 @@ export function createSession(
     runner: new SessionRunner({
       threadId,
       agentName: host.agentName,
-      // The first queued message in a batch establishes `resourceId` /
-      // `state` / `context` for the turn. If multiple messages are drained
-      // together (queue flush), later messages' values for these fields
-      // are ignored. `deliveryMode` is resolved per-message at enqueue
-      // time and doesn't apply here.
-      createContext: async (items, _turnId, messages) => {
-        // One harness drives a thread's turn: take its lease before reading anything.
-        const lease =
-          record && host.leaseOptions
-            ? await TurnLease.take(host.leaseOptions, threadId, {
-                // Aborting the thread ends the wait for a lease held elsewhere.
-                signal: session.runner.signal,
-                // A lease record that was deleted must not start again below the
-                // term the thread's own record was last written at.
-                above: await record.term(),
-              })
-            : undefined;
-        record?.hold(lease);
-        session.lease = lease;
-        try {
-          if (
-            record &&
-            (await setAside({
+      saveAbort: guarded
+        ? () => {
+            const ctx = session.runner.context;
+            return ctx instanceof ContextImpl ? ctx.ledger?.cancelSpawn() : session.lease?.cancel();
+          }
+        : undefined,
+      parkEnd: guarded
+        ? (ctx) =>
+            endPark({
               host,
               session,
-              record,
-              messages,
-            }))
-          ) {
-            await releaseLease(session);
-            return undefined;
-          }
-          return await buildTurnContext({
-            host,
-            session,
-            items,
-            messages,
-            lease,
-          });
-        } catch (error) {
-          await releaseLease(session);
-          throw error;
-        }
-      },
+              ctx,
+              lease: guarded,
+            })
+        : undefined,
+      createContext: (delivered) =>
+        openTurn({
+          host,
+          session,
+          delivered,
+        }),
       runTurn: async (ctx, _turn, signal) => {
         try {
           return await runTurn({
@@ -197,8 +207,21 @@ export function createSession(
             ctx,
             signal,
           });
+        } catch (error) {
+          if (
+            isNoeticError(error) &&
+            error.noeticError.kind === 'cancelled' &&
+            (await session.lease?.cancelledNow())
+          ) {
+            await closeCancelledTurn(host, session, ctx);
+          }
+          throw error;
         } finally {
-          await releaseLease(session);
+          try {
+            await host.disposeNamespaces(ctx);
+          } finally {
+            await releaseLease(session);
+          }
           // An answer that landed while this harness still held the lease could not
           // wake the turn. Now that it is free, do that.
           if (parkedUntil(ctx) !== undefined) {
@@ -209,7 +232,7 @@ export function createSession(
       cutOf: (ctx) => host.cutOfContext.get(ctx),
       heldCalls: async (ctx) =>
         (await host.holds.list(rootIdOf(ctx)))
-          .filter((held) => held.resolution === undefined)
+          .filter((held) => !held.private && held.resolution === undefined)
           .map(toHeldCall),
       // Stored totals are the session's usage; the runner only mirrors them.
       onTurnUsage: record
@@ -221,6 +244,275 @@ export function createSession(
   };
 
   return session;
+}
+
+/** Read the exact turn before reporting a park that another runner could have woken or cancelled. */
+async function endPark({
+  host,
+  session,
+  ctx,
+  lease,
+}: {
+  host: SessionHost;
+  session: Session;
+  ctx: Context;
+  lease: TurnLeaseOptions;
+}): Promise<ParkResult> {
+  const { record } = session;
+  const { threadId } = ctx;
+  const cancelled = await storedCancellation(lease, threadId, ctx.id);
+  const saved = await record?.parkResult(ctx.id);
+  if (saved?.kind === 'completed' || !cancelled) {
+    return (
+      saved ?? {
+        kind: 'cancelled',
+      }
+    );
+  }
+  await record?.drop(ctx.id);
+  host.parkWatchers?.stop(threadId, ctx.id);
+  await wakeKept(session, {
+    cancelled: ctx,
+  });
+  await host.announceWakeTimeQuietly();
+  return {
+    kind: 'cancelled',
+  };
+}
+
+/** Take the writer lease before claiming saved inputs or restoring the exact wake. */
+async function openTurn({
+  host,
+  session,
+  delivered,
+}: {
+  host: SessionHost;
+  session: Session;
+  delivered: readonly QueuedMessage[];
+}) {
+  const { record, runner } = session;
+  const { threadId } = runner;
+  const lease =
+    record && host.leaseOptions
+      ? await TurnLease.take(host.leaseOptions, threadId, {
+          signal: runner.signal,
+          above: await record.term(),
+        })
+      : undefined;
+  record?.hold(lease);
+  session.lease = lease;
+  let opened = false;
+  let stored: StoredTurnRecord | undefined;
+  try {
+    if (!(await keptStillQueued(record, delivered))) {
+      return undefined;
+    }
+    const resumeId = delivered[0]?.resumeId;
+    const messages =
+      record && lease && host.leaseOptions?.storage.swapGuarded && resumeId === undefined
+        ? await freshDelivery({
+            session,
+            record,
+            messages: delivered,
+            agentName: host.agentName,
+          })
+        : delivered;
+    if (messages.length === 0) {
+      return undefined;
+    }
+    const pinned = resumeId !== undefined;
+    stored = pinned ? await pinnedTurn(session, messages, resumeId) : undefined;
+    if (pinned && !stored) {
+      return undefined;
+    }
+    if (
+      record &&
+      !messages[0]?.kept &&
+      (await setAside({
+        host,
+        session,
+        record,
+        messages,
+      }))
+    ) {
+      return undefined;
+    }
+    const items = messages.flatMap((message) => inputToItems(message.input));
+    const ctx = await buildTurnContext({
+      host,
+      session,
+      items,
+      messages,
+      lease,
+      stored,
+    });
+    opened = true;
+    return {
+      ctx,
+      items,
+      messages,
+    };
+  } catch (error) {
+    if (stored?.invocationId && invalidSetup(error)) {
+      const turn = stored;
+      if (await record?.rejectInvocation(turn.executionId, () => host.flows.ownsTurn(turn))) {
+        await host.announceWakeTimeQuietly();
+      }
+    }
+    throw error;
+  } finally {
+    if (!opened) {
+      await releaseLease(session);
+    }
+  }
+}
+
+function invalidSetup(error: unknown): boolean {
+  if (error instanceof NoeticConfigError) {
+    return error.code !== 'CONTEXT_ENTRY_UNAVAILABLE' && error.code !== 'CONTEXT_REVISION_MISMATCH';
+  }
+  return (
+    error instanceof ZodError ||
+    (isNoeticError(error) && error.noeticError.kind === 'item_schema_mismatch')
+  );
+}
+
+async function keptStillQueued(
+  record: ThreadRecord | undefined,
+  messages: readonly QueuedMessage[],
+) {
+  if (!messages[0]?.kept) {
+    return true;
+  }
+  const queued = new Set((await record?.steers('idle'))?.map((message) => message.id));
+  return messages.every((message) => queued.has(message.id));
+}
+
+async function pinnedTurn(session: Session, messages: readonly QueuedMessage[], resumeId?: string) {
+  const stored = await session.record?.redelivered(messages.map((message) => message.id));
+  checkWake(resumeId, stored?.executionId);
+  if (stored) {
+    session.lease?.bind(stored.executionId);
+    session.runner.savePendingAbort();
+  }
+  return stored;
+}
+
+function checkWake(resumeId: string | undefined, executionId: string | undefined): void {
+  if (resumeId !== undefined && resumeId !== executionId) {
+    throw new NoeticErrorImpl({
+      kind: 'cancelled',
+      reason: 'The stored turn ended before it could resume.',
+    });
+  }
+}
+
+/** Route stored follow-ups through the regular runner after an aborted park. */
+export async function wakeKept(
+  session: Session,
+  {
+    cancelled,
+    options,
+  }: {
+    cancelled?: Context;
+    options?: ExecuteOptions;
+  } = {},
+): Promise<boolean> {
+  const { runner, record, keptOptions } = session;
+  const ready = () =>
+    (runner.getStatus().kind === 'idle' ||
+      (runner.context === cancelled && cancelled !== undefined)) &&
+    runner.queue.size === 0;
+  if (!record || !ready()) {
+    return false;
+  }
+  const messages = await record.steers('idle');
+  if (messages.length === 0 || !ready()) {
+    return false;
+  }
+  runner.queue.enqueueAll(
+    messages.map((message) => ({
+      ...message,
+      kept: true,
+      options: {
+        ...(keptOptions.get(message.id) ?? message.options),
+        ...options,
+      },
+    })),
+  );
+  return true;
+}
+
+/** Answer a retry with the result that its finished turn left in the session. */
+export async function answerRecorded({
+  session,
+  record,
+  id,
+  text,
+}: {
+  session: Session;
+  record: ThreadRecord;
+  id: string;
+  text: string;
+}): Promise<void> {
+  session.runner.answerWith(
+    {
+      items: await record.responseHistory(),
+      usage: {
+        inputTokens: 0,
+        outputTokens: 0,
+      },
+      text,
+      replayed: true,
+    },
+    id,
+  );
+}
+
+/** A queued retry may have finished elsewhere while this runner waited for its lease. */
+async function freshDelivery({
+  session,
+  record,
+  messages,
+  agentName,
+}: {
+  session: Session;
+  record: ThreadRecord;
+  messages: readonly QueuedMessage[];
+  agentName: string;
+}): Promise<readonly QueuedMessage[]> {
+  const answers = await record.answersFor(messages.map((message) => message.id));
+  const dropped = messages[0]?.kept
+    ? messages.filter(
+        (message) =>
+          !answers.has(message.id) &&
+          dropSteer(message, message.options.keptSteers, session.keptOptions.has(message.id)),
+      )
+    : [];
+  const skip = new Set([
+    ...answers.keys(),
+    ...dropped.map((message) => message.id),
+  ]);
+  if (messages[0]?.kept && skip.size > 0) {
+    if (!(await record.dropKept(skip))) {
+      return [];
+    }
+    for (const message of dropped) {
+      tellSteerDropped(session, agentName, message.id);
+    }
+  }
+  const fresh = messages.filter((message) => !skip.has(message.id));
+  const id = messages.at(-1)?.id;
+  const text = id === undefined ? undefined : answers.get(id);
+  if (fresh.length === 0 && id !== undefined && text !== undefined) {
+    await answerRecorded({
+      session,
+      record,
+      id,
+      text,
+    });
+  }
+  return fresh;
 }
 //#endregion
 
@@ -249,6 +541,10 @@ async function keepHistory({
     host.cuts?.forget(threadId);
     return;
   }
+  if (ctx instanceof ContextImpl) {
+    session.namespaceItems = ctx.namespaceItems();
+    session.responseItems = ctx.responseHistory();
+  }
   session.accumulatedItems = [
     ...ctx.itemLog.items,
   ];
@@ -260,41 +556,66 @@ async function buildTurnContext({
   items,
   messages,
   lease,
+  stored,
 }: {
   host: SessionHost;
   session: Session;
   items: ReadonlyArray<Item>;
   messages: ReadonlyArray<QueuedMessage>;
   lease: TurnLease | undefined;
+  stored?: StoredTurnRecord;
 }): Promise<Context> {
   const { record } = session;
   const { threadId } = session.runner;
+  const kept = messages[0]?.kept;
+  const previous = kept ? undefined : record;
   const perTurnOptions: ExecuteOptions = messages[0]?.options ?? {};
   // The turn is starting or resuming here: nothing needs to watch over it.
   session.turnOptions = perTurnOptions;
   host.parkWatchers?.stop(threadId);
   const delivered = messages.map((m) => m.id);
-  const turn = await record?.redelivered(delivered);
+  const turn = stored ?? (await previous?.redelivered(delivered));
+  if (turn) {
+    lease?.bind(turn.executionId);
+    session.runner.savePendingAbort();
+  }
   const messageIds = turn?.messageIds ?? delivered;
   session.turnMessageIds = messageIds;
-  const history = record ? await record.history() : session.accumulatedItems;
   const flow = await turnFlow({
     host,
     session,
     turn,
   });
-  session.turnGraph = frameworkCast<Step<ContextData, string, string> | undefined>(flow.graph);
+  session.turnFlow = flow;
   const { graph } = flow;
+  const contextLayers = perTurnOptions.contextLayers;
   const views = host.connections.turnViews(perTurnOptions.connections, graph);
+  const itemSchemas =
+    turn?.invocationId !== undefined
+      ? host.turnSchemas(graph, contextLayers, [
+          ...(perTurnOptions.extraContextLayers ?? []),
+          ...views.layers,
+        ])
+      : undefined;
   // A re-delivery of a cut-off turn's messages picks that turn up where it died.
-  const resumed = await record?.resume(
+  const resumed = await previous?.resume(
     delivered,
     {
       state: perTurnOptions.state,
-      contextLayers: perTurnOptions.contextLayers,
+      contextLayers,
+      ...(turn?.invocationId === undefined
+        ? {}
+        : {
+            extraContextLayers: perTurnOptions.extraContextLayers,
+            _connectionViews: views.layers,
+          }),
       _broadcaster: session.runner.broadcaster,
+      _itemSchemas: itemSchemas,
     },
-    items,
+    {
+      items,
+      executionId: turn?.executionId,
+    },
   );
   if (turn && !resumed) {
     throw new Error(`The input for turn '${turn.executionId}' could not be recovered.`);
@@ -303,13 +624,13 @@ async function buildTurnContext({
     resumed ??
     host.createContext({
       items: [
-        ...history,
+        ...(record ? await record.history() : session.accumulatedItems),
         ...items,
       ],
       threadId,
       resourceId: perTurnOptions.resourceId,
       state: perTurnOptions.state,
-      contextLayers: perTurnOptions.contextLayers,
+      contextLayers,
       extraContextLayers: perTurnOptions.extraContextLayers,
       _connectionViews: views.layers,
       _broadcaster: session.runner.broadcaster,
@@ -318,9 +639,40 @@ async function buildTurnContext({
   if (flow.version !== host.flows.own.version && ctx instanceof ContextImpl) {
     ctx.ledger?.runAs(flow.version);
   }
+  if (ctx instanceof ContextImpl) {
+    ctx.invocationId = turn?.invocationId;
+    if (!resumed) {
+      ctx.namespaceInput = items;
+      const prior = await record?.stored();
+      const saved = prior?.namespaceItems;
+      const history = prior?.responseItems
+        ? (ctx.itemSchemas?.parseMany(prior.responseItems) ??
+          frameworkCast<Item[]>(prior.responseItems))
+        : session.responseItems;
+      ctx.loadResponseHistory(
+        history && [
+          ...history,
+          ...items,
+        ],
+      );
+      ctx.loadNamespaceItems(
+        saved
+          ? Object.fromEntries(
+              Object.entries(saved).map(([name, history]) => [
+                name,
+                ctx.itemSchemas?.parseMany(history) ?? frameworkCast<Item[]>(history),
+              ]),
+            )
+          : (session.namespaceItems ?? {}),
+      );
+    }
+  }
   bindLease(ctx, lease, host.parkGraceMs);
+  if (lease?.cancelled) {
+    return ctx;
+  }
   // A resumed context was made without the turn's view layers.
-  if (!resumed) {
+  if (!resumed || turn?.invocationId !== undefined) {
     views.bind(ctx);
   }
   frameworkCast<Context & SessionCtxExtension>(ctx)._sessionQueue = session.runner.queue;
@@ -346,6 +698,8 @@ async function buildTurnContext({
       inputItems: items,
       flow,
       keptSteers: perTurnOptions.keptSteers,
+      resumeId: turn?.executionId,
+      queued: kept,
     });
   }
   // A turn on record can be cut off from here on. A host that sleeps between
@@ -381,9 +735,6 @@ async function storeTurnFlow({
 }): Promise<string | undefined> {
   const prior = await record.turn();
   const held = prior?.executionId === ctx.id ? prior : undefined;
-  if (prior?.flow !== undefined && !held) {
-    await host.flows.drop(prior.executionId);
-  }
   const { stored } = flow;
   if (!stored) {
     if (held?.flow !== undefined) {
@@ -414,6 +765,14 @@ async function turnFlow({
   turn: StoredTurnRecord | undefined;
 }): Promise<BegunFlow> {
   const { own } = host.flows;
+  const { threadId } = session.runner;
+  if (turn?.invocationId !== undefined && turn.version !== own.version) {
+    throw new NoeticConfigError({
+      code: 'CONTEXT_REVISION_MISMATCH',
+      message: 'The context invocation is pinned to another flow revision.',
+      hint: 'Wake the invocation with a harness built for the saved revision.',
+    });
+  }
   if (
     turn?.version === undefined ||
     turn.flow === undefined ||
@@ -421,7 +780,6 @@ async function turnFlow({
   ) {
     return own;
   }
-  const { threadId } = session.runner;
   const rebuilt = await host.flows.rebuild(turn.executionId, turn.version, turn.flow);
   if (rebuilt === undefined) {
     return own;
@@ -453,9 +811,22 @@ async function closeOutPark(host: SessionHost, session: Session, ctx: Context): 
   if (wakeAt === undefined || !record) {
     return false;
   }
-  await keepQueuedMessages(session, record);
   const until = Number.isFinite(wakeAt) ? wakeAt : undefined;
-  await record.park(ctx, until);
+  const queue = session.runner.queue;
+  const queued = queue.drainAll();
+  const waiting = queued.filter((message) => message.deliveryMode !== 'interrupt');
+  let putBack = queued;
+  try {
+    await record.park(ctx, until, waiting);
+    putBack = queued.filter((message) => message.deliveryMode === 'interrupt');
+    for (const message of waiting) {
+      session.keptOptions.set(message.id, message.options);
+    }
+  } finally {
+    for (const message of putBack.reverse()) {
+      queue.prepend(message);
+    }
+  }
   host.cuts?.forget(threadId);
   await host.connections.release(ctx.id);
   host.parkWatchers?.watch(threadId, {
@@ -480,7 +851,20 @@ async function runTurn({
   signal: AbortSignal;
 }): Promise<string> {
   const { threadId } = session.runner;
-  const graph = session.turnGraph;
+  const cancelled = await session.lease?.cancelledNow().catch(async (error: unknown) => {
+    await host.connections.release(ctx.id);
+    throw error;
+  });
+  if (cancelled) {
+    const reason = 'The turn was cancelled before recovery.';
+    ctx.abort(reason);
+    throw new NoeticErrorImpl({
+      kind: 'cancelled',
+      reason,
+    });
+  }
+  const flow = session.turnFlow;
+  const graph = frameworkCast<Step<ContextData, string, string> | undefined>(flow?.graph);
   if (!graph) {
     await host.connections.release(ctx.id);
     throw new NoeticConfigError({
@@ -535,6 +919,21 @@ async function runTurn({
   host.parkWatchers?.forget(threadId, ctx.id);
   await host.announceWakeTimeQuietly();
   return result;
+}
+
+/** Finish the exact cancelled execution and keep any accepted follow-ups runnable. */
+async function closeCancelledTurn(
+  host: SessionHost,
+  session: Session,
+  ctx: Context,
+): Promise<void> {
+  await host.connections.release(ctx.id);
+  await session.record?.dropCancelledRun(ctx.id);
+  await wakeKept(session, {
+    cancelled: ctx,
+    options: session.turnOptions,
+  });
+  await host.announceWakeTimeQuietly();
 }
 
 async function failTurn({
@@ -595,7 +994,11 @@ async function failTurn({
     await host.holds.clear(ctx.id);
   }
   if (record && !replaced && ctx.abortReason !== INTERRUPT_REASON) {
-    await record.stop(ctx, error instanceof Error ? error.message : String(error), host.now());
+    if (await record.endFailedInvocation(ctx)) {
+      await host.announceWakeTimeQuietly();
+      throw error;
+    }
+    await record.stop(ctx, String(error instanceof Error ? error.message : error), host.now());
   }
   await host.announceWakeTimeQuietly();
   throw error;
@@ -737,6 +1140,8 @@ async function beginStoredTurn({
   inputItems,
   flow,
   keptSteers,
+  resumeId,
+  queued,
 }: {
   host: SessionHost;
   session: Session;
@@ -746,6 +1151,8 @@ async function beginStoredTurn({
   inputItems: ReadonlyArray<Item>;
   flow: BegunFlow;
   keptSteers: KeptSteers | undefined;
+  resumeId?: string;
+  queued?: true;
 }): Promise<void> {
   const stored = await storeTurnFlow({
     host,
@@ -771,6 +1178,8 @@ async function beginStoredTurn({
       {
         removed: removed.map((steer) => steer.id),
         inputItems,
+        resumeId,
+        kept: queued,
       },
     );
   } catch (error) {
@@ -778,6 +1187,9 @@ async function beginStoredTurn({
     throw error;
   }
 
+  for (const id of messageIds) {
+    session.keptOptions.delete(id);
+  }
   for (const message of kept) {
     session.keptOptions.delete(message.id);
     if (!session.runner.queue.peekAll().some((queued) => queued.id === message.id)) {
@@ -790,16 +1202,28 @@ async function beginStoredTurn({
     if (saved && steerInConversation(steerItems(steer), (id) => saved.has(id))) {
       continue;
     }
-    emitFrameworkEvent({
-      broadcaster: session.runner.broadcaster,
-      agentName: host.agentName,
-      eventType: 'steer_dropped',
-      data: {
-        messageId: steer.id,
-        reason: 'kept_steers',
-      },
-    });
+    tellSteerDropped(session, host.agentName, steer.id);
   }
+}
+
+function tellSteerDropped(session: Session, agentName: string, messageId: string): void {
+  emitFrameworkEvent({
+    broadcaster: session.runner.broadcaster,
+    agentName,
+    eventType: 'steer_dropped',
+    data: {
+      messageId,
+      reason: 'kept_steers',
+    },
+  });
+}
+
+function dropSteer(
+  message: QueuedMessage,
+  policy: KeptSteers | undefined,
+  hasSender: boolean,
+): boolean {
+  return policy === 'drop' && !hasSender && isSteer(message);
 }
 
 /**
@@ -829,7 +1253,7 @@ async function splitKeptMessages({
     // With the options it was sent with, when this process is the one it was sent to.
     const options = session.keptOptions.get(steer.id);
     // A message this process kept for a parked turn still has its sender here.
-    if (keptSteers === 'drop' && options === undefined && isSteer(steer)) {
+    if (dropSteer(steer, keptSteers, options !== undefined)) {
       removed.push(steer);
       continue;
     }
@@ -864,6 +1288,11 @@ async function setAside({
   messages: ReadonlyArray<QueuedMessage>;
 }): Promise<boolean> {
   const turn = await record.turn();
+  checkWake(messages[0]?.resumeId, turn?.executionId);
+  if (turn?.parked && session.lease?.wasCancelled(turn.executionId)) {
+    await record.drop(turn.executionId, session.lease);
+    return messages.every((message) => turn.messageIds.includes(message.id));
+  }
   const cut = turn ? host.cuts?.markOf(session.runner.threadId, turn) : undefined;
   if (!turn || (!turn.parked && !turn.stuck && !cut)) {
     return false;
@@ -876,7 +1305,17 @@ async function setAside({
   }
   for (const message of messages) {
     if (!turn.messageIds.includes(message.id)) {
-      await keepForLater(session, record, message);
+      const parked = turn.parked ? turn.executionId : undefined;
+      if (
+        !(await keepForLater({
+          session,
+          record,
+          message,
+          parked,
+        }))
+      ) {
+        return false;
+      }
     }
   }
   if (turn.parked && messages.some(isSteer)) {

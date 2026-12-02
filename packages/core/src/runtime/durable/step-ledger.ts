@@ -34,8 +34,10 @@
 
 import type { StorageAdapter } from '@noetic-tools/context';
 import { storageGetMany } from '@noetic-tools/context';
+import type { StorageGuard } from '@noetic-tools/types';
 import { isNoeticError, NoeticConfigError, NoeticErrorImpl } from '@noetic-tools/types';
 import { z } from 'zod';
+import { NamespaceLayersSchema } from '../../types/checkpoint';
 import { isBeneath, Parking } from './parking';
 import type { LedgerFence } from './turn-lease';
 
@@ -43,6 +45,7 @@ import type { LedgerFence } from './turn-lease';
 
 /** Marks a ledger key as a step's `replayKey` rather than its execution path. */
 export const REPLAY_KEY_PREFIX = 'key:';
+const HISTORY_PREFIX = 'namespace-history:';
 
 /** @public One completed step, keyed by its execution path or its `key:` replay key. */
 export const StepLedgerEntrySchema = z.object({
@@ -60,13 +63,46 @@ export const StepLedgerEntrySchema = z.object({
    * dispatch's input to hash the same. Absent when the input could not be encoded.
    */
   inputHash: z.string().optional(),
+  contextNamespace: z.string().optional(),
+  namespaceOwner: z.string().optional(),
   /** Items the step appended to its context's item log, re-appended on replay. */
   items: z.array(z.unknown()).optional(),
+  itemNamespaces: z
+    .array(
+      z
+        .tuple([
+          z.string(),
+          z.string(),
+        ])
+        .nullable(),
+    )
+    .optional(),
+  namespaceState: z
+    .object({
+      layers: NamespaceLayersSchema,
+      owner: z.string().optional(),
+      marks: z.record(z.string(), z.number().int().nonnegative()).optional(),
+      targets: z
+        .record(
+          z.string(),
+          z.array(
+            z.tuple([
+              z.string(),
+              z.string(),
+            ]),
+          ),
+        )
+        .optional(),
+      storage: z.record(z.string(), z.unknown()).optional(),
+    })
+    .optional(),
   /**
-   * Indices into `items` of those `step.emitItems` emitted (spec 01 § Emitting items),
-   * streamed again on replay when the harness sets `emitItemsOnReplay`.
+   * Indices into `items` of emitted items. Named completions repair missing
+   * display on replay, and `emitItemsOnReplay` opts into full re-emission.
    */
   streamed: z.array(z.number().int().nonnegative()).optional(),
+  /** Named completions with independent display IDs or history in an isolated child. */
+  displayItems: z.array(z.unknown()).optional(),
   /**
    * How many times the body of a JSON workflow `loop` node ran, so a replayed
    * loop still answers `$runs` (spec 33 § The Input).
@@ -193,7 +229,7 @@ export interface StepLedgerConnectionUses {
 export interface StepLedgerRetention {
   /**
    * Largest entry that will be recorded, in UTF-8 bytes of the JSON encoding of the
-   * step's output plus the items it appended. A step whose entry exceeds this is not
+   * step's output, appended items, and named context receipts. A step whose entry exceeds this is not
    * recorded at all and re-runs on resume. Keeps one
    * entry inside the per-value limit real storage backends impose (128 KiB on several)
    * instead of failing the write. Pass `Infinity` to record any size.
@@ -203,9 +239,9 @@ export interface StepLedgerRetention {
   maxEntryBytes?: number;
   /**
    * Most live entries for one execution. Once the cap is reached nothing more is
-   * recorded, so resume replays the head of the run and runs the rest again. Entries
-   * beneath a parent that recorded do not count — they are pruned. Pass `Infinity` to
-   * record without limit.
+   * recorded, so resume replays the head of the run and runs the rest again. A
+   * parent's receipt replaces the child entries it carries. Standalone named
+   * history receipts still count toward the cap. Pass `Infinity` to record without limit.
    *
    * Defaults to `DEFAULT_STEP_LEDGER_RETENTION.maxEntries` (1000).
    */
@@ -352,6 +388,8 @@ export interface StepLedgerStore {
   ) => Promise<StepLedgerClaimConflict | undefined>;
   /** Replace what `claim` found in the way. Resolves false when it changed meanwhile. */
   replace?: (at: StepLedgerSlot, conflict: StepLedgerClaimConflict) => Promise<boolean>;
+  /** Save a receipt only while the guard holds at the storage owner. */
+  claimGuarded?: (at: StepLedgerSlot, guard: StorageGuard, from?: string) => Promise<boolean>;
   /** Drop one entry by sequence number. No-op when the key is absent. */
   delete: (executionId: string, seq: number) => Promise<void>;
   /** Keep the trail mark of an entry that is being pruned (spec 23 § The trail). */
@@ -397,6 +435,7 @@ function seqFromKey(executionId: string, key: string): number | null {
 export function createStepLedgerStore(opts: { storage: StorageAdapter }): StepLedgerStore {
   const { storage } = opts;
   const swap = storage.swap?.bind(storage);
+  const swapGuarded = storage.swapGuarded?.bind(storage);
   return {
     append: async (executionId, seq, entry) => {
       await storage.set(seqKey(executionId, seq), entry);
@@ -418,6 +457,24 @@ export function createStepLedgerStore(opts: { storage: StorageAdapter }): StepLe
           replace: (at, conflict) => swap(seqKey(at.executionId, at.seq), conflict.raw, at.entry),
         }
       : {}),
+    ...(swapGuarded && {
+      async claimGuarded({ executionId, seq, entry }, guard, from) {
+        const key = seqKey(executionId, seq);
+        const prev = await storage.get<unknown>(key);
+        const prior = StepLedgerEntrySchema.safeParse(prev);
+        const same = prior.success && prior.data.path === from;
+        const newer = prior.success && (prior.data.term ?? -1) >= (entry.term ?? -1);
+        if (from === undefined ? newer : !same) {
+          return false;
+        }
+        return swapGuarded({
+          key,
+          prev,
+          next: entry,
+          guard,
+        });
+      },
+    }),
     delete: async (executionId, seq) => {
       await storage.delete(seqKey(executionId, seq));
     },
@@ -509,7 +566,7 @@ export function createStepLedgerStore(opts: { storage: StorageAdapter }): StepLe
 export interface StepLedgerStats {
   /** Paths recorded. A record that replaces the entry at its path counts no more. */
   recorded: number;
-  /** Entries not written because their output exceeded `maxEntryBytes`. */
+  /** Entries whose step data exceeded `maxEntryBytes`. */
   droppedOversize: number;
   /** Entries not written because their output does not survive JSON encoding. */
   droppedUnserialisable: number;
@@ -524,6 +581,8 @@ export interface StepLedgerMatch {
   id: string;
   kind: string;
   inputHash: string | undefined;
+  contextNamespace?: string;
+  namespaceOwner?: string;
 }
 
 /**
@@ -539,6 +598,7 @@ export interface StepLedgerMatch {
 export class StepLedger {
   /** Recovered entries, by path. */
   private readonly replayable = new Map<string, StepLedgerEntry>();
+  private readonly history = new Map<number, StepLedgerEntry>();
   /** Sequence number holding each live entry, recovered or recorded, by path. */
   private readonly live = new LiveEntries();
   /** Connections used at each path this run, attached to the entry recorded there or above. */
@@ -593,9 +653,16 @@ export class StepLedger {
     this.restored = true;
     this.replayable.clear();
     this.entries.clear();
+    this.history.clear();
     for (const [path, entry] of recovered.entries) {
-      this.replayable.set(path, entry);
+      if (!path.startsWith(HISTORY_PREFIX)) {
+        this.replayable.set(path, entry);
+      }
       this.entries.set(path, entry);
+      const seq = recovered.seqs.get(path);
+      if (entry.namespaceState && seq !== undefined) {
+        this.history.set(seq, entry);
+      }
     }
     this.live.clear();
     for (const [path, seq] of recovered.seqs) {
@@ -621,6 +688,10 @@ export class StepLedger {
   /** Record entries under flow version `version` from here on (spec 23 § Versions). */
   runAs(version: string | undefined): void {
     this.version = version;
+  }
+
+  get flowVersion(): string | undefined {
+    return this.version;
   }
 
   /**
@@ -662,6 +733,29 @@ export class StepLedger {
    * `assertHeld`, after reading the lease back from storage. Called before a paid
    * dispatch, so a harness that was replaced without knowing it does not pay again.
    */
+  /** Writer term when this run holds a stored session's lease. */
+  get writerTerm(): number | undefined {
+    return this.held?.term;
+  }
+
+  /** A cancelled turn may finish saving its baseline while it still holds the lease. */
+  checkpointGuard(): StorageGuard | undefined {
+    return this.held?.writeGuard?.(this.executionId, true);
+  }
+
+  ownsWriter(stored: unknown, executionId: string, path: readonly string[]): boolean {
+    return (
+      this.held?.owns?.(stored, {
+        executionId,
+        path,
+      }) === true
+    );
+  }
+
+  cancelSpawn(path?: readonly string[]): Promise<void> | undefined {
+    return this.held?.cancel?.(path);
+  }
+
   async verifyHeld(): Promise<void> {
     await this.held?.verify();
   }
@@ -672,10 +766,23 @@ export class StepLedger {
     key: string,
     prior: unknown,
     intent: unknown,
+    guard?: StorageGuard,
   ): Promise<void> {
     try {
       await this.verifyHeld();
-      if (storage.swap) {
+      if (guard && this.held) {
+        if (
+          !(await storage.swapGuarded?.({
+            key,
+            prev: prior,
+            next: intent,
+            guard,
+          }))
+        ) {
+          await this.verifyHeld();
+          throw new Error('The pending write was refused by its guard.');
+        }
+      } else if (storage.swap) {
         if (!(await storage.swap(key, prior, intent))) {
           await this.verifyHeld();
           throw new Error('The pending record changed.');
@@ -719,9 +826,24 @@ export class StepLedger {
     };
   }
 
+  /** The commit order of a stored step. */
+  sequenceOf(path: string): number | undefined {
+    return this.live.get(path);
+  }
+
   /** Entries available to replay when a turn resumes. */
   savedEntries(): Iterable<StepLedgerEntry> {
     return this.replayable.values();
+  }
+
+  /** Receipts already admitted to named histories before the restart. */
+  acceptedHistory(): Iterable<
+    [
+      number,
+      StepLedgerEntry,
+    ]
+  > {
+    return this.history;
   }
 
   /**
@@ -810,13 +932,18 @@ export class StepLedger {
    * @throws NoeticError `lease_lost` when the write shows another harness took the turn.
    * @throws NoeticError `ledger_write_failed` when, under a lease, the write fails.
    */
-  async record(recorded: StepLedgerEntry, position = recorded.path): Promise<boolean> {
+  async record(
+    recorded: StepLedgerEntry,
+    position = recorded.path,
+    guard?: StorageGuard,
+  ): Promise<boolean> {
     if (!this.store) {
       return false;
     }
     this.held?.assert();
     const entry = this.withConnections(this.stamped(recorded, position), position);
-    if (!this.retainable(entry)) {
+    const retain = this.hasUncarriedHistory(entry.path, entry);
+    if (!this.retainable(entry, retain)) {
       return false;
     }
     /* Reserve the sequence number BEFORE awaiting: concurrent inParallel legs record through
@@ -826,7 +953,10 @@ export class StepLedger {
     this.seq = seq + 1;
     try {
       await this.held?.verify();
-      await this.write(seq, entry);
+      if (retain) {
+        await this.keepHistory(entry.path);
+      }
+      await this.write(seq, entry, guard);
     } catch (error) {
       if (this.held) {
         throw error instanceof NoeticErrorImpl
@@ -856,7 +986,7 @@ export class StepLedger {
       await this.deleteSeq(replaced);
     }
     if (!entry.path.startsWith(REPLAY_KEY_PREFIX)) {
-      await this.prune(this.live.beneath(entry.path));
+      await this.prune(this.live.beneath(entry.path), entry);
     }
     return true;
   }
@@ -898,12 +1028,24 @@ export class StepLedger {
    * an entry there from a higher term means this harness was replaced, and one from
    * a lower term is a replaced harness's late write, which this one overwrites.
    */
-  private async write(seq: number, entry: StepLedgerEntry): Promise<void> {
+  private async write(seq: number, entry: StepLedgerEntry, guard?: StorageGuard): Promise<void> {
     const store = this.store;
     if (!store) {
       return;
     }
     const fence = this.held;
+    const slot = {
+      executionId: this.executionId,
+      seq,
+      entry,
+    };
+    if (guard && fence) {
+      if (!(await store.claimGuarded?.(slot, guard))) {
+        await fence.verify();
+        throw new Error(`Guard refused ledger entry ${seq}.`);
+      }
+      return;
+    }
     if (!fence || !store.claim || !store.replace) {
       await store.append(this.executionId, seq, entry);
       return;
@@ -915,11 +1057,6 @@ export class StepLedger {
     if (conflict.term !== undefined && conflict.term >= fence.term) {
       throw fence.lose(`ledger entry ${seq} was written at term ${conflict.term}`);
     }
-    const slot = {
-      executionId: this.executionId,
-      seq,
-      entry,
-    };
     if (!(await store.replace(slot, conflict))) {
       throw fence.lose(`ledger entry ${seq} changed while it was being replaced`);
     }
@@ -933,11 +1070,14 @@ export class StepLedger {
   }
 
   /** Drop the entry recorded at `path` and every entry beneath it. */
-  async dropWithin(path: string): Promise<void> {
-    await this.prune([
-      path,
-      ...this.live.beneath(path),
-    ]);
+  async dropWithin(path: string, coveredBy?: string): Promise<void> {
+    await this.prune(
+      [
+        path,
+        ...this.live.beneath(path),
+      ],
+      coveredBy === undefined ? undefined : this.entries.get(coveredBy),
+    );
   }
 
   /**
@@ -978,7 +1118,7 @@ export class StepLedger {
     const dead = [
       ...this.replayable.keys(),
     ].filter((path) => (this.live.get(path) ?? -1) >= seq);
-    await this.prune(dead);
+    await this.prune(dead, false);
     for (const path of dead) {
       this.replayable.delete(path);
     }
@@ -991,7 +1131,10 @@ export class StepLedger {
    * `key:` entries stay — they are keyed by content, and a later run may ask the same.
    */
   async dropPaths(): Promise<void> {
-    await this.prune(this.live.paths().filter((path) => !path.startsWith(REPLAY_KEY_PREFIX)));
+    await this.prune(
+      this.live.paths().filter((path) => !path.startsWith(REPLAY_KEY_PREFIX)),
+      false,
+    );
     for (const path of [
       ...this.replayable.keys(),
     ]) {
@@ -1025,14 +1168,86 @@ export class StepLedger {
     };
   }
 
-  private async prune(dead: ReadonlyArray<string>): Promise<void> {
+  private hasUncarriedHistory(path: string, cover?: StepLedgerEntry): boolean {
+    const prior = this.entries.get(path);
+    const state = prior?.namespaceState;
+    if (!state || (state.owner !== undefined && cover?.kind === 'spawn')) {
+      return false;
+    }
+    const next = cover?.namespaceState;
+    if (
+      !next ||
+      next.owner !== state.owner ||
+      Object.keys(state.layers).some((name) => !Object.hasOwn(next.layers, name))
+    ) {
+      return true;
+    }
+    const kept = new Set(
+      cover?.itemNamespaces?.flatMap((row) =>
+        row
+          ? [
+              row[1],
+            ]
+          : [],
+      ),
+    );
+    return prior.itemNamespaces?.some((row) => row && !kept.has(row[1])) ?? false;
+  }
+
+  /** Retain an accepted reply at its original slot while removing its workflow result. */
+  private async keepHistory(path: string): Promise<void> {
+    const seq = this.live.get(path);
+    const prior = this.entries.get(path);
+    if (seq === undefined || !prior) {
+      return;
+    }
+    const guard = this.held?.writeGuard?.(this.executionId);
+    const entry = {
+      ...prior,
+      path: HISTORY_PREFIX + seq,
+      output: null,
+    };
+    const saved =
+      guard &&
+      (await this.store?.claimGuarded?.(
+        {
+          executionId: this.executionId,
+          seq,
+          entry,
+        },
+        guard,
+        path,
+      ));
+    if (!saved) {
+      await this.verifyHeld();
+      throw new NoeticErrorImpl({
+        kind: 'ledger_write_failed',
+        executionId: this.executionId,
+        path,
+        cause: new Error('The named history receipt could not be saved.'),
+      });
+    }
+    this.replayable.delete(path);
+    this.entries.delete(path);
+    this.live.delete(path);
+    this.entries.set(entry.path, entry);
+    this.live.set(entry.path, seq);
+    this.history.set(seq, entry);
+  }
+
+  private async prune(dead: ReadonlyArray<string>, cover?: StepLedgerEntry | false): Promise<void> {
     for (const path of dead) {
       const seq = this.live.get(path);
       if (seq === undefined) {
         continue;
       }
+      if (cover !== false && this.hasUncarriedHistory(path, cover)) {
+        await this.keepHistory(path);
+        continue;
+      }
       this.live.delete(path);
       this.replayable.delete(path);
+      this.history.delete(seq);
       this.counts.pruned += 1;
       await this.leaveMark(path, seq);
       await this.deleteSeq(seq);
@@ -1079,8 +1294,11 @@ export class StepLedger {
    * Whether this entry is small enough, encodable, and within the live cap. An entry
    * that fails any test is not recorded, so its step re-runs on resume.
    */
-  private retainable(entry: StepLedgerEntry): boolean {
-    if (!this.live.has(entry.path) && this.liveAfter(entry.path) >= this.retention.maxEntries) {
+  private retainable(entry: StepLedgerEntry, retain: boolean): boolean {
+    if (
+      (retain || !this.live.has(entry.path)) &&
+      this.liveAfter(entry) >= this.retention.maxEntries
+    ) {
       this.counts.droppedFull += 1;
       this.warnOnFirstDrop(
         this.counts.droppedFull,
@@ -1092,7 +1310,10 @@ export class StepLedger {
     try {
       // `undefined` stringifies to nothing; there is no size to bound.
       bytes =
-        (JSON.stringify(entry.output) ?? '') + (entry.items ? JSON.stringify(entry.items) : '');
+        (JSON.stringify(entry.output) ?? '') +
+        (entry.items ? JSON.stringify(entry.items) : '') +
+        (entry.namespaceState ? JSON.stringify(entry.namespaceState) : '') +
+        (entry.itemNamespaces ? JSON.stringify(entry.itemNamespaces) : '');
     } catch {
       this.counts.droppedUnserialisable += 1;
       this.warnOnFirstDrop(
@@ -1105,7 +1326,7 @@ export class StepLedger {
       this.counts.droppedOversize += 1;
       this.warnOnFirstDrop(
         this.counts.droppedOversize,
-        `StepLedger: not recording "${entry.path}" — output and items exceed maxEntryBytes (${this.retention.maxEntryBytes}).`,
+        `StepLedger: not recording "${entry.path}" — step data exceeds maxEntryBytes (${this.retention.maxEntryBytes}).`,
       );
       return false;
     }
@@ -1113,11 +1334,15 @@ export class StepLedger {
   }
 
   /** Live entries once recording at `path` has pruned what lies beneath it. */
-  private liveAfter(path: string): number {
+  private liveAfter(entry: StepLedgerEntry): number {
+    const { path } = entry;
     if (this.live.size < this.retention.maxEntries || path.startsWith(REPLAY_KEY_PREFIX)) {
       return this.live.size;
     }
-    return this.live.size - this.live.beneath(path).length;
+    return (
+      this.live.size -
+      this.live.beneath(path).filter((child) => !this.hasUncarriedHistory(child, entry)).length
+    );
   }
 
   /** One warning per reason per execution — a long run would otherwise flood the log. */
@@ -1134,7 +1359,17 @@ function sameUse(a: StepLedgerConnectionUse, b: StepLedgerConnectionUse): boolea
 }
 
 function matches(entry: StepLedgerEntry, step: StepLedgerMatch): boolean {
-  if (entry.stepId !== step.id || entry.kind !== step.kind) {
+  if (
+    entry.stepId !== step.id ||
+    entry.kind !== step.kind ||
+    entry.contextNamespace !== step.contextNamespace
+  ) {
+    return false;
+  }
+  if (
+    (entry.contextNamespace !== undefined || entry.namespaceState) &&
+    (entry.namespaceState?.owner ?? entry.namespaceOwner) !== step.namespaceOwner
+  ) {
     return false;
   }
   return entry.inputHash === undefined || entry.inputHash === step.inputHash;

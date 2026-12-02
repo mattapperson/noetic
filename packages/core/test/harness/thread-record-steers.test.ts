@@ -21,6 +21,7 @@ function makeRecord(storage = createInMemoryStorage()): ThreadRecord {
       restore: async () => null,
       clearCheckpoint: async () => {},
       parseItems: (raw) => frameworkCast<Item[]>(raw),
+      now: Date.now,
     },
     't',
   );

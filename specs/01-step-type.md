@@ -120,7 +120,7 @@ What a step emits is one or more `Item`s (`07-context-and-event-log`), not only 
 
 Emitted items are appended through the step's lane, so the step's ledger entry records them with its other `items`. Its `streamed` indices mark which items it emitted (`23a-step-level-resume` § The ledger). The marks travel up with the items: an enclosing step's entry holds its children's items and their marks, so a parent that replays as a whole still knows what its children emitted.
 
-A replay re-appends a recorded entry's `items` to the log, quietly by default. The harness option `emitItemsOnReplay` (`08-runtime`) makes it also stream the marked items again as `item_appended`, so a client that reconnects to a resumed run sees the progress it missed. It is one setting for the whole harness rather than a per-step choice, because whether to re-stream depends on the client watching, not on the step. Items the step appended any other way go back on the log but never stream.
+A replay re-appends a recorded entry's `items` to the log. Named replay also repairs missing display completions. The harness option `emitItemsOnReplay` (`08-runtime`) re-emits every marked item as `item_appended` so a client that reconnects sees the recorded completions. The setting applies to the whole harness because it depends on the client watching.
 
 The optional `subprocess?: SubprocessAdapter` field on `runCode` and `spawn` variants is a per-step adapter override. When set, the interpreter dispatches that step through the given adapter instead of the harness default. Resolution order at dispatch time is `detachedSpawn-overrides.subprocess ?? step.subprocess ?? harness.subprocess`. See `04-spawn` for adapter routing and `23-durable-execution` for durability guarantees.
 

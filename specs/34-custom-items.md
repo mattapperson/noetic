@@ -207,7 +207,7 @@ At run time, the harness accepts every custom item declared anywhere in its grap
 
 ## On Resume
 
-A custom item's final form is an `Item`, so the ledger records it with the step's other `items`, marked in `streamed` (spec 23a). A replay re-appends it quietly; `emitItemsOnReplay` also streams it again as `item_appended`. Events are not recorded: they described work in progress, and a replayed step did its work in an earlier run.
+A custom item's final form is an `Item`, so the ledger records it with the step's other `items`, marked in `streamed` (spec 23a). Named replay repairs missing display completions. Set `emitItemsOnReplay` to emit each recorded completion as `item_appended`. Work-in-progress events are live only.
 
 ---
 

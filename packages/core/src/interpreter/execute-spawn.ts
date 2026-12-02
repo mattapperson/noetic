@@ -1,5 +1,11 @@
 import { frameworkCast } from '@noetic-tools/types';
+import { acpSessionsOf } from '../runtime/acp-session-store';
+import {
+  keepChildNamespaces,
+  restoreChildNamespaces,
+} from '../runtime/durable/namespace-checkpoints';
 import { watchLayerPlans } from '../runtime/layer-plans';
+import { harnessInternal } from '../util/harness-internals';
 import type { ItemSchemaRegistry, LayerStateStore, SessionCtxExtension } from './action-deps';
 import {
   ContextImpl,
@@ -137,6 +143,7 @@ export async function executeSpawn<TContext, I, O>(
   const childCtx = new ContextImpl({
     harness: baseCtx.harness,
     parent: baseCtx,
+    isolateNamespaces: true,
     span,
     items: childItems,
     state: cloneWithGuard(baseCtx.state, `Spawn '${step.id}'`),
@@ -149,11 +156,14 @@ export async function executeSpawn<TContext, I, O>(
     id: childId,
     // The spawn's own path prefixes the child's, so a resumed run lines its steps up
     // with the ones recorded inside the same spawn rather than at the root.
-    path: baseCtx instanceof ContextImpl ? baseCtx.branchPath('') : undefined,
+    path: baseCtx instanceof ContextImpl ? baseCtx.branchPath('', true) : undefined,
     ledger: baseCtx instanceof ContextImpl ? baseCtx.ledger : undefined,
     // The child's steps checkpoint the root, as an inParallel path's do.
     checkpointFn: () => baseCtx.checkpoint(),
   });
+  if (layerStore) {
+    await restoreChildNamespaces(childCtx, layerStore);
+  }
 
   if (step.steers === 'forward') {
     frameworkCast<SessionCtxExtension>(childCtx)._forwardSteers = true;
@@ -205,13 +215,33 @@ export async function executeSpawn<TContext, I, O>(
         store: layerStore,
       });
     });
+  } catch (error) {
+    if (layerStore) {
+      keepChildNamespaces(childCtx);
+    }
+    throw error;
   } finally {
     // Clean up child execution state to prevent memory leaks — runs on success and error
-    if (hasLayers) {
-      layerStore.cleanup(childExecutionCtx.executionId);
+    try {
+      await closeChildNamespaces(childCtx);
+      if (hasLayers) {
+        layerStore.cleanup(childExecutionCtx.executionId);
+      }
+    } finally {
+      // A parent that outlives many spawns must not retain finished children.
+      childCtx.detachFromParent();
     }
-    // The child is settled: leave the parent's abort cascade so a parent that
-    // outlives many spawns does not retain every finished child.
-    childCtx.detachFromParent();
   }
+}
+
+/** Release only the resources that a child owns under its names. */
+export async function closeChildNamespaces(ctx: ContextImpl): Promise<void> {
+  if (!ctx.hasNamedContext) {
+    return;
+  }
+  await harnessInternal<(ctx: ContextImpl) => Promise<void>>(
+    ctx.harness,
+    'disposeNamespaces',
+  )?.(ctx);
+  await acpSessionsOf(ctx.harness).closeOwnedBy(ctx.id);
 }

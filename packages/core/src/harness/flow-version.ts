@@ -83,6 +83,22 @@ function documentsOf(source: unknown): WorkflowDocument[] {
 
 //#region Public API
 
+/** Whether an authored step or a stored document selects a context namespace. */
+export function hasNamedContext(graph: Step): boolean {
+  const selects = (step: { kind: string; context?: unknown }) =>
+    (step.kind === 'callModel' || step.kind === 'decide' || step.kind === 'acp-agent') &&
+    typeof step.context === 'string';
+  return stepsIn(graph).some(
+    (step) =>
+      selects(step) ||
+      documentsOf(flowSourceOf(step)?.source).some((doc) =>
+        [
+          ...walkWorkflow(doc.root),
+        ].some(selects),
+      ),
+  );
+}
+
 /**
  * The error to fail with when a JSON workflow in `graph` reads a harness param
  * (`fromParams`) that `params` does not hold, else undefined. Checked before

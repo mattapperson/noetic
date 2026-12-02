@@ -3,6 +3,33 @@ title: ACP Agent Steps
 description: Run any coding agent that speaks the Agent Client Protocol — Claude Code, Codex, Gemini CLI — as a Noetic step.
 ---
 
+## Completed transcripts for named contexts
+
+An adapter can opt in to `session.transcript` on a typed ACP step. Supply a policy binding and an ordered Item projection for the named context. Change the projection generation on compaction or redaction. The provider connection must offer `loadCompletedSession()` and a step-owned keeper. A compatible completed prefix lets the next prompt send the unseen suffix. Plain-text, tool-free turns without rendered recall are eligible.
+
+Set the host and worktree identity and effective mode, model, instructions and grants in the binding. Keep transcript storage in an adapter-owned namespace with its own retention, separately from per-job credentials and scratch. The current built-in adapters use the cold path for this option until a host supplies that capability. Existing keeper reattach still collects interrupted prompts by ID and reports an unknown outcome when recovery cannot establish it.
+
+```ts
+import { step, type AcpAgent, type Item } from '@noetic-tools/core';
+
+declare const keptAgent: AcpAgent;
+declare function projectAllowedHistory(items: readonly Item[]): readonly Item[];
+
+const review = step.acpAgent({
+  id: 'review',
+  context: 'reviewer',
+  agent: keptAgent,
+  prompt: 'Summarize the review',
+  session: {
+    transcript: {
+      binding: 'host-1/worktree-1/review-policy-3',
+      generation: 'history-7',
+      project: projectAllowedHistory,
+    },
+  },
+});
+```
+
 ## Quick Example
 
 An ACP step delegates a turn to an external coding agent, exactly the way [`callModel`](/docs/framework/steps) delegates a turn to a language model. One builder covers every agent; the agent itself is an adapter you pass in:

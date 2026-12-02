@@ -10,6 +10,7 @@ import type {
   ReanchorReason,
   RoundUsage,
 } from '@noetic-tools/types';
+import { layerKey, namesScope } from './scope';
 
 // These shapes live in @noetic-tools/types because the harness contract
 // references them, but they reach layer authors through this package, next to
@@ -69,7 +70,10 @@ const MAX_LINEAGES = 256;
  * never sent on its behalf.
  */
 export function lineageKey(ctx: ExecutionContext): string {
-  return ctx.depth === 0 ? `t:${ctx.threadId}` : `x:${ctx.executionId}`;
+  return layerKey(
+    ctx.depth === 0 ? `t:${ctx.threadId}` : `x:${ctx.executionId}`,
+    ctx.contextNamespace,
+  );
 }
 
 /**
@@ -102,6 +106,18 @@ export function createContextCacheStore(): ContextCacheStore {
 export function dropLineage(store: ContextCacheStore, key: string): void {
   store.epochs.delete(key);
   store.pendingReanchor.delete(key);
+}
+
+/** @internal Forget named prompt prefixes that belong to a removed thread. */
+export function dropNamedThreadLineages(store: ContextCacheStore, threadId: string): void {
+  for (const key of [
+    ...store.epochs.keys(),
+    ...store.pendingReanchor.keys(),
+  ]) {
+    if (namesScope(key, `t:${threadId}`)) {
+      dropLineage(store, key);
+    }
+  }
 }
 
 /**

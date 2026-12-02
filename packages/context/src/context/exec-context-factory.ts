@@ -1,6 +1,73 @@
-import type { Context, ExecutionContext, ExecutionSpan } from '@noetic-tools/types';
-import { estimateTokens } from '@noetic-tools/types';
+import type { Context, ExecutionContext, ExecutionSpan, ScopedStorage } from '@noetic-tools/types';
+import { estimateTokens, frameworkCast } from '@noetic-tools/types';
+import { layerStateId } from './scope';
 import { exportSpans } from './span-export';
+
+type LayerStorage = (id: string) => ScopedStorage | undefined;
+type Writer = {
+  layerStorage?: LayerStorage;
+  ownsLayerState?: () => boolean;
+};
+const writers = new WeakMap<ExecutionContext, Writer>();
+
+/** @internal Give a hook storage for its own layer only. */
+export function bindLayerStorage(
+  ctx: ExecutionContext,
+  id: string,
+  peek = false,
+): ExecutionContext {
+  const writer = writers.get(ctx);
+  if (!writer) {
+    return ctx;
+  }
+  const storage = peek ? undefined : writer.layerStorage?.(id);
+  return {
+    ...ctx,
+    layerStorage: storage,
+    readLayerState: <T>(id: string) => {
+      if (!canSetLayerState(ctx)) {
+        return undefined;
+      }
+      const state = ctx.readLayerState<T>(id);
+      return peek ? structuredClone(state) : snapshotLayerRead(state);
+    },
+  };
+}
+
+/** @internal A named hook can publish state only while its own step is open. */
+export function canSetLayerState(ctx: ExecutionContext): boolean {
+  return writers.get(ctx)?.ownsLayerState?.() ?? true;
+}
+
+/** @internal Separate data reads without changing how opaque in-memory state is used. */
+export function snapshotLayerRead<T>(state: T): T {
+  return state && typeof state === 'object' && isData(state, new Set())
+    ? structuredClone(state)
+    : state;
+}
+
+function isData(value: unknown, seen: Set<object>): boolean {
+  if (value === null || typeof value !== 'object') {
+    return typeof value !== 'symbol' && typeof value !== 'function';
+  }
+  if (seen.has(value)) {
+    return true;
+  }
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== Array.prototype && proto !== null) {
+    return false;
+  }
+  seen.add(value);
+  return Reflect.ownKeys(value).every((key) => {
+    const field = Object.getOwnPropertyDescriptor(value, key);
+    return (
+      typeof key === 'string' &&
+      field !== undefined &&
+      'value' in field &&
+      isData(field.value, seen)
+    );
+  });
+}
 
 /**
  * Optional overrides for `contextToExecCtx`. Used by `executeSpawn` to build
@@ -27,8 +94,12 @@ export interface ExecCtxOverrides {
  */
 export function contextToExecCtx(ctx: Context, overrides?: ExecCtxOverrides): ExecutionContext {
   const readLayerStateId = overrides?.readLayerStateId ?? ctx.id;
-  return {
+  const exec: ExecutionContext = {
     executionId: overrides?.executionId ?? ctx.id,
+    ...(ctx.contextNamespace !== undefined && {
+      contextNamespace: ctx.contextNamespace,
+      layerStateId: layerStateId(ctx),
+    }),
     threadId: ctx.threadId,
     resourceId: ctx.resourceId,
     depth: overrides?.depth ?? ctx.depth,
@@ -50,8 +121,19 @@ export function contextToExecCtx(ctx: Context, overrides?: ExecCtxOverrides): Ex
       createSpan: (name) => openSpan(ctx, name),
     },
     readLayerState: <T>(layerId: string): T | undefined =>
-      ctx.harness.getLayerState<T>(readLayerStateId, layerId),
+      ctx.harness.getLayerState<T>(
+        ctx.contextNamespace === undefined ? readLayerStateId : layerStateId(ctx),
+        layerId,
+      ),
   };
+  if (ctx.contextNamespace !== undefined) {
+    const source = frameworkCast<Writer>(ctx);
+    writers.set(exec, {
+      layerStorage: source.layerStorage?.bind(ctx),
+      ownsLayerState: source.ownsLayerState?.bind(ctx),
+    });
+  }
+  return exec;
 }
 
 /** The harness's approval seam, bound to `ctx`, when the harness has one. */

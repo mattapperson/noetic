@@ -42,7 +42,9 @@ export interface StepDecideOpts<TContext, Q extends DecideQuestions, I = unknown
    * Typed state read from context layers, sent under one `context` state entry.
    * Annotate the parameter (`(ctx: Context<MyContext>) => …`) to type `ctx.context`.
    */
-  context?: (ctx: Context<TContext>) => Record<string, unknown> | Promise<Record<string, unknown>>;
+  context?:
+    | string
+    | ((ctx: Context<TContext>) => Record<string, unknown> | Promise<Record<string, unknown>>);
   /** Budget for the decision's view. Defaults to `DECISION_PROJECTION`. */
   projection?: ProjectionPolicy;
   /** Runs averaged on the estimated path. Ignored on the native path. Default 1. */

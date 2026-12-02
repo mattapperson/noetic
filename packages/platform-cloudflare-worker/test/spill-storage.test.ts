@@ -795,3 +795,76 @@ describe('a harness on storage that spills', () => {
     ).toEqual([]);
   });
 });
+
+it('rechecks a spilled guard after staging the next value', async () => {
+  using db = new Database(':memory:');
+  const blobs = fakeBlobs();
+  const storage = createDurableObjectStorage({
+    sql: fakeObjectSql(db),
+    spill: {
+      blobs,
+      maxBytes: LIMIT,
+    },
+  });
+  const guardValue = big('caller');
+  await storage.set('caller', guardValue);
+  let check = true;
+  const put = blobs.put.bind(blobs);
+  blobs.put = async (key, value) => {
+    const result = await put(key, value);
+    check = false;
+    return result;
+  };
+  const guard = {
+    key: 'caller',
+    check: (value: unknown) => check && JSON.stringify(value) === JSON.stringify(guardValue),
+  };
+  expect(
+    await storage.swapGuarded?.({
+      key: 'child',
+      prev: null,
+      next: big('child'),
+      guard,
+    }),
+  ).toBe(false);
+  expect(await storage.get('child')).toBeNull();
+  check = true;
+  expect(
+    await storage.swapGuarded?.({
+      key: 'child',
+      prev: null,
+      next: SMALL,
+      guard,
+    }),
+  ).toBe(true);
+  expect(await storage.get('child')).toEqual(SMALL);
+});
+
+it('surfaces a guarded write error even if the inline row already matches', async () => {
+  const rows = createInMemoryStorage({
+    swap: true,
+  });
+  const storage = spillStorage(
+    {
+      ...rows,
+      async swapGuarded() {
+        throw new Error('failed before checking the guard');
+      },
+    },
+    {
+      blobs: fakeBlobs(),
+    },
+  );
+  await storage.set('child', SMALL);
+  await expect(
+    storage.swapGuarded?.({
+      key: 'child',
+      prev: SMALL,
+      next: SMALL,
+      guard: {
+        key: 'caller',
+        check: () => false,
+      },
+    }),
+  ).rejects.toThrow('failed before checking the guard');
+});

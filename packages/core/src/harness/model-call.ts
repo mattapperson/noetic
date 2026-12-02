@@ -98,6 +98,22 @@ export class AgentHarnessModelCaller {
     });
   }
 
+  private emitReplayItems(
+    ctx: Context | undefined,
+    items: readonly Item[],
+    sent: Set<string>,
+  ): void {
+    for (const item of items) {
+      if ('id' in item && typeof item.id === 'string') {
+        if (sent.has(item.id)) {
+          continue;
+        }
+        sent.add(item.id);
+      }
+      this.emitItemAppended(ctx, item);
+    }
+  }
+
   /** What the tool-round functions need from this caller. */
   private toolRoundScope(): ToolRoundScope {
     return {
@@ -258,6 +274,7 @@ export class AgentHarnessModelCaller {
         hasItem(allItems, itemId) || hasItem(request.ctx?.itemLog.items ?? [], itemId),
     });
 
+    const restaged = request.ctx?.contextNamespace === undefined ? undefined : new Set<string>();
     while (!request.signal?.aborted) {
       const replayed = roundLedger?.take(round, replaySchemas);
       if (replayed) {
@@ -266,6 +283,16 @@ export class AgentHarnessModelCaller {
         conversationInput.push(...frameworkCast<typeof conversationInput>(replayed.input));
         for (const item of replayed.appended) {
           request.ctx?.itemLog.append(item);
+        }
+        if (restaged) {
+          this.emitReplayItems(
+            request.ctx,
+            [
+              ...replayed.items,
+              ...replayed.appended,
+            ],
+            restaged,
+          );
         }
         // A cut round never reported usage, so it has no bill to count.
         if (!replayed.charged && !replayed.cut) {
@@ -326,6 +353,7 @@ export class AgentHarnessModelCaller {
       const modelInput = recoveryContinuation
         ? withEphemeralContinueInput(conversationInput)
         : frameworkCast<OpenRouterAgent.Item[]>(conversationInput);
+      const discard = prepared.broadcaster?.discardCompletions?.();
       const { sdkResponse, finishedItems, modelSpan } = await dispatchRound({
         request,
         client,
@@ -388,6 +416,7 @@ export class AgentHarnessModelCaller {
         }),
       );
       if (recovery.kind === 'continue') {
+        discard?.();
         invalidRecoveryContinuations = recovery.invalidRecoveryContinuations;
         useEphemeralContinue = true;
         continue;
@@ -404,6 +433,7 @@ export class AgentHarnessModelCaller {
         }),
       );
       if (outputRecovery.kind === 'continue') {
+        discard?.();
         invalidRecoveryContinuations = outputRecovery.invalidRecoveryContinuations;
         useEphemeralContinue = true;
         continue;

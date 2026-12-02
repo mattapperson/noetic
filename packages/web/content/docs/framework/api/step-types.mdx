@@ -54,7 +54,7 @@ Every step interface also extends `StepEmitItems<TContext, I, O, M>`. See [Emitt
 
 | Field | Type | Required | Description |
 |---|---|---|---|
-| `emitItems` | `StepEmitItemsOption<TContext, I, O, M>` | no | What to add to the conversation as the step runs. Items are appended to the item log and streamed as `item_appended`; a custom item's events stream as `custom_item_event`. A step that throws emits nothing. A replay streams them again only under the harness's `emitItemsOnReplay`. |
+| `emitItems` | `StepEmitItemsOption<TContext, I, O, M>` | no | What to add to the conversation as the step runs. Complete items stream as `item_appended` and work in progress streams as `custom_item_event`. Named steps publish complete items on acceptance, and replay repairs missing completions. Set `emitItemsOnReplay` to re-emit each recorded completion. |
 | `customItems` | `M extends CustomItemMap` | no | Custom items only this step may emit, by name. |
 
 | Type | Definition |

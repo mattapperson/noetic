@@ -1,19 +1,25 @@
-import { NoeticConfigError } from '@noetic-tools/types';
+import { isNoeticError, NoeticConfigError } from '@noetic-tools/types';
 import { pendingTasksOf, resumableWaitsOf } from '../interpreter/connection-steps';
+import type { EnsureContextWake } from '../runtime/durable/invocations';
+import { ContextInvocations, isPeer, runnableInvocation } from '../runtime/durable/invocations';
 import type { ConnectionGate } from './connection-gate';
-import type { RestoreCheckpointOptions, SessionStore, TurnLeaseOptions } from './deps/runtime';
+import type { SessionStore, TurnLeaseOptions, TurnRestoreOptions } from './deps/runtime';
 import {
+  cancelSpawn,
   canSwap,
   createInMemoryStorage,
   createSessionStore,
   DEFAULT_LEASE_TTL_MS,
   DEFAULT_PARK_GRACE_MS,
   heldElsewhere,
+  storedCancellation,
+  TurnLease,
 } from './deps/runtime';
 import type { Context, ExecuteOptions, Item, StorageAdapter, StoredTurn } from './deps/types';
 import type { ParkConfig, TurnLeaseConfig } from './harness-options';
 import { DEFAULT_TASK_POLL_MS, DEFAULT_WAKE_DEBOUNCE_MS, ParkWatchers } from './park-watchers';
 import type { Session } from './session';
+import { wakeKept } from './session';
 import type { StoredTurnRecord } from './thread-record';
 import { ThreadRecord } from './thread-record';
 import { TurnCuts } from './turn-cuts';
@@ -57,7 +63,8 @@ export class SessionStoreOps {
       storage: StorageAdapter | undefined;
       durable: boolean;
       version(): string | undefined;
-      restore(id: string, opts?: RestoreCheckpointOptions): Promise<Context | null>;
+      ownsTurn(turn: StoredTurnRecord): boolean;
+      restore(id: string, opts?: TurnRestoreOptions): Promise<Context | null>;
       clearCheckpoint(id: string): Promise<void>;
       parseItems(raw: unknown[]): Item[];
       layerIds(): string[];
@@ -76,6 +83,57 @@ export class SessionStoreOps {
     this.cuts = this.leaseOptions ? new TurnCuts(lease.cut) : undefined;
     this.parkGraceMs = resolveParkGrace(this.leaseOptions ? park : undefined);
     this.parkWatchers = this.createParkWatchers(park);
+  }
+
+  contextInvocations(ensureWake: EnsureContextWake): ContextInvocations {
+    return new ContextInvocations(this.leaseOptions ? this.store : undefined, ensureWake, () =>
+      this.host.now(),
+    );
+  }
+
+  cancelSpawn(threadId: string, executionId: string): Promise<void> | undefined {
+    const opts = this.leaseOptions;
+    if (opts?.storage.swapGuarded) {
+      return cancelSpawn(opts, {
+        threadId,
+        executionId,
+      });
+    }
+  }
+
+  async wasCancelled(threadId: string, executionId: string): Promise<boolean> {
+    const opts = this.leaseOptions;
+    return opts !== undefined && storedCancellation(opts, threadId, executionId);
+  }
+
+  /** Order cancellation against another runner waking the same parked turn. */
+  async dropParked(threadId: string, executionId: string): Promise<void> {
+    const record = this.record(threadId);
+    if (!record) {
+      return;
+    }
+    const opts = this.leaseOptions;
+    if (opts?.storage.swapGuarded) {
+      // The mark fences admission. The parked row can be dropped without taking a live lease.
+      await cancelSpawn(opts, {
+        threadId,
+        executionId,
+      });
+      await record.drop(executionId);
+      return;
+    }
+    if (!opts || (await record.turn())?.invocationId === undefined) {
+      await record.drop(executionId);
+      return;
+    }
+    const lease = await TurnLease.take(opts, threadId, {
+      above: await record.term(),
+    });
+    try {
+      await record.drop(executionId, lease);
+    } finally {
+      await lease.release();
+    }
   }
 
   /** Re-deliver all of a turn's original message IDs in one arrival to resume it. */
@@ -114,34 +172,127 @@ export class SessionStoreOps {
     if (runner && runner.context === undefined) {
       await runner.whenIdle();
     }
-    const turn = (await this.store?.load(id))?.turn;
+    const store = this.store;
+    const row = await store?.load(id);
+    const context = isPeer(row);
+    const turn =
+      !row?.turn && store && this.leaseOptions && context
+        ? await runnableInvocation({
+            store,
+            threadId: id,
+            revision: this.host.version(),
+          })
+        : row?.turn;
+    const cancelled =
+      turn &&
+      (context || turn.parked || turn.stopped) &&
+      (await this.wasCancelled(id, turn.executionId));
+    if (turn?.parked && cancelled) {
+      await this.dropParked(id, turn.executionId);
+      return (
+        !context &&
+        wakeKept(threads.open(id), {
+          options: scope?.options,
+        })
+      );
+    }
+    if (turn && context && cancelled) {
+      await this.dropCancelledInvocation(id, turn.executionId, threads.current(id));
+      return false;
+    }
+    if (!turn) {
+      return this.leaseOptions?.storage.swapGuarded && !context && row?.steers?.length
+        ? wakeKept(threads.open(id), {
+            options: scope?.options,
+          })
+        : false;
+    }
     // A stuck turn waits for the host to settle it, however the wake was asked for.
-    if (!turn || turn.stuck) {
+    if (turn.stuck || !this.host.ownsTurn(turn)) {
       return false;
     }
     const cut = turn.parked ? undefined : this.cuts?.markOf(id, turn);
     // A routine wake leaves alone a parked turn that is not due, one with no
     // deadline at all (it waits for an answer, not for a time), and one that
     // failed or was cancelled here: only a turn cut off by a crash resumes unasked.
-    if (!named && this.waitToWake(id, turn, cut, now, scope?.options)) {
+    if (!named && !cancelled && this.waitToWake(id, turn, cut, now, scope?.options)) {
       return false;
     }
+    return this.queueWake({
+      id,
+      turn,
+      scope,
+      cut,
+      threads,
+    });
+  }
+
+  private async dropCancelledInvocation(
+    id: string,
+    executionId: string,
+    session: Session | undefined,
+  ): Promise<void> {
+    const opts = this.leaseOptions;
+    const record = this.record(id);
+    if (!opts || !record || (session && session.runner.getStatus().kind !== 'idle')) {
+      return;
+    }
+    if (await heldElsewhere(opts, id)) {
+      return;
+    }
+    let lease: TurnLease | undefined;
+    try {
+      lease = await TurnLease.take(opts, id, {
+        above: await record.term(),
+      });
+      record.hold(lease);
+      lease.bind(executionId);
+      if (await lease.cancelledNow()) {
+        await record.dropCancelledRun(executionId);
+      }
+    } catch (error) {
+      if (!isNoeticError(error) || error.noeticError.kind !== 'lease_lost') {
+        throw error;
+      }
+    } finally {
+      await lease?.release();
+    }
+  }
+
+  private async queueWake({
+    id,
+    turn,
+    scope,
+    cut,
+    threads,
+  }: {
+    id: string;
+    turn: StoredTurnRecord;
+    scope: WakeScope | undefined;
+    cut: StoredTurn['cut'];
+    threads: WakeThreads;
+  }): Promise<boolean> {
     const session = threads.open(id);
-    if (session.runner.getStatus().kind !== 'idle' || session.runner.queue.size > 0) {
+    const idle = () =>
+      session.runner.getStatus().kind === 'idle' && session.runner.queue.size === 0;
+    if (!idle()) {
       return false;
     }
     // A named wake waits for the lease in the runner, where a timeout is visible.
-    const held = this.leaseOptions && (await heldElsewhere(this.leaseOptions, id));
-    if (held && !named) {
+    if (!scope?.threadId && this.leaseOptions && (await heldElsewhere(this.leaseOptions, id))) {
       return false;
     }
     const options = scope?.options ?? (await threads.options(id, turn, cut));
+    if (!idle() || !this.host.ownsTurn(turn)) {
+      return false;
+    }
     session.runner.queue.enqueueAll(
       turn.messageIds.map((messageId) => ({
         id: messageId,
         input: [],
         deliveryMode: 'next-turn',
         options,
+        resumeId: turn.executionId,
         enqueuedAt: Date.now(),
       })),
     );
@@ -157,7 +308,7 @@ export class SessionStoreOps {
   ): boolean {
     if (turn.parked) {
       const { until } = turn.parked;
-      if (until !== undefined && until <= now) {
+      if (turn.answerReady || (until !== undefined && until <= now)) {
         return false;
       }
       // A parked turn found in storage, as at boot, is watched from this host.
@@ -185,6 +336,7 @@ export class SessionStoreOps {
         restore: (executionId, opts) => this.host.restore(executionId, opts),
         clearCheckpoint: (executionId) => this.host.clearCheckpoint(executionId),
         parseItems: (raw) => this.host.parseItems(raw),
+        now: () => this.host.now(),
         layerIds: () => this.host.layerIds(),
       },
       threadId,

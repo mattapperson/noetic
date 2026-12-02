@@ -317,6 +317,13 @@ function decideFromNode(
   ctx: HydrationContext,
 ): DecideStep<ContextData, unknown, DecideQuestions> {
   const context = paramFor(node, 'context');
+  if (node.context !== undefined && context) {
+    throw new NoeticConfigError({
+      code: 'WORKFLOW_VALIDATION_FAILED',
+      message: `Decide node '${node.id}' defines context twice.`,
+      hint: 'Use context for a namespace or fromParams.context for a state reader.',
+    });
+  }
   return decide({
     id: node.id,
     // A param that gives no model fails the step with MISSING_MODEL, as a getter's would.
@@ -336,7 +343,7 @@ function decideFromNode(
               execCtx,
             ]),
           )
-      : undefined,
+      : node.context,
   });
 }
 

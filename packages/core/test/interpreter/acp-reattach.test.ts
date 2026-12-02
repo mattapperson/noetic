@@ -1,3 +1,4 @@
+import { contextInvocations, contextThread } from '../../src/runtime/durable/invocations';
 /**
  * A resumed ACP step reattaches to the agent its earlier host left running,
  * when the agent outlived that host: it collects the turn in flight — every
@@ -29,11 +30,14 @@ import {
 } from '@noetic-tools/types';
 import { z } from 'zod';
 import { inParallel } from '../../src/builders/control-flow-builders';
+import { spawn } from '../../src/builders/spawn-builder';
 import { runCode, step } from '../../src/builders/step-builders';
 import { tool } from '../../src/builders/tool-builder';
 import { AgentHarness } from '../../src/harness/agent-harness';
 import { ACP_RESUME_NOTICE } from '../../src/interpreter/acp-resume';
+
 import { createInMemoryStorage } from '../../src/runtime/in-memory-storage';
+import { outputKey } from '../../src/runtime/output-store';
 import { makeLayer, makeMessage } from '../_helpers';
 
 //#region Fixtures
@@ -87,6 +91,7 @@ function keptAgent(opts: {
   first?: 'link-lost' | 'rpc-error' | 'answered';
   cutGuidance?: boolean;
   onConnect?: (tools: AcpToolHost | undefined) => Promise<void>;
+  onClose?: () => void;
   onPrompt?: (tools: AcpToolHost | undefined, number: number) => Promise<void>;
   onCollect?: (tools: AcpToolHost | undefined, promptId?: string) => Promise<void>;
   /** The agent is gone: reattaching fails with `AcpConnectError`. */
@@ -95,6 +100,7 @@ function keptAgent(opts: {
   broken?: boolean;
   /** What its sessions are opened with, and what it would open one with now. */
   fingerprint?: string;
+  loadCompleted?: (sessionId: string) => boolean;
 }): AcpAgent {
   return {
     specificationVersion: 'acp-v1',
@@ -207,6 +213,13 @@ function keptAgent(opts: {
         async loadSession(load) {
           return session(load.sessionId, false);
         },
+        ...(opts.loadCompleted && {
+          async loadCompletedSession(load) {
+            return opts.loadCompleted?.(load.sessionId)
+              ? session(load.sessionId, false)
+              : undefined;
+          },
+        }),
         ...(connect.reattach
           ? {
               async attachSession(sessionId: string) {
@@ -215,6 +228,7 @@ function keptAgent(opts: {
             }
           : {}),
         async close() {
+          opts.onClose?.();
           if (connect.reattach) {
             opts.seen.released.push('closed');
           }
@@ -975,6 +989,46 @@ it('does not send a second prompt through a cached shared session after a cut', 
   }
 });
 
+it('closes the named live transcript when forgetting its thread', async () => {
+  const log = seen();
+  let closed = 0;
+  const harness = new AgentHarness({
+    name: 'named-reuse',
+    params: {},
+    agentGraph: {
+      ...coder(
+        keptAgent({
+          seen: log,
+          first: 'answered',
+          onClose: () => {
+            closed += 1;
+          },
+        }),
+      ),
+      context: 'reviewer',
+      session: {
+        keepAlive: 'harness',
+        reuse: 'shared',
+      },
+    },
+  });
+  const scope = {
+    threadId: 'thread',
+  };
+  try {
+    await harness.execute('first', scope);
+    await harness.getAgentResponse(scope);
+    expect(log.newSessions).toBe(1);
+    await harness.forget(scope);
+    expect(closed).toBe(1);
+    await harness.execute('second', scope);
+    await harness.getAgentResponse(scope);
+    expect(log.newSessions).toBe(2);
+  } finally {
+    await harness.close();
+  }
+});
+
 it.each([
   undefined,
   false,
@@ -1231,4 +1285,255 @@ describe('an ACP step that cannot safely reattach', () => {
     });
     expect(output).toBe('done while away');
   });
+});
+
+it('loads only a completed, matching transcript and sends the unseen suffix', async () => {
+  const storage = createInMemoryStorage({
+    swap: true,
+  });
+  const log = seen();
+  const loaded: string[] = [];
+  let generation = '1';
+  let allowLoad = true;
+  const agent = keptAgent({
+    seen: log,
+    first: 'answered',
+    loadCompleted: (id) => {
+      loaded.push(id);
+      return allowLoad;
+    },
+  });
+  const threadId = contextThread({
+    account: 'account',
+    workspace: 'workspace',
+    agent: 'agent',
+    conversation: 'chat',
+    key: 'reviewer',
+    generation: '1',
+  });
+  const turn = async (id: string, text: string) => {
+    const harness = new AgentHarness({
+      name: 'reviewer',
+      params: {},
+      version: 'r1',
+      environment: {
+        storage: {
+          adapter: storage,
+        },
+      },
+      agentGraph: {
+        ...coder(agent),
+        session: {
+          transcript: {
+            binding: 'host-and-policy',
+            generation,
+            project: (items) => items,
+          },
+        },
+      },
+    });
+    const ticket = {
+      threadId,
+      id,
+      fence: 1,
+    };
+    const journal = contextInvocations(harness, async () => true);
+    expect(
+      (
+        await journal.prepare(ticket, 'r1', [
+          makeMessage('user', text),
+        ])
+      ).isOk(),
+    ).toBe(true);
+    expect((await journal.accept(ticket)).isOk()).toBe(true);
+    await harness.wake();
+    await harness.waitForIdle();
+    expect((await journal.receipt(ticket)).unwrap().status).toBe('completed');
+    await harness.close();
+  };
+
+  await turn('first', 'first draft');
+  await turn('second', 'new draft');
+  expect(loaded).toEqual([
+    'kept-session',
+  ]);
+  expect(log.prompts[1]).toContain('new draft');
+  expect(log.prompts[1]).not.toContain('first draft');
+  expect(log.prompts[1]).not.toContain('original answer');
+  expect(log.newSessions).toBe(1);
+
+  generation = 'compacted';
+  await turn('third', 'compacted draft');
+  expect(loaded).toHaveLength(1);
+  expect(log.newSessions).toBe(2);
+
+  allowLoad = false;
+  await turn('fourth', 'load fails safely');
+  expect(loaded).toHaveLength(2);
+  expect(log.newSessions).toBe(3);
+  expect(log.prompts[3]).toContain('compacted draft');
+});
+
+it('does not save a named ACP intent after its writer expires', async () => {
+  const disk = createInMemoryStorage({
+    swap: true,
+  });
+  const staged = Promise.withResolvers<string>();
+  const release = Promise.withResolvers<void>();
+  let now = 100;
+  let blocked = false;
+  const adapter: StorageAdapter = {
+    ...disk,
+    async swapGuarded(write) {
+      const { key } = write;
+      if (!blocked && key.includes(':pending:') && key.endsWith('/acp-session')) {
+        blocked = true;
+        staged.resolve(key);
+        await release.promise;
+      }
+      return (await disk.swapGuarded?.(write)) ?? false;
+    },
+  };
+  const seenAgent = seen();
+  const graph = {
+    ...coder(
+      keptAgent({
+        seen: seenAgent,
+        first: 'answered',
+      }),
+    ),
+    context: 'reviewer',
+  };
+  const harness = new AgentHarness({
+    name: 'acp-intent',
+    agentGraph: graph,
+    params: {},
+    environment: {
+      storage: {
+        adapter,
+        lease: {
+          now: () => now,
+        },
+      },
+    },
+  });
+  const scope = {
+    threadId: 'thread',
+    messageId: 'same',
+  };
+  try {
+    await harness.execute('input', scope);
+    const pending = harness.getAgentResponse(scope);
+    const key = await staged.promise;
+    now += 60_000;
+    release.resolve();
+    expect(await pending).toMatchObject({
+      cut: {
+        reason: 'lease_lost',
+      },
+    });
+    expect(seenAgent.prompts).toHaveLength(0);
+    expect(await disk.get(key)).toBeNull();
+  } finally {
+    release.resolve();
+    await harness.close();
+  }
+});
+
+it.each([
+  'acp-agent',
+  'spawn',
+] as const)('repairs the original ACP display item after an accepted %s receipt loses its acknowledgment', async (kind) => {
+  const disk = createInMemoryStorage({
+    swap: true,
+  });
+  let failed = false;
+  const adapter: StorageAdapter = {
+    ...disk,
+    async swapGuarded(write) {
+      const row = z
+        .object({
+          kind: z.string(),
+        })
+        .safeParse(write.next);
+      if (!failed && write.key.includes(':ledger:') && row.success && row.data.kind === kind) {
+        expect(await disk.swapGuarded?.(write)).toBe(true);
+        failed = true;
+        throw new Error('lost accepted ACP receipt response');
+      }
+      return (await disk.swapGuarded?.(write)) ?? false;
+    },
+  };
+  const activity = seen();
+  const agent = keptAgent({
+    seen: activity,
+    first: 'answered',
+  });
+  const review = step.acpAgent<ContextData, string, string>({
+    id: 'review',
+    context: 'reviewer',
+    agent,
+    prompt: 'Review this.',
+  });
+  const open = () =>
+    new AgentHarness({
+      name: 'named-acp-display',
+      interactive: true,
+      params: {},
+      agentGraph:
+        kind === 'spawn'
+          ? spawn({
+              id: 'spawn',
+              child: review,
+            })
+          : review,
+      environment: {
+        storage: {
+          adapter,
+          lease: {
+            cut: {
+              delayMs: 0,
+            },
+          },
+        },
+      },
+    });
+  const first = open();
+  const next = open();
+  const scope = {
+    threadId: 'review',
+  };
+  try {
+    await first.execute('go', scope);
+    expect((await first.getAgentResponse(scope)).cut?.reason).toBe('ledger_write_failed');
+    const snapshots = await first.getSessionOutput(scope);
+    const pending = snapshots.find(
+      (item) => typeof item.id === 'string' && item.id.startsWith('acp-msg-'),
+    );
+    expect(pending?.isComplete).toBe(kind === 'spawn');
+    await first.close();
+    if (kind === 'spawn') {
+      // Keep the last persisted progress snapshot as if the display write was lost.
+      await disk.set(
+        outputKey(scope.threadId),
+        snapshots.map((item) =>
+          item === pending
+            ? {
+                ...item,
+                isComplete: false,
+              }
+            : item,
+        ),
+      );
+    }
+    await next.wake(scope);
+    expect((await next.getAgentResponse(scope)).text).toBe('original answer');
+    expect(activity.prompts).toHaveLength(1);
+    expect(
+      (await next.getSessionOutput(scope)).find((item) => item.id === pending?.id)?.isComplete,
+    ).toBe(true);
+  } finally {
+    await first.close();
+    await next.close();
+  }
 });

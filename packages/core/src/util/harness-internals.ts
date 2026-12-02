@@ -20,6 +20,9 @@ export interface HarnessInternalSlots {
   secrets: unknown;
   /** The reporter that tells the plans context layers keep (spec 08 § Tool calls, plans and agent settings). */
   layerPlans: unknown;
+  initLayerNamespace: unknown;
+  disposeNamespaces: unknown;
+  recallCacheFor: unknown;
 }
 
 type HarnessInternalKey = keyof HarnessInternalSlots;

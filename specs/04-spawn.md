@@ -30,6 +30,7 @@ interface SpawnOpts<TContext, I, O> extends StepReplay<TContext, I> {
 
 ## Design
 
+
 The child starts with an **empty ItemLog** by default. All context flow across the spawn boundary is controlled by context layers:
 
 - **`onSpawn` hooks** provide items to the child's initial ItemLog and set up child-side layer state.

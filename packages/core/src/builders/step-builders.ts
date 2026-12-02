@@ -71,6 +71,8 @@ export interface CallModelOpts<TContext, O, I = unknown>
   extends StepReplay<TContext, I>,
     StepEmitItems<TContext, I, O> {
   id: string;
+  /** Namespace for context layer state. */
+  context?: string;
   /** Model id: an eager string or a `(ctx) => string` getter (resolved at step execution). Falls back to `harness.config.model`. */
   model?: Lazy<string | undefined, TContext>;
   /** Optional instructions; eager string or `(ctx) => string | undefined` getter. */
@@ -113,6 +115,8 @@ export interface StepAcpAgentOpts<TContext, O, I = unknown>
   extends StepReplay<TContext, I>,
     StepEmitItems<TContext, I, O> {
   id: string;
+  /** Namespace for context layer state. */
+  context?: string;
   /** An ACP agent adapter, e.g. `claudeCode()` from `@noetic-tools/acp`. Eager or `(ctx) => AcpAgent`. */
   agent: Lazy<AcpAgent, TContext>;
   /** Turn prompt as plain text. Eager string or `(ctx) => string` getter. */

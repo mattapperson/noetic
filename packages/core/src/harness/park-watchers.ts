@@ -66,6 +66,7 @@ export interface ParkedTurn {
 }
 
 interface Watcher {
+  readonly executionId: string;
   readonly controller: AbortController;
   timer: ReturnType<typeof setTimeout> | undefined;
   debounce: ReturnType<typeof setTimeout> | undefined;
@@ -128,6 +129,7 @@ export class ParkWatchers {
     this.closed = false;
     this.stop(threadId);
     const watcher: Watcher = {
+      executionId: turn.executionId,
       controller: new AbortController(),
       timer: undefined,
       debounce: undefined,
@@ -139,9 +141,9 @@ export class ParkWatchers {
   }
 
   /** Stop watching a thread: its turn was woken, or is being. */
-  stop(threadId: string): void {
+  stop(threadId: string, executionId?: string): void {
     const watcher = this.watchers.get(threadId);
-    if (!watcher) {
+    if (!watcher || (executionId !== undefined && watcher.executionId !== executionId)) {
       return;
     }
     this.watchers.delete(threadId);

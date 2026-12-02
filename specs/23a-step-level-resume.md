@@ -33,12 +33,13 @@ interface StepLedgerEntry {
   inputHash?: string;    // hash of the step's input when it ran
   items?: Item[];        // items the step appended to its context's item log
   completedAt: string;   // ISO-8601
-  streamed?: number[];   // indices into `items` that `step.emitItems` emitted — streamed again on replay under `emitItemsOnReplay`
+  streamed?: number[];   // indices into `items` of emitted items
+  displayItems?: unknown[]; // named completions with separate display IDs or isolated child history
   runs?: number;         // a JSON workflow `loop` node's body runs, so a replayed loop still answers `$runs` (`33-expressions`)
 }
 ```
 
-`streamed` marks which of `items` a step emitted through `emitItems` (`01-step-type` § Emitting items) rather than appended any other way. A replay always re-appends `items` quietly. When the harness sets `emitItemsOnReplay`, it also streams the `streamed` ones as `item_appended`. Indices travel with the items: an enclosing step's record takes its children's emitted items along with their marks, so an outer entry that replays wholesale still streams what its inner steps emitted.
+`streamed` marks items emitted through `emitItems` (`01-step-type` § Emitting items) and completed provider items from named steps. `displayItems` records named ACP output with a separate display ID and named output from an isolated child. A replay restores history and emits missing named display completions. If the display lookup stalls, replay proceeds with stable item IDs so display storage can merge the completions. Set `emitItemsOnReplay` to emit every recorded completion as `item_appended`. Marks and display items travel with enclosing receipts so an outer replay can repair its children's display while preserving each child's private history.
 
 Failures are not recorded: a step that threw runs again. Retry policies and `onError` handling are unchanged.
 
@@ -101,7 +102,7 @@ JSON workflow nodes accept the same `execution` setting. The hydrator turns the 
 
 **Replay.** Before dispatch, `execute()` looks the key up:
 
-1. If an entry exists at that key and its `stepId`, `kind`, and input hash match, the step does not run. Its recorded items are appended to the step's item log — through the step's lane, so the lanes above it note them too — and its recorded output is returned. The interpreter emits `step_replayed` rather than `step_started`/`step_completed`, so traces show a resumed run honestly. Replay does not emit `item_appended`: rebuilding history is quiet.
+1. If an entry at that key matches the `stepId`, `kind`, and input hash, the interpreter restores its items through the step's lane and returns the recorded output. It emits `step_replayed` and repairs missing named display completions as `item_appended`. With `emitItemsOnReplay`, it re-emits every recorded completion.
 2. If an entry exists but diverges, it is discarded and the step runs fresh. A diverging path entry also discards every entry beneath it (paths starting with `<path>/` or `<path>[`): the subtree belongs to a run that no longer exists. A diverging `key:` entry discards only itself.
 3. If recorded items no longer parse through the context's item schemas, the step runs fresh rather than half-replaying its history.
 
@@ -239,7 +240,7 @@ new AgentHarness({ /* … */ environment: { storage: { adapter, stepLedgerRetent
 
 `Infinity` on either axis disables that cap.
 
-1. **Per-entry size.** An entry whose output plus items exceeds `maxEntryBytes` is not recorded — every real backend has a per-value limit the write would hit anyway. The cap is decided from `String.length`'s 1–3 bytes-per-code-unit bracket, so the common cases never encode the payload just to size it. An output that does not survive `JSON.stringify` at all is treated the same way.
+1. **Per-entry size.** Output, items, and named layer state all count toward `maxEntryBytes`. An entry over the cap runs again on resume. The cap is decided from `String.length`'s 1–3 bytes-per-code-unit bracket, so the common cases never encode the payload just to size it. An output that does not survive `JSON.stringify` at all is treated the same way.
 2. **Live entries.** Once `maxEntries` are live, nothing more is recorded. A resume walks the run from the top, so the head of the ledger is what it reads first: keeping the head and dropping what follows keeps every replayed value consistent with the ones before it.
 3. **Pruning.** When a step records, every entry beneath it is deleted: a resumed run replays the parent without descending, so they will never be read. The live count therefore tracks the open part of the run — the in-flight frontier and the finished siblings along it — rather than its length, and a parent may always record, since it frees its children.
 
@@ -281,6 +282,20 @@ The ledger lives under its own keys, outside `CheckpointSnapshot`. The baseline 
 - `durable: false` writes no entry and re-runs; a durable child under a non-durable parent still replays; `replayKey` hands each worker its own batch's output; a throwing `replayKey` skips the ledger without failing the step; `schedule` resolves no key.
 - `harness.clearCheckpoint` removes the snapshot and every shard.
 - Ledger entries with no snapshot restore a context with the original id; no snapshot and no ledger restores `null`; an unknown snapshot version throws `CHECKPOINT_SCHEMA_MISMATCH` even with a ledger.
+
+## Durable recipient invocations
+
+A channel route can use a dedicated recipient session with its own history, lease, and lifetime. A context address includes account, workspace, agent, conversation, name, and generation. An ephemeral context uses its invocation ID as the generation. Each revision pin identifies the compiled entry graph and remains stable across replay.
+
+A workflow enters a persistent peer through a durable channel route. `StorageAdapter.swapGuarded` checks the caller's lease, expiry, and cancellation when the mailbox accepts its send. The mailbox owns delivery after admission, and intake checks the mailbox claim. An explicit turn abort records the cancelled execution in its lease before returning. Cancelling a branch records its dispatch path and closes admission from that branch and its descendants. The next holder preserves both kinds of cancellation during recovery.
+
+Ordinary `spawn` keeps named logs and layer state within the child execution. The caller's checkpoints keep that private state while the same inline child can resume.
+
+Root named steps rewind managed layer state and history when a handled failure releases the namespace to another step. A leased named step exposes `ctx.layerStorage` for explicit storage effects. The handle checks its originating step and lease when each write commits. The `init` handle accepts writes only during initialization.
+
+A fenced step receipt commits its reply to the named history. On restart that history is available before the workflow revisits the step. Only a matching replay contributes the earlier step result to the workflow's response. When input changes, keep the committed reply in its original namespace and run the step on the new input.
+
+The host registers a durable sweep before intake. The sweep keeps running while admissions are enabled or accepted work remains, even when a scan finds no runnable turn. For a route that supplies its own entry harness, `contextInvocations(harness, ensureWake).next(threadId)` identifies the saved revision. Each session commits history and the outcome receipt under one writer lease. Replay uses the same child execution. Parent apps can link their progress stream to that execution ID. Delayed handoff still finds the terminal fence after `prune()` removes the reply text. Forgetting the context leaves a retired-generation marker, so reusing the name requires a new generation.
 
 ## Connection Steps
 

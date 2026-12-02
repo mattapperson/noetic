@@ -7,6 +7,7 @@
  */
 
 import type { ExecutionContext, ExecutionSpan, LayerTraceSpan } from '@noetic-tools/types';
+import { bindLayerStorage } from './exec-context-factory';
 
 //#region Types
 
@@ -18,7 +19,7 @@ interface HookCall<T> {
   hook: TracedHook;
   /** Milliseconds before the call fails as a timeout; `0` or less waits forever. */
   timeout: number;
-  run: () => Promise<T>;
+  run: (ctx: ExecutionContext) => Promise<T>;
   /** Reads a recall's budget and item count from the hook's result. */
   measure?: (result: T) => Pick<LayerTraceSpan, 'budget' | 'itemCount'>;
 }
@@ -67,7 +68,7 @@ export async function callHook<T>({
 }: HookCall<T>): Promise<T> {
   const span = ctx.trace.createSpan?.(LAYER_HOOK_EVENT);
   const started = performance.now();
-  const outcome = await settle(withTimeout(run(), timeout));
+  const outcome = await settle(withTimeout(run(bindLayerStorage(ctx, layerId)), timeout));
   const duration = performance.now() - started;
   if (outcome.ok) {
     await traceHook(ctx, span, {

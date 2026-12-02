@@ -157,4 +157,4 @@ A harness whose graph declares no items keeps exactly the types it had before.
 
 ## On Resume
 
-A final item is recorded in the step ledger like any other item. A resumed run puts it back on the log quietly; set `emitItemsOnReplay: true` on the harness to stream it again. Events describe work in progress, so they are not recorded or replayed.
+A final item is recorded in the step ledger like any other item. Named replay repairs missing display completions. Set `emitItemsOnReplay: true` on the harness to re-emit every recorded completion. Work-in-progress events stream live.

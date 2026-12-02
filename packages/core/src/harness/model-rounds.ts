@@ -205,6 +205,8 @@ export class RoundLedger {
       id: this.dispatch.stepId,
       kind: ROUND_KIND,
       inputHash: this.dispatch.inputHash,
+      contextNamespace: this.ctx.contextNamespace,
+      namespaceOwner: this.ctx.namespacePath(),
     });
     const parsed = entry ? RoundOutputSchema.safeParse(entry.output) : undefined;
     if (!entry || !parsed?.success) {
@@ -253,19 +255,25 @@ export class RoundLedger {
       return false;
     }
     const appended = this.ctx.appendedItems().slice(logMark);
-    const stored = await ledger.record({
-      path: this.key(round),
-      stepId: this.dispatch.stepId,
-      kind: ROUND_KIND,
-      inputHash: this.dispatch.inputHash,
-      output: frameworkCast<unknown>(record),
-      ...(appended.length > 0
-        ? {
-            items: appended,
-          }
-        : {}),
-      completedAt: new Date().toISOString(),
-    });
+    const stored = await ledger.record(
+      {
+        path: this.key(round),
+        stepId: this.dispatch.stepId,
+        kind: ROUND_KIND,
+        inputHash: this.dispatch.inputHash,
+        contextNamespace: this.ctx.contextNamespace,
+        namespaceOwner: this.ctx.namespacePath(),
+        output: frameworkCast<unknown>(record),
+        ...(appended.length > 0
+          ? {
+              items: appended,
+            }
+          : {}),
+        completedAt: new Date().toISOString(),
+      },
+      undefined,
+      this.ctx.namedWriterGuard(),
+    );
     if (!stored) {
       return false;
     }
@@ -307,6 +315,8 @@ export class RoundLedger {
           id: stepId,
           kind: CALL_KIND,
           inputHash: hashOf(call),
+          contextNamespace: this.ctx.contextNamespace,
+          namespaceOwner: this.ctx.namespacePath(),
         });
         const parsed = entry ? CallOutputSchema.safeParse(entry.output) : undefined;
         return parsed?.success ? expandResult(parsed.data) : undefined;
@@ -315,14 +325,20 @@ export class RoundLedger {
         if (!ledger) {
           return false;
         }
-        return ledger.record({
-          path: keyOf(call),
-          stepId,
-          kind: CALL_KIND,
-          inputHash: hashOf(call),
-          output: compactResult(result),
-          completedAt: new Date().toISOString(),
-        });
+        return ledger.record(
+          {
+            path: keyOf(call),
+            stepId,
+            kind: CALL_KIND,
+            inputHash: hashOf(call),
+            contextNamespace: this.ctx.contextNamespace,
+            namespaceOwner: this.ctx.namespacePath(),
+            output: compactResult(result),
+            completedAt: new Date().toISOString(),
+          },
+          undefined,
+          this.ctx.namedWriterGuard(),
+        );
       },
     };
   }

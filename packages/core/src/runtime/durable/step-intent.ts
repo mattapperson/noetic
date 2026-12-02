@@ -1,4 +1,4 @@
-import type { StorageAdapter } from '@noetic-tools/types';
+import type { StorageAdapter, StorageGuard } from '@noetic-tools/types';
 import { isNoeticError } from '@noetic-tools/types';
 import type { StepLedger } from './step-ledger';
 
@@ -10,6 +10,7 @@ export class StepIntent {
     private readonly storage: StorageAdapter,
     private readonly key: string,
     private readonly ledger?: StepLedger,
+    private readonly guard?: StorageGuard,
   ) {}
 
   async read(): Promise<unknown> {
@@ -28,7 +29,7 @@ export class StepIntent {
       : value;
     if (this.ledger) {
       try {
-        await this.ledger.writeIntent(this.storage, this.key, this.raw, next);
+        await this.ledger.writeIntent(this.storage, this.key, this.raw, next, this.guard);
       } catch (error) {
         if (
           !retry ||
@@ -48,7 +49,7 @@ export class StepIntent {
         ) {
           await this.ledger.verifyHeld();
         } else {
-          await this.ledger.writeIntent(this.storage, this.key, this.raw, next);
+          await this.ledger.writeIntent(this.storage, this.key, this.raw, next, this.guard);
         }
       }
     } else if (this.storage.swap) {

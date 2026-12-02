@@ -7,6 +7,7 @@ import type {
 } from '@noetic-tools/types';
 import { defaultItemSchemaRegistry, frameworkCast } from '@noetic-tools/types';
 import type { EventBroadcaster } from './event-broadcaster';
+import { deferredItemOf, streamItemId } from './event-broadcaster';
 
 //#region Types
 
@@ -175,15 +176,6 @@ function completeStreamingItem(item: MutableItem): MutableItem & {
   };
 }
 
-/** The id of the item an SDK event is about, when the event names one. */
-function itemIdOf(event: SdkStreamEvent): string | undefined {
-  const { itemId, item } = event.data;
-  if (typeof itemId === 'string') {
-    return itemId;
-  }
-  return isItemRecord(item) && typeof item.id === 'string' ? item.id : undefined;
-}
-
 /** Framework-authored snapshots: a custom item in progress, or an appended item. */
 function* frameworkSnapshots(event: StreamEvent): Generator<StreamingItem> {
   // A custom item's event streams in progress under the id its final item takes.
@@ -306,11 +298,29 @@ export class ItemStream {
       return;
     }
     if (event.type === 'response.output_item.done') {
-      const acc = this.find(event, -1);
+      const item = deferredItemOf(event);
+      const id = item === undefined ? undefined : streamItemId(event);
+      const acc =
+        item === undefined
+          ? this.find(event, -1)
+          : id === undefined
+            ? undefined
+            : this.byId.get(id);
+      if (item !== undefined && acc?.isComplete) {
+        return;
+      }
       if (acc) {
         acc.isComplete = true;
-        yield completeStreamingItem(acc.item);
       }
+      const complete = item ?? acc?.item;
+      if (complete) {
+        yield completeStreamingItem(complete);
+      }
+      return;
+    }
+    if (deferredItemOf(event) !== undefined) {
+      // Text and argument end events are still visible on the full stream.
+      // The delayed item end is the only completion that names the right item.
       return;
     }
     const update = ACCUMULATOR_UPDATES[event.type];
@@ -343,7 +353,7 @@ export class ItemStream {
 
   /** The accumulator `event` is about. `missingIndex` stands in for an absent output index. */
   private find(event: SdkStreamEvent, missingIndex: number): ItemAccumulator | undefined {
-    const id = itemIdOf(event);
+    const id = streamItemId(event);
     const named = id === undefined ? undefined : this.byId.get(id);
     if (named) {
       return named;

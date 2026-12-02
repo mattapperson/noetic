@@ -7,10 +7,12 @@ import assert from 'node:assert';
 import type { StorageAdapter } from '@noetic-tools/context';
 import type { ContextData, HeldCall, Item } from '@noetic-tools/types';
 import { z } from 'zod';
+import { spawn } from '../../src/builders/spawn-builder';
 import { callModel } from '../../src/builders/step-builders';
 import { tool } from '../../src/builders/tool-builder';
 import { AgentHarness } from '../../src/harness/agent-harness';
 import { createInMemoryStorage } from '../../src/runtime/in-memory-storage';
+import { outputKey } from '../../src/runtime/output-store';
 import type { FakeOpenRouter } from '../_helpers';
 import { slowStorage, startFakeOpenRouter } from '../_helpers';
 
@@ -557,4 +559,190 @@ describe('a host that dies right after a durable call is recorded', () => {
       }),
     ).toEqual([]);
   });
+});
+
+it.each([
+  'round',
+  'receipt',
+  'displayed receipt',
+  'spawn receipt',
+  'blocked display',
+] as const)('recovers complete named display items after a %s cut', async (cut) => {
+  const disk = createInMemoryStorage({
+    swap: true,
+  });
+  let failed = false;
+  let calls = 0;
+  let blockDisplay = false;
+  const reading = Promise.withResolvers<void>();
+  const releaseDisplay = Promise.withResolvers<void>();
+  const adapter: StorageAdapter = {
+    ...disk,
+    async get<T>(key: string) {
+      if (blockDisplay && key === outputKey('orders')) {
+        blockDisplay = false;
+        reading.resolve();
+        await releaseDisplay.promise;
+      }
+      return disk.get<T>(key);
+    },
+    async swapGuarded(write) {
+      const row = z
+        .object({
+          kind: z.string(),
+        })
+        .safeParse(write.next);
+      if (
+        !failed &&
+        write.key.includes(':ledger:') &&
+        row.success &&
+        JSON.stringify(write.next).includes('msg_done')
+      ) {
+        if (cut === 'round' && row.data.kind === 'callModel:round') {
+          failed = true;
+          throw new Error('lost round write');
+        }
+        if (
+          cut !== 'round' &&
+          row.data.kind === (cut === 'spawn receipt' ? 'spawn' : 'callModel')
+        ) {
+          expect(await disk.swapGuarded?.(write)).toBe(true);
+          failed = true;
+          throw new Error('lost accepted receipt response');
+        }
+      }
+      return (await disk.swapGuarded?.(write)) ?? false;
+    },
+  };
+  const server = startFakeOpenRouter(shippingModel, {
+    streamed: true,
+  });
+  servers.push(server);
+  const ship = tool({
+    name: 'ship',
+    description: 'Ship an order.',
+    input: z.object({
+      n: z.number(),
+    }),
+    output: z.string(),
+    async execute({ n }) {
+      calls++;
+      return 'shipped ' + n;
+    },
+  });
+  const model = callModel<ContextData, string, string>({
+    id: 'model',
+    model: 'test/model',
+    context: 'reviewer',
+    tools: [
+      ship,
+    ],
+  });
+  const open = () =>
+    new AgentHarness({
+      name: 'named-records',
+      interactive: true,
+      params: {},
+      callModelDefaults: {
+        provider: 'openrouter',
+        apiKey: 'sk-test',
+        baseUrl: server.baseUrl,
+      },
+      agentGraph:
+        cut === 'spawn receipt'
+          ? spawn({
+              id: 'spawn',
+              child: model,
+            })
+          : model,
+      environment: {
+        storage: {
+          adapter,
+          lease: {
+            cut: {
+              delayMs: 0,
+            },
+          },
+        },
+      },
+    });
+  const first = open();
+  const next = open();
+  const scope = {
+    threadId: 'orders',
+  };
+  try {
+    await first.execute('go', scope);
+    expect((await first.getAgentResponse(scope)).cut?.reason).toBe('ledger_write_failed');
+    expect(failed).toBe(true);
+    const snapshots = await first.getSessionOutput(scope);
+    const pending = snapshots.find((item) => item.id === 'msg_done');
+    expect(pending?.isComplete).toBe(cut === 'spawn receipt');
+    if (cut === 'displayed receipt' && pending) {
+      await first.saveSessionOutput(
+        [
+          {
+            ...pending,
+            isComplete: true,
+          },
+        ],
+        scope,
+      );
+    }
+    await first.close();
+    if (cut === 'spawn receipt') {
+      await disk.set(
+        outputKey(scope.threadId),
+        snapshots.map((item) =>
+          item === pending
+            ? {
+                ...item,
+                isComplete: false,
+              }
+            : item,
+        ),
+      );
+    }
+    const stream = next.getFullStream(scope);
+    blockDisplay = cut === 'blocked display';
+    await next.wake(scope);
+    const answer = next.getAgentResponse(scope);
+    if (cut === 'blocked display') {
+      await reading.promise;
+      let settled = false;
+      void answer.then(() => {
+        settled = true;
+      });
+      await waitFor(() => settled);
+      releaseDisplay.resolve();
+    }
+    expect((await answer).text).toBe('shipped ' + SHIPMENTS);
+    expect(calls).toBe(SHIPMENTS);
+    expect(server.rounds).toHaveLength(cut === 'round' ? 3 : 2);
+    const completed = (await next.getSessionOutput(scope)).filter((item) => item.isComplete);
+    expect(completed.filter((item) => item.type === 'function_call')).toHaveLength(SHIPMENTS);
+    expect(completed.filter((item) => item.type === 'function_call_output')).toHaveLength(
+      SHIPMENTS,
+    );
+    expect(completed.filter((item) => item.id === 'msg_done')).toHaveLength(1);
+    let replayed = 0;
+    for await (const event of stream) {
+      if (event.type === 'named-records:turn_completed') {
+        break;
+      }
+      if (
+        event.type === 'named-records:item_appended' &&
+        JSON.stringify(event.data).includes('msg_done')
+      ) {
+        replayed++;
+      }
+    }
+    if (cut !== 'round') {
+      expect(replayed).toBe(cut === 'displayed receipt' ? 0 : 1);
+    }
+  } finally {
+    releaseDisplay.resolve();
+    await first.close();
+    await next.close();
+  }
 });

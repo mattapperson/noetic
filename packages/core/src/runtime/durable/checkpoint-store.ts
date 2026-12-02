@@ -1,4 +1,5 @@
 import type { StorageAdapter } from '@noetic-tools/context';
+import type { StorageGuard } from '@noetic-tools/types';
 import { NoeticConfigError } from '@noetic-tools/types';
 import type { CheckpointSnapshot } from '../../types/checkpoint';
 import { CheckpointSnapshotSchema } from '../../types/checkpoint';
@@ -50,6 +51,8 @@ export const CheckpointKeys = {
 export interface CheckpointStore {
   /** Persist a snapshot. Later calls for the same `executionId` overwrite. */
   save(snapshot: CheckpointSnapshot): Promise<void>;
+  /** Save only while the caller's lease still holds at the storage owner. */
+  saveGuarded?(snapshot: CheckpointSnapshot, guard: StorageGuard): Promise<boolean>;
   /** Load the snapshot for an execution, or `null` if none is recorded. */
   load(executionId: string): Promise<CheckpointSnapshot | null>;
   /** List every `executionId` that has a persisted snapshot. */
@@ -113,6 +116,7 @@ function parseSnapshot(raw: unknown, executionId: string): CheckpointSnapshot {
 
 export function createCheckpointStore(options: CreateCheckpointStoreOptions): CheckpointStore {
   const { storage } = options;
+  const swap = storage.swapGuarded?.bind(storage);
 
   async function save(snapshot: CheckpointSnapshot): Promise<void> {
     // Persisted shape is the validated snapshot. The adapter is free to
@@ -155,6 +159,27 @@ export function createCheckpointStore(options: CreateCheckpointStoreOptions): Ch
 
   return {
     save,
+    ...(swap && {
+      async saveGuarded(snapshot, guard) {
+        const key = snapshotKey(snapshot.executionId);
+        for (;;) {
+          const prev = await storage.get<unknown>(key);
+          if (
+            await swap({
+              key,
+              prev,
+              next: snapshot,
+              guard,
+            })
+          ) {
+            return true;
+          }
+          if (!guard.check(await storage.get(guard.key))) {
+            return false;
+          }
+        }
+      },
+    }),
     load,
     list,
     clear,

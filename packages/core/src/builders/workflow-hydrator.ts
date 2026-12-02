@@ -225,6 +225,7 @@ function hydrateCallModelNode(
   return withCeiling(
     callModel({
       id: node.id,
+      context: node.context,
       model: lazyOption<string | undefined>(
         node,
         'model',

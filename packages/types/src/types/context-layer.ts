@@ -5,6 +5,10 @@ import type { ContextScope, ExecutionContext, ExecutionOutcome } from './context
 import type { LayerRecallEvent } from './context-window';
 import type { DecisionRecord } from './decide';
 import type { Item, ItemSchemaExtensions } from './items';
+import type { ScopedStorage } from './scoped-storage';
+
+export type { ScopedStorage } from './scoped-storage';
+
 import type {
   AfterModelCallParams,
   AfterModelCallResult,
@@ -157,6 +161,13 @@ export const Slot = {
   SEMANTIC_RECALL: 400,
 } as const satisfies Record<string, number>;
 
+/** @public Read a second key inside a guarded write's atomic check. */
+export interface StorageGuard {
+  key: string;
+  /** Synchronous, side-effect-free check of the current value (null for a missing key). */
+  check(value: unknown): boolean;
+}
+
 /** @public Low-level key-value persistence backend used by scoped storage and context layers. */
 export interface StorageAdapter {
   get<T>(key: string): Promise<T | null>;
@@ -192,21 +203,17 @@ export interface StorageAdapter {
    * with nothing stopping a second harness from driving the same turn.
    */
   swap?<T>(key: string, prev: T | null, next: T): Promise<boolean>;
-}
-
-/** @public Scope-namespaced storage interface provided to context layer init hooks. */
-export interface ScopedStorage {
-  get<T>(key: string): Promise<T | null>;
-  set<T>(key: string, value: T): Promise<void>;
-  delete(key: string): Promise<void>;
-  list(prefix?: string): Promise<string[]>;
   /**
-   * Batch read, always available — the scoped wrapper supplies the fallback so a
-   * layer never has to check. Returned keys are scope-relative (the namespace
-   * prefix is stripped, as with `list`), and missing keys are absent rather than
-   * null.
+   * Like swap, with a second key checked in the same atomic operation. Check the
+   * guard after any asynchronous staging. Both keys must share a storage owner.
+   * Returns false when either check fails or changes while staging.
    */
-  getMany<T>(keys: string[]): Promise<Map<string, T>>;
+  swapGuarded?<T>(write: {
+    key: string;
+    prev: T | null;
+    next: T;
+    guard: StorageGuard;
+  }): Promise<boolean>;
 }
 
 /** @public Parameters passed to a context layer's `init` hook. */

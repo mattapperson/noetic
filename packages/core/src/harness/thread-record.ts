@@ -14,13 +14,16 @@ import type {
   FlowRebuildFailure,
   Item,
   SessionUsage,
+  StorageGuard,
 } from '@noetic-tools/types';
 import { NoeticErrorImpl } from '@noetic-tools/types';
 import { ContextImpl } from '../runtime/context-impl';
+import { finishInvocation, isPeer } from '../runtime/durable/invocations';
 import type { SessionRecord } from '../runtime/durable/session-store';
 import type { LedgerFence } from '../runtime/durable/turn-lease';
-import type { TurnUsage } from '../runtime/session-runner';
-import type { QueuedMessage, RestoreCheckpointOptions, SessionStore } from './deps/runtime';
+import { uncancelledGuard } from '../runtime/durable/turn-lease';
+import type { ParkResult, TurnUsage } from '../runtime/session-runner';
+import type { QueuedMessage, SessionStore, TurnRestoreOptions } from './deps/runtime';
 
 //#region Types
 
@@ -32,9 +35,10 @@ export interface ThreadRecordHost {
   readonly store: SessionStore;
   /** The flow version this harness runs, when it names one. */
   readonly version?: string;
-  restore(executionId: string, opts: RestoreCheckpointOptions): Promise<Context | null>;
+  restore(executionId: string, opts: TurnRestoreOptions): Promise<Context | null>;
   clearCheckpoint(executionId: string): Promise<void>;
   parseItems(raw: unknown[]): Item[];
+  now(): number;
   /** Ids of the context layers this harness keeps durable state for. */
   layerIds?(): ReadonlyArray<string>;
 }
@@ -56,6 +60,8 @@ const MAX_DONE_TURNS = 20;
 interface CommitOptions {
   /** Write only over a stored record: never create one. */
   onlyIfStored?: boolean;
+  guard?: StorageGuard;
+  skipRefusedGuard?: boolean;
 }
 
 /** How many times a compare-and-set write is tried against a record that keeps changing. */
@@ -107,14 +113,34 @@ export class ThreadRecord {
     return this.run(async () => this.host.parseItems((await this.load())?.items ?? []));
   }
 
+  /** Items the client sees when a completed delivery is retried. */
+  responseHistory(): Promise<readonly Item[]> {
+    return this.run(async () => {
+      const saved = await this.load();
+      return this.host.parseItems(saved?.responseItems ?? saved?.items ?? []);
+    });
+  }
+
   /** Replace the stored history (`seedSessionHistory`). */
   seed(items: ReadonlyArray<Item>): Promise<void> {
-    return this.update((record) => ({
-      ...record,
-      items: [
-        ...items,
-      ],
-    }));
+    return this.run(() =>
+      this.write((record) =>
+        isPeer(record)
+          ? undefined
+          : {
+              ...record,
+              items: [
+                ...items,
+              ],
+              responseItems: undefined,
+            },
+      ),
+    );
+  }
+
+  /** Reserve an address for ordinary input before a concurrent peer can take it. */
+  claimPlain(): Promise<boolean> {
+    return this.run(() => this.commit((record) => (isPeer(record) ? undefined : record)));
   }
 
   /**
@@ -124,21 +150,29 @@ export class ThreadRecord {
    */
   resume(
     messageIds: ReadonlyArray<string>,
-    opts: RestoreCheckpointOptions,
-    deliveredItems: ReadonlyArray<Item> = [],
+    opts: TurnRestoreOptions,
+    {
+      items = [],
+      executionId,
+    }: {
+      items?: ReadonlyArray<Item>;
+      executionId?: string;
+    } = {},
   ): Promise<Context | undefined> {
     return this.run(async () => {
       const record = await this.load();
       const turn = record?.turn;
-      if (!record || !turn) {
+      if (!record || !turn || (executionId !== undefined && turn.executionId !== executionId)) {
         return undefined;
       }
       if (isSameDelivery(turn.messageIds, messageIds)) {
+        const parse = (input: unknown[]) =>
+          opts._itemSchemas?.parseMany(input) ?? this.host.parseItems(input);
         const input =
           turn.inputItems !== undefined
-            ? this.host.parseItems(turn.inputItems)
-            : messageIds.length === turn.messageIds.length && deliveredItems.length > 0
-              ? deliveredItems
+            ? parse(turn.inputItems)
+            : messageIds.length === turn.messageIds.length && items.length > 0
+              ? items
               : undefined;
         return (
           (await this.host.restore(turn.executionId, {
@@ -147,8 +181,19 @@ export class ThreadRecord {
               ? {
                   threadId: this.threadId,
                   resourceId: turn.resourceId,
+                  namespaceInput: input,
+                  responseItems: record.responseItems && [
+                    ...parse(record.responseItems),
+                    ...input,
+                  ],
+                  namespaceItems: Object.fromEntries(
+                    Object.entries(record.namespaceItems ?? {}).map(([name, saved]) => [
+                      name,
+                      parse(saved),
+                    ]),
+                  ),
                   items: [
-                    ...this.host.parseItems(record.items),
+                    ...parse(record.items),
                     ...input,
                   ],
                 }
@@ -156,8 +201,11 @@ export class ThreadRecord {
           })) ?? undefined
         );
       }
-      await this.write(withoutTurn);
-      await this.host.clearCheckpoint(turn.executionId);
+      if (executionId === undefined) {
+        await this.dropTurn(turn.executionId, {
+          fence: this.fence,
+        });
+      }
       return undefined;
     });
   }
@@ -171,24 +219,75 @@ export class ThreadRecord {
   }
 
   /** Forget the turn in flight and what it recorded: the host aborted a parked turn. */
-  drop(): Promise<SessionRecord['turn']> {
-    return this.run(async () => {
-      const turn = (await this.load())?.turn;
-      if (!turn) {
+  drop(executionId: string, fence?: LedgerFence): Promise<void> {
+    return this.run(() =>
+      this.dropTurn(executionId, {
+        fence,
+        parked: true,
+      }),
+    );
+  }
+
+  /** Remove the exact run whose durable cancellation the runner found on wake. */
+  dropCancelledRun(executionId: string): Promise<void> {
+    const fence = this.fence;
+    return this.run(() =>
+      this.dropTurn(executionId, {
+        fence,
+        guard: fence?.writeGuard?.(executionId, true),
+      }),
+    );
+  }
+
+  private async dropTurn(
+    executionId: string,
+    {
+      fence,
+      parked,
+      guard,
+    }: {
+      fence?: LedgerFence;
+      parked?: boolean;
+      guard?: StorageGuard;
+    },
+  ): Promise<void> {
+    await fence?.verify();
+    let dropped = false;
+    const change = (current: SessionRecord): SessionRecord | undefined => {
+      const turn = current.turn;
+      dropped = turn?.executionId === executionId && (!parked || turn.parked !== undefined);
+      if (!dropped) {
         return undefined;
       }
-      await this.write(withoutTurn);
-      await this.host.clearCheckpoint(turn.executionId);
-      return turn;
+      if (fence && (current.term ?? 0) > fence.term) {
+        throw fence.lose(`the thread record was written at term ${current.term}`);
+      }
+      return {
+        ...withoutTurn(current),
+        ...finishInvocation(current, 'withdrawn'),
+        ...(fence && {
+          term: fence.term,
+        }),
+      };
+    };
+    const write =
+      fence || this.host.store.swapGuarded ? this.commit.bind(this) : this.write.bind(this);
+    const saved = await write(change, {
+      onlyIfStored: true,
+      guard,
+      skipRefusedGuard: true,
     });
+    if (dropped && saved !== false) {
+      await this.host.clearCheckpoint(executionId);
+    }
   }
 
   /** Keep a steer sent into the running turn, so a resumed turn still applies it. */
-  keepSteer(message: QueuedMessage): Promise<void> {
+  async keepSteer(message: QueuedMessage): Promise<void> {
     if (message.deliveryMode !== 'between-rounds' && message.deliveryMode !== 'next-item') {
-      return Promise.resolve();
+      return;
     }
-    return this.keepQueued(message);
+    await this.keepQueued(message);
   }
 
   /**
@@ -196,34 +295,38 @@ export class ThreadRecord {
    * holding the turn, storage is the only queue there is. An `interrupt` is never
    * kept; it replaces the turn.
    */
-  keepQueued(message: QueuedMessage): Promise<void> {
+  async keepQueued(message: QueuedMessage, parked?: string): Promise<boolean> {
     if (message.deliveryMode === 'interrupt') {
-      return Promise.resolve();
+      return false;
     }
-    const steer = {
-      id: message.id,
-      input: message.input,
-      deliveryMode: message.deliveryMode,
-      enqueuedAt: message.enqueuedAt,
-      ...(message.options.resourceId === undefined
-        ? {}
-        : {
-            resourceId: message.options.resourceId,
-          }),
-    };
-    return this.update((record) => ({
-      ...record,
-      steers: [
-        ...(record.steers ?? []).filter((kept) => kept.id !== steer.id),
-        steer,
-      ],
-    }));
+    const keep = (record: SessionRecord): SessionRecord =>
+      withQueued(record, [
+        message,
+      ]);
+    if (parked !== undefined && this.host.store.swap && this.host.store.swapGuarded) {
+      return this.run(() =>
+        this.commit(
+          (record) =>
+            record.turn?.executionId === parked && record.turn.parked ? keep(record) : undefined,
+          {
+            guard: uncancelledGuard(this.threadId, parked),
+            skipRefusedGuard: true,
+          },
+        ),
+      );
+    }
+    await this.update(keep);
+    return true;
   }
 
   /** The steers kept for the turn in flight, as queue messages. */
-  steers(): Promise<QueuedMessage[]> {
-    return this.run(async () =>
-      ((await this.load())?.steers ?? []).map((steer) => ({
+  steers(idle?: 'idle'): Promise<QueuedMessage[]> {
+    return this.run(async () => {
+      const record = await this.load();
+      if (idle && (record?.turn || isPeer(record))) {
+        return [];
+      }
+      return (record?.steers ?? []).map((steer) => ({
         id: steer.id,
         input: this.parseInput(steer.input),
         deliveryMode: steer.deliveryMode,
@@ -236,8 +339,8 @@ export class ThreadRecord {
                 resourceId: steer.resourceId,
               },
         enqueuedAt: steer.enqueuedAt,
-      })),
-    );
+      }));
+    });
   }
 
   /**
@@ -252,9 +355,13 @@ export class ThreadRecord {
     {
       removed = [],
       inputItems,
+      resumeId,
+      kept,
     }: {
       removed?: ReadonlyArray<string>;
       inputItems?: ReadonlyArray<Item>;
+      resumeId?: string;
+      kept?: true;
     } = {},
   ): Promise<void> {
     const start = (record: SessionRecord): SessionRecord => ({
@@ -266,6 +373,7 @@ export class ThreadRecord {
       ...this.withLayers(record),
       turn: {
         executionId: ctx.id,
+        invocationId: record.turn?.executionId === ctx.id ? record.turn.invocationId : undefined,
         messageIds: [
           ...messageIds,
         ],
@@ -309,7 +417,41 @@ export class ThreadRecord {
           : {}),
       },
     });
-    return this.updateHeld(ctx, start, removed.length > 0);
+    const peer = ctx instanceof ContextImpl && ctx.invocationId !== undefined;
+    const guard = kept || peer ? this.fence?.writeGuard?.(ctx.id) : undefined;
+    return this.updateHeld(
+      ctx,
+      (record) => {
+        if (!peer && isPeer(record)) {
+          throw new NoeticErrorImpl({
+            kind: 'cancelled',
+            reason: 'The recipient session requires a durable invocation.',
+          });
+        }
+        if (kept && (!guard || !keepsDelivery(record, messageIds))) {
+          throw new NoeticErrorImpl({
+            kind: 'cancelled',
+            reason: 'The saved input was no longer ready to take.',
+          });
+        }
+        if (
+          this.host.store.swapGuarded &&
+          resumeId !== undefined &&
+          record.turn?.executionId !== resumeId
+        ) {
+          throw new NoeticErrorImpl({
+            kind: 'cancelled',
+            reason: 'The stored turn ended before it could resume.',
+          });
+        }
+        return start(record);
+      },
+      {
+        mustWrite: removed.length > 0,
+        guard,
+        skipRefusedGuard: true,
+      },
+    );
   }
 
   /**
@@ -352,7 +494,10 @@ export class ThreadRecord {
       const { stuck, stopped: _stopped, version: _version, ...rest } = turn;
       await this.write((record) =>
         action === 'abandon'
-          ? withoutTurn(record)
+          ? {
+              ...withoutTurn(record),
+              ...finishInvocation(record, 'withdrawn'),
+            }
           : {
               ...record,
               turn: {
@@ -379,22 +524,33 @@ export class ThreadRecord {
    * The turn on `ctx` parked: keep its record, marked with when to wake it. Its
    * checkpoint and ledger stay, since they are what the woken turn resumes from.
    */
-  park(ctx: Context, until: number | undefined): Promise<void> {
-    return this.updateHeld(ctx, (record) =>
-      record.turn
-        ? {
-            ...record,
-            turn: {
-              ...withoutCut(record.turn),
-              parked:
-                until === undefined
-                  ? {}
-                  : {
-                      until,
-                    },
-            },
-          }
-        : record,
+  park(ctx: Context, until: number | undefined, queued: readonly QueuedMessage[]): Promise<void> {
+    return this.updateHeld(
+      ctx,
+      (record) => {
+        if (record.turn?.executionId !== ctx.id) {
+          throw new NoeticErrorImpl({
+            kind: 'cancelled',
+            reason: 'The stored turn ended before it could park.',
+          });
+        }
+        return {
+          ...withQueued(record, queued),
+          turn: {
+            ...withoutCut(record.turn),
+            parked:
+              until === undefined
+                ? {}
+                : {
+                    until,
+                  },
+          },
+        };
+      },
+      {
+        guard: this.fence?.writeGuard?.(ctx.id),
+        skipRefusedGuard: true,
+      },
     );
   }
 
@@ -450,9 +606,73 @@ export class ThreadRecord {
    * thread's recent turns delivered it.
    */
   answerFor(messageId: string): Promise<string | undefined> {
+    return this.answersFor([
+      messageId,
+    ]).then((answers) => answers.get(messageId));
+  }
+
+  answersFor(ids: readonly string[]): Promise<Map<string, string>> {
     return this.run(async () => {
       const done = (await this.load())?.done ?? [];
-      return done.findLast((turn) => turn.messageIds.includes(messageId))?.text;
+      const answers = new Map<string, string>();
+      for (const id of ids) {
+        const turn = done.findLast((row) => row.messageIds.includes(id));
+        if (turn) {
+          answers.set(id, turn.text);
+        }
+      }
+      return answers;
+    });
+  }
+
+  dropKept(ids: ReadonlySet<string>): Promise<boolean> {
+    const guard = this.fence?.writeGuard?.();
+    if (!guard) {
+      return Promise.resolve(false);
+    }
+    return this.run(() =>
+      this.commit(
+        (record) =>
+          record.turn
+            ? undefined
+            : {
+                ...record,
+                steers: record.steers?.filter((message) => !ids.has(message.id)),
+              },
+        {
+          onlyIfStored: true,
+          guard,
+          skipRefusedGuard: true,
+        },
+      ),
+    );
+  }
+
+  /** A resumed park may have completed while its former runner was still publishing. */
+  parkResult(executionId: string): Promise<ParkResult> {
+    return this.run(async () => {
+      const record = await this.load();
+      if (record?.turn?.executionId === executionId) {
+        return {
+          kind: record.turn.stopped && !record.turn.parked ? 'failed' : 'waiting',
+        };
+      }
+      const done = record?.done?.findLast((row) => row.executionId === executionId);
+      const receipt = record?.invocations?.findLast((row) => row.executionId === executionId);
+      if (receipt?.status === 'failed') {
+        return {
+          kind: 'failed',
+        };
+      }
+      const text = done?.text ?? (receipt?.status === 'completed' ? receipt.text : undefined);
+      return text === undefined
+        ? {
+            kind: 'cancelled',
+          }
+        : {
+            kind: 'completed',
+            text,
+          };
     });
   }
 
@@ -487,32 +707,70 @@ export class ThreadRecord {
       answer?: string;
     },
   ): Promise<void> {
+    const peer = ctx instanceof ContextImpl && ctx.invocationId !== undefined;
+    const namespaceItems = ctx instanceof ContextImpl ? ctx.namespaceItems() : undefined;
+    const guard =
+      peer || (namespaceItems && Object.keys(namespaceItems).length > 0)
+        ? this.fence?.writeGuard?.(ctx.id, answer === undefined && ctx.aborted)
+        : undefined;
     try {
       await this.updateHeld(
         ctx,
-        (record) => ({
-          ...withoutTurn(record),
-          ...this.withLayers(record),
-          steers: record.steers?.filter((steer) => queuedIds.includes(steer.id)),
-          items: [
-            ...history,
-          ],
-          // The receipt and the end of the turn must land together. Until then
-          // duplicate delivery must still be able to replay this turn's ledger.
-          ...(answer !== undefined && record.turn?.executionId === ctx.id
-            ? {
-                done: [
-                  ...(MAX_DONE_TURNS > 1 ? (record.done ?? []).slice(1 - MAX_DONE_TURNS) : []),
-                  {
-                    messageIds: record.turn.messageIds,
+        (record) => {
+          if (peer && record.turn?.executionId !== ctx.id) {
+            throw (
+              this.fence?.lose('another turn replaced this invocation') ??
+              new Error('The invocation ended.')
+            );
+          }
+          const completedAt = this.host.now();
+          return {
+            ...withoutTurn(record),
+            ...finishInvocation(
+              record,
+              answer === undefined ? 'withdrawn' : 'completed',
+              answer === undefined
+                ? undefined
+                : {
                     text: answer,
-                    executionId: ctx.id,
+                    completedAt,
                   },
-                ],
-              }
-            : {}),
-        }),
-        true,
+            ),
+            ...this.withLayers(record),
+            ...(ctx instanceof ContextImpl && {
+              responseItems: ctx.responseHistory(),
+            }),
+            ...(namespaceItems &&
+              Object.keys(namespaceItems).length > 0 && {
+                namespaceItems,
+              }),
+            steers: record.steers?.filter((steer) => queuedIds.includes(steer.id)),
+            items: [
+              ...history,
+            ],
+            // The receipt and the end of the turn must land together. Until then
+            // duplicate delivery must still be able to replay this turn's ledger.
+            ...(answer !== undefined &&
+            record.turn?.executionId === ctx.id &&
+            !record.turn.invocationId
+              ? {
+                  done: [
+                    ...(MAX_DONE_TURNS > 1 ? (record.done ?? []).slice(1 - MAX_DONE_TURNS) : []),
+                    {
+                      messageIds: record.turn.messageIds,
+                      text: answer,
+                      executionId: ctx.id,
+                    },
+                  ],
+                }
+              : {}),
+          };
+        },
+        {
+          mustWrite: true,
+          guard,
+          skipRefusedGuard: true,
+        },
       );
     } catch (error) {
       // Storage may have committed the compare-and-set before its reply was lost.
@@ -521,8 +779,7 @@ export class ThreadRecord {
         !(error instanceof NoeticErrorImpl) ||
         error.noeticError.kind !== 'ledger_write_failed' ||
         answer === undefined ||
-        stored?.turn?.executionId === ctx.id ||
-        !stored?.done?.some((done) => done.executionId === ctx.id && done.text === answer)
+        !savedAnswer(stored, ctx.id, answer)
       ) {
         throw error;
       }
@@ -535,6 +792,79 @@ export class ThreadRecord {
     await this.host.clearCheckpoint(ctx.id).catch((error: unknown) => {
       console.warn(`[noetic] could not clear the finished turn '${ctx.id}':`, error);
     });
+  }
+
+  /** Publish a resolved hold to routine wake, even if the last process is gone. */
+  readyAfterAnswer(executionId: string): Promise<void> {
+    return this.run(async () => {
+      await this.commit(
+        (record) =>
+          record.turn?.executionId === executionId
+            ? {
+                ...record,
+                turn: {
+                  ...record.turn,
+                  answerReady: true,
+                },
+              }
+            : record,
+        {
+          onlyIfStored: true,
+        },
+      );
+    });
+  }
+
+  /** Store a terminal failure without copying the handler's private error into its receipt. */
+  rejectInvocation(executionId: string, owns: () => boolean): Promise<boolean> {
+    const guard = this.fence?.writeGuard?.(executionId);
+    if (!guard) {
+      return Promise.resolve(false);
+    }
+    return this.run(() =>
+      this.commit(
+        (record) =>
+          record.turn?.executionId === executionId && record.turn.invocationId
+            ? {
+                ...withoutTurn(record),
+                ...finishInvocation(record, 'failed'),
+              }
+            : undefined,
+        {
+          onlyIfStored: true,
+          guard: {
+            ...guard,
+            check: (stored) => owns() && guard.check(stored),
+          },
+          skipRefusedGuard: true,
+        },
+      ),
+    );
+  }
+
+  /** Store a terminal failure without copying the handler's private error into its receipt. */
+  async endFailedInvocation(ctx: Context): Promise<boolean> {
+    const turn = await this.turn();
+    if (!turn?.invocationId || turn.executionId !== ctx.id) {
+      return false;
+    }
+    await this.updateHeld(
+      ctx,
+      (record) =>
+        record.turn?.executionId === ctx.id
+          ? {
+              ...withoutTurn(record),
+              ...finishInvocation(record, ctx.aborted ? 'withdrawn' : 'failed'),
+            }
+          : record,
+      {
+        mustWrite: true,
+        guard: this.fence?.writeGuard?.(ctx.id, ctx.aborted),
+        skipRefusedGuard: true,
+      },
+    );
+    await this.host.clearCheckpoint(ctx.id).catch(() => undefined);
+    return true;
   }
 
   /** Add one turn's spend to the stored totals, and return the totals now stored. */
@@ -574,16 +904,18 @@ export class ThreadRecord {
   private updateHeld(
     ctx: Context,
     change: (record: SessionRecord) => SessionRecord,
-    mustWrite = false,
+    opts?: CommitOptions & {
+      mustWrite?: boolean;
+    },
   ): Promise<void> {
     const fence = this.fence;
-    if (!fence && !mustWrite) {
+    if (!fence && !opts?.mustWrite) {
       return this.update(change);
     }
     return this.run(async () => {
       try {
         await fence?.verify();
-        await this.commit((record) => {
+        const saved = await this.commit((record) => {
           if (!fence) {
             return change(record);
           }
@@ -594,7 +926,19 @@ export class ThreadRecord {
             ...change(record),
             term: fence.term,
           };
-        });
+        }, opts);
+        if (!saved && opts?.guard && opts.skipRefusedGuard) {
+          if (!(await this.host.store.allows(uncancelledGuard(this.threadId, ctx.id)))) {
+            throw new NoeticErrorImpl({
+              kind: 'cancelled',
+              reason: 'The turn was cancelled before it could be saved.',
+            });
+          }
+          throw (
+            fence?.lose('the lease changed before the turn could be saved') ??
+            new Error('The turn write was refused.')
+          );
+        }
       } catch (error) {
         if (error instanceof NoeticErrorImpl) {
           throw error;
@@ -618,7 +962,7 @@ export class ThreadRecord {
 
   /** Read-modify-write the stored record, best-effort. Call only from inside `run`. */
   private async write(
-    change: (record: SessionRecord) => SessionRecord,
+    change: (record: SessionRecord) => SessionRecord | undefined,
     opts?: CommitOptions,
   ): Promise<void> {
     try {
@@ -638,26 +982,41 @@ export class ThreadRecord {
    * the other writer left, so two harnesses never overwrite each other's fields.
    */
   private async commit(
-    change: (record: SessionRecord) => SessionRecord,
+    change: (record: SessionRecord) => SessionRecord | undefined,
     opts?: CommitOptions,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const store = this.host.store;
     for (let attempt = 0; attempt < COMMIT_ATTEMPTS; attempt += 1) {
       const stored = await store.read(this.threadId);
       if (opts?.onlyIfStored && stored.raw === null) {
-        return;
+        return false;
       }
       const next = change(
         stored.record ?? {
           items: [],
         },
       );
+      if (!next) {
+        return false;
+      }
       if (!store.swap) {
         await store.save(this.threadId, next);
-        return;
+        return true;
       }
-      if (await store.swap(this.threadId, stored.raw, next)) {
-        return;
+      const guard = opts?.guard;
+      const saved = guard
+        ? await store.swapGuarded?.({
+            key: this.threadId,
+            prev: stored.raw,
+            next,
+            guard,
+          })
+        : await store.swap(this.threadId, stored.raw, next);
+      if (saved) {
+        return true;
+      }
+      if (guard && opts?.skipRefusedGuard && !(await store.allows(guard))) {
+        return false;
       }
     }
     throw new Error(`session "${this.threadId}" kept changing while it was being written`);
@@ -703,6 +1062,26 @@ export class ThreadRecord {
   }
 }
 
+function keepsDelivery(record: SessionRecord, ids: readonly string[]): boolean {
+  return !record.turn && ids.every((id) => record.steers?.some((message) => message.id === id));
+}
+
+function savedAnswer(
+  record: SessionRecord | undefined,
+  executionId: string,
+  text: string,
+): boolean {
+  if (record?.turn?.executionId === executionId) {
+    return false;
+  }
+  return Boolean(
+    record?.done?.some((done) => done.executionId === executionId && done.text === text) ||
+      record?.invocations?.some(
+        (row) => row.executionId === executionId && row.status === 'completed' && row.text === text,
+      ),
+  );
+}
+
 /** The rebuild failure the turn on `executionId` keeps: the one just found, else the one on record. */
 function rebuildOf(
   turn: SessionRecord['turn'],
@@ -727,6 +1106,37 @@ function withoutTurn(record: SessionRecord): SessionRecord {
   const { turn, ...rest } = record;
   void turn;
   return rest;
+}
+
+function withQueued(record: SessionRecord, messages: readonly QueuedMessage[]): SessionRecord {
+  if (messages.length === 0) {
+    return record;
+  }
+  const kept = new Map(
+    record.steers?.map((steer) => [
+      steer.id,
+      steer,
+    ]),
+  );
+  for (const message of messages) {
+    if (message.deliveryMode === 'interrupt') {
+      continue;
+    }
+    kept.delete(message.id);
+    kept.set(message.id, {
+      id: message.id,
+      input: message.input,
+      deliveryMode: message.deliveryMode,
+      enqueuedAt: message.enqueuedAt,
+      resourceId: message.options.resourceId,
+    });
+  }
+  return {
+    ...record,
+    steers: [
+      ...kept.values(),
+    ],
+  };
 }
 
 /**

@@ -15,6 +15,14 @@ This file guides coding agents working in this repository.
 - **Make JSON the primary workflow API.** Define workflows as JSON documents. JavaScript and TypeScript helpers build those same documents and make them easier to author.
 - **Check every workflow value statically.** Every workflow value must have a type that can be checked before execution. Reject any workflow definition or feature that can pass validation and then hit a runtime error it cannot recover from automatically.
 
+## Public API changes
+
+When a change affects the public API, include a usage example in the final response. For an addition, show how to use the new API. For a change to an existing API, show the same use case before and after the change.
+
+## Adversarial review
+
+Have a fresh sub-agent review each change for correctness, simplicity, and compliance with this file. Fix every P0 through P3 finding, then have a fresh sub-agent review the revised work. Repeat until the reviewer reports zero open P0 through P3 findings.
+
 ## Commands
 
 All scripts run from the repo root unless noted.
