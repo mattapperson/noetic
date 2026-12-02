@@ -1,3 +1,7 @@
+## @noetic-tools/types-v3.19.0-next.22 (2026-12-02)
+
+* feat: add durable named contexts and channel routes (#191) ([66a17a8](https://github.com/mattapperson/noetic/commit/66a17a8)), closes [#191](https://github.com/mattapperson/noetic/issues/191)
+
 ## @noetic-tools/types-v3.19.0-next.21 (2026-12-01)
 
 * feat(acp): add initial Antigravity (agy acp) preset (#189) ([5c1255d](https://github.com/mattapperson/noetic/commit/5c1255d)), closes [#189](https://github.com/mattapperson/noetic/issues/189)
