@@ -3,11 +3,13 @@ import { frameworkCast, NoeticErrorImpl } from '@noetic-tools/types';
 import { Result } from 'better-result';
 import type {
   ChannelAsk,
+  ChannelError,
   ChannelReceipt,
   ChannelReply,
+  ChannelRequests,
   DurableChannelOptions,
 } from './channel-contract';
-import { ChannelError, channelRefused, jsonPayload } from './channel-contract';
+import { channelIO, channelRefused, intakeIO, jsonPayload } from './channel-contract';
 import type { ChannelMailbox, Entry, Request } from './channel-mailbox';
 import { awaitingIntake, replace, stored } from './channel-mailbox';
 import { ContextImpl } from './context-impl';
@@ -21,7 +23,7 @@ export class NativeRequests<T, R> {
     private readonly host: DurableChannelOptions<T, R>,
     private readonly mailbox: ChannelMailbox<T, R>,
     private readonly withdraw: (
-      claim: Entry<T, R>,
+      claim: Entry<R>,
       acceptedWins: boolean,
     ) => Promise<Result<ChannelReceipt, ChannelError>>,
   ) {
@@ -52,7 +54,11 @@ export class NativeRequests<T, R> {
     if (threadId === input.route.to) {
       return channelRefused('cycle');
     }
-    if (!(await requests.ensureCallerWake(threadId))) {
+    const wake = await channelIO(() => requests.ensureCallerWake(threadId));
+    if (wake.isErr()) {
+      return Result.err(wake.error);
+    }
+    if (!wake.value) {
       return channelRefused('wake');
     }
     await ctx.ledger.verifyHeld();
@@ -84,25 +90,13 @@ export class NativeRequests<T, R> {
       keepAnswer: true,
       opened: async () => {
         await ctx.ledger?.verifyHeld();
-        const ready = await Result.tryPromise({
-          try: () => this.mailbox.markReady(id),
-          catch: () =>
-            new ChannelError({
-              reason: 'busy',
-              message: 'Request readiness needs recovery.',
-            }),
-        });
-        const failure = ready.isErr()
-          ? ready.error
-          : ready.value.isErr()
-            ? ready.value.error
-            : undefined;
-        if (failure) {
+        const ready = await this.mailbox.markReady(id);
+        if (ready.isErr()) {
           throw new NoeticErrorImpl({
             kind: 'ledger_write_failed',
             executionId: ctx.id,
             path: 'channel.ask',
-            cause: failure,
+            cause: ready.error,
           });
         }
       },
@@ -111,21 +105,32 @@ export class NativeRequests<T, R> {
     if (!answer.resolution) {
       return channelRefused('stale');
     }
-    const entry = (await this.mailbox.read()).entries.find((row) => row.receipt.id === id);
+    const box = await this.mailbox.read();
+    if (box.isErr()) {
+      return Result.err(box.error);
+    }
+    const entry = box.value.entries.find((row) => row.receipt.id === id);
     const terminal = entry?.request?.terminal;
     if (!entry || !terminal) {
       return channelRefused('stale');
     }
-    if (
-      terminal.status === 'reply' &&
-      (!(await this.mailbox.enabled(entry.route)) ||
-        !(await this.host.allowed(entry.route, 'readReply')))
-    ) {
-      return Result.ok({
-        status: 'revoked',
-      });
+    if (terminal.status !== 'reply') {
+      return Result.ok(terminal);
     }
-    return Result.ok(terminal);
+    const enabled = await this.mailbox.enabled(entry.route);
+    if (enabled.isErr()) {
+      return Result.err(enabled.error);
+    }
+    const allowed = enabled.value
+      ? await channelIO(() => this.host.allowed(entry.route, 'readReply'))
+      : enabled;
+    return allowed.map((yes) =>
+      yes
+        ? terminal
+        : {
+            status: 'revoked',
+          },
+    );
   }
 
   /** Settle a request from the authenticated destination execution. */
@@ -143,22 +148,35 @@ export class NativeRequests<T, R> {
     ) {
       return channelRefused('unsupported');
     }
-    const entry = (await this.mailbox.read()).entries.find((row) => row.receipt.id === id);
+    const box = await this.mailbox.read();
+    if (box.isErr()) {
+      return Result.err(box.error);
+    }
+    const entry = box.value.entries.find((row) => row.receipt.id === id);
     if (!entry?.request || ctx.threadId !== entry.route.to) {
       return channelRefused('denied');
     }
-    const recipient = await this.host.intake.receipt({
-      threadId: ctx.threadId,
-      id,
-    });
-    if (
-      recipient.isErr() ||
-      recipient.value.status !== 'running' ||
-      recipient.value.executionId !== ctx.id
-    ) {
+    const recipient = await intakeIO(() =>
+      this.host.intake.receipt({
+        threadId: ctx.threadId,
+        id,
+      }),
+    );
+    if (recipient.isErr()) {
+      return channelRefused(
+        recipient.error.reason === 'busy' || recipient.error.reason === 'unavailable'
+          ? 'busy'
+          : 'denied',
+      );
+    }
+    if (recipient.value.status !== 'running' || recipient.value.executionId !== ctx.id) {
       return channelRefused('denied');
     }
-    if (!(await this.host.allowed(entry.route, 'reply'))) {
+    const allowed = await channelIO(() => this.host.allowed(entry.route, 'reply'));
+    if (allowed.isErr()) {
+      return Result.err(allowed.error);
+    }
+    if (!allowed.value) {
       return channelRefused('denied');
     }
     const parsed = await this.host.requests.reply.safeParseAsync(value);
@@ -196,123 +214,185 @@ export class NativeRequests<T, R> {
     if (!requests || !harness.answerHeld || !harness.config.storage?.swap) {
       return channelRefused('unsupported');
     }
+    const box = await this.mailbox.read();
+    if (box.isErr()) {
+      return Result.err(box.error);
+    }
     let delivered = 0;
-    for (const row of (await this.mailbox.read()).entries) {
+    let failure: ChannelError | undefined;
+    for (const row of box.value.entries) {
       const request = row.request;
       if (!request) {
         continue;
       }
-      const id = row.receipt.id;
       if (!request.terminal) {
-        await this.advance(harness, row, request);
+        const advanced = await this.advance(harness, row, request);
+        if (advanced.isErr()) {
+          failure ??= advanced.error;
+        }
         continue;
       }
-      if (awaitingIntake(row)) {
-        await this.withdraw(row, false);
-      } else if (
-        row.receipt.status === 'accepted' &&
-        [
-          'expired',
-          'revoked',
-          'cancelled',
-        ].includes(request.terminal.status)
-      ) {
-        await this.host.intake.withdraw(
+      const stopped = await this.stopIntake(row, request.terminal);
+      const sent = await this.deliver(harness, requests, row, request, stopped.isOk());
+      if (stopped.isErr()) {
+        failure ??= stopped.error;
+      }
+      if (sent.isErr()) {
+        failure ??= sent.error;
+      } else if (sent.value) {
+        delivered += 1;
+      }
+    }
+    return failure ? Result.err(failure) : Result.ok(delivered);
+  }
+
+  /** A terminal request can still have a pending handoff. Settle both owners independently. */
+  private async stopIntake(
+    row: Entry<R>,
+    terminal: ChannelReply<R>,
+  ): Promise<Result<unknown, ChannelError>> {
+    if (awaitingIntake(row)) {
+      return this.withdraw(row, false);
+    }
+    if (
+      row.receipt.status === 'accepted' &&
+      (terminal.status === 'expired' ||
+        terminal.status === 'revoked' ||
+        terminal.status === 'cancelled')
+    ) {
+      const stopped = await intakeIO(() =>
+        this.host.intake.withdraw(
           {
             threadId: row.route.to,
-            id,
+            id: row.receipt.id,
             fence: row.fence + 1,
           },
           row.route.revision,
-        );
+        ),
+      );
+      if (
+        stopped.isErr() &&
+        stopped.error.reason !== 'retired' &&
+        stopped.error.reason !== 'missing'
+      ) {
+        return channelRefused('busy');
       }
+    }
+    return Result.ok(undefined);
+  }
+
+  private deliver(
+    harness: HoldHost,
+    requests: ChannelRequests<R>,
+    row: Entry<R>,
+    request: Request<R>,
+    stopped: boolean,
+  ): Promise<Result<boolean, ChannelError>> {
+    return Result.gen(async function* () {
       if (request.delivered) {
-        continue;
+        return Result.ok(false);
       }
+      const { id } = row.receipt;
       const { threadId, executionId } = request.caller;
-      const hold = await heldCallsOf(harness).load(executionId, id);
+      const closed = () => channelIO(() => requests.callerClosed(threadId, executionId));
+      const hold = yield* Result.await(channelIO(() => heldCallsOf(harness).load(executionId, id)));
       if (hold?.private && hold.argsHash === id) {
-        if (!(await requests.ensureCallerWake(threadId))) {
-          continue;
+        if (!(yield* Result.await(channelIO(() => requests.ensureCallerWake(threadId))))) {
+          return Result.ok(false);
         }
         const signal = await sendReplySignal(harness, {
           executionId,
           threadId,
           id,
         });
-        if (signal.isErr() && !(await requests.callerClosed(threadId, executionId))) {
-          continue;
+        if (signal.isErr() && !(yield* Result.await(closed()))) {
+          return Result.ok(false);
         }
-      } else if (!(await requests.callerClosed(threadId, executionId))) {
-        continue;
+      } else if (!(yield* Result.await(closed()))) {
+        return Result.ok(false);
       }
-      const ack = await this.mailbox.edit((box) => {
+      if (!stopped) {
+        // The caller can resume, but pruning must wait for the recipient's stop.
+        return Result.ok(false);
+      }
+      return this.mailbox.edit((box) => {
         const current = box.entries.find((entry) => entry.receipt.id === id);
         if (!current?.request?.terminal) {
           return channelRefused('stale');
         }
-        const next: Entry<T, R> = {
-          ...current,
-          request: {
-            ...current.request,
-            delivered: true,
-          },
-        };
-        return stored(replace(box, current, next), true);
+        if (current.request.delivered) {
+          return stored(box, false);
+        }
+        return stored(
+          replace(box, current, {
+            ...current,
+            request: {
+              ...current.request,
+              delivered: true,
+            },
+          }),
+          true,
+        );
       });
-      if (ack.isOk()) {
-        delivered += 1;
-      }
-    }
-    return Result.ok(delivered);
+    }, this);
   }
+
   /** A sweep can publish readiness from the held ledger even if the caller died. */
-  private async advance(
+  private advance(
     harness: HoldHost,
-    row: Entry<T, R>,
+    row: Entry<R>,
     { deadline, caller, ready }: Request<R>,
-  ): Promise<void> {
-    const {
-      route,
-      receipt: { id, status },
-    } = row;
-    if (deadline <= this.now()) {
-      await this.mailbox.settle(id, {
-        status: 'expired',
-      });
-      return;
-    }
-    if (!(await this.mailbox.enabled(route)) || !(await this.host.allowed(route, 'intake'))) {
-      await this.mailbox.settle(id, {
-        status: 'revoked',
-      });
-      return;
-    }
-    if (!ready) {
-      const hold = await heldCallsOf(harness).load(caller.executionId, id);
-      if (hold?.private && hold.argsHash === id) {
-        await this.mailbox.markReady(id);
-      }
-      return;
-    }
-    if (status === 'accepted') {
-      const child = await this.host.intake.receipt({
-        threadId: route.to,
-        id,
-      });
-      if (
-        child.isOk() &&
-        [
-          'failed',
-          'completed',
-          'withdrawn',
-        ].includes(child.value.status)
-      ) {
-        await this.mailbox.settle(id, {
-          status: 'failed',
+  ): Promise<Result<unknown, ChannelError>> {
+    return Result.gen(async function* () {
+      const {
+        route,
+        receipt: { id, status },
+      } = row;
+      if (deadline <= this.now()) {
+        return this.mailbox.settle(id, {
+          status: 'expired',
         });
       }
-    }
+      if (
+        !(yield* Result.await(this.mailbox.enabled(route))) ||
+        !(yield* Result.await(channelIO(() => this.host.allowed(route, 'intake'))))
+      ) {
+        return this.mailbox.settle(id, {
+          status: 'revoked',
+        });
+      }
+      if (!ready) {
+        const hold = yield* Result.await(
+          channelIO(() => heldCallsOf(harness).load(caller.executionId, id)),
+        );
+        if (hold?.private && hold.argsHash === id) {
+          return this.mailbox.markReady(id);
+        }
+      } else if (status === 'accepted') {
+        const child = await intakeIO(() =>
+          this.host.intake.receipt({
+            threadId: route.to,
+            id,
+          }),
+        );
+        if (child.isErr() && child.error.reason !== 'retired' && child.error.reason !== 'missing') {
+          return channelRefused('busy');
+        }
+        if (
+          child.isOk() &&
+          [
+            'failed',
+            'completed',
+            'withdrawn',
+          ].includes(child.value.status)
+        ) {
+          return this.mailbox.settle(id, {
+            status: 'failed',
+          });
+        }
+      }
+      return Result.ok(undefined);
+    }, this);
   }
 }
 
@@ -333,23 +413,16 @@ async function sendReplySignal(
     id: string;
   },
 ): Promise<Result<void, ChannelError>> {
-  return Result.tryPromise({
-    try: async () => {
-      await harness.answerHeld?.({
-        executionId,
-        threadId,
-        callId: id,
-        argsHash: id,
-        resolution: {
-          output: id,
-        },
-        durableWake: true,
-      });
-    },
-    catch: () =>
-      new ChannelError({
-        reason: 'wake',
-        message: 'Caller wake needs repair.',
-      }),
+  return channelIO(async () => {
+    await harness.answerHeld?.({
+      executionId,
+      threadId,
+      callId: id,
+      argsHash: id,
+      resolution: {
+        output: id,
+      },
+      durableWake: true,
+    });
   });
 }

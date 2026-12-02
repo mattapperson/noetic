@@ -317,7 +317,7 @@ export {
 /** @public */
 export {
   type ContextAddress,
-  ContextInvocations,
+  type ContextInvocations,
   contextThread,
   type EnsureContextWake,
   InvocationError,

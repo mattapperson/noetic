@@ -92,6 +92,33 @@ test('a fresh harness runs the stored input once, in the addressed context', asy
   await second.close();
 });
 
+test('a harness on another revision leaves a queued invocation withdrawable', async () => {
+  const storage = createInMemoryStorage({
+    swap: true,
+  });
+  const harness = new AgentHarness({
+    name: 'context',
+    params: {},
+    version: 'other',
+    environment: {
+      storage: {
+        adapter: storage,
+      },
+    },
+  });
+  const journal = harness.contextInvocations(async () => true);
+  await journal.prepare(ticket, revision, []);
+  await journal.accept(ticket);
+  expect(
+    await harness.wake({
+      threadId,
+    }),
+  ).toEqual([]);
+  expect((await journal.receipt(ticket)).unwrap().status).toBe('queued');
+  expect((await journal.withdraw(ticket, revision)).unwrap().status).toBe('withdrawn');
+  await harness.close();
+});
+
 test('a newer parent fence withdraws a delayed handoff and an unscheduled wake refuses intake', async () => {
   const storage = createInMemoryStorage({
     swap: true,

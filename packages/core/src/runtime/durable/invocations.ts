@@ -312,10 +312,18 @@ export class ContextInvocations {
 export async function runnableInvocation(
   store: SessionStore,
   threadId: string,
+  revision: string | undefined,
 ): Promise<SessionRecord['turn']> {
   const { raw, record } = await store.read(threadId);
   const ready = record?.invocations?.find((row) => row.status === 'queued');
-  if (!record || record.turn || !ready || !store.swap || record.retired) {
+  if (
+    !record ||
+    record.turn ||
+    !ready ||
+    ready.revision !== revision ||
+    !store.swap ||
+    record.retired
+  ) {
     return record?.turn;
   }
   const turn: NonNullable<SessionRecord['turn']> = {

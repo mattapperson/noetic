@@ -1,8 +1,8 @@
 import type { Item, StorageAdapter } from '@noetic-tools/types';
-import { Result, TaggedError } from 'better-result';
+import { Panic, Result, TaggedError } from 'better-result';
 import type { ZodType } from 'zod';
 import { z } from 'zod';
-import type { ContextInvocations } from './durable/invocations';
+import type { ContextInvocations, InvocationError, InvocationReceipt } from './durable/invocations';
 
 type TurnIntake = Pick<ContextInvocations, 'prepare' | 'accept' | 'withdraw' | 'receipt'>;
 
@@ -12,7 +12,7 @@ export interface ChannelRoute {
   version: string;
   from: string;
   to: string;
-  entry: string;
+  /** Identifies the compiled destination entry, including its flow revision. */
   revision: string;
 }
 
@@ -29,7 +29,6 @@ export interface ChannelSend {
 export interface ChannelEnvelope<T> {
   id: string;
   route: ChannelRoute;
-  origin: string;
   payload: T;
 }
 
@@ -127,4 +126,26 @@ export function jsonPayload<T>(value: T, limit: number): Result<T, ChannelError>
     }
     return Result.ok(value);
   });
+}
+
+/** Storage and intake can fail after committing. Keep that work available for replay. */
+export function channelIO<T>(run: () => Promise<T>): Promise<Result<T, ChannelError>> {
+  return Result.tryPromise({
+    try: run,
+    catch: (error) => {
+      if (Panic.is(error)) {
+        throw error;
+      }
+      return new ChannelError({
+        reason: 'busy',
+        message: 'Durable channel needs recovery.',
+      });
+    },
+  });
+}
+
+/** Keep definitive intake failures distinct from an I/O failure. */
+export async function intakeIO(run: () => Promise<Result<InvocationReceipt, InvocationError>>) {
+  const result = await channelIO(run);
+  return result.isErr() ? result : result.value;
 }

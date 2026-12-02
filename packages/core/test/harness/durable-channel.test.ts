@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
 import { z } from 'zod';
-import type { ChannelRoute } from '../../src/index';
+import type { ChannelReceipt, ChannelRoute } from '../../src/index';
 import {
   AgentHarness,
   channel,
@@ -27,15 +27,20 @@ const route: ChannelRoute = {
   version: '1',
   from: 'sender',
   to: receiver,
-  entry: 'receive',
   revision,
 };
 
-test('a restarted mailbox recovers a lost intake acknowledgment without changing order', async () => {
+test.each([
+  'never',
+  'before intake',
+  'before denied intake',
+  'after intake',
+])('a restarted mailbox needs a definite intake receipt (retired: %s)', async (retired) => {
   const storage = createInMemoryStorage({
     swap: true,
   });
   let now = 1;
+  let receiptOffline = false;
   const seen: string[] = [];
   const harness = () =>
     new AgentHarness({
@@ -82,11 +87,16 @@ test('a restarted mailbox recovers a lost intake acknowledgment without changing
           }
           return receipt;
         },
-        receipt: intake.receipt.bind(intake),
+        receipt: async (ticket) => {
+          if (receiptOffline) {
+            throw new Error('receipt store unavailable');
+          }
+          return intake.receipt(ticket);
+        },
         withdraw: intake.withdraw.bind(intake),
       },
       ensureWake: async () => true,
-      allowed: async () => true,
+      allowed: async (_route, action) => action !== 'intake' || retired !== 'before denied intake',
       items: ({ payload }) => [
         createMessage(payload, 'user'),
       ],
@@ -128,12 +138,51 @@ test('a restarted mailbox recovers a lost intake acknowledgment without changing
       })
     ).isErr(),
   ).toBe(true);
+  if (retired === 'before intake' || retired === 'before denied intake') {
+    await first.forget({
+      threadId: receiver,
+    });
+    expect((await old.dispatch(receiver)).unwrap()?.status).toBe('withdrawn');
+    expect((await old.dispatch(receiver)).unwrap()?.status).toBe('withdrawn');
+    await first.close();
+    return;
+  }
   expect((await old.dispatch(receiver)).isErr()).toBe(true);
+  if (retired === 'after intake') {
+    await first.forget({
+      threadId: receiver,
+    });
+  }
   await first.close();
 
   now += 4;
   const second = harness();
   const recovered = mailbox(second, false);
+  if (retired === 'after intake') {
+    expect((await recovered.dispatch(receiver)).isErr()).toBe(true);
+    now += 4;
+    const blocked: ChannelReceipt = {
+      ...duplicate[0].unwrap(),
+      status: 'blocked',
+    };
+    expect((await recovered.dispatch(receiver)).unwrap()).toEqual(blocked);
+    expect((await recovered.dispatch(receiver)).unwrap()).toEqual(blocked);
+    receiptOffline = true;
+    expect((await recovered.dispatch(receiver)).isErr()).toBe(true);
+    receiptOffline = false;
+    expect((await recovered.revoke(route)).isErr()).toBe(true);
+    expect(
+      (
+        await recovered.send({
+          ...send,
+          callId: '2',
+          payload: 'second',
+        })
+      ).unwrap().status,
+    ).toBe('withdrawn');
+    await second.close();
+    return;
+  }
   expect((await recovered.dispatch(receiver)).unwrap()?.id).toBe(duplicate[0].unwrap().id);
   expect((await recovered.dispatch(receiver)).unwrap()?.status).toBe('accepted');
   for (let turn = 0; turn < 2; turn += 1) {
@@ -162,11 +211,14 @@ test('a restarted mailbox recovers a lost intake acknowledgment without changing
 test.each([
   'revoked',
   'expired',
-] as const)('a restarted ask resumes with %s after lost wake write', async (expected) => {
+  'cancelled',
+] as const)('a restarted ask resumes with %s after a lost write', async (expected) => {
   const disk = createInMemoryStorage({
     swap: true,
   });
-  let loseWake = true;
+  let loseWake = expected !== 'cancelled';
+  let stopOffline = false;
+  let callerClosed = false;
   let loseReadiness = expected === 'revoked';
   const storage = {
     ...disk,
@@ -192,6 +244,7 @@ test.each([
   };
   let now = 1;
   let permitted = true;
+  let policyOffline = false;
   const graph = runCode({
     id: 'ask',
     execute: async (_input: string, ctx) => {
@@ -245,6 +298,14 @@ test.each([
       },
     }),
   });
+  const intake = callee.contextInvocations(async () => true);
+  const withdraw = intake.withdraw.bind(intake);
+  intake.withdraw = (...args) => {
+    if (stopOffline) {
+      return Promise.reject(new Error('recipient unavailable'));
+    }
+    return withdraw(...args);
+  };
   const mailbox = new DurableChannel(
     channel('asks', {
       schema: z.string(),
@@ -254,9 +315,14 @@ test.each([
       owner: 'chat',
       storage,
       now: () => now,
-      intake: callee.contextInvocations(async () => true),
+      intake,
       ensureWake: async () => true,
-      allowed: async (_route, action) => action !== 'readReply' || permitted,
+      allowed: async (_route, action) => {
+        if (policyOffline) {
+          throw new Error('policy store unavailable');
+        }
+        return action !== 'readReply' || permitted;
+      },
       items: ({ id, payload }) => {
         messageId = id;
         return [
@@ -268,7 +334,7 @@ test.each([
         maxOutstanding: 1,
         independent: async () => true,
         ensureCallerWake: async () => true,
-        callerClosed: async () => false,
+        callerClosed: async () => callerClosed,
       },
       leaseMs: 4,
       maxAttempts: 2,
@@ -286,6 +352,9 @@ test.each([
   if (expected === 'revoked') {
     expect(stored?.cut).toBeDefined();
     expect((await mailbox.dispatch(receiver)).unwrap()).toBeUndefined();
+    policyOffline = true;
+    expect((await mailbox.deliverReplies(first)).isErr()).toBe(true);
+    policyOffline = false;
     expect((await mailbox.deliverReplies(first)).unwrap()).toBe(0);
   } else {
     expect(stored?.parked).toBeDefined();
@@ -297,6 +366,30 @@ test.each([
   ).toEqual([]);
   await first.close();
   expect((await mailbox.dispatch(receiver)).unwrap()?.status).toBe('accepted');
+  if (expected === 'cancelled') {
+    const second = caller();
+    await mailbox.cancel(messageId);
+    stopOffline = true;
+    expect((await mailbox.deliverReplies(second)).isErr()).toBe(true);
+    await second.waitForIdle();
+    callerClosed = true;
+    expect(
+      await second.getAgentResponse({
+        threadId: route.from,
+      }),
+    ).toMatchObject({
+      text: 'cancelled',
+    });
+    now = 2;
+    expect((await mailbox.prune(now)).unwrap()).toBe(0);
+    stopOffline = false;
+    expect((await mailbox.deliverReplies(second)).unwrap()).toBe(1);
+    expect(await callee.wake()).toEqual([]);
+    expect((await mailbox.prune(now)).unwrap()).toBe(1);
+    await second.close();
+    await callee.close();
+    return;
+  }
   if (expected === 'expired') {
     now = 3;
   }
@@ -417,7 +510,7 @@ test('concurrent asks cannot commit a transitive cycle and cannot run before rea
   ).toEqual([
     'cycle',
   ]);
-  const destinations = await channelRun.destinations();
+  const destinations = (await channelRun.destinations()).unwrap();
   expect(destinations).toHaveLength(2);
   for (const to of destinations) {
     expect((await channelRun.dispatch(to)).unwrap()).toBeUndefined();

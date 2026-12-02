@@ -525,7 +525,9 @@ export class ThreadRecord {
           ],
           // The receipt and the end of the turn must land together. Until then
           // duplicate delivery must still be able to replay this turn's ledger.
-          ...(answer !== undefined && record.turn?.executionId === ctx.id
+          ...(answer !== undefined &&
+          record.turn?.executionId === ctx.id &&
+          !record.turn.invocationId
             ? {
                 done: [
                   ...(MAX_DONE_TURNS > 1 ? (record.done ?? []).slice(1 - MAX_DONE_TURNS) : []),
@@ -548,7 +550,13 @@ export class ThreadRecord {
         error.noeticError.kind !== 'ledger_write_failed' ||
         answer === undefined ||
         stored?.turn?.executionId === ctx.id ||
-        !stored?.done?.some((done) => done.executionId === ctx.id && done.text === answer)
+        !(
+          stored?.done?.some((done) => done.executionId === ctx.id && done.text === answer) ||
+          stored?.invocations?.some(
+            (row) =>
+              row.executionId === ctx.id && row.status === 'completed' && row.text === answer,
+          )
+        )
       ) {
         throw error;
       }

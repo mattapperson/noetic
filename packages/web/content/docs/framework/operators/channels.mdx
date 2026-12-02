@@ -5,9 +5,9 @@ description: Typed communication channels for inter-step and inter-process messa
 
 ## Durable mailboxes
 
-`new DurableChannel(queue, options)` uses the schema and capacity of a queue-mode `channel()`. Supply shared compare-and-set storage, the destination harness's `contextInvocations()` intake, and a persistent sweep. Each route identifies its origin, destination, entry and revision. The host verifies the caller, publication and delivery policy and wraps the payload in typed destination Items.
+`new DurableChannel(queue, options)` uses the schema and capacity of a queue-mode `channel()`. Supply shared compare-and-set storage, the destination harness's `contextInvocations()` intake, and a persistent sweep. Each route identifies its origin and destination. Its revision is a single pin for the compiled entry graph. The host verifies the caller, publication and delivery policy and wraps the payload in typed destination Items.
 
-`send()` returns a durable admission receipt. Use the original trusted issue time with the stable execution and call IDs on replay. On each wake, scan `destinations()` and call `dispatch(destination)` to accept messages in order. A blocked receipt indicates that intake needs recovery. Use `revoke(route)` when authority changes. Prune only after the last authorized retry.
+`send()` returns a durable admission receipt. Use the original trusted issue time with the stable execution and call IDs on replay. On each wake, read the destinations from the `destinations()` result and call `dispatch(destination)` to accept messages in order. A blocked receipt indicates that intake needs recovery. Use `revoke(route)` when authority changes. Prune only after the last authorized retry.
 
 To support native asks, also supply a reply schema and a resource check, and sweep `deliverReplies(harness)` on the caller owner. Keep routes that can wait for each other in the same mailbox. A caller uses `ask(ctx, input)` and the destination execution uses `reply(ctx, id, value)`. The caller can park while waiting. Expiry and cancellation still release the hold, and revoked reply access returns a redacted status.
 

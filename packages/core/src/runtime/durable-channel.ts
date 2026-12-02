@@ -2,16 +2,18 @@ import type { Channel, Context } from '@noetic-tools/types';
 import { Result } from 'better-result';
 import type {
   ChannelAsk,
+  ChannelError,
   ChannelReceipt,
   ChannelReply,
   ChannelRoute,
   ChannelSend,
   DurableChannelOptions,
 } from './channel-contract';
-import { ChannelError, channelRefused } from './channel-contract';
+import { channelIO, channelRefused, intakeIO } from './channel-contract';
 import type { Entry } from './channel-mailbox';
 import { awaitingIntake, ChannelMailbox } from './channel-mailbox';
 import { NativeRequests } from './channel-requests';
+import type { InvocationError, InvocationReceipt } from './durable/invocations';
 import type { HoldHost } from './held-calls';
 
 /**
@@ -66,78 +68,60 @@ export class DurableChannel<T, R = unknown> {
    * Attempt one destination's oldest pending message. A lost lease never acks
    * on behalf of a newer claim. Repeated handoff recovers the recipient receipt.
    */
-  async dispatch(to: string): Promise<Result<ChannelReceipt | undefined, ChannelError>> {
-    const claimed = await this.mailbox.claim(to);
-    if (claimed.isErr()) {
-      return Result.err(claimed.error);
-    }
-    const claim = claimed.value;
-    if (!claim) {
-      return Result.ok(undefined);
-    }
-    if (claim.receipt.status === 'blocked') {
-      return this.recoverBlocked(claim);
-    }
-    if (!claim.items) {
-      return channelRefused('busy');
-    }
-    const { route, receipt, fence } = claim;
-    const ticket = {
-      threadId: route.to,
-      id: receipt.id,
-      fence,
-      until: claim.request
-        ? Math.min(claim.until ?? Number.POSITIVE_INFINITY, claim.request.deadline)
-        : claim.until,
-    };
-    if (!(await this.mailbox.enabled(route)) || !(await this.host.allowed(route, 'intake'))) {
-      return this.withdraw(claim);
-    }
-    const prepared = await this.host.intake.prepare(ticket, route.revision, claim.items);
-    if (prepared.isErr()) {
-      return prepared.error.reason === 'retired'
-        ? this.mailbox.ack(claim, {
-            id: receipt.id,
-            status: 'withdrawn',
-          })
-        : channelRefused('busy');
-    }
-    if (prepared.value.status === 'pending' && !(await this.host.allowed(route, 'intake'))) {
-      return this.withdraw(claim);
-    }
-    if (prepared.value.status === 'pending' && !(await this.mailbox.canAccept(claim))) {
-      // A replaced claim may not withdraw on behalf of a live successor.
-      if (await this.mailbox.enabled(route)) {
-        return channelRefused('stale');
+  dispatch(to: string): Promise<Result<ChannelReceipt | undefined, ChannelError>> {
+    return Result.gen(async function* () {
+      const claim = yield* Result.await(this.mailbox.claim(to));
+      return claim ? this.dispatchClaim(claim) : Result.ok(undefined);
+    }, this);
+  }
+
+  private dispatchClaim(claim: Entry<R>): Promise<Result<ChannelReceipt, ChannelError>> {
+    return Result.gen(async function* () {
+      if (claim.receipt.status === 'blocked') {
+        return this.recoverBlocked(claim);
       }
-      return this.withdraw(claim);
-    }
-    const accepted = await this.accept(ticket);
-    if (accepted.isErr()) {
-      return channelRefused('busy');
-    }
-    return this.mailbox.ack(
-      claim,
-      accepted.value.status === 'withdrawn'
-        ? {
-            id: receipt.id,
-            status: 'withdrawn',
-          }
-        : {
-            id: receipt.id,
-            status: 'accepted',
-            executionId: accepted.value.executionId,
-          },
-    );
+      const { items } = claim;
+      if (!items) {
+        return channelRefused('busy');
+      }
+      const { route, receipt, fence } = claim;
+      const ticket = {
+        threadId: route.to,
+        id: receipt.id,
+        fence,
+        until: claim.request
+          ? Math.min(claim.until ?? Number.POSITIVE_INFINITY, claim.request.deadline)
+          : claim.until,
+      };
+      if (!(yield* Result.await(this.allowed(route)))) {
+        return this.withdraw(claim);
+      }
+      const started = yield* Result.await(this.mailbox.start(claim));
+      const prepared = await intakeIO(() =>
+        this.host.intake.prepare(ticket, route.revision, items),
+      );
+      if (prepared.isErr()) {
+        return this.ack(claim, prepared);
+      }
+      if (prepared.value.status === 'pending') {
+        if (!(yield* Result.await(this.allowed(route)))) {
+          return this.withdraw(claim);
+        }
+        // A replaced claim may not withdraw on behalf of a live successor.
+        if (!(yield* Result.await(this.mailbox.canAccept(claim)))) {
+          return channelRefused('stale');
+        }
+      }
+      return this.ack(started, await intakeIO(() => this.host.intake.accept(ticket)));
+    }, this);
   }
 
   /** Disable the route and settle queued work against the recipient's fence. */
   async revoke(route: ChannelRoute): Promise<Result<ChannelReceipt[], ChannelError>> {
-    const pending = await this.mailbox.revoke(route);
-    if (pending.isErr()) {
-      return Result.err(pending.error);
-    }
-    return Result.all(await Promise.all(pending.value.map((entry) => this.withdraw(entry))));
+    return Result.gen(async function* () {
+      const pending = yield* Result.await(this.mailbox.revoke(route));
+      return Result.all(await Promise.all(pending.map((entry) => this.withdraw(entry))));
+    }, this);
   }
 
   /** Prune receipts after the last authorized replay. */
@@ -146,54 +130,73 @@ export class DurableChannel<T, R = unknown> {
   }
 
   /** Destinations with outstanding work, in admission order. */
-  destinations(): Promise<string[]> {
+  destinations(): Promise<Result<string[], ChannelError>> {
     return this.mailbox.destinations();
   }
 
-  private async accept(ticket: Parameters<DurableChannelOptions<T, R>['intake']['accept']>[0]) {
-    const accepted = await Result.tryPromise({
-      try: () => this.host.intake.accept(ticket),
-      catch: () =>
-        new ChannelError({
-          reason: 'busy',
-          message: 'Intake needs recovery.',
-        }),
-    });
-    return accepted.isErr() ? accepted : accepted.value;
-  }
-
-  private async recoverBlocked(claim: Entry<T, R>): Promise<Result<ChannelReceipt, ChannelError>> {
+  /** Keep the mailbox in sync with the recipient's definitive receipt. */
+  private ack(
+    claim: Entry<R>,
+    result: Result<InvocationReceipt, InvocationError | ChannelError>,
+    lookup = false,
+  ): Promise<Result<ChannelReceipt, ChannelError>> {
     const { id } = claim.receipt;
-    if (
-      !(await this.mailbox.enabled(claim.route)) ||
-      !(await this.host.allowed(claim.route, 'intake'))
-    ) {
-      return this.withdraw(claim);
+    if (result.isErr()) {
+      if (result.error.reason === 'retired' && claim.attempts === 0) {
+        return this.mailbox.ack(claim, {
+          id,
+          status: 'withdrawn',
+        });
+      }
+      const missing = result.error.reason === 'retired' || result.error.reason === 'missing';
+      return Promise.resolve(lookup && missing ? Result.ok(claim.receipt) : channelRefused('busy'));
     }
-    const known = await this.host.intake.receipt({
-      threadId: claim.route.to,
-      id,
-    });
-    if (known.isErr() || known.value.status === 'pending') {
-      return Result.ok(claim.receipt);
+    const { status, executionId } = result.value;
+    if (status === 'pending') {
+      return Promise.resolve(Result.ok(claim.receipt));
     }
     return this.mailbox.ack(
       claim,
-      known.value.status === 'withdrawn'
+      status === 'withdrawn'
         ? {
             id,
-            status: 'withdrawn',
+            status,
           }
         : {
             id,
             status: 'accepted',
-            executionId: known.value.executionId,
+            executionId,
           },
     );
   }
 
+  private async allowed(route: ChannelRoute): Promise<Result<boolean, ChannelError>> {
+    const enabled = await this.mailbox.enabled(route);
+    return enabled.isOk() && enabled.value
+      ? channelIO(() => this.host.allowed(route, 'intake'))
+      : enabled;
+  }
+
+  private async recoverBlocked(claim: Entry<R>): Promise<Result<ChannelReceipt, ChannelError>> {
+    const { id } = claim.receipt;
+    const allowed = await this.allowed(claim.route);
+    if (allowed.isErr()) {
+      return Result.err(allowed.error);
+    }
+    if (!allowed.value) {
+      return this.withdraw(claim);
+    }
+    const known = await intakeIO(() =>
+      this.host.intake.receipt({
+        threadId: claim.route.to,
+        id,
+      }),
+    );
+    return this.ack(claim, known, true);
+  }
+
   private async withdraw(
-    claim: Entry<T, R>,
+    claim: Entry<R>,
     acceptedWins = true,
   ): Promise<Result<ChannelReceipt, ChannelError>> {
     const { receipt, route } = claim;
@@ -204,35 +207,17 @@ export class DurableChannel<T, R = unknown> {
     if (!awaitingIntake(fence.value)) {
       return Result.ok(fence.value.receipt);
     }
-    const withdrawn = await this.host.intake.withdraw(
-      {
-        threadId: route.to,
-        id: receipt.id,
-        fence: fence.value.fence,
-      },
-      route.revision,
-      acceptedWins,
+    const withdrawn = await intakeIO(() =>
+      this.host.intake.withdraw(
+        {
+          threadId: route.to,
+          id: receipt.id,
+          fence: fence.value.fence,
+        },
+        route.revision,
+        acceptedWins,
+      ),
     );
-    if (withdrawn.isErr()) {
-      return withdrawn.error.reason === 'retired'
-        ? this.mailbox.ack(fence.value, {
-            id: receipt.id,
-            status: 'withdrawn',
-          })
-        : channelRefused('busy');
-    }
-    return this.mailbox.ack(
-      fence.value,
-      withdrawn.value.status === 'withdrawn'
-        ? {
-            id: receipt.id,
-            status: 'withdrawn',
-          }
-        : {
-            id: receipt.id,
-            status: 'accepted',
-            executionId: withdrawn.value.executionId,
-          },
-    );
+    return this.ack(fence.value, withdrawn);
   }
 }

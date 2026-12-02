@@ -2,7 +2,6 @@ import type { Channel, Item } from '@noetic-tools/types';
 import { Result } from 'better-result';
 import { jsonDigest } from '../util/json-digest';
 import type {
-  ChannelEnvelope,
   ChannelError,
   ChannelReceipt,
   ChannelReply,
@@ -10,13 +9,12 @@ import type {
   ChannelSend,
   DurableChannelOptions,
 } from './channel-contract';
-import { channelRefused, jsonPayload } from './channel-contract';
+import { channelIO, channelRefused, jsonPayload } from './channel-contract';
 
-export interface Entry<T, R> {
+export interface Entry<R> {
   receipt: ChannelReceipt;
   route: ChannelRoute;
   issuedAt: number;
-  envelope?: ChannelEnvelope<T>;
   items?: readonly Item[];
   digest: string;
   fence: number;
@@ -25,8 +23,8 @@ export interface Entry<T, R> {
   request?: Request<R>;
 }
 
-interface Mailbox<T, R> {
-  entries: Entry<T, R>[];
+interface Mailbox<R> {
+  entries: Entry<R>[];
   routes: ChannelRoute[];
   retired: Array<
     readonly [
@@ -67,7 +65,11 @@ export class ChannelMailbox<T, R> {
 
   /** Register a host-authorized route. A version may never change its meaning. */
   async publish(route: ChannelRoute): Promise<Result<ChannelRoute, ChannelError>> {
-    if (!(await this.host.allowed(route, 'publish'))) {
+    const allowed = await channelIO(() => this.host.allowed(route, 'publish'));
+    if (allowed.isErr()) {
+      return Result.err(allowed.error);
+    }
+    if (!allowed.value) {
       return channelRefused('denied');
     }
     return this.edit((box) => {
@@ -91,124 +93,124 @@ export class ChannelMailbox<T, R> {
     });
   }
 
-  async admit(
-    input: ChannelSend,
-    request?: Request<R>,
-  ): Promise<Result<ChannelReceipt, ChannelError>> {
-    if (!this.ready) {
-      return channelRefused('unsupported');
-    }
-    const parsed = await this.queue.schema.safeParseAsync(input.payload);
-    if (!parsed.success) {
-      return channelRefused('payload');
-    }
-    const payload = jsonPayload(parsed.data, this.host.maxPayloadBytes);
-    if (payload.isErr()) {
-      return Result.err(payload.error);
-    }
-    const digest = await jsonDigest(payload.value);
-    const { route, issuedAt } = input;
-    const id = JSON.stringify([
-      this.key,
-      input.executionId,
-      input.callId,
-    ]);
-    const known = request && (await this.read()).entries.some((row) => row.receipt.id === id);
-    if (!known) {
-      if (!(await this.host.allowed(route, 'send'))) {
-        return channelRefused('denied');
-      }
-      if (request && !(await this.host.requests?.independent(route, request.caller.threadId))) {
+  admit(input: ChannelSend, request?: Request<R>): Promise<Result<ChannelReceipt, ChannelError>> {
+    return Result.gen(async function* () {
+      if (!this.ready) {
         return channelRefused('unsupported');
       }
-    }
-    if (!(await this.host.ensureWake())) {
-      return channelRefused('wake');
-    }
-    return this.edit((box) => {
-      const prior = box.entries.find((row) => row.receipt.id === id);
-      if (prior) {
-        if (
-          !sameRoute(prior.route, route) ||
-          prior.issuedAt !== issuedAt ||
-          prior.request?.deadline !== request?.deadline ||
-          prior.digest !== digest
-        ) {
+      const parsed = await this.queue.schema.safeParseAsync(input.payload);
+      if (!parsed.success) {
+        return channelRefused('payload');
+      }
+      const payload = yield* jsonPayload(parsed.data, this.host.maxPayloadBytes);
+      const digest = await jsonDigest(payload);
+      const { route, issuedAt } = input;
+      const id = JSON.stringify([
+        this.key,
+        input.executionId,
+        input.callId,
+      ]);
+      const replay =
+        request && (yield* Result.await(this.read())).entries.some((row) => row.receipt.id === id);
+      if (!replay) {
+        if (!(yield* Result.await(channelIO(() => this.host.allowed(route, 'send'))))) {
           return channelRefused('denied');
         }
-        return stored(box, prior.receipt);
+        if (
+          request &&
+          !(yield* Result.await(
+            channelIO(async () => this.host.requests?.independent(route, request.caller.threadId)),
+          ))
+        ) {
+          return channelRefused('unsupported');
+        }
       }
-      if (known) {
-        return channelRefused('stale');
+      if (!(yield* Result.await(channelIO(() => this.host.ensureWake())))) {
+        return channelRefused('wake');
       }
-      if (!Number.isSafeInteger(issuedAt) || issuedAt < box.cutoff || issuedAt > this.now()) {
-        return channelRefused('stale');
-      }
-      if (!box.routes.some((row) => sameRoute(row, route))) {
-        return channelRefused('denied');
-      }
-      if (
-        box.entries.length >= this.host.maxReceipts ||
-        box.entries.filter(live).length >= (this.queue.capacity ?? 1000)
-      ) {
-        return channelRefused('full');
-      }
-      if (request) {
-        if (!Number.isSafeInteger(request.deadline) || request.deadline <= this.now()) {
+      return this.edit((box) => {
+        const prior = box.entries.find((row) => row.receipt.id === id);
+        if (prior) {
+          if (
+            !sameRoute(prior.route, route) ||
+            prior.issuedAt !== issuedAt ||
+            prior.request?.deadline !== request?.deadline ||
+            prior.digest !== digest
+          ) {
+            return channelRefused('denied');
+          }
+          return stored(box, prior.receipt);
+        }
+        if (replay) {
           return channelRefused('stale');
         }
-        const edges = box.entries.flatMap((row) =>
-          row.request && !row.request.terminal
-            ? [
-                [
-                  row.request.caller.threadId,
-                  row.route.to,
-                ] as const,
-              ]
-            : [],
-        );
-        if (edges.length >= (this.host.requests?.maxOutstanding ?? 0)) {
+        if (!Number.isSafeInteger(issuedAt) || issuedAt < box.cutoff || issuedAt > this.now()) {
+          return channelRefused('stale');
+        }
+        if (!box.routes.some((row) => sameRoute(row, route))) {
+          return channelRefused('denied');
+        }
+        if (
+          box.entries.length >= this.host.maxReceipts ||
+          box.entries.filter(live).length >= (this.queue.capacity ?? 1000)
+        ) {
           return channelRefused('full');
         }
-        if (closesCycle(edges, request.caller.threadId, route.to)) {
-          return channelRefused('cycle');
+        if (request) {
+          if (!Number.isSafeInteger(request.deadline) || request.deadline <= this.now()) {
+            return channelRefused('stale');
+          }
+          const edges = box.entries.flatMap((row) =>
+            row.request && !row.request.terminal
+              ? [
+                  [
+                    row.request.caller.threadId,
+                    row.route.to,
+                  ] as const,
+                ]
+              : [],
+          );
+          if (edges.length >= (this.host.requests?.maxOutstanding ?? 0)) {
+            return channelRefused('full');
+          }
+          if (closesCycle(edges, request.caller.threadId, route.to)) {
+            return channelRefused('cycle');
+          }
         }
-      }
-      const receipt: ChannelReceipt = {
-        id,
-        status: 'pending',
-      };
-      const envelope = {
-        id,
-        route,
-        origin: route.from,
-        payload: payload.value,
-      };
-      return stored(
-        {
-          ...box,
-          entries: [
-            ...box.entries,
-            {
-              receipt,
-              route,
-              issuedAt,
-              envelope,
-              items: this.host.items(envelope),
-              digest,
-              fence: 0,
-              attempts: 0,
-              request,
-            },
-          ],
-        },
-        receipt,
-      );
-    });
+        const receipt: ChannelReceipt = {
+          id,
+          status: 'pending',
+        };
+        const envelope = {
+          id,
+          route,
+          payload,
+        };
+        return stored(
+          {
+            ...box,
+            entries: [
+              ...box.entries,
+              {
+                receipt,
+                route,
+                issuedAt,
+                items: this.host.items(envelope),
+                digest,
+                fence: 0,
+                attempts: 0,
+                request,
+              },
+            ],
+          },
+          receipt,
+        );
+      });
+    }, this);
   }
 
   /** Disable future intake and settle any outstanding requests under the route fence. */
-  revoke(route: ChannelRoute): Promise<Result<Entry<T, R>[], ChannelError>> {
+  revoke(route: ChannelRoute): Promise<Result<Entry<R>[], ChannelError>> {
     return this.edit((box) => {
       const entries = box.entries.map((row) =>
         sameRoute(row.route, route)
@@ -268,13 +270,13 @@ export class ChannelMailbox<T, R> {
   }
 
   /** Destinations with outstanding work, in admission order. Reading never consumes a message. */
-  async destinations(): Promise<string[]> {
-    return [
-      ...new Set((await this.read()).entries.filter(awaitingIntake).map((row) => row.route.to)),
-    ];
+  async destinations(): Promise<Result<string[], ChannelError>> {
+    return (await this.read()).map(({ entries }) => [
+      ...new Set(entries.filter(awaitingIntake).map((row) => row.route.to)),
+    ]);
   }
 
-  async claim(to: string): Promise<Result<Entry<T, R> | undefined, ChannelError>> {
+  async claim(to: string): Promise<Result<Entry<R> | undefined, ChannelError>> {
     return this.edit((box) => {
       const head = box.entries.find((row) => row.route.to === to && awaitingIntake(row));
       const now = this.now();
@@ -288,7 +290,7 @@ export class ChannelMailbox<T, R> {
       if (head.receipt.status === 'blocked') {
         return stored(box, head);
       }
-      const next: Entry<T, R> =
+      const next: Entry<R> =
         head.attempts >= this.host.maxAttempts
           ? {
               ...head,
@@ -299,33 +301,46 @@ export class ChannelMailbox<T, R> {
             }
           : {
               ...head,
-              attempts: head.attempts + 1,
               fence: head.fence + 1,
               until: now + this.host.leaseMs,
             };
-      return stored(
-        replace(box, head, next),
-        next.receipt.status === 'blocked'
-          ? {
-              ...next,
-              envelope: undefined,
-            }
-          : next,
-      );
+      return stored(replace(box, head, next), next);
     });
   }
 
-  async canAccept(claim: Entry<T, R>): Promise<boolean> {
-    const box = await this.read();
+  /** Record that intake may have reached the receiver before crossing that boundary. */
+  start(claim: Entry<R>): Promise<Result<Entry<R>, ChannelError>> {
+    return this.edit((box) => {
+      const current = this.claimHeld(box, claim);
+      if (!current) {
+        return channelRefused('stale');
+      }
+      const next = {
+        ...current,
+        attempts: current.attempts + 1,
+      };
+      return stored(replace(box, current, next), next);
+    });
+  }
+
+  async canAccept(claim: Entry<R>): Promise<Result<boolean, ChannelError>> {
+    return (await this.read()).map((box) => this.claimHeld(box, claim) !== undefined);
+  }
+
+  private claimHeld(box: Mailbox<R>, claim: Entry<R>): Entry<R> | undefined {
     const current = box.entries.find((row) => row.receipt.id === claim.receipt.id);
-    return Boolean(
+    const now = this.now();
+    if (
       current &&
-        current.fence === claim.fence &&
-        (current.until ?? 0) > this.now() &&
-        !current.request?.terminal &&
-        (!current.request || current.request.deadline > this.now()) &&
-        box.routes.some((row) => sameRoute(row, claim.route)),
-    );
+      current.fence === claim.fence &&
+      (current.until ?? 0) > now &&
+      !current.request?.terminal &&
+      (!current.request || current.request.deadline > now) &&
+      box.routes.some((row) => sameRoute(row, claim.route))
+    ) {
+      return current;
+    }
+    return undefined;
   }
 
   markReady(id: string): Promise<Result<boolean, ChannelError>> {
@@ -380,7 +395,7 @@ export class ChannelMailbox<T, R> {
     });
   }
 
-  fence(id: string): Promise<Result<Entry<T, R>, ChannelError>> {
+  fence(id: string): Promise<Result<Entry<R>, ChannelError>> {
     return this.edit((box) => {
       const current = box.entries.find((row) => row.receipt.id === id);
       if (!current) {
@@ -397,7 +412,7 @@ export class ChannelMailbox<T, R> {
     });
   }
 
-  ack(claim: Entry<T, R>, receipt: ChannelReceipt): Promise<Result<ChannelReceipt, ChannelError>> {
+  ack(claim: Entry<R>, receipt: ChannelReceipt): Promise<Result<ChannelReceipt, ChannelError>> {
     return this.edit((box) => {
       const current = box.entries.find((row) => row.receipt.id === receipt.id);
       if (!current || current.fence !== claim.fence) {
@@ -409,7 +424,6 @@ export class ChannelMailbox<T, R> {
       return stored(
         replace(box, current, {
           ...current,
-          envelope: undefined,
           items: undefined,
           receipt,
           until: undefined,
@@ -419,8 +433,8 @@ export class ChannelMailbox<T, R> {
     });
   }
 
-  async enabled(route: ChannelRoute): Promise<boolean> {
-    return (await this.read()).routes.some((row) => sameRoute(row, route));
+  async enabled(route: ChannelRoute): Promise<Result<boolean, ChannelError>> {
+    return (await this.read()).map(({ routes }) => routes.some((row) => sameRoute(row, route)));
   }
 
   private get ready(): boolean {
@@ -434,36 +448,56 @@ export class ChannelMailbox<T, R> {
         maxPayloadBytes,
         maxReceipts,
         this.queue.capacity ?? 1000,
+        ...(this.host.requests
+          ? [
+              this.host.requests.maxOutstanding,
+            ]
+          : []),
       ].every((limit) => Number.isSafeInteger(limit) && limit > 0)
     );
   }
 
-  async read(): Promise<Mailbox<T, R>> {
-    return (await this.host.storage.get<Mailbox<T, R>>(this.key)) ?? empty();
+  async read(): Promise<Result<Mailbox<R>, ChannelError>> {
+    return (await this.raw()).map((box) => box ?? empty());
+  }
+
+  private raw() {
+    return channelIO(() => this.host.storage.get<Mailbox<R>>(this.key));
   }
 
   async edit<V>(
-    change: (box: Mailbox<T, R>) => Result<
+    change: (box: Mailbox<R>) => Result<
       {
-        box: Mailbox<T, R>;
+        box: Mailbox<R>;
         value: V;
       },
       ChannelError
     >,
   ): Promise<Result<V, ChannelError>> {
     const { storage } = this.host;
-    if (!this.ready || !storage.swap) {
+    const swap = storage.swap?.bind(storage);
+    if (!this.ready || !swap) {
       return channelRefused('unsupported');
     }
     for (let attempt = 0; attempt < 12; attempt += 1) {
-      const raw = await storage.get<Mailbox<T, R>>(this.key);
-      const box = raw ?? empty<T, R>();
+      const read = await this.raw();
+      if (read.isErr()) {
+        return Result.err(read.error);
+      }
+      const raw = read.value;
+      const box = raw ?? empty<R>();
       const result = change(box);
       if (result.isErr()) {
         return Result.err(result.error);
       }
       const next = result.value;
-      if (box === next.box || (await storage.swap(this.key, raw, next.box))) {
+      const saved = await channelIO(() =>
+        box === next.box ? Promise.resolve(true) : swap(this.key, raw, next.box),
+      );
+      if (saved.isErr()) {
+        return Result.err(saved.error);
+      }
+      if (saved.value) {
         return Result.ok(next.value);
       }
     }
@@ -471,7 +505,7 @@ export class ChannelMailbox<T, R> {
   }
 }
 
-function empty<T, R>(): Mailbox<T, R> {
+function empty<R>(): Mailbox<R> {
   return {
     entries: [],
     routes: [],
@@ -480,12 +514,12 @@ function empty<T, R>(): Mailbox<T, R> {
   };
 }
 
-export function stored<T, R, V>(
-  box: Mailbox<T, R>,
+export function stored<R, V>(
+  box: Mailbox<R>,
   value: V,
 ): Result<
   {
-    box: Mailbox<T, R>;
+    box: Mailbox<R>;
     value: V;
   },
   ChannelError
@@ -496,26 +530,22 @@ export function stored<T, R, V>(
   });
 }
 
-export function replace<T, R>(
-  box: Mailbox<T, R>,
-  prior: Entry<T, R>,
-  next: Entry<T, R>,
-): Mailbox<T, R> {
+export function replace<R>(box: Mailbox<R>, prior: Entry<R>, next: Entry<R>): Mailbox<R> {
   return {
     ...box,
     entries: box.entries.map((entry) => (entry === prior ? next : entry)),
   };
 }
 
-export function awaitingIntake<T, R>(entry: Entry<T, R>): boolean {
+export function awaitingIntake<R>(entry: Entry<R>): boolean {
   return entry.receipt.status === 'pending' || entry.receipt.status === 'blocked';
 }
 
-function live<T, R>(entry: Entry<T, R>): boolean {
+function live<R>(entry: Entry<R>): boolean {
   return awaitingIntake(entry) || Boolean(entry.request && !entry.request.terminal);
 }
 
-function withTerminal<T, R>(row: Entry<T, R>, result: ChannelReply<R>, now: number): Entry<T, R> {
+function withTerminal<R>(row: Entry<R>, result: ChannelReply<R>, now: number): Entry<R> {
   const request = row.request;
   if (!request || request.terminal) {
     return row;
@@ -540,7 +570,6 @@ function sameRoute(left: ChannelRoute, right: ChannelRoute): boolean {
     left.version === right.version &&
     left.from === right.from &&
     left.to === right.to &&
-    left.entry === right.entry &&
     left.revision === right.revision
   );
 }

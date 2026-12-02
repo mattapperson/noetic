@@ -146,7 +146,7 @@ export class SessionStoreOps {
     const store = this.store;
     const turn =
       store && this.leaseOptions && isContextThread(id)
-        ? await runnableInvocation(store, id)
+        ? await runnableInvocation(store, id, this.host.version())
         : (await store?.load(id))?.turn;
     // A stuck turn waits for the host to settle it, however the wake was asked for.
     if (!turn || turn.stuck || (turn.invocationId && turn.version !== this.host.version())) {
