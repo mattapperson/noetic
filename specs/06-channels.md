@@ -328,6 +328,16 @@ Items are not buffered if no receiver is waiting. This is intentional — topic 
 
 ---
 
+## Durable queue and native requests
+
+A host can attach a `DurableChannel` to a queue returned by `channel()`. Use a single durable owner for the mailbox and destination intake. Compare-and-set commits each envelope, its order, admission receipt, and dispatch intent together. Configure capacity, receipt and payload bounds, and register a persistent sweep before taking work. Full queues return a typed error. The host authenticates the sender and publication, intake, and reply grants. Every route pins its entry and revision.
+
+Dispatch leases the oldest pending envelope for a destination. Recipient intake takes the stable invocation ID and persists its Items before the mailbox records acceptance. A replacement claim recovers the same receipt. Uncertain intake that exhausts its retry lease blocks the destination until it has a definitive receipt or the host withdraws it. The host can revoke a route and fence outstanding intake. Durable receipt pruning advances a cutoff for the original trusted issue times. Reading a channel's state leaves dispatch to the sweep.
+
+Native asks reserve a slot and record a deadline and caller identity. The caller installs a private held call before dispatch becomes eligible. The owner checks the wait graph on admission. Hosts use one mailbox for routes that can wait for each other and prove the recipient can run independently of the caller's held resources. The recipient execution, expiry, cancellation and handler failure compete for one terminal result. A reply arriving at the deadline loses to expiry.
+
+A terminal result stays in the mailbox until the caller owner resolves the hold and makes the turn runnable, or confirms irrevocable closure. The hold keeps an acknowledgment token. On wake the caller checks grants before reading any reply value. The caller owner needs a persistent sweep and replay repairs a missing wake write after a resolved hold. The host gates native request entries and their reply schema. ACP request/reply requires separate transport support.
+
 ## Future Considerations
 
 - **Per-run channel pruning.** Channel state lives for the harness lifetime, so a long-lived harness keeps every channel name it ever used (and, per channel, the ids of the executions that used it). A harness without a `CheckpointStore` could drop a channel's state once the last root execution using it completes and nothing is parked on it. This changes semantics — a sequential `run()` on the same root context, or the next session turn, would start with empty channels — so it would need an explicit opt-in.

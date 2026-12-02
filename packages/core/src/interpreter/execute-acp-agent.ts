@@ -11,6 +11,7 @@ import type {
   AcpAgent,
   AcpClientActivity,
   AcpContentBlock,
+  AcpTurnResult,
   Context,
   ContextData,
   ContextLayer,
@@ -41,9 +42,11 @@ import type { SessionResolution } from './acp-session';
 import {
   applySessionSelection,
   assertReuseIsKeptAlive,
+  bindTranscript,
   detachSession,
   finalizeSession,
   openSession,
+  prepareTranscript,
   resolveSessionSettings,
 } from './acp-session';
 import type { AcpToolRunner } from './acp-tools';
@@ -198,16 +201,50 @@ async function runAcpStep<TContext, I, O>(params: {
     input: promptText,
   });
 
+  const policy = step.session?.transcript;
+  const selection = policy
+    ? {
+        mode: await resolveLazy(step.mode, ctx),
+        model: await resolveLazy(step.model, ctx),
+      }
+    : undefined;
+  const transcriptBinding = await bindTranscript(policy, {
+    cwd,
+    adapters,
+    settings,
+    selection,
+    capabilities: step.clientCapabilities,
+  });
   const { sessions, recorded, ledger, position, bridgePath, promptHash } = await acpRecovery({
     ctx: baseCtx,
     stepId: step.id,
     agentId: agent.agentId,
     ledgerKey: scope.ledgerKey,
     subprocess: adapters.subprocess,
+    transcriptBinding,
     prompt: {
       text: promptText,
       blocks,
     },
+  });
+  const transcript = await prepareTranscript({
+    ctx: baseCtx,
+    session: step.session,
+    provider: agent.agentId,
+    binding: transcriptBinding,
+    history: priorHistory,
+    prompt: promptText,
+    blocks,
+    sessions,
+    recorded,
+    servesTools: tools !== undefined,
+    render: () =>
+      renderLayerContext({
+        ctx: baseCtx,
+        layers,
+        query: promptText,
+        rerenderRequests,
+      }),
   });
   const resumeId = recorded?.sessionId;
   const reattach = recorded?.reattach;
@@ -265,7 +302,9 @@ async function runAcpStep<TContext, I, O>(params: {
     cwd,
   });
 
-  reloading = step.session?.load !== undefined && resumeId === undefined;
+  reloading =
+    resumeId === undefined &&
+    (step.session?.load !== undefined || transcript.completed !== undefined);
   if (reattach) {
     await ledger?.verifyHeld();
   }
@@ -300,6 +339,7 @@ async function runAcpStep<TContext, I, O>(params: {
     resumeId,
     reattach,
     fingerprint,
+    completed: transcript.completed,
     settings,
     adapters,
   })
@@ -319,9 +359,11 @@ async function runAcpStep<TContext, I, O>(params: {
   // A live turn already has the mode and model under which it started.
   const selectedModel = resolution.reattached
     ? undefined
-    : await applySessionSelection(step, ctx, resolution, baseCtx).catch((cause: unknown) => {
-        throw stepFailure(step, cause, baseCtx);
-      });
+    : await applySessionSelection(step, ctx, resolution, baseCtx, selection).catch(
+        (cause: unknown) => {
+          throw stepFailure(step, cause, baseCtx);
+        },
+      );
   turnError.cancel = () => resolution.live.session.cancel();
   const { connection, session } = resolution.live;
   // A shared session's last answer may belong to another step.
@@ -355,6 +397,7 @@ async function runAcpStep<TContext, I, O>(params: {
       agentId: agent.agentId,
       sent: true,
       promptHash,
+      transcriptBinding,
       bridgePath,
       stableCalls: true,
       ...prompt,
@@ -388,9 +431,11 @@ async function runAcpStep<TContext, I, O>(params: {
     sessions,
     keepPromptId: sessions !== undefined && (handle ?? recorded?.reattach) !== undefined,
     recovery: sessions ? (handle && connection.detach ? 'reattach' : 'unavailable') : undefined,
-    collectRequired: recorded !== undefined && !recorded.sent,
+    collectRequired: transcript.collectRequired,
     promptText,
-    priorHistory,
+    priorHistory: transcript.history(resolution.loaded),
+    rendered: transcript.rendered,
+    keepTranscript: (result) => transcript.keep(resolution, result),
     blocks,
     rerenderRequests,
     selectedModel,
@@ -423,10 +468,12 @@ async function promptAgent<TContext, I, O>(params: {
   recovery?: 'reattach' | 'unavailable';
   collectRequired: boolean;
   promptText: string;
-  priorHistory: Item[];
+  priorHistory: readonly Item[];
   blocks: ReadonlyArray<AcpContentBlock> | undefined;
   rerenderRequests: Awaited<ReturnType<typeof appendUserInput>>;
   selectedModel: string | undefined;
+  rendered?: Awaited<ReturnType<typeof renderLayerContext>>;
+  keepTranscript?(result: AcpTurnResult): Promise<void>;
 }): Promise<O> {
   const {
     step,
@@ -464,20 +511,24 @@ async function promptAgent<TContext, I, O>(params: {
   let turnBlocks = prompt.guidance === undefined ? blocks : undefined;
   let collect = resolution.reattached;
   let freshPrompt = false;
+  let rendered = params.rendered;
   for (;;) {
     // Recall runs before every turn, as before every model call; its output
     // leads the prompt.
     const observation = baseCtx.harness._observeContext?.(baseCtx, step.id);
-    const context = await renderLayerContext({
-      ctx: baseCtx,
-      layers,
-      query: promptText,
-      rerenderRequests,
-      observation,
-    }).catch((error: unknown) => {
-      observation?.end();
-      throw error;
-    });
+    const context =
+      rendered ??
+      (await renderLayerContext({
+        ctx: baseCtx,
+        layers,
+        query: promptText,
+        rerenderRequests,
+        observation,
+      }).catch((error: unknown) => {
+        observation?.end();
+        throw error;
+      }));
+    rendered = undefined;
     rerenderRequests = [];
     const collectId = collect ? prompt.promptId : undefined;
     if (params.keepPromptId && prompt.promptId === undefined) {
@@ -576,7 +627,11 @@ async function promptAgent<TContext, I, O>(params: {
     if (layers && layers.length > 0) {
       await baseCtx.harness.storeLayers(layers, response, baseCtx);
     }
-    return await stepOutput(step, result);
+    const output = await stepOutput(step, result);
+    if (!freshPrompt && !resolution.reattached) {
+      await params.keepTranscript?.(result);
+    }
+    return output;
   }
 }
 

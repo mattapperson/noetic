@@ -17,6 +17,7 @@ import type {
 } from '@noetic-tools/types';
 import { NoeticErrorImpl } from '@noetic-tools/types';
 import { ContextImpl } from '../runtime/context-impl';
+import { finishInvocation } from '../runtime/durable/invocations';
 import type { SessionRecord } from '../runtime/durable/session-store';
 import type { LedgerFence } from '../runtime/durable/turn-lease';
 import type { TurnUsage } from '../runtime/session-runner';
@@ -156,7 +157,10 @@ export class ThreadRecord {
           })) ?? undefined
         );
       }
-      await this.write(withoutTurn);
+      await this.write((current) => ({
+        ...withoutTurn(current),
+        ...finishInvocation(current, 'withdrawn'),
+      }));
       await this.host.clearCheckpoint(turn.executionId);
       return undefined;
     });
@@ -171,13 +175,30 @@ export class ThreadRecord {
   }
 
   /** Forget the turn in flight and what it recorded: the host aborted a parked turn. */
-  drop(): Promise<SessionRecord['turn']> {
+  drop(fence?: LedgerFence): Promise<SessionRecord['turn']> {
     return this.run(async () => {
       const turn = (await this.load())?.turn;
-      if (!turn) {
+      if (!turn || (fence && !turn.parked)) {
         return undefined;
       }
-      await this.write(withoutTurn);
+      const change = (current: SessionRecord): SessionRecord => ({
+        ...withoutTurn(current),
+        ...finishInvocation(current, 'withdrawn'),
+      });
+      if (fence) {
+        await fence.verify();
+        await this.commit((current) => {
+          if ((current.term ?? 0) > fence.term) {
+            throw fence.lose(`the thread record was written at term ${current.term}`);
+          }
+          return {
+            ...change(current),
+            term: fence.term,
+          };
+        });
+      } else {
+        await this.write(change);
+      }
       await this.host.clearCheckpoint(turn.executionId);
       return turn;
     });
@@ -266,6 +287,7 @@ export class ThreadRecord {
       ...this.withLayers(record),
       turn: {
         executionId: ctx.id,
+        invocationId: record.turn?.executionId === ctx.id ? record.turn.invocationId : undefined,
         messageIds: [
           ...messageIds,
         ],
@@ -352,7 +374,10 @@ export class ThreadRecord {
       const { stuck, stopped: _stopped, version: _version, ...rest } = turn;
       await this.write((record) =>
         action === 'abandon'
-          ? withoutTurn(record)
+          ? {
+              ...withoutTurn(record),
+              ...finishInvocation(record, 'withdrawn'),
+            }
           : {
               ...record,
               turn: {
@@ -492,6 +517,7 @@ export class ThreadRecord {
         ctx,
         (record) => ({
           ...withoutTurn(record),
+          ...finishInvocation(record, answer === undefined ? 'withdrawn' : 'completed', answer),
           ...this.withLayers(record),
           steers: record.steers?.filter((steer) => queuedIds.includes(steer.id)),
           items: [
@@ -535,6 +561,48 @@ export class ThreadRecord {
     await this.host.clearCheckpoint(ctx.id).catch((error: unknown) => {
       console.warn(`[noetic] could not clear the finished turn '${ctx.id}':`, error);
     });
+  }
+
+  /** Publish a resolved hold to routine wake, even if the last process is gone. */
+  readyAfterAnswer(executionId: string): Promise<void> {
+    return this.run(() =>
+      this.commit(
+        (record) =>
+          record.turn?.executionId === executionId
+            ? {
+                ...record,
+                turn: {
+                  ...record.turn,
+                  answerReady: true,
+                },
+              }
+            : record,
+        {
+          onlyIfStored: true,
+        },
+      ),
+    );
+  }
+
+  /** Store a terminal failure without copying the handler's private error into its receipt. */
+  async endFailedInvocation(ctx: Context): Promise<boolean> {
+    const turn = await this.turn();
+    if (!turn?.invocationId || turn.executionId !== ctx.id) {
+      return false;
+    }
+    await this.updateHeld(
+      ctx,
+      (record) =>
+        record.turn?.executionId === ctx.id
+          ? {
+              ...withoutTurn(record),
+              ...finishInvocation(record, ctx.aborted ? 'withdrawn' : 'failed'),
+            }
+          : record,
+      true,
+    );
+    await this.host.clearCheckpoint(ctx.id).catch(() => undefined);
+    return true;
   }
 
   /** Add one turn's spend to the stored totals, and return the totals now stored. */

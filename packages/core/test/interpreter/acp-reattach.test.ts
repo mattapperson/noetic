@@ -33,6 +33,7 @@ import { runCode, step } from '../../src/builders/step-builders';
 import { tool } from '../../src/builders/tool-builder';
 import { AgentHarness } from '../../src/harness/agent-harness';
 import { ACP_RESUME_NOTICE } from '../../src/interpreter/acp-resume';
+import { contextThread } from '../../src/runtime/durable/invocations';
 import { createInMemoryStorage } from '../../src/runtime/in-memory-storage';
 import { makeLayer, makeMessage } from '../_helpers';
 
@@ -95,6 +96,7 @@ function keptAgent(opts: {
   broken?: boolean;
   /** What its sessions are opened with, and what it would open one with now. */
   fingerprint?: string;
+  loadCompleted?: (sessionId: string) => boolean;
 }): AcpAgent {
   return {
     specificationVersion: 'acp-v1',
@@ -207,6 +209,13 @@ function keptAgent(opts: {
         async loadSession(load) {
           return session(load.sessionId, false);
         },
+        ...(opts.loadCompleted && {
+          async loadCompletedSession(load) {
+            return opts.loadCompleted?.(load.sessionId)
+              ? session(load.sessionId, false)
+              : undefined;
+          },
+        }),
         ...(connect.reattach
           ? {
               async attachSession(sessionId: string) {
@@ -1231,4 +1240,91 @@ describe('an ACP step that cannot safely reattach', () => {
     });
     expect(output).toBe('done while away');
   });
+});
+
+it('loads only a completed, matching transcript and sends the unseen suffix', async () => {
+  const storage = createInMemoryStorage({
+    swap: true,
+  });
+  const log = seen();
+  const loaded: string[] = [];
+  let generation = '1';
+  let allowLoad = true;
+  const agent = keptAgent({
+    seen: log,
+    first: 'answered',
+    loadCompleted: (id) => {
+      loaded.push(id);
+      return allowLoad;
+    },
+  });
+  const threadId = contextThread({
+    account: 'account',
+    workspace: 'workspace',
+    agent: 'agent',
+    conversation: 'chat',
+    key: 'reviewer',
+    generation: '1',
+  });
+  const turn = async (id: string, text: string) => {
+    const harness = new AgentHarness({
+      name: 'reviewer',
+      params: {},
+      version: 'r1',
+      environment: {
+        storage: {
+          adapter: storage,
+        },
+      },
+      agentGraph: {
+        ...coder(agent),
+        session: {
+          transcript: {
+            binding: 'host-and-policy',
+            generation,
+            project: (items) => items,
+          },
+        },
+      },
+    });
+    const ticket = {
+      threadId,
+      id,
+      fence: 1,
+    };
+    const journal = harness.contextInvocations(async () => true);
+    expect(
+      (
+        await journal.prepare(ticket, 'r1', [
+          makeMessage('user', text),
+        ])
+      ).isOk(),
+    ).toBe(true);
+    expect((await journal.accept(ticket)).isOk()).toBe(true);
+    await harness.wake();
+    await harness.waitForIdle();
+    expect((await journal.receipt(ticket)).unwrap().status).toBe('completed');
+    await harness.close();
+  };
+
+  await turn('first', 'first draft');
+  await turn('second', 'new draft');
+  expect(loaded).toEqual([
+    'kept-session',
+  ]);
+  expect(log.prompts[1]).toContain('new draft');
+  expect(log.prompts[1]).not.toContain('first draft');
+  expect(log.prompts[1]).not.toContain('original answer');
+  expect(log.newSessions).toBe(1);
+
+  generation = 'compacted';
+  await turn('third', 'compacted draft');
+  expect(loaded).toHaveLength(1);
+  expect(log.newSessions).toBe(2);
+
+  allowLoad = false;
+  await turn('fourth', 'load fails safely');
+  expect(loaded).toHaveLength(2);
+  expect(log.newSessions).toBe(3);
+  expect(log.prompts[3]).toContain('compacted draft');
 });

@@ -17,6 +17,40 @@ import { z } from 'zod';
 
 //#region Schema
 
+const TranscriptSchema = z.object({
+  provider: z.string(),
+  binding: z.string(),
+  generation: z.string(),
+  executionId: z.string(),
+  sessionId: z.string(),
+  boundary: z.number().int().nonnegative(),
+  digest: z.string(),
+});
+
+/** @internal What a provider has acknowledged through a completed prompt. */
+export type Transcript = z.infer<typeof TranscriptSchema>;
+
+const InvocationSchema = z.object({
+  id: z.string(),
+  fence: z.number().int().nonnegative(),
+  executionId: z.string(),
+  revision: z.string(),
+  input: z.array(z.unknown()).optional(),
+  digest: z.string().optional(),
+  status: z.enum([
+    'pending',
+    'queued',
+    'running',
+    'completed',
+    'failed',
+    'withdrawn',
+  ]),
+  text: z.string().optional(),
+});
+
+/** @internal A durable handoff and its receipt. */
+export type Invocation = z.infer<typeof InvocationSchema>;
+
 const SessionRecordSchema = z.object({
   /**
    * The lease term of the last turn that wrote this record (spec 23 § One writer per
@@ -25,6 +59,9 @@ const SessionRecordSchema = z.object({
   term: z.number().int().nonnegative().optional(),
   /** The thread's history after its last finished turn. */
   items: z.array(z.unknown()),
+  invocations: z.array(InvocationSchema).optional(),
+  transcripts: z.array(TranscriptSchema).optional(),
+  retired: z.literal(true).optional(),
   /** What the thread's turns have spent, summed as each turn settles. */
   usage: z
     .object({
@@ -39,6 +76,8 @@ const SessionRecordSchema = z.object({
   turn: z
     .object({
       executionId: z.string(),
+      invocationId: z.string().optional(),
+      answerReady: z.literal(true).optional(),
       /** The ids of the messages the turn delivers, in order. */
       messageIds: z.array(z.string()),
       /** The delivered items, kept even if the first checkpoint write fails. */

@@ -73,6 +73,7 @@ const HeldRecordSchema = z.object({
     .optional(),
   /** Passed back by a tool's `hold()`, for whoever answers. */
   request: z.unknown().optional(),
+  private: z.literal(true).optional(),
   /** The question, on a call held with `reason: 'question'`. */
   question: z
     .object({
@@ -122,6 +123,7 @@ export interface HeldAnswerRequest {
   readonly callId: string;
   readonly argsHash: string;
   readonly resolution: HeldResolution;
+  readonly durableWake?: boolean;
 }
 
 /** Who is told when a call this process announced held stops being held. */
@@ -341,9 +343,16 @@ export class HeldCalls {
 
   /** The record of `callId`, when the call is held. */
   async load(executionId: string, callId: string): Promise<HeldRecord | undefined> {
-    const raw = await this.storage.get<unknown>(`${heldPrefix(executionId)}${callId}`);
+    return (await this.read(`${heldPrefix(executionId)}${callId}`)).record;
+  }
+
+  private async read(key: string) {
+    const raw = await this.storage.get<unknown>(key);
     const parsed = raw === null ? undefined : HeldRecordSchema.safeParse(raw);
-    return parsed?.success ? parsed.data : undefined;
+    return {
+      raw,
+      record: parsed?.success ? parsed.data : undefined,
+    };
   }
 
   /** Answers being taken, by execution and call, so two never overlap. */
@@ -373,19 +382,30 @@ export class HeldCalls {
   }
 
   private async openOne(executionId: string, record: HeldRecord): Promise<HeldRecord> {
-    for (let attempt = 0; attempt < RESCOPE_ATTEMPTS; attempt += 1) {
-      const existing = await this.load(executionId, record.callId);
-      if (!existing || existing.argsHash !== record.argsHash || existing.reason !== record.reason) {
-        break;
+    const key = `${heldPrefix(executionId)}${record.callId}`;
+    for (let attempt = 0; attempt <= RESCOPE_ATTEMPTS; attempt += 1) {
+      const { raw, record: existing } = await this.read(key);
+      if (
+        existing &&
+        existing.argsHash === record.argsHash &&
+        existing.reason === record.reason &&
+        existing.private === record.private
+      ) {
+        const renamed = await this.rescopeOne(executionId, record.callId, record.scope, existing);
+        if (renamed && sameQuestion(existing, renamed)) {
+          return renamed;
+        }
+        continue;
       }
-      const renamed = await this.rescopeOne(executionId, record.callId, record.scope, existing);
-      // Replaced by another process meanwhile: look again at what is held now.
-      if (renamed && sameQuestion(existing, renamed)) {
-        return renamed;
+      if (!this.storage.swap || record.private !== true) {
+        await this.storage.set(key, record);
+        return record;
+      }
+      if (await this.storage.swap(key, raw, record)) {
+        return record;
       }
     }
-    await this.storage.set(`${heldPrefix(executionId)}${record.callId}`, record);
-    return record;
+    throw refused(record.callId, 'the call kept changing while it was being held');
   }
 
   /**
@@ -414,7 +434,7 @@ export class HeldCalls {
     const key = `${heldPrefix(executionId)}${callId}`;
     let asked = question;
     for (let attempt = 0; attempt < RESCOPE_ATTEMPTS; attempt += 1) {
-      const current = await this.load(executionId, callId);
+      const { raw, record: current } = await this.read(key);
       if (!current || current.resolution !== undefined) {
         return current;
       }
@@ -439,7 +459,7 @@ export class HeldCalls {
         await this.storage.set(key, next);
         return next;
       }
-      if (await this.storage.swap(key, current, next)) {
+      if (await this.storage.swap(key, raw, next)) {
         return next;
       }
     }
@@ -640,6 +660,7 @@ export class HeldCalls {
       callId: string;
       argsHash?: string;
       resolution: HeldResolution;
+      private?: boolean;
     },
   ): Promise<void> {
     // One change at a time per call. Storage with `swap` settles a race between
@@ -667,6 +688,7 @@ export class HeldCalls {
       callId: string;
       argsHash?: string;
       resolution: HeldResolution;
+      private?: boolean;
     },
   ): Promise<void> {
     const { callId } = answer;
@@ -675,10 +697,13 @@ export class HeldCalls {
     // The question this answer is for: only another host's renaming of it may
     // change under the answer, never the question itself.
     let question: HeldRecord | undefined;
-    let record = await this.load(executionId, callId);
     for (let attempt = 0; ; attempt += 1) {
+      const { raw, record } = await this.read(key);
       if (!record) {
         throw refused(callId, 'no call with this id is held');
+      }
+      if (record.private === true && answer.private !== true) {
+        throw refused(callId, 'the call is held for an internal resolver');
       }
       if (question && !sameQuestion(question, record)) {
         throw refused(callId, 'the call was replaced while it was being answered');
@@ -709,10 +734,9 @@ export class HeldCalls {
         break;
       }
       // With compare-and-set, two answers racing from two processes cannot both land.
-      if (await this.storage.swap(key, record, next)) {
+      if (await this.storage.swap(key, raw, next)) {
         break;
       }
-      record = await this.load(executionId, callId);
     }
     this.settleWatch(watchKey(executionId, callId), 'answer');
     this.notify(executionId);
@@ -915,12 +939,15 @@ export async function holdAndWait(opts: {
    * was taken but before it reached whoever asked.
    */
   keepAnswer?: boolean;
+  opened?(): Promise<void>;
+  announce?: boolean;
 }): Promise<HeldAnswer> {
   const holds = heldCallsOf(opts.harness);
   const executionId = heldScopeOf(opts.ctx);
   const { callId } = opts.record;
   const opened = mayWriteHolds(opts.ctx) ? await holds.open(executionId, opts.record) : opts.record;
-  if (opened.resolution === undefined) {
+  await opts.opened?.();
+  if (opts.announce !== false && opened.resolution === undefined) {
     announcerOf(opts.harness, opts.ctx)(toHeldCall(opened));
   }
   for (;;) {

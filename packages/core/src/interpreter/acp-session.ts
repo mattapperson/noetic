@@ -31,6 +31,8 @@ import type { AcpToolRunner } from './acp-tools';
 import { resolveLazy } from './action-tools';
 import { abortSignalOf } from './typeguards';
 
+export { bindTranscript, prepareTranscript } from './acp-transcript';
+
 //#region Session settings
 
 /**
@@ -220,6 +222,7 @@ export interface SessionResolution {
    * running instead of prompting.
    */
   reattached: boolean;
+  loaded?: boolean;
 }
 
 //#endregion
@@ -241,11 +244,16 @@ export async function openSession<TContext, I, O>(opts: {
   reattach?: AcpReattachHandle;
   /** The fingerprint that earlier attempt's session was opened with. */
   fingerprint?: string;
+  completed?: {
+    sessionId: string;
+    binding: string;
+  };
   settings: SessionSettings;
   /** The harness adapters the step uses. */
   adapters: AcpAdapterNames;
 }): Promise<SessionResolution> {
   let reattached = false;
+  let loaded = false;
   const store = sessionStore(opts.baseCtx);
   const keepAlive = keepAliveOf(opts.step.session);
   const reuseKey = opts.step.session?.reuse;
@@ -313,12 +321,23 @@ export async function openSession<TContext, I, O>(opts: {
         ...opts.settings,
       };
       const loadId = opts.step.session?.load;
-      const session = loadId
-        ? await connection.loadSession({
-            sessionId: loadId,
-            ...settings,
-          })
-        : await connection.newSession(settings);
+      const completed = opts.completed;
+      const warm =
+        completed && connection.reattach && connection.detach
+          ? await connection.loadCompletedSession?.({
+              ...settings,
+              ...completed,
+            })
+          : undefined;
+      loaded = warm !== undefined;
+      const session =
+        warm ??
+        (loadId
+          ? await connection.loadSession({
+              sessionId: loadId,
+              ...settings,
+            })
+          : await connection.newSession(settings));
       return {
         connection,
         session,
@@ -363,6 +382,7 @@ export async function openSession<TContext, I, O>(opts: {
     keepAlive,
     fresh,
     reattached,
+    loaded,
   };
 }
 
@@ -563,13 +583,17 @@ export async function applySessionSelection<TContext, I, O>(
   ctx: Context<TContext>,
   resolution: SessionResolution,
   baseCtx: Context<ContextData>,
+  selected?: {
+    mode: string | undefined;
+    model: string | undefined;
+  },
 ): Promise<string | undefined> {
   try {
-    const mode = await resolveLazy(step.mode, ctx);
+    const mode = selected ? selected.mode : await resolveLazy(step.mode, ctx);
     if (mode) {
       await resolution.live.session.setMode(mode);
     }
-    const model = await resolveLazy(step.model, ctx);
+    const model = selected ? selected.model : await resolveLazy(step.model, ctx);
     if (model) {
       await resolution.live.session.setModel(model);
     }

@@ -226,6 +226,14 @@ await harness.execute('follow-up', { threadId: 'thread-1' });
 
 Rejects with `NoeticConfigError` code `NO_STEP_CONFIGURED` if no `agentGraph` was provided in the constructor.
 
+## Named context turns
+
+Use `contextThread(address)` to derive a session thread from the account, workspace, agent, conversation, context key, and generation. Choose a new generation when replacing a named context. Use the invocation ID as the generation for a one-off context.
+
+Open `harness.contextInvocations(ensureWake)` when storage supports compare-and-set. From a leased parent step, call `prepareChild(parent, threadId, revision, items)` and `acceptChild(parent, ticket)`. The parent supplies the allowed input Items and attachments. Keep the ticket stable, including the input item IDs, across retries. Read `receipt(ticket)` for the child execution ID and outcome. On cancellation, use `withdraw(ticket, revision)` to close pending child admission.
+
+The host supplies a durable sweep and uses `next(threadId)` to select the pinned revision before calling `wake({ threadId })` on its harness. The sweep keeps running while work can arrive or remains accepted. Inspect progress using the recipient session's streams and link its execution ID to the parent trail. Prune reply text after the last authorized replay. A forgotten named context stays retired.
+
 ## Session Accessors
 
 Stream accessors are keyed by `threadId` (via `SessionScope`), are safe to call before the first `execute()`, and stay alive across every turn in the session.

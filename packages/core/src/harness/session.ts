@@ -1,6 +1,7 @@
 import { frameworkCast, isNoeticError, NoeticConfigError } from '@noetic-tools/types';
 import { turnEndingIn } from '../interpreter/turn-ending';
 import { emitFrameworkEvent } from '../runtime/broadcaster-utils';
+import { isContextThread } from '../runtime/durable/invocations';
 import type { HeldCalls } from '../runtime/held-calls';
 import { toHeldCall } from '../runtime/held-calls';
 import { SessionRunner } from '../runtime/session-runner';
@@ -166,6 +167,13 @@ export function createSession(
         session.lease = lease;
         try {
           if (
+            isContextThread(threadId) &&
+            !(await record?.redelivered(messages.map((m) => m.id)))
+          ) {
+            await releaseLease(session);
+            return undefined;
+          }
+          if (
             record &&
             (await setAside({
               host,
@@ -209,7 +217,7 @@ export function createSession(
       cutOf: (ctx) => host.cutOfContext.get(ctx),
       heldCalls: async (ctx) =>
         (await host.holds.list(rootIdOf(ctx)))
-          .filter((held) => held.resolution === undefined)
+          .filter((held) => !held.private && held.resolution === undefined)
           .map(toHeldCall),
       // Stored totals are the session's usage; the runner only mirrors them.
       onTurnUsage: record
@@ -292,6 +300,12 @@ async function buildTurnContext({
     {
       state: perTurnOptions.state,
       contextLayers: perTurnOptions.contextLayers,
+      ...(turn?.invocationId === undefined
+        ? {}
+        : {
+            extraContextLayers: perTurnOptions.extraContextLayers,
+            _connectionViews: views.layers,
+          }),
       _broadcaster: session.runner.broadcaster,
     },
     items,
@@ -320,7 +334,7 @@ async function buildTurnContext({
   }
   bindLease(ctx, lease, host.parkGraceMs);
   // A resumed context was made without the turn's view layers.
-  if (!resumed) {
+  if (!resumed || turn?.invocationId !== undefined) {
     views.bind(ctx);
   }
   frameworkCast<Context & SessionCtxExtension>(ctx)._sessionQueue = session.runner.queue;
@@ -414,6 +428,13 @@ async function turnFlow({
   turn: StoredTurnRecord | undefined;
 }): Promise<BegunFlow> {
   const { own } = host.flows;
+  if (turn?.invocationId !== undefined && turn.version !== own.version) {
+    throw new NoeticConfigError({
+      code: 'CONTEXT_REVISION_MISMATCH',
+      message: 'The context invocation is pinned to another flow revision.',
+      hint: 'Wake the invocation with a harness built for the saved revision.',
+    });
+  }
   if (
     turn?.version === undefined ||
     turn.flow === undefined ||
@@ -595,6 +616,10 @@ async function failTurn({
     await host.holds.clear(ctx.id);
   }
   if (record && !replaced && ctx.abortReason !== INTERRUPT_REASON) {
+    if (await record.endFailedInvocation(ctx)) {
+      await host.announceWakeTimeQuietly();
+      throw error;
+    }
     await record.stop(ctx, error instanceof Error ? error.message : String(error), host.now());
   }
   await host.announceWakeTimeQuietly();

@@ -282,6 +282,14 @@ The ledger lives under its own keys, outside `CheckpointSnapshot`. The baseline 
 - `harness.clearCheckpoint` removes the snapshot and every shard.
 - Ledger entries with no snapshot restore a context with the original id; no snapshot and no ledger restores `null`; an unknown snapshot version throws `CHECKPOINT_SCHEMA_MISMATCH` even with a ledger.
 
+## Named context invocations
+
+A host maps an account, workspace, agent, conversation, name, and generation to a session thread with `contextThread()`. An ephemeral context uses its invocation ID as the generation. Hosts resolve names and reject parallel uses of the same context when the caller cannot yield it. Each revision pin identifies the compiled entry graph and remains stable across replay.
+
+`harness.contextInvocations(ensureWake)` needs a storage adapter with compare-and-set and the session writer lease. `prepareChild()` takes the full parent dispatch path, execution ID, revision, and writer term. It writes the resolved input Items before `acceptChild()` checks the parent and moves the intent to the runnable queue. A host handing off across its own transport uses `prepare()` and `accept()` with the same stable ticket. Parent cancellation closes the invocation with `withdraw()` under its current fence. The host must make that withdrawal durable before acknowledging cancellation of an undispatched handoff. Intake and withdrawal use the same compare-and-set. A running child owns its own cancellation and effects.
+
+The host registers a durable sweep before intake. The sweep keeps running while admissions are enabled or accepted work remains, even when a scan finds no runnable turn. It uses `next(threadId)` to select a harness for the saved revision, then calls `wake()`. Each session stores its input and receipt under one writer lease, and commits history with the outcome receipt. Replay uses the same child execution. Parent apps can link their progress stream to that execution ID. Delayed handoff still finds the terminal fence after `prune()` removes the reply text. Forgetting the context leaves a retired-generation marker, so reusing the name requires a new generation.
+
 ## Connection Steps
 
 `call` and `wait` steps (`35-connections`) write a **pending entry** before

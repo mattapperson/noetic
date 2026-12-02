@@ -428,7 +428,7 @@ export class ContextImpl implements Context<ContextData> {
    * step dispatches hang under its path no matter how other dispatches on this context
    * interleave. The occurrence ordinal is taken here, at dispatch, never at settle.
    */
-  enterStep(frame: FrontierFrame): ContextImpl {
+  enterStep(frame: FrontierFrame, kind?: string): ContextImpl {
     const parent = this._node;
     parent.noteChild();
     const occurrence = parent.counts.get(frame.stepId) ?? this.takeRestored(parent, frame.stepId);
@@ -441,6 +441,7 @@ export class ContextImpl implements Context<ContextData> {
       occurrence,
       slot: parent.nextSlot++,
       stepId: frame.stepId,
+      kind,
       inputHash: this.ledger ? hashStepInput(frame.input) : undefined,
       recorded: true,
       appended: new AppendRecord(this._lane?.appended),
@@ -479,6 +480,11 @@ export class ContextImpl implements Context<ContextData> {
           inputHash: lane.inputHash,
         }
       : undefined;
+  }
+
+  /** The step whose native or ACP handler is running on this lane. */
+  currentKind(): string | undefined {
+    return this._lane?.kind;
   }
 
   /** The dispatch's place among its parent's children, independent of step id. */
@@ -801,6 +807,7 @@ interface Lane {
   occurrence: number;
   slot: number;
   stepId: string;
+  kind?: string;
   /** `hashStepInput` of the step's input, taken only when the context has a ledger. */
   inputHash: string | undefined;
   /** False once the interpreter keeps this step out of the ledger — see `skipLedger`. */

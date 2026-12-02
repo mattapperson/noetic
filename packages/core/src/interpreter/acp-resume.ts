@@ -45,6 +45,7 @@ const AcpSessionRecordSchema = z.object({
   stableCalls: z.literal(true).optional(),
   steering: z.number().int().nonnegative().optional(),
   promptHash: z.string().optional(),
+  transcriptBinding: z.string().optional(),
   /** How to reach the agent if it outlived the host that opened the session. */
   reattach: z.record(z.string(), z.unknown()).optional(),
   /**
@@ -157,6 +158,7 @@ export async function acpRecovery({
   agentId,
   ledgerKey,
   subprocess,
+  transcriptBinding,
   prompt,
 }: {
   ctx: Context<ContextData>;
@@ -164,6 +166,7 @@ export async function acpRecovery({
   agentId: string;
   ledgerKey: string | undefined;
   subprocess: string | undefined;
+  transcriptBinding?: string;
   prompt: {
     text: string;
     blocks: ReadonlyArray<AcpContentBlock> | undefined;
@@ -177,6 +180,7 @@ export async function acpRecovery({
   if (
     recorded &&
     (recorded.agentId !== agentId ||
+      recorded.transcriptBinding !== transcriptBinding ||
       (recorded.promptHash !== undefined && recorded.promptHash !== promptHash))
   ) {
     throw new NoeticErrorImpl({

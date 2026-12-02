@@ -674,6 +674,16 @@ export interface AcpAgentConnection {
    */
   loadSession(opts: AcpLoadSessionOptions): Promise<AcpSession>;
   /**
+   * Restore a known-completed transcript into this new step-owned keeper. The
+   * adapter owns the transcript namespace and checks the binding before load.
+   * Return undefined only when it is safe to open a cold session before dispatch.
+   */
+  loadCompletedSession?(
+    opts: AcpLoadSessionOptions & {
+      binding: string;
+    },
+  ): Promise<AcpSession | undefined>;
+  /**
    * Set when the agent can outlive this host and be reattached: store it, and
    * pass it as {@link AcpConnectOptions.reattach} to reach the same agent.
    */
@@ -856,6 +866,16 @@ export interface AcpSessionPolicy {
    * Requires the agent's `loadSession` capability.
    */
   load?: string;
+  /**
+   * Opt in to completed transcript reuse in a durable context invocation.
+   * The binding covers the host, worktree, mode, and effective access policy.
+   * Change the generation when the projected history is compacted or redacted.
+   */
+  transcript?: {
+    binding: string;
+    generation: string;
+    project(items: readonly Item[]): readonly Item[] | Promise<readonly Item[]>;
+  };
 }
 
 //#endregion

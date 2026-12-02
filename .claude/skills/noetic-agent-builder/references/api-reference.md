@@ -2019,6 +2019,12 @@ Cancellation reaches inside the work in flight: blocked `recv` / parked `send` r
 
 `DetachedHandle` is a thin wrapper over what the adapter's `spawn()` returns. `.await()` waits on its `settled` promise, then reads the result from `handle.metadata.result` (or rehydrates `handle.metadata.error`). It settles on the microtask after the child finishes — there is no polling — so an in-process step resolves as soon as its body does, however long it ran; out-of-process adapters settle when the OS child exits. Custom adapters track running handles with `createLiveHandles()` from `@noetic-tools/core`, which pairs each handle with its `settled` promise and forgets it once settled.
 
+## Named Contexts and Durable Channels
+
+- `contextThread(address)` names a scoped session generation. `harness.contextInvocations(ensureWake)` provides `prepareChild`, `acceptChild`, `next`, `receipt`, `withdraw`, and `prune`. Hosts can supply a stable `InvocationTicket` to `prepare` and `accept`.
+- `new DurableChannel(channel, options)` adds durable intake to a queue. `publish` installs a pinned host-authorized route, `send` admits it, `dispatch` hands off to an invocation, and `revoke` fences further admissions. Native `ask`, `reply`, `cancel`, and `deliverReplies` use the same mailbox and the held-call ledger.
+- `session.transcript` enables a completed ACP transcript cursor on a named context when the connection supports `loadCompletedSession` in a step-owned keeper.
+
 ## Subprocess Adapters and Durable Execution
 
 The harness always holds a `SubprocessAdapter`. Every `runCode`, `spawn`, and `harness.detachedSpawn` dispatches through `harness.subprocess.spawn(...)`. In-process vs out-of-process is a property of the adapter, never of the step. Zero-config harnesses use `createInMemorySubprocessAdapter()`, so dispatch overhead is essentially zero and every pre-existing in-process path keeps its behaviour.

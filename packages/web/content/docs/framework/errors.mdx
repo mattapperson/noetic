@@ -261,6 +261,14 @@ Every `code` a `NoeticConfigError` can carry, with its cause and fix.
 
 **Fix:** Pass `agentGraph` to the `AgentHarness` constructor, or drive steps directly with `harness.run(step, input, ctx)`.
 
+#### CONTEXT_INVOCATION_REQUIRED
+
+The thread belongs to a named context. Submit allowed input Items through `harness.contextInvocations()` so the leased session records the turn.
+
+#### CONTEXT_REVISION_MISMATCH
+
+The invocation is pinned to another compiled entry revision. Select the matching harness before waking the thread.
+
 #### FORGET_CHILD_UNREACHABLE
 
 **Cause:** `harness.forget()` found a child the run had a subprocess adapter run out of process that has not finished, and no adapter this harness knows of can be the one that ran it — typically a `detachedSpawn` given its own `subprocess` by another harness. Nothing was settled or deleted.

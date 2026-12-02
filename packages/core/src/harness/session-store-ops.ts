@@ -1,5 +1,11 @@
 import { NoeticConfigError } from '@noetic-tools/types';
 import { pendingTasksOf, resumableWaitsOf } from '../interpreter/connection-steps';
+import type { EnsureContextWake } from '../runtime/durable/invocations';
+import {
+  ContextInvocations,
+  isContextThread,
+  runnableInvocation,
+} from '../runtime/durable/invocations';
 import type { ConnectionGate } from './connection-gate';
 import type { RestoreCheckpointOptions, SessionStore, TurnLeaseOptions } from './deps/runtime';
 import {
@@ -9,6 +15,7 @@ import {
   DEFAULT_LEASE_TTL_MS,
   DEFAULT_PARK_GRACE_MS,
   heldElsewhere,
+  TurnLease,
 } from './deps/runtime';
 import type { Context, ExecuteOptions, Item, StorageAdapter, StoredTurn } from './deps/types';
 import type { ParkConfig, TurnLeaseConfig } from './harness-options';
@@ -78,6 +85,28 @@ export class SessionStoreOps {
     this.parkWatchers = this.createParkWatchers(park);
   }
 
+  contextInvocations(ensureWake: EnsureContextWake): ContextInvocations {
+    return new ContextInvocations(this.leaseOptions ? this.store : undefined, ensureWake, () =>
+      this.host.now(),
+    );
+  }
+
+  /** A parked context can be cancelled only by a writer holding its lease. */
+  async dropContext(threadId: string): Promise<void> {
+    const record = this.record(threadId);
+    if (!record || !this.leaseOptions) {
+      return;
+    }
+    const lease = await TurnLease.take(this.leaseOptions, threadId, {
+      above: await record.term(),
+    });
+    try {
+      await record.drop(lease);
+    } finally {
+      await lease.release();
+    }
+  }
+
   /** Re-deliver all of a turn's original message IDs in one arrival to resume it. */
   async wake(scope: WakeScope | undefined, threads: WakeThreads): Promise<string[]> {
     if (!this.store) {
@@ -114,9 +143,13 @@ export class SessionStoreOps {
     if (runner && runner.context === undefined) {
       await runner.whenIdle();
     }
-    const turn = (await this.store?.load(id))?.turn;
+    const store = this.store;
+    const turn =
+      store && this.leaseOptions && isContextThread(id)
+        ? await runnableInvocation(store, id)
+        : (await store?.load(id))?.turn;
     // A stuck turn waits for the host to settle it, however the wake was asked for.
-    if (!turn || turn.stuck) {
+    if (!turn || turn.stuck || (turn.invocationId && turn.version !== this.host.version())) {
       return false;
     }
     const cut = turn.parked ? undefined : this.cuts?.markOf(id, turn);
@@ -136,6 +169,9 @@ export class SessionStoreOps {
       return false;
     }
     const options = scope?.options ?? (await threads.options(id, turn, cut));
+    if (session.runner.getStatus().kind !== 'idle' || session.runner.queue.size > 0) {
+      return false;
+    }
     session.runner.queue.enqueueAll(
       turn.messageIds.map((messageId) => ({
         id: messageId,
@@ -157,7 +193,7 @@ export class SessionStoreOps {
   ): boolean {
     if (turn.parked) {
       const { until } = turn.parked;
-      if (until !== undefined && until <= now) {
+      if (turn.answerReady || (until !== undefined && until <= now)) {
         return false;
       }
       // A parked turn found in storage, as at boot, is watched from this host.

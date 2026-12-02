@@ -662,6 +662,11 @@ export class StepLedger {
    * `assertHeld`, after reading the lease back from storage. Called before a paid
    * dispatch, so a harness that was replaced without knowing it does not pay again.
    */
+  /** Writer term when this run holds a stored session's lease. */
+  get writerTerm(): number | undefined {
+    return this.held?.term;
+  }
+
   async verifyHeld(): Promise<void> {
     await this.held?.verify();
   }

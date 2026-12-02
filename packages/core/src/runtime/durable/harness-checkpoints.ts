@@ -1,5 +1,11 @@
 import type { LayerStateStore } from '@noetic-tools/context';
-import type { Context, Item, ItemSchemaRegistry, RestoreContextOptions } from '@noetic-tools/types';
+import type {
+  Context,
+  ContextLayer,
+  Item,
+  ItemSchemaRegistry,
+  RestoreContextOptions,
+} from '@noetic-tools/types';
 import type { CheckpointSnapshot, FrontierFrame } from '../../types/checkpoint';
 import { CheckpointSchemaVersion } from '../../types/checkpoint';
 import type { ChannelStore } from '../channel-store';
@@ -23,6 +29,8 @@ import { StepLedger } from './step-ledger';
 export type RestoreCheckpointOptions = RestoreContextOptions & {
   /** @internal Event broadcaster the host attached to the original context. */
   _broadcaster?: EventBroadcaster;
+  extraContextLayers?: ContextLayer[];
+  _connectionViews?: ContextLayer[];
   /** @internal A turn record's input when no baseline snapshot landed. */
   _baseline?: {
     items: Item[];

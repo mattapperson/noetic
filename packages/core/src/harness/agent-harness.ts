@@ -76,6 +76,8 @@ import {
   snapshotCwdState,
 } from './deps/runtime';
 import type {
+  ContextInvocations,
+  EnsureContextWake,
   OutputSnapshot,
   ReadDecision,
   Session,
@@ -89,6 +91,7 @@ import {
   closeRunAgents,
   createSession,
   harnessItemSchemas,
+  isContextThread,
   keepForLater,
   LEASE_WAIT_MARGIN_MS,
   OutputStore,
@@ -763,7 +766,25 @@ export class AgentHarness<
     });
   }
 
+  /**
+   * Open durable intake for explicitly scoped context threads. The host supplies
+   * a persistent sweep and routes each saved revision to its matching harness.
+   * @public
+   */
+  contextInvocations(ensureWake: EnsureContextWake): ContextInvocations {
+    return this.storedSessions.contextInvocations(ensureWake);
+  }
+
   private deliverInput(input: ExecuteInput, options?: ExecuteOptions): Promise<void> {
+    if (options?.threadId && isContextThread(options.threadId)) {
+      return Promise.reject(
+        new NoeticConfigError({
+          code: 'CONTEXT_INVOCATION_REQUIRED',
+          message: 'Named context input requires a durable invocation.',
+          hint: 'Prepare and accept the input with harness.contextInvocations().',
+        }),
+      );
+    }
     if (!this.agentGraph) {
       return Promise.reject(
         new NoeticConfigError({
@@ -991,7 +1012,11 @@ export class AgentHarness<
       await runner.whenIdle();
       if ((await session.record?.turn())?.parked) {
         this.storedSessions.parkWatchers?.stop(threadId);
-        await session.record?.drop();
+        if (isContextThread(threadId)) {
+          await this.storedSessions.dropContext(threadId);
+        } else {
+          await session.record?.drop();
+        }
         await this.announceWakeTimeQuietly();
       }
       return undefined;
@@ -1090,6 +1115,13 @@ export class AgentHarness<
   }
 
   seedSessionHistory(threadId: string, items: ReadonlyArray<Item>): void {
+    if (isContextThread(threadId)) {
+      throw new NoeticConfigError({
+        code: 'CONTEXT_INVOCATION_REQUIRED',
+        message: 'Named context history is written by its leased turn.',
+        hint: 'Pass imported material as input to a context invocation.',
+      });
+    }
     const session = this.getOrCreateSession(threadId);
     if (session.record) {
       // Queued ahead of any turn on this thread, so the next turn reads it back.
@@ -1301,7 +1333,9 @@ export class AgentHarness<
       return [];
     }
     const records = await heldCallsOf(this).list(executionId);
-    return records.filter((record) => record.resolution === undefined).map(toHeldCall);
+    return records
+      .filter((record) => !record.private && record.resolution === undefined)
+      .map(toHeldCall);
   }
 
   /**
@@ -1362,12 +1396,25 @@ export class AgentHarness<
       callId: answer.callId,
       argsHash: answer.argsHash,
       resolution: answer.resolution,
+      private: answer.durableWake === true,
     });
     if (answer.threadId === undefined) {
       return;
     }
     if ((await this.turnExecutionId(answer.threadId)) !== answer.executionId) {
       return;
+    }
+    if (answer.durableWake) {
+      const record =
+        this.sessions.get(answer.threadId)?.record ?? this.storedSessions.record(answer.threadId);
+      if (!record) {
+        throw new NoeticErrorImpl({
+          kind: 'hold_refused',
+          callId: answer.callId,
+          reason: 'durable reply delivery needs a stored caller turn',
+        });
+      }
+      await record.readyAfterAnswer(answer.executionId);
     }
     await this.wakeAnswered(answer.threadId);
   }

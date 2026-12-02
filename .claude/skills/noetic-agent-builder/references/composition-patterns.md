@@ -1700,3 +1700,10 @@ Run it with `parseAndRunWorkflow({ json, harness, ctx, tools, connections: { bro
 ### Observe the context window
 
 Subscribe to `harness.getContextStream({ threadId })` to show context as each layer renders. Use the assembly ID to keep overlapping steps separate. The final request event carries the actual provider input or ACP prompt. Each event contains a complete snapshot of the observed window at that point. When a snapshot has `gap: true`, replace the reader's view with that snapshot. Layer authors use their usual recall hooks.
+
+
+## Named contexts with durable messages
+
+Resolve each context key to a session generation before the flow runs. Keep the compiled entry revision, explicit input Items and any attachments on the durable invocation. Use a persistent sweep to select the pinned harness and wake the child. Pass the execution ID back to the parent trail so progress and the retained outcome correlate across restart.
+
+For native messages use a queue-mode channel, a mailbox owned with recipient intake, and publication and delivery checks tied to trusted caller identity. Keep a persistent sweep for accepted messages, expired leases and request replies. For an ask, reject resource dependencies that would keep the recipient from running. Use the held-call continuation and recheck reply access when the caller wakes.

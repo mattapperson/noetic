@@ -396,7 +396,7 @@ async function executeStep<TContext, I, O>(
     stepId: step.id,
     input,
   };
-  const lane = impl && step.id.length > 0 ? impl.enterStep(frame) : null;
+  const lane = impl && step.id.length > 0 ? impl.enterStep(frame, step.kind) : null;
   const stepCtx = lane ? frameworkCast<Context<TContext>>(lane) : ctx;
 
   /* Resume: a previous run that completed this exact step replays its recorded
