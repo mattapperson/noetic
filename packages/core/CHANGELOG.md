@@ -1,3 +1,7 @@
+## @noetic-tools/core-v5.22.0-next.24 (2026-12-02)
+
+* feat: add durable named contexts and channel routes (#191) ([66a17a8](https://github.com/mattapperson/noetic/commit/66a17a8)), closes [#191](https://github.com/mattapperson/noetic/issues/191)
+
 ## @noetic-tools/core-v5.22.0-next.23 (2026-11-27)
 
 * fix(core): recheck resumed waits and scope ACP tool replay (#188) ([c94c577](https://github.com/mattapperson/noetic/commit/c94c577)), closes [#188](https://github.com/mattapperson/noetic/issues/188) [hi#fan-out](https://github.com/hi/issues/fan-out)
