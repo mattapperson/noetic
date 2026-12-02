@@ -80,6 +80,8 @@ export type {
 /** @public */
 export { verify } from './builders/verify-builder';
 /** @public */
+export type { WorkflowContextScope, WorkflowContexts } from './builders/workflow-contexts';
+/** @public */
 export type { HydrationContext } from './builders/workflow-hydrator';
 /** @public */
 export { hydrateNode, hydrateStepList } from './builders/workflow-hydrator';
@@ -318,6 +320,7 @@ export {
 export {
   type ContextAddress,
   type ContextInvocations,
+  contextInvocations,
   contextThread,
   type EnsureContextWake,
   InvocationError,

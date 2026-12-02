@@ -11,6 +11,7 @@ import {
   runCode,
 } from '../../src/index';
 import { ChannelMailbox } from '../../src/runtime/channel-mailbox';
+import { contextInvocations } from '../../src/runtime/durable/invocations';
 
 const revision = 'r1';
 const receiver = contextThread({
@@ -35,11 +36,27 @@ test.each([
   'before intake',
   'before denied intake',
   'after intake',
+  'lease at commit',
 ])('a restarted mailbox needs a definite intake receipt (retired: %s)', async (retired) => {
-  const storage = createInMemoryStorage({
+  const disk = createInMemoryStorage({
     swap: true,
   });
   let now = 1;
+  let expireIntake = retired === 'lease at commit';
+  const storage: typeof disk = {
+    ...disk,
+    async swapGuarded(write) {
+      if (
+        expireIntake &&
+        write.key === `session:${receiver}` &&
+        JSON.stringify(write.next).includes('"status":"queued"')
+      ) {
+        expireIntake = false;
+        now += 3;
+      }
+      return disk.swapGuarded?.(write) ?? false;
+    },
+  };
   let receiptOffline = false;
   const seen: string[] = [];
   const harness = () =>
@@ -73,15 +90,15 @@ test.each([
     capacity: 2,
   });
   const mailbox = (h: AgentHarness, loseAck: boolean) => {
-    const intake = h.contextInvocations(async () => true);
+    const intake = contextInvocations(h, async () => true);
     return new DurableChannel(queue, {
       owner: 'chat',
       storage,
       now: () => now,
       intake: {
         prepare: intake.prepare.bind(intake),
-        accept: async (ticket) => {
-          const receipt = await intake.accept(ticket);
+        accept: async (ticket, guard) => {
+          const receipt = await intake.accept(ticket, guard);
           if (loseAck) {
             throw new Error('lost intake response');
           }
@@ -108,6 +125,14 @@ test.each([
   };
   const first = harness();
   const old = mailbox(first, true);
+  expect(
+    (
+      await old.publish({
+        ...route,
+        to: 'ordinary-thread',
+      })
+    ).isErr(),
+  ).toBe(true);
   const send = {
     route,
     executionId: 'parent',
@@ -139,6 +164,19 @@ test.each([
     ).isErr(),
   ).toBe(true);
   if (retired === 'before intake' || retired === 'before denied intake') {
+    expect(
+      (
+        await contextInvocations(first, async () => true).prepare(
+          {
+            threadId: receiver,
+            id: duplicate[0].unwrap().id,
+            fence: 0,
+          },
+          revision,
+          [],
+        )
+      ).isOk(),
+    ).toBe(true);
     await first.forget({
       threadId: receiver,
     });
@@ -148,6 +186,10 @@ test.each([
     return;
   }
   expect((await old.dispatch(receiver)).isErr()).toBe(true);
+  if (retired === 'lease at commit') {
+    expect(expireIntake).toBe(false);
+    expect(await first.wake()).toEqual([]);
+  }
   if (retired === 'after intake') {
     await first.forget({
       threadId: receiver,
@@ -212,15 +254,23 @@ test.each([
   'revoked',
   'expired',
   'cancelled',
-] as const)('a restarted ask resumes with %s after a lost write', async (expected) => {
+  'writer replaced',
+  'revoked during reply read',
+] as const)('a restarted ask settles after %s', async (scenario) => {
+  const replaced = scenario === 'writer replaced';
+  const revoking = scenario === 'revoked during reply read';
+  const expected = replaced ? 'cancelled' : revoking ? 'revoked' : scenario;
   const disk = createInMemoryStorage({
     swap: true,
   });
   let loseWake = expected !== 'cancelled';
   let stopOffline = false;
   let callerClosed = false;
-  let loseReadiness = expected === 'revoked';
-  const storage = {
+  let loseReadiness = scenario === 'revoked';
+  let now = 1;
+  let expireReply = expected === 'expired';
+  let replaceWriter = replaced;
+  const storage: typeof disk = {
     ...disk,
     async swap<T>(key: string, before: T | null, after: T): Promise<boolean> {
       if (
@@ -241,10 +291,31 @@ test.each([
       }
       return disk.swap?.(key, before, after) ?? false;
     },
+    async swapGuarded(write) {
+      if (
+        (expireReply || replaceWriter) &&
+        write.key.startsWith('channel:') &&
+        JSON.stringify(write.next).includes('"terminal":{"status":"reply"')
+      ) {
+        if (expireReply) {
+          expireReply = false;
+          now = 3;
+        } else {
+          replaceWriter = false;
+          const previous = await disk.get<object>(write.guard.key);
+          await disk.set(write.guard.key, {
+            ...previous,
+            heldUntil: now,
+          });
+        }
+      }
+      return disk.swapGuarded?.(write) ?? false;
+    },
   };
-  let now = 1;
   let permitted = true;
   let policyOffline = false;
+  const reading = Promise.withResolvers<void>();
+  const allowedRead = Promise.withResolvers<void>();
   const graph = runCode({
     id: 'ask',
     execute: async (_input: string, ctx) => {
@@ -293,12 +364,16 @@ test.each([
       id: 'reply',
       execute: async (_input: string, ctx) => {
         const response = await mailbox.reply(ctx, messageId, 'private reply');
-        expect(response.unwrap().status).toBe(expected === 'expired' ? 'expired' : 'reply');
+        if (replaced) {
+          expect(response.isErr()).toBe(true);
+        } else {
+          expect(response.unwrap().status).toBe(expected === 'expired' ? 'expired' : 'reply');
+        }
         return 'sent';
       },
     }),
   });
-  const intake = callee.contextInvocations(async () => true);
+  const intake = contextInvocations(callee, async () => true);
   const withdraw = intake.withdraw.bind(intake);
   intake.withdraw = (...args) => {
     if (stopOffline) {
@@ -320,6 +395,12 @@ test.each([
       allowed: async (_route, action) => {
         if (policyOffline) {
           throw new Error('policy store unavailable');
+        }
+        if (revoking && action === 'readReply') {
+          const allowed = permitted;
+          reading.resolve();
+          await allowedRead.promise;
+          return allowed;
         }
         return action !== 'readReply' || permitted;
       },
@@ -349,7 +430,7 @@ test.each([
   });
   await first.waitForIdle();
   const stored = (await first.getStoredThread(route.from))?.turn;
-  if (expected === 'revoked') {
+  if (scenario === 'revoked') {
     expect(stored?.cut).toBeDefined();
     expect((await mailbox.dispatch(receiver)).unwrap()).toBeUndefined();
     policyOffline = true;
@@ -366,7 +447,7 @@ test.each([
   ).toEqual([]);
   await first.close();
   expect((await mailbox.dispatch(receiver)).unwrap()?.status).toBe('accepted');
-  if (expected === 'cancelled') {
+  if (scenario === 'cancelled') {
     const second = caller();
     await mailbox.cancel(messageId);
     stopOffline = true;
@@ -390,17 +471,26 @@ test.each([
     await callee.close();
     return;
   }
-  if (expected === 'expired') {
-    now = 3;
-  }
   await callee.wake();
   await callee.waitForIdle();
+  expect(expireReply).toBe(false);
+  if (replaced) {
+    expect(replaceWriter).toBe(false);
+    expect((await mailbox.cancel(messageId)).unwrap().status).toBe('cancelled');
+  }
 
-  permitted = false;
+  permitted = revoking;
   const second = caller();
-  expect((await mailbox.deliverReplies(second)).unwrap()).toBe(0);
-  expect((await second.getStoredThread(route.from))?.turn).toBeDefined();
+  if (!replaced) {
+    expect((await mailbox.deliverReplies(second)).unwrap()).toBe(0);
+    expect((await second.getStoredThread(route.from))?.turn).toBeDefined();
+  }
   expect((await mailbox.deliverReplies(second)).unwrap()).toBe(1);
+  if (revoking) {
+    await reading.promise;
+    expect((await mailbox.revoke(route)).isOk()).toBe(true);
+    allowedRead.resolve();
+  }
   await second.waitForIdle();
   expect((await second.getStoredThread(route.from))?.turn).toBeUndefined();
   expect(
@@ -427,7 +517,15 @@ test('concurrent asks cannot commit a transitive cycle and cannot run before rea
       },
     },
   });
-  const origin = (context: string) => receiver + context;
+  const origin = (key: string) =>
+    contextThread({
+      account: 'account',
+      workspace: 'workspace',
+      conversation: 'chat',
+      agent: 'agent',
+      key,
+      generation: '1',
+    });
   const routes = [
     {
       ...route,
@@ -455,7 +553,7 @@ test('concurrent asks cannot commit a transitive cycle and cannot run before rea
   const options = {
     owner: 'wait',
     storage,
-    intake: harness.contextInvocations(async () => true),
+    intake: contextInvocations(harness, async () => true),
     ensureWake: async () => true,
     allowed: async () => true,
     items: ({ payload }: { payload: string }) => [

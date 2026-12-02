@@ -1,8 +1,8 @@
 import { expect, test } from 'bun:test';
 import type { ContextData, StorageAdapter } from '../../src/index';
-
 import {
   AgentHarness,
+  contextInvocations,
   contextThread,
   createInMemoryStorage,
   createMessage,
@@ -56,7 +56,7 @@ test('a fresh harness runs the stored input once, in the addressed context', asy
       },
     });
   const first = harness();
-  const journal = first.contextInvocations(async () => true);
+  const journal = contextInvocations(first, async () => true);
   const input = [
     createMessage('plan this', 'user'),
   ];
@@ -72,7 +72,7 @@ test('a fresh harness runs the stored input once, in the addressed context', asy
   expect(seen).toEqual([
     'plan this',
   ]);
-  const receipts = second.contextInvocations(async () => true);
+  const receipts = contextInvocations(second, async () => true);
   expect((await receipts.accept(ticket)).unwrap()).toMatchObject({
     status: 'completed',
     text: 'plan this',
@@ -109,7 +109,7 @@ test('a harness on another revision leaves a queued invocation withdrawable', as
       },
     },
   });
-  const journal = harness.contextInvocations(async () => true);
+  const journal = contextInvocations(harness, async () => true);
   await journal.prepare(ticket, revision, []);
   await journal.accept(ticket);
   expect(
@@ -138,14 +138,14 @@ test('a newer parent fence withdraws a delayed handoff and an unscheduled wake r
   const input = [
     createMessage('private', 'user'),
   ];
-  const offline = harness.contextInvocations(async () => false);
+  const offline = contextInvocations(harness, async () => false);
   await offline.prepare(ticket, revision, input);
   expect((await offline.accept(ticket)).isErr()).toBe(true);
-  const failedWake = harness.contextInvocations(async () => {
+  const failedWake = contextInvocations(harness, async () => {
     throw new Error('wake binding unavailable');
   });
   expect((await failedWake.accept(ticket)).isErr()).toBe(true);
-  const online = harness.contextInvocations(async () => true);
+  const online = contextInvocations(harness, async () => true);
   expect(
     (
       await online.withdraw(
@@ -167,18 +167,18 @@ test('replays the child ledger after a crash before committing its outcome', asy
     swap: true,
   });
   let loseResult = true;
-  const storage = {
+  const storage: StorageAdapter = {
     ...disk,
-    async swap<T>(key: string, before: T | null, after: T): Promise<boolean> {
+    async swapGuarded(write) {
       if (
         loseResult &&
-        key === 'session:' + threadId &&
-        JSON.stringify(after).includes('"status":"completed","text":"done"')
+        write.key === 'session:' + threadId &&
+        JSON.stringify(write.next).includes('"status":"completed","text":"done"')
       ) {
         loseResult = false;
         throw new Error('executor died before session commit');
       }
-      return disk.swap?.(key, before, after) ?? false;
+      return disk.swapGuarded?.(write) ?? false;
     },
   };
   let effects = 0;
@@ -201,7 +201,7 @@ test('replays the child ledger after a crash before committing its outcome', asy
       }),
     });
   const first = target();
-  const intake = first.contextInvocations(async () => true);
+  const intake = contextInvocations(first, async () => true);
   const parent = new AgentHarness({
     name: 'parent',
     params: {},
@@ -242,12 +242,12 @@ test('replays the child ledger after a crash before committing its outcome', asy
     threadId,
   });
   await second.waitForIdle();
-  expect((await second.contextInvocations(async () => true).receipt(child)).unwrap()).toMatchObject(
-    {
-      status: 'completed',
-      text: 'done',
-    },
-  );
+  expect(
+    (await contextInvocations(second, async () => true).receipt(child)).unwrap(),
+  ).toMatchObject({
+    status: 'completed',
+    text: 'done',
+  });
   expect(effects).toBe(1);
   await second.close();
   await parent.close();
@@ -339,7 +339,7 @@ test.each([
       },
     }),
   });
-  const intake = harness.contextInvocations(async () => true);
+  const intake = contextInvocations(harness, async () => true);
   let checked = false;
   await harness.execute('start', {
     threadId: caller,
@@ -440,7 +440,7 @@ test.each([
           })
         : handoff,
     });
-    const intake = harness.contextInvocations(async () => true);
+    const intake = contextInvocations(harness, async () => true);
     return {
       harness,
       intake,
@@ -540,7 +540,7 @@ test('another harness can cancel the current turn before it prepares its first s
       }),
     });
   const first = make();
-  const intake = first.contextInvocations(async () => true);
+  const intake = contextInvocations(first, async () => true);
   const other = make();
   await first.execute('start', caller);
   await started.promise;
@@ -601,7 +601,7 @@ test('cancels actual descendants without blocking a sibling whose ID contains pa
       },
     }),
   });
-  const intake = harness.contextInvocations(async () => true);
+  const intake = contextInvocations(harness, async () => true);
   await harness.execute('start');
   expect((await harness.getAgentResponse()).text).toBe('queued');
   await harness.close();
@@ -658,7 +658,7 @@ test('a startup abort cannot cancel the next delivery', async () => {
         },
       }),
     });
-    const intake = harness.contextInvocations(async () => true);
+    const intake = contextInvocations(harness, async () => true);
     return {
       harness,
       intake,
@@ -775,7 +775,7 @@ test.each([
       },
     }),
   });
-  const intake = next.contextInvocations(async () => true);
+  const intake = contextInvocations(next, async () => true);
   const abort = stopped.abort(caller);
   await taking.promise;
   await next.execute('replacement', {
@@ -919,7 +919,7 @@ test.each([
   const caller = {
     threadId: 'parent',
   };
-  const intake = harness.contextInvocations(async () => true);
+  const intake = contextInvocations(harness, async () => true);
   await harness.execute('start', caller);
   expect((await harness.getAgentResponse(caller)).text).toBe('unavailable');
   if (operation === 'read') {
@@ -1029,7 +1029,7 @@ test.each([
         },
       }),
     });
-    const intake = harness.contextInvocations(async () => true);
+    const intake = contextInvocations(harness, async () => true);
     return {
       harness,
       intake,

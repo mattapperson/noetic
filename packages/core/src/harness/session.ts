@@ -4,9 +4,9 @@ import {
   NoeticConfigError,
   NoeticErrorImpl,
 } from '@noetic-tools/types';
+import { ZodError } from 'zod';
 import { turnEndingIn } from '../interpreter/turn-ending';
 import { emitFrameworkEvent } from '../runtime/broadcaster-utils';
-import { isContextThread } from '../runtime/durable/invocations';
 import type { HeldCalls } from '../runtime/held-calls';
 import { toHeldCall } from '../runtime/held-calls';
 import type { ParkResult } from '../runtime/session-runner';
@@ -27,9 +27,11 @@ import {
 import type {
   Context,
   ContextData,
+  ContextLayer,
   ExecuteOptions,
   FlowRebuildFailure,
   Item,
+  ItemSchemaRegistry,
   KeptSteers,
   Step,
   Tool,
@@ -60,7 +62,7 @@ export interface Session {
   /** The `execute()` options of the turn in flight, to resume it with if it parks. */
   turnOptions?: ExecuteOptions;
   /** The flow the turn in flight runs: the harness's, or the stored one it began under. */
-  turnGraph?: Step<ContextData, string, string>;
+  turnFlow?: TurnFlow;
   /** The message ids of the turn in flight: what its cuts are counted by. */
   turnMessageIds?: ReadonlyArray<string>;
   /**
@@ -135,8 +137,13 @@ interface SessionHost {
     _connectionViews: ReturnType<ConnectionGate['turnViews']>['layers'];
     _broadcaster: SessionRunner['broadcaster'];
   }): Context;
+  turnSchemas(
+    graph: Step | undefined,
+    layers: readonly ContextLayer[] | undefined,
+    extra: readonly ContextLayer[],
+  ): ItemSchemaRegistry;
   start(): Promise<void>;
-  run(graph: Step<ContextData, string, string>, ctx: Context): Promise<string>;
+  run(graph: Step<ContextData, string, string>, ctx: Context, input?: string): Promise<string>;
   setTurnTools(ctx: Context, tools: TurnTools): void;
   leaseOptions: TurnLeaseOptions | undefined;
   parkGraceMs: number | undefined;
@@ -197,6 +204,15 @@ export function createSession(
             ctx,
             signal,
           });
+        } catch (error) {
+          if (
+            isNoeticError(error) &&
+            error.noeticError.kind === 'cancelled' &&
+            (await session.lease?.cancelledNow())
+          ) {
+            await closeCancelledTurn(host, session, ctx);
+          }
+          throw error;
         } finally {
           await releaseLease(session);
           // An answer that landed while this harness still held the lease could not
@@ -279,6 +295,7 @@ async function openTurn({
   record?.hold(lease);
   session.lease = lease;
   let opened = false;
+  let stored: StoredTurnRecord | undefined;
   try {
     if (!(await keptStillQueued(record, delivered))) {
       return undefined;
@@ -296,8 +313,8 @@ async function openTurn({
     if (messages.length === 0) {
       return undefined;
     }
-    const pinned = resumeId !== undefined || isContextThread(threadId);
-    const stored = pinned ? await pinnedTurn(session, messages, resumeId) : undefined;
+    const pinned = resumeId !== undefined;
+    stored = pinned ? await pinnedTurn(session, messages, resumeId) : undefined;
     if (pinned && !stored) {
       return undefined;
     }
@@ -328,11 +345,31 @@ async function openTurn({
       items,
       messages,
     };
+  } catch (error) {
+    if (stored?.invocationId && invalidSetup(error)) {
+      const turn = stored;
+      if (
+        await record?.rejectInvocation(turn.executionId, () => host.flows.ownsTurn(threadId, turn))
+      ) {
+        await host.announceWakeTimeQuietly();
+      }
+    }
+    throw error;
   } finally {
     if (!opened) {
       await releaseLease(session);
     }
   }
+}
+
+function invalidSetup(error: unknown): boolean {
+  if (error instanceof NoeticConfigError) {
+    return error.code !== 'CONTEXT_ENTRY_UNAVAILABLE' && error.code !== 'CONTEXT_REVISION_MISMATCH';
+  }
+  return (
+    error instanceof ZodError ||
+    (isNoeticError(error) && error.noeticError.kind === 'item_schema_mismatch')
+  );
 }
 
 async function keptStillQueued(
@@ -381,7 +418,7 @@ export async function wakeKept(
     (runner.getStatus().kind === 'idle' ||
       (runner.context === cancelled && cancelled !== undefined)) &&
     runner.queue.size === 0;
-  if (!record || isContextThread(runner.threadId) || !ready()) {
+  if (!record || !ready()) {
     return false;
   }
   const messages = await record.steers('idle');
@@ -535,21 +572,29 @@ async function buildTurnContext({
   }
   const messageIds = turn?.messageIds ?? delivered;
   session.turnMessageIds = messageIds;
-  const history = record ? await record.history() : session.accumulatedItems;
   const flow = await turnFlow({
     host,
     session,
     turn,
   });
-  session.turnGraph = frameworkCast<Step<ContextData, string, string> | undefined>(flow.graph);
+  requireGuarded(flow, host.leaseOptions);
+  session.turnFlow = flow;
   const { graph } = flow;
+  const contextLayers = flow.layers ?? perTurnOptions.contextLayers;
   const views = host.connections.turnViews(perTurnOptions.connections, graph);
+  const itemSchemas =
+    flow.entry || flow.pinned
+      ? host.turnSchemas(graph, contextLayers, [
+          ...(perTurnOptions.extraContextLayers ?? []),
+          ...views.layers,
+        ])
+      : undefined;
   // A re-delivery of a cut-off turn's messages picks that turn up where it died.
   const resumed = await previous?.resume(
     delivered,
     {
       state: perTurnOptions.state,
-      contextLayers: perTurnOptions.contextLayers,
+      contextLayers,
       ...(turn?.invocationId === undefined
         ? {}
         : {
@@ -557,6 +602,7 @@ async function buildTurnContext({
             _connectionViews: views.layers,
           }),
       _broadcaster: session.runner.broadcaster,
+      _itemSchemas: itemSchemas,
     },
     {
       items,
@@ -570,13 +616,13 @@ async function buildTurnContext({
     resumed ??
     host.createContext({
       items: [
-        ...history,
+        ...(record ? await record.history() : session.accumulatedItems),
         ...items,
       ],
       threadId,
       resourceId: perTurnOptions.resourceId,
       state: perTurnOptions.state,
-      contextLayers: perTurnOptions.contextLayers,
+      contextLayers,
       extraContextLayers: perTurnOptions.extraContextLayers,
       _connectionViews: views.layers,
       _broadcaster: session.runner.broadcaster,
@@ -584,6 +630,9 @@ async function buildTurnContext({
   // A context is made to record under the harness's version. This turn's flow is older.
   if (flow.version !== host.flows.own.version && ctx instanceof ContextImpl) {
     ctx.ledger?.runAs(flow.version);
+  }
+  if (ctx instanceof ContextImpl) {
+    ctx.invocationId = turn?.invocationId;
   }
   bindLease(ctx, lease, host.parkGraceMs);
   if (lease?.cancelled) {
@@ -595,6 +644,7 @@ async function buildTurnContext({
   }
   frameworkCast<Context & SessionCtxExtension>(ctx)._sessionQueue = session.runner.queue;
   await host.start();
+  assertRunnable(host.flows, threadId, flow);
   const connectionTools = await host.connections.openTurn(ctx, perTurnOptions.connections, graph);
   host.setTurnTools(ctx, {
     graph,
@@ -632,6 +682,16 @@ async function buildTurnContext({
 interface BegunFlow extends TurnFlow {
   /** Set when the turn stored the flow it began under and it could not be rebuilt. */
   readonly failure?: FlowRebuildFailure;
+}
+
+function requireGuarded(flow: TurnFlow, lease: TurnLeaseOptions | undefined): void {
+  if (flow.pinned && !lease?.storage.swapGuarded) {
+    throw new NoeticConfigError({
+      code: 'CONTEXT_SPAWN_UNAVAILABLE',
+      message: 'Named contexts require guarded session storage.',
+      hint: 'Use a storage adapter that supplies swapGuarded.',
+    });
+  }
 }
 
 /**
@@ -683,12 +743,20 @@ async function turnFlow({
   turn: StoredTurnRecord | undefined;
 }): Promise<BegunFlow> {
   const { own } = host.flows;
+  const { threadId } = session.runner;
+  assertOwner(host.flows, threadId, turn);
+  if (turn?.entry) {
+    return peerFlow(host, session, turn);
+  }
   if (turn?.invocationId !== undefined && turn.version !== own.version) {
     throw new NoeticConfigError({
       code: 'CONTEXT_REVISION_MISMATCH',
       message: 'The context invocation is pinned to another flow revision.',
       hint: 'Wake the invocation with a harness built for the saved revision.',
     });
+  }
+  if (turn?.pinned && (turn.version === undefined || turn.flow === undefined)) {
+    return stopPinned(host, session, turn);
   }
   if (
     turn?.version === undefined ||
@@ -697,10 +765,10 @@ async function turnFlow({
   ) {
     return own;
   }
-  const { threadId } = session.runner;
   const rebuilt = await host.flows.rebuild(turn.executionId, turn.version, turn.flow);
+  assertOwner(host.flows, threadId, turn);
   if (rebuilt === undefined) {
-    return own;
+    return turn.pinned ? stopPinned(host, session, turn) : own;
   }
   if (isRebuildFailure(rebuilt)) {
     emitFrameworkEvent({
@@ -713,12 +781,91 @@ async function turnFlow({
         ...rebuilt,
       },
     });
+    if (turn.pinned) {
+      return stopPinned(host, session, turn);
+    }
     return {
       ...own,
       failure: rebuilt,
     };
   }
-  return rebuilt;
+  return turn.pinned
+    ? {
+        ...rebuilt,
+        pinned: turn.pinned,
+      }
+    : rebuilt;
+}
+
+async function peerFlow(
+  host: SessionHost,
+  session: Session,
+  turn: StoredTurnRecord,
+): Promise<TurnFlow> {
+  if (await session.lease?.cancelledNow()) {
+    await session.record?.dropCancelledRun(turn.executionId);
+    throw new NoeticErrorImpl({
+      kind: 'cancelled',
+      reason: 'The turn was cancelled before recovery.',
+    });
+  }
+  try {
+    return host.flows.peer(session.runner.threadId, turn.version, turn.entry);
+  } catch (error) {
+    if (error instanceof NoeticConfigError) {
+      if (await session.lease?.cancelledNow()) {
+        await session.record?.dropCancelledRun(turn.executionId);
+      } else {
+        await session.record?.rejectInvocation(turn.executionId, () =>
+          host.flows.ownsTurn(session.runner.threadId, turn),
+        );
+      }
+    }
+    throw error;
+  }
+}
+
+async function stopPinned(
+  host: SessionHost,
+  session: Session,
+  turn: StoredTurnRecord,
+): Promise<never> {
+  const reason = 'The workflow revision pinned to this turn could not be rebuilt.';
+  await session.record?.stopPinned(
+    turn.executionId,
+    {
+      reason,
+      at: host.now(),
+    },
+    () => host.flows.ownsTurn(session.runner.threadId, turn),
+  );
+  await host.announceWakeTimeQuietly();
+  throw unavailableRevision(reason);
+}
+
+function assertOwner(
+  flows: StoredFlows,
+  threadId: string,
+  turn: Pick<StoredTurnRecord, 'pinned' | 'entry'> | undefined,
+): void {
+  if (turn && !flows.ownsTurn(threadId, turn)) {
+    throw unavailableRevision('The pinned turn belongs to another workflow context scope.');
+  }
+}
+
+function assertRunnable(flows: StoredFlows, threadId: string, flow: TurnFlow | undefined): void {
+  assertOwner(flows, threadId, flow);
+  if (flow?.entry && !flows.hasGeneration(flow.entry)) {
+    throw unavailableRevision('The pinned context generation is no longer registered.');
+  }
+}
+
+function unavailableRevision(message: string): NoeticConfigError {
+  return new NoeticConfigError({
+    code: 'CONTEXT_ENTRY_UNAVAILABLE',
+    message,
+    hint: 'Restore the registered bindings and workflow source for the saved revision.',
+  });
 }
 
 /** Save the park and queued messages before letting the host wake the turn. */
@@ -776,19 +923,13 @@ async function runTurn({
   if (cancelled) {
     const reason = 'The turn was cancelled before recovery.';
     ctx.abort(reason);
-    await host.connections.release(ctx.id);
-    await session.record?.dropCancelledRun(ctx.id);
-    await wakeKept(session, {
-      cancelled: ctx,
-      options: session.turnOptions,
-    });
-    await host.announceWakeTimeQuietly();
     throw new NoeticErrorImpl({
       kind: 'cancelled',
       reason,
     });
   }
-  const graph = session.turnGraph;
+  const flow = session.turnFlow;
+  const graph = frameworkCast<Step<ContextData, string, string> | undefined>(flow?.graph);
   if (!graph) {
     await host.connections.release(ctx.id);
     throw new NoeticConfigError({
@@ -796,6 +937,12 @@ async function runTurn({
       message: 'No agentGraph configured on this harness.',
       hint: 'Pass `agentGraph` in constructor options.',
     });
+  }
+  try {
+    assertRunnable(host.flows, threadId, flow);
+  } catch (error) {
+    await host.connections.release(ctx.id);
+    throw error;
   }
   // Wire signal-abort to context-abort so the interpreter bails cleanly.
   if (signal.aborted) {
@@ -811,7 +958,7 @@ async function runTurn({
       },
     );
   }
-  const result = await host.run(graph, ctx).catch((error: unknown) =>
+  const result = await host.run(graph, ctx, flow?.entry?.argument).catch((error: unknown) =>
     failTurn({
       host,
       session,
@@ -843,6 +990,21 @@ async function runTurn({
   host.parkWatchers?.forget(threadId, ctx.id);
   await host.announceWakeTimeQuietly();
   return result;
+}
+
+/** Finish the exact cancelled execution and keep any accepted follow-ups runnable. */
+async function closeCancelledTurn(
+  host: SessionHost,
+  session: Session,
+  ctx: Context,
+): Promise<void> {
+  await host.connections.release(ctx.id);
+  await session.record?.dropCancelledRun(ctx.id);
+  await wakeKept(session, {
+    cancelled: ctx,
+    options: session.turnOptions,
+  });
+  await host.announceWakeTimeQuietly();
 }
 
 async function failTurn({
@@ -1069,6 +1231,14 @@ async function beginStoredTurn({
     ctx,
     flow,
   });
+  if (flow.pinned && stored === undefined) {
+    await host.connections.release(ctx.id);
+    throw new NoeticConfigError({
+      code: 'CONTEXT_ENTRY_UNAVAILABLE',
+      message: 'The workflow source could not be saved before the turn started.',
+      hint: 'Use a stored JSON workflow and durable storage for named spawns.',
+    });
+  }
   const { removed, kept } = await splitKeptMessages({
     session,
     record,
@@ -1076,12 +1246,14 @@ async function beginStoredTurn({
     keptSteers,
   });
   try {
+    assertRunnable(host.flows, ctx.threadId, flow);
     await record.begin(
       ctx,
       messageIds,
       {
         version: flow.version,
         stored,
+        pinned: flow.pinned,
         rebuild: flow.failure,
       },
       {
@@ -1198,6 +1370,7 @@ async function setAside({
 }): Promise<boolean> {
   const turn = await record.turn();
   checkWake(messages[0]?.resumeId, turn?.executionId);
+  assertOwner(host.flows, session.runner.threadId, turn);
   if (turn?.parked && session.lease?.wasCancelled(turn.executionId)) {
     await record.drop(turn.executionId, session.lease);
     return messages.every((message) => turn.messageIds.includes(message.id));

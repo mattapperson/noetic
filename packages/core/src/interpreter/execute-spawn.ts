@@ -1,4 +1,5 @@
 import { frameworkCast } from '@noetic-tools/types';
+import { namedSpawnOf } from '../builders/workflow-contexts';
 import { watchLayerPlans } from '../runtime/layer-plans';
 import type { ItemSchemaRegistry, LayerStateStore, SessionCtxExtension } from './action-deps';
 import {
@@ -23,6 +24,7 @@ import type {
 import { openChildSpan, traceChild } from './child-span';
 import { cloneWithGuard } from './clone-guard';
 import { collectAllTools, deduplicateTools } from './collect-tools';
+import { executeNamedSpawn } from './execute-named-spawn';
 import { getContextChannelStore } from './typeguards';
 
 export interface ExecuteSpawnOpts {
@@ -72,6 +74,26 @@ async function collectSpawnItems({
   });
 
   return spawnResults.flatMap((r) => r.items);
+}
+
+export function dispatchNamedSpawn<TContext, I, O>(
+  step: StepSpawn<TContext, I, O>,
+  input: I,
+  ctx: Context<TContext>,
+): Promise<O> | undefined {
+  const plan = namedSpawnOf(step);
+  return (
+    plan &&
+    frameworkCast(
+      executeNamedSpawn({
+        ctx: frameworkCast(ctx),
+        input: String(input),
+        plan,
+        stepId: step.id,
+        timeout: step.timeout,
+      }),
+    )
+  );
 }
 
 export async function executeSpawn<TContext, I, O>(

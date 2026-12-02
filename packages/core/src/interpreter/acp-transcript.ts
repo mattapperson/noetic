@@ -6,9 +6,9 @@ import type {
   Item,
   StorageAdapter,
 } from '@noetic-tools/types';
-import { frameworkCast, NoeticErrorImpl } from '@noetic-tools/types';
+import { frameworkCast, NoeticConfigError, NoeticErrorImpl } from '@noetic-tools/types';
 import { ContextImpl } from '../runtime/context-impl';
-import { isContextThread } from '../runtime/durable/invocations';
+import { contextRunHost } from '../runtime/durable/invocations';
 import type { SessionStore, Transcript } from '../runtime/durable/session-store';
 import { createSessionStore } from '../runtime/durable/session-store';
 
@@ -19,6 +19,47 @@ import type { AcpSessionRecord, AcpSessionRecords } from './acp-resume';
 import type { SessionResolution } from './acp-session';
 
 type Policy = NonNullable<AcpSessionPolicy['transcript']>;
+type Selected = Policy & {
+  current(): boolean;
+};
+
+export function selectTranscript(
+  ctx: Context,
+  provider: string,
+  explicit: Policy | undefined,
+): Selected | undefined {
+  const find = () =>
+    explicit ??
+    (ctx instanceof ContextImpl && ctx.invocationId !== undefined && !ctx.parent
+      ? contextRunHost(ctx.harness)?.transcript(ctx.threadId, provider)
+      : undefined);
+  const policy = find();
+  if (!policy) {
+    return undefined;
+  }
+  const { binding, generation, project } = policy;
+  return {
+    binding,
+    generation,
+    project,
+    current() {
+      const live = find();
+      return (
+        live?.binding === binding && live.generation === generation && live.project === project
+      );
+    },
+  };
+}
+
+export function checkTranscript(policy: Selected | undefined): void {
+  if (policy && !policy.current()) {
+    throw new NoeticConfigError({
+      code: 'CONTEXT_ENTRY_UNAVAILABLE',
+      message: 'The named context transcript policy changed before dispatch.',
+      hint: 'Start a turn with the current context bindings.',
+    });
+  }
+}
 
 export async function bindTranscript(policy: Policy | undefined, settings: object) {
   return (
@@ -35,6 +76,7 @@ export async function bindTranscript(policy: Policy | undefined, settings: objec
 export async function prepareTranscript(opts: {
   ctx: Context;
   session: AcpSessionPolicy | undefined;
+  policy: Selected | undefined;
   binding: string | undefined;
   provider: string;
   history: Item[];
@@ -45,8 +87,7 @@ export async function prepareTranscript(opts: {
   servesTools: boolean;
   render(): ReturnType<typeof renderLayerContext>;
 }) {
-  const { ctx, session, binding } = opts;
-  const policy = session?.transcript;
+  const { ctx, session, policy, binding } = opts;
   const projected = policy ? await policy.project(opts.history) : opts.history;
   const input = ctx.itemLog.items.slice(opts.history.length);
   const eligible =
@@ -54,9 +95,9 @@ export async function prepareTranscript(opts: {
     binding &&
     opts.sessions &&
     !opts.recorded &&
-    !session.reuse &&
-    !session.load &&
-    (session.keepAlive ?? 'step') === 'step' &&
+    !session?.reuse &&
+    !session?.load &&
+    (session?.keepAlive ?? 'step') === 'step' &&
     !opts.blocks?.length &&
     !opts.servesTools;
   const rendered = eligible ? await opts.render() : undefined;
@@ -77,6 +118,12 @@ export async function prepareTranscript(opts: {
         ? {
             sessionId: warm.sessionId,
             binding: policy.binding,
+            check: async () => {
+              if (ctx instanceof ContextImpl) {
+                await ctx.ledger?.verifyHeld();
+              }
+              checkTranscript(policy);
+            },
           }
         : undefined,
     rendered,
@@ -116,7 +163,7 @@ export async function prepareTranscript(opts: {
  */
 async function takeTranscript(opts: {
   ctx: Context;
-  policy: Policy;
+  policy: Selected;
   provider: string;
   binding: string;
   history: readonly Item[];
@@ -128,8 +175,8 @@ async function takeTranscript(opts: {
   if (
     !(ctx instanceof ContextImpl) ||
     !ctx.ledger ||
-    !storage?.swap ||
-    !isContextThread(ctx.threadId)
+    !storage?.swapGuarded ||
+    ctx.invocationId === undefined
   ) {
     return undefined;
   }
@@ -138,7 +185,7 @@ async function takeTranscript(opts: {
   if (!textHistory(history)) {
     return undefined;
   }
-  const prior = await edit(ctx, store, (saved, receipt) => ({
+  const prior = await edit(ctx, store, policy, (saved, receipt) => ({
     rows: saved.filter((row) => row.provider !== provider),
     value: saved.find((row) => row.provider === provider && receipt(row.executionId)),
   }));
@@ -167,7 +214,7 @@ async function takeTranscript(opts: {
         boundary: projected.length,
         digest: await jsonDigest(projected),
       };
-      await edit(ctx, store, (saved) => ({
+      await edit(ctx, store, policy, (saved) => ({
         rows: [
           ...saved.filter((row) => row.provider !== provider),
           cursor,
@@ -181,6 +228,7 @@ async function takeTranscript(opts: {
 async function edit<T>(
   ctx: ContextImpl,
   store: SessionStore,
+  policy: Selected,
   change: (
     saved: Transcript[],
     completed: (executionId: string) => boolean,
@@ -189,6 +237,11 @@ async function edit<T>(
     value?: T;
   },
 ): Promise<T | undefined> {
+  const writer = ctx.writerGuard();
+  const guard = {
+    key: writer.key,
+    check: (value: unknown) => policy.current() && writer.check(value),
+  };
   for (let attempt = 0; attempt < 12; attempt += 1) {
     const { raw, record } = await store.read(ctx.threadId);
     await ctx.ledger?.verifyHeld();
@@ -207,13 +260,22 @@ async function edit<T>(
         true,
     );
     if (
-      await store.swap?.(ctx.threadId, raw, {
-        ...record,
-        transcripts: next.rows,
+      await store.swapGuarded?.({
+        key: ctx.threadId,
+        prev: raw,
+        next: {
+          ...record,
+          transcripts: next.rows,
+        },
+        guard,
       })
     ) {
       await ctx.ledger?.verifyHeld();
       return next.value;
+    }
+    if (!(await store.allows(guard))) {
+      await ctx.ledger?.verifyHeld();
+      return undefined;
     }
   }
   throw new NoeticErrorImpl({

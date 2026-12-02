@@ -1,7 +1,11 @@
 // Dependencies for starting, running, and closing a harness turn.
 
 export type { ContextInvocations, EnsureContextWake } from '../../runtime/durable/invocations';
-export { isContextThread } from '../../runtime/durable/invocations';
+export {
+  bindContextRunHost,
+  isContextThread,
+  queuedInvocation,
+} from '../../runtime/durable/invocations';
 export { stopNestedAgent } from '../../runtime/nested-agents';
 export type { OutputSnapshot } from '../../runtime/output-store';
 export { OutputStore } from '../../runtime/output-store';

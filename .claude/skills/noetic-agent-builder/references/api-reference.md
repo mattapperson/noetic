@@ -2021,7 +2021,7 @@ Cancellation reaches inside the work in flight: blocked `recv` / parked `send` r
 
 ## Named Contexts and Durable Channels
 
-- `contextThread(address)` names a scoped session generation. `harness.contextInvocations(ensureWake)` provides `prepareChild`, `acceptChild`, `next`, `receipt`, `withdraw`, and `prune`. Hosts can supply a stable `InvocationTicket` to `prepare` and `accept`.
+- A stored JSON `spawn` selects a peer by setting `context` to a name registered in `workflow({ contexts })`. Use `withContext` to scope layers within a turn. Call `harness.execute()` as usual. For durable channel routes, `contextInvocations(harness, ensureWake)` accepts stable `InvocationTicket` values and returns receipts.
 - `StorageAdapter.swapGuarded` is optional. Child admission requires it to check the caller's lease and queue the invocation under one storage owner. Core's in-memory adapter with `swap` enabled and Durable Object SQLite support it.
 - `new DurableChannel(channel, options)` adds durable intake to a queue. `publish` installs a pinned host-authorized route, `send` admits it, `dispatch` hands off to an invocation, and `revoke` fences further admissions. Native `ask`, `reply`, `cancel`, and `deliverReplies` use the same mailbox and the held-call ledger.
 - `session.transcript` enables a completed ACP transcript cursor on a named context when the connection supports `loadCompletedSession` in a step-owned keeper.

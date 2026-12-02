@@ -1,3 +1,4 @@
+import type { StorageGuard } from '@noetic-tools/types';
 import type {
   AgentHarnessContract,
   Channel,
@@ -21,6 +22,7 @@ import type {
 import { buildContextData, defaultItemSchemaRegistry } from './context-deps';
 import type { StepLedger } from './durable/step-ledger';
 import { hashStepInput } from './durable/step-ledger';
+import { leaseKey } from './durable/turn-lease';
 import { customItemGates } from './item-gates';
 import { ItemLogImpl } from './item-log-impl';
 
@@ -175,6 +177,15 @@ export class ContextImpl implements Context<ContextData> {
    * @internal
    */
   readonly ledger?: StepLedger;
+  /** The accepted invocation this session turn is delivering, if any. */
+  invocationId?: string;
+
+  get inInvocation(): boolean {
+    return (
+      this.invocationId !== undefined ||
+      (this.parent instanceof ContextImpl && this.parent.inInvocation)
+    );
+  }
 
   /**
    * The dispatch this view belongs to. Undefined on the context itself; a lane (see
@@ -508,6 +519,17 @@ export class ContextImpl implements Context<ContextData> {
     return this._node.segments();
   }
 
+  /** Use the exact live writer and cancellation path in a storage-side check. */
+  writerGuard(): StorageGuard {
+    const executionId = rootIdOf(this);
+    const path = this.dispatchPath();
+    return {
+      key: leaseKey(this.threadId),
+      check: (stored) =>
+        !this.aborted && this.ledger?.ownsWriter(stored, executionId, path) === true,
+    };
+  }
+
   /** Mark a child sent through an adapter, where it may run outside this context. */
   noteChildDispatch(): void {
     this._node.noteChild();
@@ -572,9 +594,13 @@ export class ContextImpl implements Context<ContextData> {
     for (const type of added) {
       this._customItemTypes.add(type);
     }
-    const registry = (this.itemSchemas ?? defaultItemSchemaRegistry).extend({
+    this.extendItemSchemas({
       items: customItemGates(added),
     });
+  }
+
+  extendItemSchemas(extensions: ItemSchemaRegistry['extensions']): void {
+    const registry = (this.itemSchemas ?? defaultItemSchemaRegistry).extend(extensions);
     this.itemSchemas = registry;
     this.log.useSchemas(registry);
   }

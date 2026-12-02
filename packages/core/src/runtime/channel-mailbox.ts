@@ -1,4 +1,5 @@
-import type { Channel, Item } from '@noetic-tools/types';
+import type { Channel, Item, StorageGuard } from '@noetic-tools/types';
+import { frameworkCast } from '@noetic-tools/types';
 import { Result } from 'better-result';
 import { jsonDigest } from '../util/json-digest';
 import type {
@@ -10,6 +11,7 @@ import type {
   DurableChannelOptions,
 } from './channel-contract';
 import { channelIO, channelRefused, jsonPayload } from './channel-contract';
+import { isContextThread } from './durable/invocations';
 
 export interface Entry<R> {
   receipt: ChannelReceipt;
@@ -65,6 +67,9 @@ export class ChannelMailbox<T, R> {
 
   /** Register a host-authorized route. A version may never change its meaning. */
   async publish(route: ChannelRoute): Promise<Result<ChannelRoute, ChannelError>> {
+    if (!isContextThread(route.to)) {
+      return channelRefused('unsupported');
+    }
     const allowed = await channelIO(() => this.host.allowed(route, 'publish'));
     if (allowed.isErr()) {
       return Result.err(allowed.error);
@@ -204,6 +209,7 @@ export class ChannelMailbox<T, R> {
             ],
           },
           receipt,
+          request && this.before(request.deadline),
         );
       });
     }, this);
@@ -212,17 +218,23 @@ export class ChannelMailbox<T, R> {
   /** Disable future intake and settle any outstanding requests under the route fence. */
   revoke(route: ChannelRoute): Promise<Result<Entry<R>[], ChannelError>> {
     return this.edit((box) => {
-      const entries = box.entries.map((row) =>
-        sameRoute(row.route, route)
-          ? withTerminal(
-              row,
-              {
-                status: 'revoked',
-              },
-              this.now(),
-            )
-          : row,
-      );
+      const now = this.now();
+      let deadline = Number.POSITIVE_INFINITY;
+      const entries = box.entries.map((row) => {
+        if (!sameRoute(row.route, route) || !row.request || row.request.terminal) {
+          return row;
+        }
+        if (row.request.deadline > now) {
+          deadline = Math.min(deadline, row.request.deadline);
+        }
+        return withTerminal(
+          row,
+          {
+            status: 'revoked',
+          },
+          now,
+        );
+      });
       const routes = box.routes.filter((row) => !sameRoute(row, route));
       const retired = box.retired.some(
         ([id, version]) => id === route.id && version === route.version,
@@ -243,6 +255,7 @@ export class ChannelMailbox<T, R> {
           entries,
         },
         entries.filter((row) => awaitingIntake(row) && sameRoute(row.route, route)),
+        Number.isFinite(deadline) ? this.before(deadline) : undefined,
       );
     });
   }
@@ -323,8 +336,13 @@ export class ChannelMailbox<T, R> {
     });
   }
 
-  async canAccept(claim: Entry<R>): Promise<Result<boolean, ChannelError>> {
-    return (await this.read()).map((box) => this.claimHeld(box, claim) !== undefined);
+  /** The recipient checks dispatch authority in the same write as its acceptance. */
+  intakeGuard(claim: Entry<R>): StorageGuard {
+    return {
+      key: this.key,
+      check: (value) =>
+        value !== null && this.claimHeld(frameworkCast<Mailbox<R>>(value), claim) !== undefined,
+    };
   }
 
   private claimHeld(box: Mailbox<R>, claim: Entry<R>): Entry<R> | undefined {
@@ -368,7 +386,10 @@ export class ChannelMailbox<T, R> {
   settle(
     id: string,
     terminal: ChannelReply<R>,
-    route?: ChannelRoute,
+    receiver?: {
+      route: ChannelRoute;
+      writer: StorageGuard;
+    },
   ): Promise<Result<ChannelReply<R>, ChannelError>> {
     return this.edit((box) => {
       const row = box.entries.find((entry) => entry.receipt.id === id);
@@ -387,12 +408,24 @@ export class ChannelMailbox<T, R> {
               status,
             });
       }
-      if (route && !box.routes.some((current) => sameRoute(current, route))) {
+      if (receiver && !box.routes.some((route) => sameRoute(route, receiver.route))) {
         return channelRefused('denied');
       }
       const next = withTerminal(row, terminal, this.now());
-      return stored(replace(box, row, next), next.request?.terminal ?? terminal);
+      const outcome = next.request?.terminal ?? terminal;
+      const guard =
+        outcome.status === 'expired'
+          ? undefined
+          : this.before(row.request.deadline, receiver?.writer);
+      return stored(replace(box, row, next), outcome, guard);
     });
+  }
+
+  private before(deadline: number, writer?: StorageGuard): StorageGuard {
+    return {
+      key: writer?.key ?? this.key,
+      check: (value) => this.now() < deadline && (writer?.check(value) ?? true),
+    };
   }
 
   fence(id: string): Promise<Result<Entry<R>, ChannelError>> {
@@ -442,6 +475,7 @@ export class ChannelMailbox<T, R> {
     return (
       this.queue.mode === 'queue' &&
       this.host.storage.swap !== undefined &&
+      this.host.storage.swapGuarded !== undefined &&
       [
         leaseMs,
         maxAttempts,
@@ -470,13 +504,15 @@ export class ChannelMailbox<T, R> {
       {
         box: Mailbox<R>;
         value: V;
+        guard?: StorageGuard;
       },
       ChannelError
     >,
   ): Promise<Result<V, ChannelError>> {
     const { storage } = this.host;
     const swap = storage.swap?.bind(storage);
-    if (!this.ready || !swap) {
+    const swapGuarded = storage.swapGuarded?.bind(storage);
+    if (!this.ready || !swap || !swapGuarded) {
       return channelRefused('unsupported');
     }
     for (let attempt = 0; attempt < 12; attempt += 1) {
@@ -491,8 +527,19 @@ export class ChannelMailbox<T, R> {
         return Result.err(result.error);
       }
       const next = result.value;
+      if (box === next.box) {
+        return Result.ok(next.value);
+      }
+      const guard = next.guard;
       const saved = await channelIO(() =>
-        box === next.box ? Promise.resolve(true) : swap(this.key, raw, next.box),
+        guard
+          ? swapGuarded({
+              key: this.key,
+              prev: raw,
+              next: next.box,
+              guard,
+            })
+          : swap(this.key, raw, next.box),
       );
       if (saved.isErr()) {
         return Result.err(saved.error);
@@ -517,16 +564,19 @@ function empty<R>(): Mailbox<R> {
 export function stored<R, V>(
   box: Mailbox<R>,
   value: V,
+  guard?: StorageGuard,
 ): Result<
   {
     box: Mailbox<R>;
     value: V;
+    guard?: StorageGuard;
   },
   ChannelError
 > {
   return Result.ok({
     box,
     value,
+    guard,
   });
 }
 

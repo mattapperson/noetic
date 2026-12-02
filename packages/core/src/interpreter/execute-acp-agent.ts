@@ -43,11 +43,13 @@ import {
   applySessionSelection,
   assertReuseIsKeptAlive,
   bindTranscript,
+  checkTranscript,
   detachSession,
   finalizeSession,
   openSession,
   prepareTranscript,
   resolveSessionSettings,
+  selectTranscript,
 } from './acp-session';
 import type { AcpToolRunner } from './acp-tools';
 import { resolveAcpTools } from './acp-tools';
@@ -201,7 +203,7 @@ async function runAcpStep<TContext, I, O>(params: {
     input: promptText,
   });
 
-  const policy = step.session?.transcript;
+  const policy = selectTranscript(baseCtx, agent.agentId, step.session?.transcript);
   const selection = policy
     ? {
         mode: await resolveLazy(step.mode, ctx),
@@ -230,6 +232,7 @@ async function runAcpStep<TContext, I, O>(params: {
   const transcript = await prepareTranscript({
     ctx: baseCtx,
     session: step.session,
+    policy,
     provider: agent.agentId,
     binding: transcriptBinding,
     history: priorHistory,
@@ -392,6 +395,7 @@ async function runAcpStep<TContext, I, O>(params: {
     }
   });
   const beforePrompt = async (prompt: PromptAttempt): Promise<void> => {
+    checkTranscript(policy);
     await sessions?.write({
       sessionId: session.sessionId,
       agentId: agent.agentId,
@@ -406,6 +410,7 @@ async function runAcpStep<TContext, I, O>(params: {
       subprocess: adapters.subprocess,
     });
     await ledger?.verifyHeld();
+    checkTranscript(policy);
   };
 
   return promptAgent({
@@ -421,6 +426,7 @@ async function runAcpStep<TContext, I, O>(params: {
     beforePrompt,
     beforeCollect: async () => {
       await ledger?.verifyHeld();
+      checkTranscript(policy);
       if (scoped) {
         tools?.recordCallsAt(bridgePath, 'collect', prompt.steering);
         bindHostToStep(resolution.live.host, bindingFor(bridge));

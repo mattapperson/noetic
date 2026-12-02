@@ -1163,7 +1163,7 @@ function contextOf(opts: AskOptions): HeldCallContext {
 }
 
 /** Wait `ms`, or less when `signal` aborts first. */
-function sleep(ms: number, signal: AbortSignal): Promise<void> {
+export function sleep(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
     const timer = setTimeout(done, ms);
     signal.addEventListener('abort', done, {

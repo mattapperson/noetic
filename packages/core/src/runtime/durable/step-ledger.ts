@@ -623,6 +623,10 @@ export class StepLedger {
     this.version = version;
   }
 
+  get flowVersion(): string | undefined {
+    return this.version;
+  }
+
   /**
    * Let this resume discard effects recorded under another version: the host looked
    * at a stuck turn and chose to go on.

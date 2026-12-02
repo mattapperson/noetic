@@ -39,14 +39,21 @@ export function buildItemSchemaRegistry({
   base,
   layers,
   tools,
+  graph,
 }: {
   base: ItemSchemaRegistry;
   layers?: ReadonlyArray<ContextLayer>;
   tools?: ReadonlyArray<Tool>;
+  graph?: Step;
 }): ItemSchemaRegistry {
   return base
     .extend(collectLayerItemSchemaExtensions(layers))
-    .extend(collectToolItemSchemaExtensions(tools));
+    .extend(collectToolItemSchemaExtensions(tools))
+    .extend(
+      graph && {
+        items: customItemGates(collectCustomItems(graph).map((item) => item.type)),
+      },
+    );
 }
 
 export function harnessItemSchemas(

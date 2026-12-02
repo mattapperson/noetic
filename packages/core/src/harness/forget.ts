@@ -1,4 +1,4 @@
-import { isContextThread } from '../runtime/durable/invocations';
+import { isContextThread, isPeer } from '../runtime/durable/invocations';
 /**
  * Forgetting a thread or an execution: deleting every record core keeps for it,
  * after settling the spend it left pending, and listing what is stored so a host
@@ -602,13 +602,13 @@ async function forgetHeldThread(
   await lease?.verify();
   if (host.storage) {
     const key = sessionKey(threadId);
-    if (isContextThread(threadId)) {
+    if (isPeer(after)) {
       // Keep the generation closed even after its history and receipts are gone.
       await host.storage.set(key, {
         items: [],
         retired: true,
       });
-    } else {
+    } else if (after || !isContextThread(threadId)) {
       await host.storage.delete(key);
     }
   }

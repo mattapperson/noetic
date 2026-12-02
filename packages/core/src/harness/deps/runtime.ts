@@ -5,14 +5,17 @@ export { snapshotCwdState } from '../../runtime/cwd-helpers';
 export { Drains } from '../../runtime/drain';
 export type { CheckpointStore } from '../../runtime/durable/checkpoint-store';
 export { createCheckpointStore } from '../../runtime/durable/checkpoint-store';
-export type { RestoreCheckpointOptions } from '../../runtime/durable/harness-checkpoints';
+export type {
+  RestoreCheckpointOptions,
+  TurnRestoreOptions,
+} from '../../runtime/durable/harness-checkpoints';
 export {
   captureCheckpoint,
   clearCheckpoint,
   restoreFromCheckpoint,
 } from '../../runtime/durable/harness-checkpoints';
 export { DEFAULT_PARK_GRACE_MS, PARK_REASON } from '../../runtime/durable/parking';
-export type { SessionStore } from '../../runtime/durable/session-store';
+export type { PinnedEntry, SessionStore } from '../../runtime/durable/session-store';
 export { createSessionStore } from '../../runtime/durable/session-store';
 export { createSpendLog } from '../../runtime/durable/spend-log';
 export type {

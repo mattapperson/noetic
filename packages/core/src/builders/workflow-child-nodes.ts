@@ -14,6 +14,8 @@ import { withContext } from './provide-builder';
 import { spawn } from './spawn-builder';
 import { runCode } from './step-builders';
 import { checkManifestName, namedSubprocess } from './workflow-connection-nodes';
+import { checkDocumentConnections } from './workflow-connections';
+import { bindNamedSpawn, namedSpawnOf } from './workflow-contexts';
 import { documentScope } from './workflow-custom-items';
 import type { HydrationContext } from './workflow-hydrator';
 import { hydrateNode } from './workflow-hydrator';
@@ -291,7 +293,7 @@ export function hydrateSpawnNode(
         ctx,
       })
     : undefined;
-  return spawn({
+  const step = spawn({
     id: node.id,
     child: hydrateNode(node.child, ctx),
     timeout: node.timeout,
@@ -299,6 +301,19 @@ export function hydrateSpawnNode(
     steers: node.steers,
     subprocess: namedSubprocess(node.subprocess, node.id, ctx),
   });
+  bindNamedSpawn({
+    step,
+    node,
+    doc: ctx.document,
+    bindings: ctx,
+    workflows: ctx.workflows,
+    wrapper: ctx.wrapper,
+  });
+  const named = namedSpawnOf(step);
+  if (named) {
+    checkDocumentConnections(named.document);
+  }
+  return step;
 }
 
 export function hydrateWithContextNode(
@@ -341,6 +356,14 @@ export function hydrateSubflowNode(
       const { doc, childCtx } = resolveSubflowDocument(node, ctx);
       cached = hydrateNode(suffixNodeIds(doc.root, `-${node.id}`), {
         ...childCtx,
+        document: {
+          ...doc,
+          connections: childCtx.connections,
+          customItems: {
+            ...ctx.document?.customItems,
+            ...doc.customItems,
+          },
+        },
         // An inline document was suffixed along with the nodes around it; a named one was not.
         idSuffix: `${node.ref === undefined ? (ctx.idSuffix ?? '') : ''}-${node.id}`,
         customItems: documentScope(doc, ctx.customItems),

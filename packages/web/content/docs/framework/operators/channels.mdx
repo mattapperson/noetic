@@ -5,11 +5,34 @@ description: Typed communication channels for inter-step and inter-process messa
 
 ## Durable mailboxes
 
-`new DurableChannel(queue, options)` uses the schema and capacity of a queue-mode `channel()`. Supply shared compare-and-set storage, the destination harness's `contextInvocations()` intake, and a persistent sweep. Each route identifies its origin and destination. Its revision is a single pin for the compiled entry graph. The host verifies the caller, publication and delivery policy and wraps the payload in typed destination Items.
+`new DurableChannel(queue, options)` uses the schema and capacity of a queue-mode `channel()`. Supply guarded compare-and-set storage, `contextInvocations(destinationHarness, ensureWake)` for intake, and a persistent sweep. Keep the mailbox, accepted invocation and recipient lease under one storage owner. Use `contextThread(address)` for the destination and pin one compiled entry revision per route. The host checks that the pinned entry is runnable during publication and intake, verifies identity and grants, and wraps the payload in typed destination Items.
 
 `send()` returns a durable admission receipt. Use the original trusted issue time with the stable execution and call IDs on replay. On each wake, read the destinations from the `destinations()` result and call `dispatch(destination)` to accept messages in order. A blocked receipt indicates that intake needs recovery. Use `revoke(route)` when authority changes. Prune only after the last authorized retry.
 
 To support native asks, also supply a reply schema and a resource check, and sweep `deliverReplies(harness)` on the caller owner. Keep routes that can wait for each other in the same mailbox. A caller uses `ask(ctx, input)` and the destination execution uses `reply(ctx, id, value)`. The caller can park while waiting. Expiry and cancellation still release the hold, and revoked reply access returns a redacted status.
+
+```ts
+import { z } from 'zod';
+import {
+  channel, contextInvocations, DurableChannel, type AgentHarness, type ChannelAsk,
+  type ChannelSend, type Context, type DurableChannelOptions, type EnsureContextWake,
+} from '@noetic-tools/core';
+
+const payload = z.object({ message: z.string() });
+type Payload = z.infer<typeof payload>;
+declare const destination: AgentHarness;
+declare const ensureSessionWake: EnsureContextWake;
+declare const host: Omit<DurableChannelOptions<Payload, string>, 'intake'>;
+
+const queue = channel('reviews', { mode: 'queue', capacity: 32, schema: payload });
+const mailbox = new DurableChannel(queue, {
+  ...host,
+  intake: contextInvocations(destination, ensureSessionWake),
+});
+const send = (entry: ChannelSend) => mailbox.send(entry);
+const ask = (ctx: Context, entry: ChannelAsk) => mailbox.ask(ctx, entry);
+const reply = (ctx: Context, id: string, value: string) => mailbox.reply(ctx, id, value);
+```
 
 ## Quick Example
 

@@ -31,7 +31,12 @@ import type { AcpToolRunner } from './acp-tools';
 import { resolveLazy } from './action-tools';
 import { abortSignalOf } from './typeguards';
 
-export { bindTranscript, prepareTranscript } from './acp-transcript';
+export {
+  bindTranscript,
+  checkTranscript,
+  prepareTranscript,
+  selectTranscript,
+} from './acp-transcript';
 
 //#region Session settings
 
@@ -247,6 +252,7 @@ export async function openSession<TContext, I, O>(opts: {
   completed?: {
     sessionId: string;
     binding: string;
+    check(): Promise<void>;
   };
   settings: SessionSettings;
   /** The harness adapters the step uses. */
@@ -322,11 +328,15 @@ export async function openSession<TContext, I, O>(opts: {
       };
       const loadId = opts.step.session?.load;
       const completed = opts.completed;
+      if (completed) {
+        await completed.check();
+      }
       const warm =
         completed && connection.reattach && connection.detach
           ? await connection.loadCompletedSession?.({
               ...settings,
-              ...completed,
+              sessionId: completed.sessionId,
+              binding: completed.binding,
             })
           : undefined;
       loaded = warm !== undefined;

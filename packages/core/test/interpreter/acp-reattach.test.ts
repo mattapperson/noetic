@@ -1,3 +1,4 @@
+import { contextInvocations, contextThread } from '../../src/runtime/durable/invocations';
 /**
  * A resumed ACP step reattaches to the agent its earlier host left running,
  * when the agent outlived that host: it collects the turn in flight — every
@@ -31,9 +32,10 @@ import { z } from 'zod';
 import { inParallel } from '../../src/builders/control-flow-builders';
 import { runCode, step } from '../../src/builders/step-builders';
 import { tool } from '../../src/builders/tool-builder';
+import { workflow } from '../../src/builders/workflow-step';
 import { AgentHarness } from '../../src/harness/agent-harness';
 import { ACP_RESUME_NOTICE } from '../../src/interpreter/acp-resume';
-import { contextThread } from '../../src/runtime/durable/invocations';
+
 import { createInMemoryStorage } from '../../src/runtime/in-memory-storage';
 import { makeLayer, makeMessage } from '../_helpers';
 
@@ -1292,7 +1294,7 @@ it('loads only a completed, matching transcript and sends the unseen suffix', as
       id,
       fence: 1,
     };
-    const journal = harness.contextInvocations(async () => true);
+    const journal = contextInvocations(harness, async () => true);
     expect(
       (
         await journal.prepare(ticket, 'r1', [
@@ -1327,4 +1329,102 @@ it('loads only a completed, matching transcript and sends the unseen suffix', as
   expect(loaded).toHaveLength(2);
   expect(log.newSessions).toBe(3);
   expect(log.prompts[3]).toContain('compacted draft');
+});
+
+it('restores a completed transcript through a stored JSON spawn and registered ACP policy', async () => {
+  const storage = createInMemoryStorage({
+    swap: true,
+  });
+  const log = seen();
+  const loaded: string[] = [];
+  const agent = keptAgent({
+    seen: log,
+    first: 'answered',
+    loadCompleted: (id) => {
+      loaded.push(id);
+      return true;
+    },
+  });
+  for (const draft of [
+    'first draft',
+    'next draft',
+  ]) {
+    const harness = new AgentHarness({
+      name: 'workflow',
+      params: {},
+      environment: {
+        storage: {
+          adapter: storage,
+        },
+      },
+      agentGraph: workflow({
+        id: 'review',
+        acpAgents: new Map([
+          [
+            agent.agentId,
+            agent,
+          ],
+        ]),
+        contexts: {
+          scope: {
+            account: 'account',
+            workspace: 'workspace',
+            agent: 'agent',
+            conversation: 'chat',
+          },
+          ensureWake: async () => true,
+          entries: new Map([
+            [
+              'reviewer',
+              {
+                generation: '1',
+                layers: [],
+                transcripts: new Map([
+                  [
+                    agent.agentId,
+                    {
+                      binding: 'host-and-policy',
+                      generation: '1',
+                      project: (items) => items,
+                    },
+                  ],
+                ]),
+              },
+            ],
+          ]),
+        },
+        document: {
+          version: 1,
+          root: {
+            id: 'reviewer',
+            kind: 'spawn',
+            context: 'reviewer',
+            child: {
+              id: 'review',
+              kind: 'acp-agent',
+              agent: agent.agentId,
+              prompt: draft,
+            },
+          },
+        },
+      }),
+    });
+    await harness.execute(draft, {
+      threadId: 'chat',
+    });
+    expect(
+      (
+        await harness.getAgentResponse({
+          threadId: 'chat',
+        })
+      ).text,
+    ).toBeTruthy();
+    await harness.close();
+  }
+  expect(log.newSessions).toBe(1);
+  expect(loaded).toEqual([
+    'kept-session',
+  ]);
+  expect(log.prompts[1]).toContain('next draft');
+  expect(log.prompts[1]).not.toContain('first draft');
 });

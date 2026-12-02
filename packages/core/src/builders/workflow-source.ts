@@ -12,6 +12,8 @@ import { z } from 'zod';
 import type { WorkflowDocument } from '../schemas/workflow';
 import { WorkflowDocumentSchema } from '../schemas/workflow';
 import { flowFrom } from './flow-source';
+import type { WorkflowContexts } from './workflow-contexts';
+import { sameScope, trackContextBindings, WorkflowContextScopeSchema } from './workflow-contexts';
 import type { HydrationContext } from './workflow-hydrator';
 import { hydrateDocument } from './workflow-hydrator';
 
@@ -27,13 +29,32 @@ export interface WorkflowSource {
   readonly document: WorkflowDocument | null;
   readonly ref: string | null;
   readonly workflows: Readonly<Record<string, WorkflowDocument>> | null;
+  readonly contexts?: SavedContexts;
+  readonly wrapper?: {
+    id: string;
+    isolation?: 'spawn';
+  };
 }
+
+const SavedContextsSchema = z.object({
+  scope: WorkflowContextScopeSchema,
+  generations: z.record(z.string(), z.string()),
+});
+type SavedContexts = z.infer<typeof SavedContextsSchema>;
 
 const WorkflowSourceSchema = z.object({
   document: WorkflowDocumentSchema.nullable(),
   ref: z.string().nullable(),
   workflows: z.record(z.string(), WorkflowDocumentSchema).nullable(),
+  contexts: SavedContextsSchema.optional(),
+  wrapper: z
+    .object({
+      id: z.string(),
+      isolation: z.literal('spawn').optional(),
+    })
+    .optional(),
 });
+const savedContexts = new WeakMap<WorkflowContexts, SavedContexts>();
 
 //#endregion
 
@@ -59,28 +80,37 @@ export function hydrateWorkflow(
   const source = workflowSource({
     document: doc,
     workflows: ctx.workflows,
+    contexts: ctx.contexts,
   });
-  return flowFrom(source, (from) => {
-    if (from === source) {
-      return hydrateDocument(doc, ctx, customItems);
-    }
-    const stored = storedWorkflowSource(from);
-    if (!stored.document) {
-      throw new NoeticConfigError({
-        code: 'WORKFLOW_VALIDATION_FAILED',
-        message: 'A stored workflow holds no document.',
-        hint: 'hydrateWorkflow builds from a document. The stored flow was built another way.',
-      });
-    }
-    return hydrateDocument(
-      stored.document,
-      {
-        ...ctx,
-        workflows: namedWorkflows(stored, ctx.workflows),
-      },
-      customItems,
-    );
-  });
+  return flowFrom(
+    source,
+    (from) => {
+      if (from === source && source.contexts === undefined) {
+        return hydrateDocument(doc, ctx, customItems);
+      }
+      const stored = storedWorkflowSource(from);
+      if (!stored.document || stored.wrapper !== undefined) {
+        throw new NoeticConfigError({
+          code: 'WORKFLOW_VALIDATION_FAILED',
+          message: 'A stored workflow holds no document.',
+          hint: 'hydrateWorkflow builds from a document. The stored flow was built another way.',
+        });
+      }
+      return hydrateDocument(
+        stored.document,
+        {
+          ...ctx,
+          workflows: namedWorkflows(stored, ctx.workflows),
+          contexts: pinnedContexts(stored, ctx.contexts),
+        },
+        customItems,
+      );
+    },
+    {
+      contexts: ctx.contexts,
+      layers: ctx.layers,
+    },
+  );
 }
 
 /** @internal The source of a flow that runs `document`, or looks one up by `ref`, among `workflows`. */
@@ -88,12 +118,33 @@ export function workflowSource(from: {
   document?: WorkflowDocument;
   ref?: string;
   workflows?: ReadonlyMap<string, WorkflowDocument>;
+  contexts?: WorkflowContexts;
+  wrapper?: WorkflowSource['wrapper'];
 }): WorkflowSource {
-  return {
+  const source: WorkflowSource = {
     document: from.document ?? null,
     ref: from.ref ?? null,
     workflows: from.workflows ? Object.fromEntries(from.workflows) : null,
+    ...(from.wrapper !== undefined && {
+      wrapper: from.wrapper,
+    }),
+    ...(from.contexts && {
+      contexts: savedContexts.get(from.contexts) ?? {
+        scope: {
+          ...from.contexts.scope,
+        },
+        generations: Object.fromEntries(
+          [
+            ...from.contexts.entries,
+          ].map(([name, entry]) => [
+            name,
+            entry.generation,
+          ]),
+        ),
+      },
+    }),
   };
+  return source.contexts ? frameworkCast(JSON.parse(JSON.stringify(source))) : source;
 }
 
 /**
@@ -127,12 +178,55 @@ export function namedWorkflows(
   current: ReadonlyMap<string, WorkflowDocument> | undefined,
 ): ReadonlyMap<string, WorkflowDocument> | undefined {
   if (!source.workflows) {
-    return current;
+    return source.contexts ? undefined : current;
   }
   return new Map([
-    ...(current ?? []),
+    ...(source.contexts ? [] : (current ?? [])),
     ...Object.entries(source.workflows),
   ]);
+}
+
+/** A saved workflow can only name context generations that are still registered. */
+export function pinnedContexts(
+  source: WorkflowSource,
+  live: WorkflowContexts | undefined,
+): WorkflowContexts | undefined {
+  const saved = source.contexts;
+  if (!saved) {
+    return undefined;
+  }
+  if (!live || !sameScope(live.scope, saved.scope)) {
+    throw new NoeticConfigError({
+      code: 'CONTEXT_ENTRY_UNAVAILABLE',
+      message: 'The pinned workflow belongs to another context scope.',
+      hint: 'Restore the registered bindings for the saved context scope.',
+    });
+  }
+  const pinned = {
+    ...live,
+    scope: saved.scope,
+    entries: new Map(
+      [
+        ...live.entries,
+      ]
+        .filter(
+          ([name, entry]) =>
+            Object.hasOwn(saved.generations, name) && saved.generations[name] === entry.generation,
+        )
+        .map(([name, entry]) => [
+          name,
+          {
+            ...entry,
+            layers: [
+              ...entry.layers,
+            ],
+          },
+        ]),
+    ),
+  };
+  savedContexts.set(pinned, saved);
+  trackContextBindings(pinned, live);
+  return pinned;
 }
 
 //#endregion

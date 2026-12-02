@@ -263,7 +263,19 @@ Every `code` a `NoeticConfigError` can carry, with its cause and fix.
 
 #### CONTEXT_INVOCATION_REQUIRED
 
-The thread belongs to a named context. Submit allowed input Items through `harness.contextInvocations()` so the leased session records the turn.
+The thread belongs to a named context. Select it in a stored workflow's `spawn` or submit allowed input Items through `contextInvocations(harness, ensureWake)` for a channel route.
+
+#### INVALID_WORKFLOW_CONTEXT
+
+The spawn names an unavailable context or an incompatible option. Register the context and its generation and layers, and keep the peer entry within that scope.
+
+#### CONTEXT_SPAWN_UNAVAILABLE
+
+The named spawn needs a leased turn on a stored JSON workflow with guarded session storage.
+
+#### CONTEXT_ENTRY_UNAVAILABLE
+
+The runner could not resolve the accepted JSON entry's context generation or registered layers.
 
 #### CONTEXT_REVISION_MISMATCH
 

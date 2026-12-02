@@ -2399,6 +2399,10 @@
             "child": {
               "$ref": "#/$defs/WorkflowNode"
             },
+            "context": {
+              "type": "string",
+              "minLength": 1
+            },
             "timeout": {
               "type": "number",
               "exclusiveMinimum": 0

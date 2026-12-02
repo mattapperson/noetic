@@ -228,11 +228,36 @@ Rejects with `NoeticConfigError` code `NO_STEP_CONFIGURED` if no `agentGraph` wa
 
 ## Named context turns
 
-Use `contextThread(address)` to derive a session thread from the account, workspace, agent, conversation, context key, and generation. Choose a new generation when replacing a named context. Use the invocation ID as the generation for a one-off context.
+A stored JSON workflow can set `context` on a `spawn` node. Register that name in the workflow's `contexts.entries` with a generation and a list of registered layers. Each named context keeps its own history. Use `withContext` inside either execution to add scoped layers.
 
-Open `harness.contextInvocations(ensureWake)` when storage supports compare-and-set. From a leased parent step, call `prepareChild(parent, threadId, revision, items)` and `acceptChild(parent, ticket)`. Child admission needs `swapGuarded` and one storage owner for the caller lease and destination invocation. The parent supplies the allowed input Items and attachments. Keep the ticket stable, including the input item IDs, across retries. Read `receipt(ticket)` for the child execution ID and outcome. On cancellation, use `withdraw(ticket, revision)` to close pending child admission.
+```ts
+import { workflow } from '@noetic-tools/core';
+import type { EnsureContextWake } from '@noetic-tools/core';
 
-The host supplies a durable sweep and uses `next(threadId)` to select the pinned revision before calling `wake({ threadId })` on its harness. The sweep keeps running while work can arrive or remains accepted. Inspect progress using the recipient session's streams and link its execution ID to the parent trail. Prune reply text after the last authorized replay. A forgotten named context stays retired.
+declare const ensureSessionSweep: EnsureContextWake;
+
+const agentGraph = workflow({
+  id: 'review-flow',
+  contexts: {
+    scope: { account: 'account', workspace: 'workspace', agent: 'agent', conversation: 'chat' },
+    entries: new Map([['reviewer', { generation: '1', layers: [] }]]),
+    ensureWake: ensureSessionSweep,
+  },
+  document: {
+    version: 1,
+    root: {
+      id: 'review',
+      kind: 'spawn',
+      context: 'reviewer',
+      child: { id: 'check', kind: 'compute', expr: '"reviewed"' },
+    },
+  },
+});
+```
+
+Call `harness.execute(items, { threadId })` as usual. The runtime persists the resolved step input and the accepted JSON entry, then the session runner rebuilds that entry from the saved source and current registered bindings. A binding can add explicit input Items through `items(input, caller)`. Give those Items stable IDs so retries compare equal.
+
+Admission requires `swapGuarded` and one storage owner for both sessions. The host supplies `ensureWake` and keeps its durable sweep running while work can arrive or remains accepted. Use `contextThread(address)` to inspect the peer session and choose a new generation when replacing it. For host-authored durable channel routes, `contextInvocations(harness, ensureWake)` provides intake and receipt operations.
 
 ## Session Accessors
 

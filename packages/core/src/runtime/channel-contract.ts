@@ -53,7 +53,7 @@ export interface DurableChannelOptions<T, R = unknown> {
   intake: TurnIntake;
   /** Register or repair a persistent sweep before returning true, including when empty. */
   ensureWake(): Promise<boolean>;
-  /** The host checks authenticated identity, publication authority and destination grants. */
+  /** The host checks identity, authority, and whether the pinned entry and its grants are runnable. */
   allowed(
     route: ChannelRoute,
     action: 'publish' | 'send' | 'intake' | 'reply' | 'readReply',

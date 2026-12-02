@@ -84,7 +84,7 @@ export interface LedgerFence {
       path: readonly string[];
     },
   ): boolean;
-  writeGuard?(executionId?: string): StorageGuard | undefined;
+  writeGuard?(executionId?: string, allowCancelled?: boolean): StorageGuard | undefined;
   cancel?(path?: readonly string[]): Promise<void> | undefined;
   /** Marks the lease lost and returns the error to throw. */
   lose(reason: string): NoeticErrorImpl;
@@ -408,7 +408,7 @@ export class TurnLease implements LedgerFence {
     return this.boundTo !== undefined && storedCancellation(this.opts, this.threadId, this.boundTo);
   }
 
-  writeGuard(executionId?: string): StorageGuard | undefined {
+  writeGuard(executionId?: string, allowCancelled?: boolean): StorageGuard | undefined {
     if (this.opts.storage.swapGuarded) {
       return {
         key: leaseKey(this.threadId),
@@ -416,6 +416,7 @@ export class TurnLease implements LedgerFence {
           this.owns(stored, {
             executionId,
             path: [],
+            allowCancelled,
           }),
       };
     }
@@ -512,9 +513,11 @@ export class TurnLease implements LedgerFence {
     {
       executionId,
       path,
+      allowCancelled,
     }: {
       executionId: string | undefined;
       path: readonly string[];
+      allowCancelled?: boolean;
     },
   ): boolean {
     const current = LeaseRecordSchema.safeParse(stored).data;
@@ -525,7 +528,10 @@ export class TurnLease implements LedgerFence {
       this.boundTo === executionId &&
       sameLease(current, this.record) &&
       current.heldUntil > this.opts.now() &&
-      (mark === undefined || mark.executionId !== executionId || !blocksSpawn(mark, path))
+      (allowCancelled ||
+        mark === undefined ||
+        mark.executionId !== executionId ||
+        !blocksSpawn(mark, path))
     );
   }
 

@@ -17,13 +17,14 @@ import type {
   StorageGuard,
 } from '@noetic-tools/types';
 import { NoeticErrorImpl } from '@noetic-tools/types';
+import type { WorkflowContextScope } from '../builders/workflow-contexts';
 import { ContextImpl } from '../runtime/context-impl';
-import { finishInvocation } from '../runtime/durable/invocations';
+import { finishInvocation, isPeer } from '../runtime/durable/invocations';
 import type { SessionRecord } from '../runtime/durable/session-store';
 import type { LedgerFence } from '../runtime/durable/turn-lease';
 import { uncancelledGuard } from '../runtime/durable/turn-lease';
 import type { ParkResult, TurnUsage } from '../runtime/session-runner';
-import type { QueuedMessage, RestoreCheckpointOptions, SessionStore } from './deps/runtime';
+import type { QueuedMessage, SessionStore, TurnRestoreOptions } from './deps/runtime';
 
 //#region Types
 
@@ -35,9 +36,10 @@ export interface ThreadRecordHost {
   readonly store: SessionStore;
   /** The flow version this harness runs, when it names one. */
   readonly version?: string;
-  restore(executionId: string, opts: RestoreCheckpointOptions): Promise<Context | null>;
+  restore(executionId: string, opts: TurnRestoreOptions): Promise<Context | null>;
   clearCheckpoint(executionId: string): Promise<void>;
   parseItems(raw: unknown[]): Item[];
+  now(): number;
   /** Ids of the context layers this harness keeps durable state for. */
   layerIds?(): ReadonlyArray<string>;
 }
@@ -48,6 +50,7 @@ export interface TurnFlowRecord {
   readonly version: string | undefined;
   /** The hash of the source stored for the turn, when one is (spec 23 § Stored flows). */
   readonly stored: string | undefined;
+  readonly pinned?: WorkflowContextScope;
   /** Set when the turn could not be put back on the flow it began under. */
   readonly rebuild?: FlowRebuildFailure;
 }
@@ -60,6 +63,8 @@ interface CommitOptions {
   /** Write only over a stored record: never create one. */
   onlyIfStored?: boolean;
   guard?: StorageGuard;
+  /** A staged write may need to be rebuilt if the clock crosses its deadline. */
+  checkCommit?(): boolean;
   skipRefusedGuard?: boolean;
 }
 
@@ -114,12 +119,23 @@ export class ThreadRecord {
 
   /** Replace the stored history (`seedSessionHistory`). */
   seed(items: ReadonlyArray<Item>): Promise<void> {
-    return this.update((record) => ({
-      ...record,
-      items: [
-        ...items,
-      ],
-    }));
+    return this.run(() =>
+      this.write((record) =>
+        isPeer(record)
+          ? undefined
+          : {
+              ...record,
+              items: [
+                ...items,
+              ],
+            },
+      ),
+    );
+  }
+
+  /** Reserve an address for ordinary input before a concurrent peer can take it. */
+  claimPlain(): Promise<boolean> {
+    return this.run(() => this.commit((record) => (isPeer(record) ? undefined : record)));
   }
 
   /**
@@ -129,7 +145,7 @@ export class ThreadRecord {
    */
   resume(
     messageIds: ReadonlyArray<string>,
-    opts: RestoreCheckpointOptions,
+    opts: TurnRestoreOptions,
     {
       items = [],
       executionId,
@@ -145,9 +161,11 @@ export class ThreadRecord {
         return undefined;
       }
       if (isSameDelivery(turn.messageIds, messageIds)) {
+        const parse = (input: unknown[]) =>
+          opts._itemSchemas?.parseMany(input) ?? this.host.parseItems(input);
         const input =
           turn.inputItems !== undefined
-            ? this.host.parseItems(turn.inputItems)
+            ? parse(turn.inputItems)
             : messageIds.length === turn.messageIds.length && items.length > 0
               ? items
               : undefined;
@@ -159,7 +177,7 @@ export class ThreadRecord {
                   threadId: this.threadId,
                   resourceId: turn.resourceId,
                   items: [
-                    ...this.host.parseItems(record.items),
+                    ...parse(record.items),
                     ...input,
                   ],
                 }
@@ -200,6 +218,7 @@ export class ThreadRecord {
     return this.run(() =>
       this.dropTurn(executionId, {
         fence,
+        guard: fence?.writeGuard?.(executionId, true),
       }),
     );
   }
@@ -209,9 +228,11 @@ export class ThreadRecord {
     {
       fence,
       parked,
+      guard,
     }: {
       fence?: LedgerFence;
       parked?: boolean;
+      guard?: StorageGuard;
     },
   ): Promise<void> {
     await fence?.verify();
@@ -235,10 +256,12 @@ export class ThreadRecord {
     };
     const write =
       fence || this.host.store.swapGuarded ? this.commit.bind(this) : this.write.bind(this);
-    await write(change, {
+    const saved = await write(change, {
       onlyIfStored: true,
+      guard,
+      skipRefusedGuard: true,
     });
-    if (dropped) {
+    if (dropped && saved !== false) {
       await this.host.clearCheckpoint(executionId);
     }
   }
@@ -284,7 +307,7 @@ export class ThreadRecord {
   steers(idle?: 'idle'): Promise<QueuedMessage[]> {
     return this.run(async () => {
       const record = await this.load();
-      if (idle && record?.turn) {
+      if (idle && (record?.turn || isPeer(record))) {
         return [];
       }
       return (record?.steers ?? []).map((steer) => ({
@@ -335,11 +358,13 @@ export class ThreadRecord {
       turn: {
         executionId: ctx.id,
         invocationId: record.turn?.executionId === ctx.id ? record.turn.invocationId : undefined,
+        pinned: flow.pinned,
         messageIds: [
           ...messageIds,
         ],
         ...(record.turn?.executionId === ctx.id
           ? {
+              entry: record.turn.entry,
               inputItems: record.turn.inputItems,
               resourceId: record.turn.resourceId,
             }
@@ -378,7 +403,8 @@ export class ThreadRecord {
           : {}),
       },
     });
-    const guard = kept ? this.fence?.writeGuard?.(ctx.id) : undefined;
+    const peer = ctx instanceof ContextImpl && ctx.invocationId !== undefined;
+    const guard = kept || peer ? this.fence?.writeGuard?.(ctx.id) : undefined;
     return this.updateHeld(
       ctx,
       (record) => {
@@ -661,36 +687,69 @@ export class ThreadRecord {
       answer?: string;
     },
   ): Promise<void> {
+    const peer = ctx instanceof ContextImpl && ctx.invocationId !== undefined;
+    const guard = peer
+      ? this.fence?.writeGuard?.(ctx.id, answer === undefined && ctx.aborted)
+      : undefined;
+    let due: number | undefined;
     try {
       await this.updateHeld(
         ctx,
-        (record) => ({
-          ...withoutTurn(record),
-          ...finishInvocation(record, answer === undefined ? 'withdrawn' : 'completed', answer),
-          ...this.withLayers(record),
-          steers: record.steers?.filter((steer) => queuedIds.includes(steer.id)),
-          items: [
-            ...history,
-          ],
-          // The receipt and the end of the turn must land together. Until then
-          // duplicate delivery must still be able to replay this turn's ledger.
-          ...(answer !== undefined &&
-          record.turn?.executionId === ctx.id &&
-          !record.turn.invocationId
-            ? {
-                done: [
-                  ...(MAX_DONE_TURNS > 1 ? (record.done ?? []).slice(1 - MAX_DONE_TURNS) : []),
-                  {
-                    messageIds: record.turn.messageIds,
+        (record) => {
+          if (peer && record.turn?.executionId !== ctx.id) {
+            throw (
+              this.fence?.lose('another turn replaced this invocation') ??
+              new Error('The invocation ended.')
+            );
+          }
+          const completedAt = this.host.now();
+          const deadline = record.invocations?.find(
+            (row) => row.id === record.turn?.invocationId,
+          )?.until;
+          due =
+            answer !== undefined && deadline !== undefined && completedAt < deadline
+              ? deadline
+              : undefined;
+          return {
+            ...withoutTurn(record),
+            ...finishInvocation(
+              record,
+              answer === undefined ? 'withdrawn' : 'completed',
+              answer === undefined
+                ? undefined
+                : {
                     text: answer,
-                    executionId: ctx.id,
+                    completedAt,
                   },
-                ],
-              }
-            : {}),
-        }),
+            ),
+            ...this.withLayers(record),
+            steers: record.steers?.filter((steer) => queuedIds.includes(steer.id)),
+            items: [
+              ...history,
+            ],
+            // The receipt and the end of the turn must land together. Until then
+            // duplicate delivery must still be able to replay this turn's ledger.
+            ...(answer !== undefined &&
+            record.turn?.executionId === ctx.id &&
+            !record.turn.invocationId
+              ? {
+                  done: [
+                    ...(MAX_DONE_TURNS > 1 ? (record.done ?? []).slice(1 - MAX_DONE_TURNS) : []),
+                    {
+                      messageIds: record.turn.messageIds,
+                      text: answer,
+                      executionId: ctx.id,
+                    },
+                  ],
+                }
+              : {}),
+          };
+        },
         {
           mustWrite: true,
+          guard,
+          skipRefusedGuard: true,
+          checkCommit: () => due === undefined || this.host.now() < due,
         },
       );
     } catch (error) {
@@ -700,14 +759,7 @@ export class ThreadRecord {
         !(error instanceof NoeticErrorImpl) ||
         error.noeticError.kind !== 'ledger_write_failed' ||
         answer === undefined ||
-        stored?.turn?.executionId === ctx.id ||
-        !(
-          stored?.done?.some((done) => done.executionId === ctx.id && done.text === answer) ||
-          stored?.invocations?.some(
-            (row) =>
-              row.executionId === ctx.id && row.status === 'completed' && row.text === answer,
-          )
-        )
+        !savedAnswer(stored, ctx.id, answer)
       ) {
         throw error;
       }
@@ -744,6 +796,71 @@ export class ThreadRecord {
   }
 
   /** Store a terminal failure without copying the handler's private error into its receipt. */
+  rejectInvocation(executionId: string, owns: () => boolean): Promise<boolean> {
+    const guard = this.fence?.writeGuard?.(executionId);
+    if (!guard) {
+      return Promise.resolve(false);
+    }
+    return this.run(() =>
+      this.commit(
+        (record) =>
+          record.turn?.executionId === executionId && record.turn.invocationId
+            ? {
+                ...withoutTurn(record),
+                ...finishInvocation(record, 'failed'),
+              }
+            : undefined,
+        {
+          onlyIfStored: true,
+          guard: {
+            ...guard,
+            check: (stored) => owns() && guard.check(stored),
+          },
+          skipRefusedGuard: true,
+        },
+      ),
+    );
+  }
+
+  /** Keep a pinned caller inspectable when its saved revision cannot run on this worker. */
+  stopPinned(
+    executionId: string,
+    stop: {
+      reason: string;
+      at: number;
+    },
+    owns: () => boolean,
+  ): Promise<boolean> {
+    const guard = this.fence?.writeGuard?.(executionId);
+    if (!guard) {
+      return Promise.resolve(false);
+    }
+    return this.run(() =>
+      this.commit(
+        (record) =>
+          record.turn?.executionId === executionId
+            ? {
+                ...record,
+                turn: {
+                  ...record.turn,
+                  parked: undefined,
+                  stopped: stop,
+                },
+              }
+            : undefined,
+        {
+          onlyIfStored: true,
+          guard: {
+            ...guard,
+            check: (stored) => owns() && guard.check(stored),
+          },
+          skipRefusedGuard: true,
+        },
+      ),
+    );
+  }
+
+  /** Store a terminal failure without copying the handler's private error into its receipt. */
   async endFailedInvocation(ctx: Context): Promise<boolean> {
     const turn = await this.turn();
     if (!turn?.invocationId || turn.executionId !== ctx.id) {
@@ -760,6 +877,8 @@ export class ThreadRecord {
           : record,
       {
         mustWrite: true,
+        guard: this.fence?.writeGuard?.(ctx.id, ctx.aborted),
+        skipRefusedGuard: true,
       },
     );
     await this.host.clearCheckpoint(ctx.id).catch(() => undefined);
@@ -908,7 +1027,12 @@ export class ThreadRecord {
             key: this.threadId,
             prev: stored.raw,
             next,
-            guard,
+            guard: opts?.checkCommit
+              ? {
+                  key: guard.key,
+                  check: (value) => guard.check(value) && opts.checkCommit?.() === true,
+                }
+              : guard,
           })
         : await store.swap(this.threadId, stored.raw, next);
       if (saved) {
@@ -963,6 +1087,22 @@ export class ThreadRecord {
 
 function keepsDelivery(record: SessionRecord, ids: readonly string[]): boolean {
   return !record.turn && ids.every((id) => record.steers?.some((message) => message.id === id));
+}
+
+function savedAnswer(
+  record: SessionRecord | undefined,
+  executionId: string,
+  text: string,
+): boolean {
+  if (record?.turn?.executionId === executionId) {
+    return false;
+  }
+  return Boolean(
+    record?.done?.some((done) => done.executionId === executionId && done.text === text) ||
+      record?.invocations?.some(
+        (row) => row.executionId === executionId && row.status === 'completed' && row.text === text,
+      ),
+  );
 }
 
 /** The rebuild failure the turn on `executionId` keeps: the one just found, else the one on record. */

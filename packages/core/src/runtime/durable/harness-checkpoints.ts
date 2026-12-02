@@ -39,6 +39,11 @@ export type RestoreCheckpointOptions = RestoreContextOptions & {
   } | null;
 };
 
+/** @internal Registered Item schemas of a stored turn's flow and layers. */
+export type TurnRestoreOptions = RestoreCheckpointOptions & {
+  _itemSchemas?: ItemSchemaRegistry;
+};
+
 /**
  * Minimum harness surface `captureCheckpoint` / `restoreFromCheckpoint`
  * require. `AgentHarness` already satisfies this shape via its
@@ -234,7 +239,7 @@ export interface RestoredExecution {
 export async function restoreFromCheckpoint(
   h: CheckpointHarnessHandle,
   executionId: string,
-  opts?: RestoreCheckpointOptions,
+  opts?: TurnRestoreOptions,
 ): Promise<RestoredExecution | null> {
   const store = h.checkpointStore;
   if (!store) {
@@ -248,10 +253,7 @@ export async function restoreFromCheckpoint(
   }
   const ctx = snapshot
     ? contextFromSnapshot(h, snapshot, context)
-    : h.createContext({
-        ...context,
-        ..._baseline,
-      });
+    : contextFromBaseline(h, context, _baseline);
   if (ctx instanceof ContextImpl) {
     adoptExecution({
       h,
@@ -266,11 +268,32 @@ export async function restoreFromCheckpoint(
   };
 }
 
+function contextFromBaseline(
+  h: CheckpointHarnessHandle,
+  opts: TurnRestoreOptions,
+  baseline: RestoreCheckpointOptions['_baseline'],
+): Context {
+  const ctx = h.createContext({
+    ...opts,
+    ...baseline,
+    ...(opts._itemSchemas && {
+      items: [],
+    }),
+  });
+  if (opts._itemSchemas && ctx instanceof ContextImpl) {
+    ctx.extendItemSchemas(opts._itemSchemas.extensions);
+    for (const item of baseline?.items ?? []) {
+      ctx.itemLog.append(item);
+    }
+  }
+  return ctx;
+}
+
 /** Replay a snapshot's layer and channel state and build the context its item log and cwd describe. */
 function contextFromSnapshot(
   h: CheckpointHarnessHandle,
   snapshot: CheckpointSnapshot,
-  opts: RestoreCheckpointOptions | undefined,
+  opts: TurnRestoreOptions | undefined,
 ): Context {
   for (const [layerId, state] of Object.entries(snapshot.layers)) {
     h.layerStateStore.set(snapshot.executionId, layerId, state);
@@ -280,7 +303,7 @@ function contextFromSnapshot(
    * layers or hang the restored execution under a new parent, but it must never be
    * able to override the identity/history the snapshot is the record of. */
   const customItemTypes = snapshot.customItemTypes ?? [];
-  const items = h.itemSchemas
+  const items = (opts?._itemSchemas ?? h.itemSchemas)
     .extend({
       items: customItemGates(customItemTypes),
     })
@@ -296,6 +319,9 @@ function contextFromSnapshot(
   /* The log goes in after the context accepts the recorded custom item types:
    * seeded at creation, it would be checked against the harness's schemas alone. */
   if (ctx instanceof ContextImpl) {
+    if (opts?._itemSchemas) {
+      ctx.extendItemSchemas(opts._itemSchemas.extensions);
+    }
     ctx.allowItemTypes(customItemTypes);
   }
   for (const item of items) {

@@ -1,13 +1,14 @@
-import { NoeticConfigError } from '@noetic-tools/types';
+import { isNoeticError, NoeticConfigError } from '@noetic-tools/types';
 import { pendingTasksOf, resumableWaitsOf } from '../interpreter/connection-steps';
 import type { EnsureContextWake } from '../runtime/durable/invocations';
-import {
-  ContextInvocations,
-  isContextThread,
-  runnableInvocation,
-} from '../runtime/durable/invocations';
+import { ContextInvocations, isPeer, runnableInvocation } from '../runtime/durable/invocations';
 import type { ConnectionGate } from './connection-gate';
-import type { RestoreCheckpointOptions, SessionStore, TurnLeaseOptions } from './deps/runtime';
+import type {
+  PinnedEntry,
+  SessionStore,
+  TurnLeaseOptions,
+  TurnRestoreOptions,
+} from './deps/runtime';
 import {
   cancelSpawn,
   canSwap,
@@ -67,7 +68,9 @@ export class SessionStoreOps {
       storage: StorageAdapter | undefined;
       durable: boolean;
       version(): string | undefined;
-      restore(id: string, opts?: RestoreCheckpointOptions): Promise<Context | null>;
+      ownsEntry(threadId: string, entry: PinnedEntry): boolean;
+      ownsTurn(threadId: string, turn: StoredTurnRecord): boolean;
+      restore(id: string, opts?: TurnRestoreOptions): Promise<Context | null>;
       clearCheckpoint(id: string): Promise<void>;
       parseItems(raw: unknown[]): Item[];
       layerIds(): string[];
@@ -125,7 +128,7 @@ export class SessionStoreOps {
       await record.drop(executionId);
       return;
     }
-    if (!opts || !isContextThread(threadId)) {
+    if (!opts || (await record.turn())?.invocationId === undefined) {
       await record.drop(executionId);
       return;
     }
@@ -176,14 +179,22 @@ export class SessionStoreOps {
       await runner.whenIdle();
     }
     const store = this.store;
-    const context = isContextThread(id);
     const row = await store?.load(id);
+    const context = isPeer(row);
     const turn =
       !row?.turn && store && this.leaseOptions && context
-        ? await runnableInvocation(store, id, this.host.version())
+        ? await runnableInvocation({
+            store,
+            threadId: id,
+            revision: this.host.version(),
+            ownsEntry: (entry) => this.host.ownsEntry(id, entry),
+            now: () => this.host.now(),
+          })
         : row?.turn;
     const cancelled =
-      (turn?.parked || turn?.stopped) && (await this.wasCancelled(id, turn.executionId));
+      turn &&
+      (context || turn.parked || turn.stopped) &&
+      (await this.wasCancelled(id, turn.executionId));
     if (turn?.parked && cancelled) {
       await this.dropParked(id, turn.executionId);
       return (
@@ -193,6 +204,10 @@ export class SessionStoreOps {
         })
       );
     }
+    if (turn && context && cancelled) {
+      await this.dropCancelledInvocation(id, turn.executionId, threads.current(id));
+      return false;
+    }
     if (!turn) {
       return this.leaseOptions?.storage.swapGuarded && !context && row?.steers?.length
         ? wakeKept(threads.open(id), {
@@ -201,7 +216,7 @@ export class SessionStoreOps {
         : false;
     }
     // A stuck turn waits for the host to settle it, however the wake was asked for.
-    if (turn.stuck || (turn.invocationId && turn.version !== this.host.version())) {
+    if (turn.stuck || !this.host.ownsTurn(id, turn)) {
       return false;
     }
     const cut = turn.parked ? undefined : this.cuts?.markOf(id, turn);
@@ -218,6 +233,38 @@ export class SessionStoreOps {
       cut,
       threads,
     });
+  }
+
+  private async dropCancelledInvocation(
+    id: string,
+    executionId: string,
+    session: Session | undefined,
+  ): Promise<void> {
+    const opts = this.leaseOptions;
+    const record = this.record(id);
+    if (!opts || !record || (session && session.runner.getStatus().kind !== 'idle')) {
+      return;
+    }
+    if (await heldElsewhere(opts, id)) {
+      return;
+    }
+    let lease: TurnLease | undefined;
+    try {
+      lease = await TurnLease.take(opts, id, {
+        above: await record.term(),
+      });
+      record.hold(lease);
+      lease.bind(executionId);
+      if (await lease.cancelledNow()) {
+        await record.dropCancelledRun(executionId);
+      }
+    } catch (error) {
+      if (!isNoeticError(error) || error.noeticError.kind !== 'lease_lost') {
+        throw error;
+      }
+    } finally {
+      await lease?.release();
+    }
   }
 
   private async queueWake({
@@ -244,7 +291,7 @@ export class SessionStoreOps {
       return false;
     }
     const options = scope?.options ?? (await threads.options(id, turn, cut));
-    if (!idle()) {
+    if (!idle() || !this.host.ownsTurn(id, turn)) {
       return false;
     }
     session.runner.queue.enqueueAll(
@@ -297,6 +344,7 @@ export class SessionStoreOps {
         restore: (executionId, opts) => this.host.restore(executionId, opts),
         clearCheckpoint: (executionId) => this.host.clearCheckpoint(executionId),
         parseItems: (raw) => this.host.parseItems(raw),
+        now: () => this.host.now(),
         layerIds: () => this.host.layerIds(),
       },
       threadId,

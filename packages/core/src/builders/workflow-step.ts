@@ -29,10 +29,16 @@ import { flowFrom } from './flow-source';
 import { outputText } from './output-text';
 import { spawn } from './spawn-builder';
 import { runCode } from './step-builders';
+import type { WorkflowContexts } from './workflow-contexts';
 import { everyDocumentItem } from './workflow-custom-items';
 import type { HydrationContext } from './workflow-hydrator';
 import { hydrateDocument } from './workflow-hydrator';
-import { namedWorkflows, storedWorkflowSource, workflowSource } from './workflow-source';
+import {
+  namedWorkflows,
+  pinnedContexts,
+  storedWorkflowSource,
+  workflowSource,
+} from './workflow-source';
 
 //#region Types
 
@@ -59,6 +65,8 @@ export interface WorkflowOpts<
   tools?: Tool[];
   /** Named context layers for `withContext`/`spawn` nodes. */
   layers?: ReadonlyMap<string, ContextLayer>;
+  /** Named persistent peers available to `spawn.context`. */
+  contexts?: WorkflowContexts;
   /** Named sub-workflows for `subflow` nodes — and for resolving `ref` itself. */
   workflows?: ReadonlyMap<string, WorkflowDocument>;
   /** Deepest allowed chain of named-ref resolutions (`ref` itself included). Positive integer or `Infinity`. Default: 100. */
@@ -137,9 +145,31 @@ export function workflow<
     document: documentIn(opts),
     ref: opts.ref,
     workflows: opts.workflows,
+    contexts: opts.contexts,
+    wrapper:
+      opts.contexts === undefined
+        ? undefined
+        : {
+            id: opts.id,
+            isolation: opts.isolation === 'spawn' ? 'spawn' : undefined,
+          },
   });
   return frameworkCast<TypedWorkflowStep<D, M>>(
-    flowFrom(source, (from) => workflowStep(from === source ? opts : storedOpts(opts, from))),
+    flowFrom(
+      source,
+      (from) =>
+        workflowStep(
+          from === source
+            ? source.contexts
+              ? optsFromSource(opts, source)
+              : opts
+            : storedOpts(opts, from),
+        ),
+      {
+        contexts: opts.contexts,
+        layers: opts.layers,
+      },
+    ),
   );
 }
 
@@ -202,16 +232,33 @@ function storedOpts(opts: WorkflowOpts, from: unknown): WorkflowOpts {
       hint: 'The stored flow was built another way. Settle the turn with a noetic:decision if it stops as stuck.',
     });
   }
-  const rebuilt: WorkflowOpts = {
-    ...opts,
-    document: stored.document ?? undefined,
-    ref: stored.ref ?? undefined,
-    workflows: namedWorkflows(stored, opts.workflows),
-  };
+  if (stored.contexts !== undefined && stored.wrapper === undefined) {
+    throw new NoeticConfigError({
+      code: 'INVALID_WORKFLOW_SOURCE',
+      message: 'The saved entry was hydrated directly from JSON.',
+      hint: 'Use hydrateWorkflow() with the registered bindings to wake this entry.',
+    });
+  }
+  const rebuilt = optsFromSource(opts, stored);
   hydrate(rebuilt, async () => {
     throw new Error('a workflow hydrated only to check it runs no step');
   });
   return rebuilt;
+}
+
+function optsFromSource(
+  opts: WorkflowOpts,
+  stored: ReturnType<typeof workflowSource>,
+): WorkflowOpts {
+  return {
+    ...opts,
+    id: stored.wrapper?.id ?? opts.id,
+    isolation: stored.wrapper ? stored.wrapper.isolation : opts.isolation,
+    document: stored.document ?? undefined,
+    ref: stored.ref ?? undefined,
+    workflows: namedWorkflows(stored, opts.workflows),
+    contexts: pinnedContexts(stored, opts.contexts),
+  };
 }
 
 function documentIn(opts: WorkflowOpts): WorkflowDocument | undefined {
@@ -267,6 +314,8 @@ function hydrate(
     ),
     executeStep,
     layers: opts.layers,
+    contexts: opts.contexts,
+    wrapper: opts.contexts ? opts.id : undefined,
     workflows: opts.workflows,
     acpAgents: opts.acpAgents,
     uiLibraries: opts.uiLibraries,

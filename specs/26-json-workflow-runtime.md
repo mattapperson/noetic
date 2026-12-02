@@ -424,6 +424,7 @@ interface SpawnWorkflowNode {
   kind: 'spawn';
   id: string;
   child: WorkflowNode;
+  context?: string;
   timeout?: number;
   layers?: string[];
   steers?: 'forward' | 'hold';
@@ -434,10 +435,13 @@ interface SpawnWorkflowNode {
 | Field     | Required | Description                                          |
 |-----------|----------|------------------------------------------------------|
 | `child`   | Yes      | The workflow subtree to execute in the child context. |
+| `context` | No       | A named peer in the workflow contexts registry. Its history and layer set belong to the peer. |
 | `timeout` | No       | Maximum wall-clock milliseconds for the child.       |
 | `subprocess` | No    | Named subprocess adapter the child runs through. The name is one `HydrationContext.resolveSubprocess` knows, resolved when the document hydrates (unknown name → `UNKNOWN_SUBPROCESS_REFERENCE`); it is the host's own code and needs no grant. A `runCode` node whose `execute` is a function (§ Options from params) resolves its `subprocess` the same way. Omit for the harness adapter. |
 | `layers`  | No       | Context layer names resolved from the hydration context registry, same resolution as `withContext` (unknown name → `UNKNOWN_LAYER_REFERENCE`). Omit to inherit the parent's layers, which is the default `spawn` behaviour (spec 04); naming layers **replaces** the inherited set for the child. |
 | `steers`  | No       | `'forward'` lets the child apply steers sent to the session while it runs; default `'hold'` keeps them queued until the child returns (spec 04). |
+
+Named spawns run through the leased session runner. Their registered peer supplies the layers and execution environment. The node must omit `layers`, `subprocess`, and `steers: 'forward'`. The saved input argument and any explicitly supplied Items are the only input from the caller. Register each named subflow before creating the workflow so it can save the source it runs. JSON workflows reject cycles in their named spawn graph and refuse a nested spawn into a busy peer.
 
 ### `withContext`
 
@@ -699,6 +703,7 @@ interface HydrationContext {
 | `tools`              | Yes      | Registry mapping tool names to live `Tool` objects.                      |
 | `executeStep`        | Yes      | The interpreter's `execute` function, threaded for recursive calls.      |
 | `layers`             | No       | Named context layers for `withContext` nodes and `spawn.layers`.              |
+| `contexts`           | No       | The owner scope, named context generations and layers, and durable wake hook for named spawns. |
 | `acpAgents`          | No       | ACP agent adapters keyed by `agentId` (`claude-code`, `codex`, …). Open set. |
 | `bindings`           | No       | Document connection name → harness connection name, when they differ (spec 35). Connection nodes resolve connections through the harness registry when they run. |
 | `uiLibraries`        | No       | Output codecs for `callModel` nodes' `output` codec references.                |

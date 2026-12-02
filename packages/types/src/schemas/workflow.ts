@@ -688,6 +688,8 @@ export interface InParallelWorkflowNode extends WorkflowNodeBase {
 export interface SpawnWorkflowNode extends WorkflowNodeBase {
   kind: 'spawn';
   child: WorkflowNode;
+  /** Run the child in a registered persistent context. */
+  context?: string;
   timeout?: number;
   /** Named subprocess adapter ref the child runs through; the harness adapter when omitted. */
   subprocess?: string;
@@ -1425,6 +1427,7 @@ const SpawnNodeSchema = z.object({
   kind: z.literal('spawn'),
   ...SHARED_FIELDS,
   child: WorkflowNodeRef,
+  context: z.string().min(1).optional(),
   timeout: z.number().positive().optional(),
   subprocess: z.string().min(1).optional(),
   layers: z.array(z.string().min(1)).min(1).optional(),

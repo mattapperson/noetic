@@ -1,22 +1,35 @@
-import type { Context, Item, StorageGuard } from '@noetic-tools/types';
+import type { AcpSessionPolicy, Context, Item, StorageGuard } from '@noetic-tools/types';
 import { Panic, Result, TaggedError } from 'better-result';
+import type { EnsureContextWake, WorkflowContextScope } from '../../builders/workflow-contexts';
 import { jsonDigest } from '../../util/json-digest';
 import { ContextImpl, rootIdOf } from '../context-impl';
-import type { Invocation, SessionRecord, SessionStore } from './session-store';
+import type { Invocation, PinnedEntry, SessionRecord, SessionStore } from './session-store';
 import { leaseKey } from './turn-lease';
 
 const PREFIX = 'noetic:context:v1:';
 
 export function isContextThread(threadId: string): boolean {
-  return threadId.startsWith(PREFIX);
+  if (!threadId.startsWith(PREFIX)) {
+    return false;
+  }
+  const encoded = threadId.slice(PREFIX.length);
+  const decoded = Result.try((): unknown => JSON.parse(encoded));
+  return (
+    decoded.isOk() &&
+    Array.isArray(decoded.value) &&
+    decoded.value.length === 6 &&
+    decoded.value.every((part) => typeof part === 'string') &&
+    JSON.stringify(decoded.value) === encoded
+  );
+}
+
+/** Stored claims distinguish a peer from a pre-existing thread using the same spelling. */
+export function isPeer(record: SessionRecord | undefined): boolean {
+  return record?.invocations !== undefined || record?.retired === true;
 }
 
 /** @public A context's owner and the generation of its name. */
-export interface ContextAddress {
-  account: string;
-  workspace: string;
-  agent: string;
-  conversation: string;
+export interface ContextAddress extends WorkflowContextScope {
   key: string;
   generation: string;
 }
@@ -58,7 +71,7 @@ export interface InvocationTicket {
 }
 
 /** @public Receipt kept across executor restarts. */
-export type InvocationReceipt = Omit<Invocation, 'input' | 'digest' | 'caller'>;
+export type InvocationReceipt = Omit<Invocation, 'input' | 'digest' | 'caller' | 'entry'>;
 
 /** @public A refused or unavailable durable handoff. */
 export class InvocationError extends TaggedError('InvocationError')<{
@@ -66,24 +79,55 @@ export class InvocationError extends TaggedError('InvocationError')<{
   message: string;
 }> {}
 
-/** @public Register or repair a durable sweep that runs while accepted work can remain. */
-export type EnsureContextWake = (threadId: string) => Promise<boolean>;
+export type { EnsureContextWake } from '../../builders/workflow-contexts';
+
+interface ContextRunHost {
+  journal(wake: EnsureContextWake): ContextInvocations;
+  wake(threadId: string): Promise<unknown>;
+  now(): number;
+  supportsSpawn(): boolean;
+  transcript(threadId: string, provider: string): AcpSessionPolicy['transcript'];
+}
+
+const contextHosts = new WeakMap<object, ContextRunHost>();
+export function bindContextRunHost(harness: object, host: ContextRunHost): void {
+  contextHosts.set(harness, host);
+}
+
+export function contextRunHost(harness: object): ContextRunHost | undefined {
+  return contextHosts.get(harness);
+}
+
+/** @public Open durable intake for a channel route backed by a context session. */
+export function contextInvocations(
+  harness: object,
+  ensureWake: EnsureContextWake,
+): ContextInvocations {
+  return (
+    contextHosts.get(harness)?.journal(ensureWake) ?? new ContextInvocations(undefined, ensureWake)
+  );
+}
 
 /** @public Durable handoff to a context's session. */
 export class ContextInvocations {
-  /** @internal Use AgentHarness.contextInvocations(). */
+  /** @internal Use `contextInvocations`. */
   constructor(
     private readonly store: SessionStore | undefined,
     private readonly ensureWake: EnsureContextWake,
     private readonly now: () => number = Date.now,
   ) {}
 
-  /** Journal a handoff from the current parent step and its writer term. */
+  /** @internal Journal a handoff from the current parent step and its writer term. */
   async prepareChild(
     parent: Context,
     threadId: string,
     revision: string,
-    input: readonly Item[],
+    input: readonly Item[] | (() => readonly Item[]),
+    pin?: {
+      entry: PinnedEntry;
+      timeout?: number;
+      current?: () => boolean;
+    },
   ): Promise<Result<InvocationTicket, InvocationError>> {
     if (!(parent instanceof ContextImpl) || parent.threadId === threadId || parent.aborted) {
       return refused('conflict');
@@ -103,9 +147,15 @@ export class ContextInvocations {
         revision,
         input,
         caller: parent.threadId,
-        guard: this.callerGuard(parent, ticket),
+        guard: this.callerGuard(parent, ticket, pin?.current),
+        needsIdle: parent.inInvocation,
+        entry: pin?.entry,
+        until: pin?.timeout === undefined ? undefined : this.now() + pin.timeout,
       })
-    ).map(() => ticket);
+    ).map((receipt) => ({
+      ...ticket,
+      until: receipt.until,
+    }));
   }
 
   /** Read the revision and identity of a thread's next runnable or in-flight invocation. */
@@ -137,24 +187,55 @@ export class ContextInvocations {
     input,
     caller,
     guard,
+    entry,
+    needsIdle,
+    until,
   }: {
     ticket: InvocationTicket;
     revision: string;
-    input: readonly Item[];
+    input: readonly Item[] | (() => readonly Item[]);
     caller?: string;
     guard?: StorageGuard;
+    entry?: PinnedEntry;
+    needsIdle?: boolean;
+    until?: number;
   }): Promise<Result<InvocationReceipt, InvocationError>> {
-    const digest = await jsonDigest(input);
+    let draft:
+      | {
+          digest: string;
+          input: readonly Item[];
+        }
+      | undefined;
     return this.change(
       ticket,
-      (prior) => {
+      async (prior) => {
         if (
           prior &&
           (prior.revision !== revision || (prior.status !== 'withdrawn' && prior.caller !== caller))
         ) {
           return refused('conflict');
         }
-        if (prior?.digest && prior.digest !== digest) {
+        if (prior && caller !== undefined) {
+          return Result.ok({
+            ...prior,
+            fence: ticket.fence,
+          });
+        }
+        if (!draft) {
+          const items = typeof input === 'function' ? input() : input;
+          draft = {
+            digest: await jsonDigest(
+              entry
+                ? {
+                    input: items,
+                    entry,
+                  }
+                : items,
+            ),
+            input: items,
+          };
+        }
+        if (prior?.digest && prior.digest !== draft.digest) {
           return refused('conflict');
         }
         return Result.ok(
@@ -167,9 +248,11 @@ export class ContextInvocations {
                 ...identity(ticket),
                 revision,
                 caller,
-                digest,
+                entry,
+                until,
+                digest: draft.digest,
                 input: [
-                  ...input,
+                  ...draft.input,
                 ],
                 status: 'pending',
               },
@@ -177,19 +260,26 @@ export class ContextInvocations {
       },
       {
         guard,
+        needsIdle,
       },
     );
   }
 
   /** Make the prepared input durably runnable. A replay repairs wake scheduling. */
-  async accept(ticket: InvocationTicket): Promise<Result<InvocationReceipt, InvocationError>> {
-    return this.admit(ticket);
+  accept(
+    ticket: InvocationTicket,
+    guard?: StorageGuard,
+  ): Promise<Result<InvocationReceipt, InvocationError>> {
+    return this.admit(ticket, {
+      guard,
+    });
   }
 
-  /** Accept a child only while the parent still owns the step that prepared it. */
+  /** @internal Accept a child only while the parent still owns the step that prepared it. */
   async acceptChild(
     parent: Context,
     ticket: InvocationTicket,
+    current?: () => boolean,
   ): Promise<Result<InvocationReceipt, InvocationError>> {
     if (!(parent instanceof ContextImpl) || !parent.ledger || parent.threadId === ticket.threadId) {
       return refused('conflict');
@@ -197,32 +287,52 @@ export class ContextInvocations {
     if (!this.store?.swapGuarded) {
       return refused('unavailable');
     }
-    return this.admit(
-      ticket,
-      this.callerGuard(parent, ticket),
-      (prior) =>
+    return this.admit(ticket, {
+      caller: parent.threadId,
+      guard: this.callerGuard(parent, ticket, current),
+      allowed: (prior) =>
         !parent.aborted && prior !== undefined && ticket.id === childId(parent, prior.revision),
-    );
+      needsIdle: parent.inInvocation,
+    });
   }
 
-  private callerGuard(parent: ContextImpl, ticket: InvocationTicket): StorageGuard {
+  private callerGuard(
+    parent: ContextImpl,
+    ticket: InvocationTicket,
+    current?: () => boolean,
+  ): StorageGuard {
     const ledger = parent.ledger;
-    const executionId = rootIdOf(parent);
-    const path = parent.dispatchPath();
+    const guard = parent.writerGuard();
     return {
-      key: leaseKey(parent.threadId),
+      key: guard.key,
       check: (stored) =>
-        !parent.aborted &&
+        guard.check(stored) &&
+        (current?.() ?? true) &&
         (ticket.until === undefined || this.now() < ticket.until) &&
-        ledger?.writerTerm === ticket.fence &&
-        ledger.ownsWriter(stored, executionId, path),
+        ledger?.writerTerm === ticket.fence,
     };
+  }
+
+  /** @internal Check the caller's current lease before publishing a saved child result. */
+  async canReceive(parent: ContextImpl, ticket: InvocationTicket): Promise<boolean> {
+    return (
+      (await this.store?.allows(
+        this.callerGuard(parent, {
+          ...ticket,
+          until: undefined,
+        }),
+      )) === true
+    );
   }
 
   private async admit(
     ticket: InvocationTicket,
-    guard?: StorageGuard,
-    allowed?: (prior: Invocation | undefined) => boolean,
+    scope: {
+      caller?: string;
+      guard?: StorageGuard;
+      allowed?: (prior: Invocation | undefined) => boolean;
+      needsIdle?: boolean;
+    },
   ): Promise<Result<InvocationReceipt, InvocationError>> {
     if (!this.store?.swap) {
       return refused('unavailable');
@@ -243,7 +353,7 @@ export class ContextInvocations {
         if (!prior) {
           return refused('missing');
         }
-        if (guard?.key !== (prior.caller === undefined ? undefined : leaseKey(prior.caller))) {
+        if (scope.caller !== prior.caller) {
           return refused('conflict');
         }
         if (prior.fence !== ticket.fence) {
@@ -258,10 +368,7 @@ export class ContextInvocations {
             : prior,
         );
       },
-      {
-        guard,
-        allowed,
-      },
+      scope,
     );
   }
 
@@ -284,6 +391,7 @@ export class ContextInvocations {
           fence: ticket.fence,
           status: 'withdrawn',
           input: undefined,
+          entry: undefined,
         });
       }
       return Result.ok(prior);
@@ -323,10 +431,13 @@ export class ContextInvocations {
 
   private async change(
     ticket: InvocationTicket,
-    change: (prior: Invocation | undefined) => Result<Invocation, InvocationError>,
+    change: (
+      prior: Invocation | undefined,
+    ) => Result<Invocation, InvocationError> | Promise<Result<Invocation, InvocationError>>,
     check?: {
       guard?: StorageGuard;
       allowed?(prior: Invocation | undefined): boolean;
+      needsIdle?: boolean;
     },
   ): Promise<Result<InvocationReceipt, InvocationError>> {
     const store = this.store;
@@ -355,12 +466,22 @@ export class ContextInvocations {
         if (raw !== null && !record) {
           return refused('unavailable');
         }
+        if (record && !isPeer(record)) {
+          return refused('conflict');
+        }
         const invocations = record?.invocations ?? [];
         const prior = invocations.find((row) => row.id === ticket.id);
         if ((prior && ticket.fence < prior.fence) || (check?.allowed && !check.allowed(prior))) {
           return refused('stale');
         }
-        const next = yield* change(prior);
+        if (
+          check?.needsIdle &&
+          (!prior || prior.status === 'pending') &&
+          (record?.turn || invocations.some((row) => row.status === 'queued'))
+        ) {
+          return refused('conflict');
+        }
+        const next = yield* Result.await(Promise.resolve(change(prior)));
         const updated = {
           items: [],
           ...record,
@@ -395,52 +516,97 @@ export class ContextInvocations {
 }
 
 /** Promote one invocation only while the thread is idle. Wake replays the saved input. */
-export async function runnableInvocation(
-  store: SessionStore,
-  threadId: string,
-  revision: string | undefined,
-): Promise<SessionRecord['turn']> {
+export function queuedInvocation(
+  record: SessionRecord | undefined,
+  {
+    revision,
+    ownsEntry,
+  }: {
+    revision: string | undefined;
+    ownsEntry(entry: PinnedEntry): boolean;
+  },
+): Invocation | undefined {
+  if (!record || record.turn || record.retired) {
+    return undefined;
+  }
+  const head = record.invocations?.find((row) => row.status === 'queued');
+  return head && (head.entry ? ownsEntry(head.entry) : head.revision === revision)
+    ? head
+    : undefined;
+}
+
+/** Promote one invocation only while the thread is idle. Wake replays the saved input. */
+export async function runnableInvocation({
+  store,
+  threadId,
+  revision,
+  now,
+  ownsEntry,
+}: {
+  store: SessionStore;
+  threadId: string;
+  revision: string | undefined;
+  now(): number;
+  ownsEntry(entry: PinnedEntry): boolean;
+}): Promise<SessionRecord['turn']> {
   const { raw, record } = await store.read(threadId);
-  const ready = record?.invocations?.find((row) => row.status === 'queued');
-  if (
-    !record ||
-    record.turn ||
-    !ready ||
-    ready.revision !== revision ||
-    !store.swap ||
-    record.retired
-  ) {
+  const ready = queuedInvocation(record, {
+    revision,
+    ownsEntry,
+  });
+  if (!record || !ready || !store.swap) {
     return record?.turn;
   }
-  const turn: NonNullable<SessionRecord['turn']> = {
-    executionId: ready.executionId,
-    invocationId: ready.id,
-    messageIds: [
-      ready.id,
-    ],
-    inputItems: ready.input,
-    version: ready.revision,
-  };
-  const saved = await store.swap(threadId, raw, {
+  const due = ready.until;
+  const expired = due !== undefined && due <= now();
+  const turn: SessionRecord['turn'] = expired
+    ? undefined
+    : {
+        executionId: ready.executionId,
+        invocationId: ready.id,
+        entry: ready.entry,
+        messageIds: [
+          ready.id,
+        ],
+        inputItems: ready.input,
+        version: ready.revision,
+      };
+  const updated: SessionRecord = {
     ...record,
     turn,
     invocations: record.invocations?.map((row) =>
       row === ready
         ? {
-            ...ready,
-            status: 'running',
+            ...row,
+            status: expired ? 'withdrawn' : 'running',
             input: undefined,
+            entry: undefined,
           }
         : row,
     ),
-  });
+  };
+  const saved =
+    !expired && due !== undefined
+      ? await store.swapGuarded?.({
+          key: threadId,
+          prev: raw,
+          next: updated,
+          guard: {
+            key: leaseKey(threadId),
+            check: () => now() < due,
+          },
+        })
+      : await store.swap(threadId, raw, updated);
   return saved ? turn : (await store.load(threadId))?.turn;
 }
 
 export function finishInvocation(
   record: SessionRecord,
   status: 'completed' | 'failed' | 'withdrawn',
-  text?: string,
+  answer?: {
+    text: string;
+    completedAt: number;
+  },
 ): Pick<SessionRecord, 'invocations'> {
   const id = record.turn?.invocationId;
   return id === undefined
@@ -451,7 +617,7 @@ export function finishInvocation(
             ? {
                 ...row,
                 status,
-                text,
+                ...answer,
               }
             : row,
         ),
@@ -466,7 +632,7 @@ function identity(ticket: InvocationTicket) {
   };
 }
 
-function childId(parent: ContextImpl, revision: string): string {
+export function childId(parent: ContextImpl, revision: string): string {
   return invocationId(rootIdOf(parent), JSON.stringify(parent.dispatchPath()), revision);
 }
 
@@ -474,6 +640,7 @@ function receiptOf({
   input: _input,
   digest: _digest,
   caller: _caller,
+  entry: _entry,
   ...receipt
 }: Invocation): InvocationReceipt {
   return receipt;

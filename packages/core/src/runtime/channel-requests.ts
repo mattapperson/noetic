@@ -40,6 +40,7 @@ export class NativeRequests<T, R> {
     const threadId = harness.heldThreadOf?.(ctx);
     if (
       !requests ||
+      !this.host.storage.swapGuarded ||
       !threadId ||
       !(ctx instanceof ContextImpl) ||
       ctx.parent ||
@@ -124,7 +125,15 @@ export class NativeRequests<T, R> {
     const allowed = enabled.value
       ? await channelIO(() => this.host.allowed(entry.route, 'readReply'))
       : enabled;
-    return allowed.map((yes) =>
+    let current = allowed;
+    if (allowed.isOk() && allowed.value) {
+      await ctx.ledger.verifyHeld();
+      current = await this.mailbox.enabled(entry.route);
+    }
+    if (ctx.aborted) {
+      return channelRefused('stale');
+    }
+    return current.map((yes) =>
       yes
         ? terminal
         : {
@@ -144,7 +153,8 @@ export class NativeRequests<T, R> {
       !ctx.ledger ||
       ctx.parent ||
       !nativeCall(ctx) ||
-      !this.host.requests
+      !this.host.requests ||
+      !this.host.storage.swapGuarded
     ) {
       return channelRefused('unsupported');
     }
@@ -194,7 +204,10 @@ export class NativeRequests<T, R> {
         status: 'reply',
         value: payload.value,
       },
-      entry.route,
+      {
+        route: entry.route,
+        writer: ctx.writerGuard(),
+      },
     );
   }
 
@@ -353,6 +366,17 @@ export class NativeRequests<T, R> {
           status: 'expired',
         });
       }
+      const requests = this.host.requests;
+      if (
+        requests &&
+        (yield* Result.await(
+          channelIO(() => requests.callerClosed(caller.threadId, caller.executionId)),
+        ))
+      ) {
+        return this.mailbox.settle(id, {
+          status: 'cancelled',
+        });
+      }
       if (
         !(yield* Result.await(this.mailbox.enabled(route))) ||
         !(yield* Result.await(channelIO(() => this.host.allowed(route, 'intake'))))
@@ -379,7 +403,7 @@ export class NativeRequests<T, R> {
           return channelRefused('busy');
         }
         if (
-          child.isOk() &&
+          child.isErr() ||
           [
             'failed',
             'completed',

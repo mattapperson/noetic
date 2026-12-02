@@ -103,16 +103,12 @@ export class DurableChannel<T, R = unknown> {
       if (prepared.isErr()) {
         return this.ack(claim, prepared);
       }
-      if (prepared.value.status === 'pending') {
-        if (!(yield* Result.await(this.allowed(route)))) {
-          return this.withdraw(claim);
-        }
-        // A replaced claim may not withdraw on behalf of a live successor.
-        if (!(yield* Result.await(this.mailbox.canAccept(claim)))) {
-          return channelRefused('stale');
-        }
+      const pending = prepared.value.status === 'pending';
+      if (pending && !(yield* Result.await(this.allowed(route)))) {
+        return this.withdraw(claim);
       }
-      return this.ack(started, await intakeIO(() => this.host.intake.accept(ticket)));
+      const guard = pending ? this.mailbox.intakeGuard(started) : undefined;
+      return this.ack(started, await intakeIO(() => this.host.intake.accept(ticket, guard)));
     }, this);
   }
 

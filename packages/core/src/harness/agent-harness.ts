@@ -48,6 +48,7 @@ import type {
   ChannelWarning,
   CheckpointStore,
   EventBroadcaster,
+  PinnedEntry,
   QueuedMessage,
   RestoreCheckpointOptions,
   StepLedgerRetention,
@@ -77,8 +78,6 @@ import {
   snapshotCwdState,
 } from './deps/runtime';
 import type {
-  ContextInvocations,
-  EnsureContextWake,
   OutputSnapshot,
   ReadDecision,
   Session,
@@ -88,6 +87,7 @@ import type {
 import {
   answerRecorded,
   awaitApproval,
+  bindContextRunHost,
   buildItemSchemaRegistry,
   closeHarness,
   closeRunAgents,
@@ -97,6 +97,7 @@ import {
   keepForLater,
   LEASE_WAIT_MARGIN_MS,
   OutputStore,
+  queuedInvocation,
   readDecision,
   SessionStoreOps,
   StoredFlows,
@@ -445,6 +446,8 @@ export class AgentHarness<
         storage: this.config.storage,
         durable: this.checkpointStore !== undefined,
         version: () => this.version,
+        ownsEntry: (threadId, entry) => this.ownsEntry(threadId, entry),
+        ownsTurn: (threadId, turn) => this.ownsTurn(threadId, turn),
         restore: (id, opts) => this.restore(id, opts),
         clearCheckpoint: (id) => this.clearCheckpoint(id),
         parseItems: (raw) => this.itemSchemas.parseMany(raw),
@@ -460,6 +463,16 @@ export class AgentHarness<
       },
       storageEnv?.park,
     );
+    bindContextRunHost(this, {
+      journal: (ensureWake) => this.storedSessions.contextInvocations(ensureWake),
+      wake: (threadId) =>
+        this.wake({
+          threadId,
+        }),
+      now: () => this.now(),
+      supportsSpawn: () => this.canSpawn(),
+      transcript: (threadId, provider) => this.flows.transcript(threadId, provider),
+    });
     this.turnOptionsFor = opts.turnOptions;
     this.spend = this.checkpointStore
       ? this.createSpend(this.config.storage ?? createInMemoryStorage())
@@ -769,25 +782,7 @@ export class AgentHarness<
     });
   }
 
-  /**
-   * Open durable intake for explicitly scoped context threads. The host supplies
-   * a persistent sweep and routes each saved revision to its matching harness.
-   * @public
-   */
-  contextInvocations(ensureWake: EnsureContextWake): ContextInvocations {
-    return this.storedSessions.contextInvocations(ensureWake);
-  }
-
   private deliverInput(input: ExecuteInput, options?: ExecuteOptions): Promise<void> {
-    if (options?.threadId && isContextThread(options.threadId)) {
-      return Promise.reject(
-        new NoeticConfigError({
-          code: 'CONTEXT_INVOCATION_REQUIRED',
-          message: 'Named context input requires a durable invocation.',
-          hint: 'Prepare and accept the input with harness.contextInvocations().',
-        }),
-      );
-    }
     if (!this.agentGraph) {
       return Promise.reject(
         new NoeticConfigError({
@@ -852,6 +847,17 @@ export class AgentHarness<
   }
 
   private async deliverOne(session: Session, message: QueuedMessage): Promise<void> {
+    if (
+      session.record &&
+      isContextThread(session.runner.threadId) &&
+      !(await session.record.claimPlain())
+    ) {
+      throw new NoeticConfigError({
+        code: 'CONTEXT_INVOCATION_REQUIRED',
+        message: 'Named context input requires a durable invocation.',
+        hint: 'Select the context from a workflow spawn or route input through contextInvocations().',
+      });
+    }
     if (await this.deliverToParked(session, message)) {
       return;
     }
@@ -1147,13 +1153,6 @@ export class AgentHarness<
   }
 
   seedSessionHistory(threadId: string, items: ReadonlyArray<Item>): void {
-    if (isContextThread(threadId)) {
-      throw new NoeticConfigError({
-        code: 'CONTEXT_INVOCATION_REQUIRED',
-        message: 'Named context history is written by its leased turn.',
-        hint: 'Pass imported material as input to a context invocation.',
-      });
-    }
     const session = this.getOrCreateSession(threadId);
     if (session.record) {
       // Queued ahead of any turn on this thread, so the next turn reads it back.
@@ -1178,8 +1177,17 @@ export class AgentHarness<
         flows: this.flows,
         connections: this.#connections,
         createContext: (opts) => this.createContext(opts),
+        turnSchemas: (graph, layers, extra) =>
+          buildItemSchemaRegistry({
+            base: this.itemSchemas,
+            graph,
+            layers: [
+              ...(layers ?? this._contextLayers ?? []),
+              ...extra,
+            ],
+          }),
         start: () => this.start(),
-        run: (graph, ctx) => this.runTurnGraph(graph, ctx),
+        run: (graph, ctx, input) => this.runTurnGraph(graph, ctx, input),
         setTurnTools: (ctx, tools) => this.setTurnTools(ctx, tools),
         leaseOptions: this.storedSessions.leaseOptions,
         parkGraceMs: this.storedSessions.parkGraceMs,
@@ -1314,7 +1322,21 @@ export class AgentHarness<
     const row = await this.storedSessions.store?.load(threadId);
     const turn = row?.turn;
     if (!turn) {
+      if (
+        queuedInvocation(row, {
+          revision: this.version,
+          ownsEntry: (entry) => this.ownsEntry(threadId, entry),
+        })
+      ) {
+        return this.wakeAfterLease(threadId, now);
+      }
       return row?.steers?.length ? this.keptDueAt(threadId, now) : undefined;
+    }
+    if (!this.ownsTurn(threadId, turn)) {
+      return (turn.invocationId !== undefined || turn.parked) &&
+        (await this.storedSessions.wasCancelled(threadId, turn.executionId))
+        ? this.wakeAfterLease(threadId, now)
+        : undefined;
     }
     if (turn.stuck) {
       return undefined;
@@ -1325,18 +1347,13 @@ export class AgentHarness<
         : undefined;
     }
     if (turn.parked) {
-      if (await this.storedSessions.wasCancelled(threadId, turn.executionId)) {
-        return now;
-      }
-      if (turn.parked.until === undefined) {
-        return undefined;
-      }
+      return this.parkDueAt(threadId, turn, now);
     }
     // A turn with no park on record is cut off, unless it is simply running here.
     // (One that is parked, or cut, may still be closing out in this process: it counts.)
     const runner = this.sessions.get(threadId)?.runner;
     const closingCut = runner?.context !== undefined && this.cutOfContext.has(runner.context);
-    if (!turn.parked && runner && runner.getStatus().kind !== 'idle' && !closingCut) {
+    if (runner && runner.getStatus().kind !== 'idle' && !closingCut) {
       // Running here. Should this process die, the turn is cut off, and it can be
       // picked up once the lease it held has run out: that is when to look again.
       // The turn ending, or parking, replaces this time with the real one.
@@ -1344,15 +1361,41 @@ export class AgentHarness<
         ? now + this.storedSessions.leaseOptions.ttlMs + LEASE_WAIT_MARGIN_MS
         : undefined;
     }
-    const cut = turn.parked ? undefined : this.storedSessions.cuts?.markOf(threadId, turn);
-    const due =
-      turn.parked?.until ??
-      (cut && this.storedSessions.cuts ? this.storedSessions.cuts.dueAt(cut) : now);
+    const cuts = this.storedSessions.cuts;
+    const cut = cuts?.markOf(threadId, turn);
+    const due = cut && cuts ? cuts.dueAt(cut) : now;
     return this.wakeAfterLease(threadId, due);
   }
 
+  private async parkDueAt(
+    threadId: string,
+    turn: StoredTurnRecord,
+    now: number,
+  ): Promise<number | undefined> {
+    if (await this.storedSessions.wasCancelled(threadId, turn.executionId)) {
+      return now;
+    }
+    const until = turn.parked?.until;
+    return until === undefined ? undefined : this.wakeAfterLease(threadId, until);
+  }
+
+  private canSpawn(): boolean {
+    return (
+      this.storedSessions.leaseOptions?.storage.swapGuarded !== undefined &&
+      this.flows.supportsSpawn
+    );
+  }
+
+  private ownsEntry(threadId: string, entry: PinnedEntry): boolean {
+    return this.canSpawn() && this.flows.ownsEntry(threadId, entry);
+  }
+
+  private ownsTurn(threadId: string, turn: StoredTurnRecord): boolean {
+    return (!(turn.entry || turn.pinned) || this.canSpawn()) && this.flows.ownsTurn(threadId, turn);
+  }
+
   private keptDueAt(threadId: string, now: number): Promise<number> | undefined {
-    if (this.storedSessions.leaseOptions?.storage.swapGuarded && !isContextThread(threadId)) {
+    if (this.storedSessions.leaseOptions?.storage.swapGuarded) {
       return this.wakeAfterLease(threadId, now);
     }
   }
@@ -1920,6 +1963,9 @@ export class AgentHarness<
       return false;
     }
     const turn = await record.turn();
+    if (turn?.pinned && !this.ownsTurn(session.runner.threadId, turn)) {
+      return false;
+    }
     if (!turn?.parked || turn.messageIds.includes(message.id)) {
       return false;
     }
@@ -2181,6 +2227,7 @@ export class AgentHarness<
   private async runTurnGraph(
     graph: Step<ContextData, string, string>,
     ctx: Context,
+    input = '',
   ): Promise<string> {
     if (graph !== this.agentGraph) {
       this.#connections.negotiateRoot(frameworkCast<Step>(graph));
@@ -2191,7 +2238,7 @@ export class AgentHarness<
       throw unknownParam;
     }
     await this.dropRerunsOnFailure(ctx, () => this.ensureLayersInit(ctx));
-    return this.executeClosingChannels(graph, '', {
+    return this.executeClosingChannels(graph, input, {
       ctx,
       storedTurn: this.storedSessions.store !== undefined,
     });

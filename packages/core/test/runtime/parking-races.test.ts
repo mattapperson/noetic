@@ -1,3 +1,8 @@
+import {
+  contextInvocations,
+  contextThread,
+  invocationId,
+} from '../../src/runtime/durable/invocations';
 // Parked turns under real conditions: storage that takes time, turns that took more
 // than one message, flows that catch what a wait throws. Each of these lost or
 // stranded a parked turn before. See specs/23-durable-execution § Parked turns.
@@ -12,7 +17,7 @@ import { tool } from '../../src/builders/tool-builder';
 import { createInMemoryConnection } from '../../src/connections/in-memory-connection';
 import { defineSource } from '../../src/connections/sources';
 import { AgentHarness } from '../../src/harness/agent-harness';
-import { contextThread, invocationId } from '../../src/runtime/durable/invocations';
+
 import { createInMemoryStorage } from '../../src/runtime/in-memory-storage';
 import { assistantMessage, slowStorage } from '../_helpers';
 
@@ -580,7 +585,7 @@ describe('abort() on a thread whose turn is parked', () => {
       ...rig,
       version,
     });
-    const journal = old.contextInvocations(async () => true);
+    const journal = contextInvocations(old, async () => true);
     const ticket = {
       threadId,
       id: invocationId('caller', '/review', version),
@@ -1059,7 +1064,7 @@ describe('abort() on a thread whose turn is parked', () => {
         },
       },
     });
-    const journal = a.contextInvocations(async () => true);
+    const journal = contextInvocations(a, async () => true);
     const ticket = {
       threadId,
       id: invocationId('caller', '/review', version),
