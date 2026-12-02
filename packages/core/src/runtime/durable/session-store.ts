@@ -12,7 +12,7 @@
  * resumes on a new harness still applies the steers it had not applied yet.
  */
 
-import type { StorageAdapter } from '@noetic-tools/context';
+import type { StorageAdapter, StorageGuard } from '@noetic-tools/types';
 import { z } from 'zod';
 
 //#region Schema
@@ -35,6 +35,7 @@ const InvocationSchema = z.object({
   fence: z.number().int().nonnegative(),
   executionId: z.string(),
   revision: z.string(),
+  caller: z.string().optional(),
   input: z.array(z.unknown()).optional(),
   digest: z.string().optional(),
   status: z.enum([
@@ -51,7 +52,8 @@ const InvocationSchema = z.object({
 /** @internal A durable handoff and its receipt. */
 export type Invocation = z.infer<typeof InvocationSchema>;
 
-const SessionRecordSchema = z.object({
+/** @internal */
+export const SessionRecordSchema = z.object({
   /**
    * The lease term of the last turn that wrote this record (spec 23 § One writer per
    * turn). A turn holding a lower term was replaced, and its writes are refused.
@@ -233,6 +235,13 @@ export interface SessionStore {
    * Absent on storage that cannot compare-and-set.
    */
   swap?: (threadId: string, prev: unknown, next: SessionRecord) => Promise<boolean>;
+  swapGuarded?: (write: {
+    key: string;
+    prev: unknown;
+    next: SessionRecord;
+    guard: StorageGuard;
+  }) => Promise<boolean>;
+  allows(guard: StorageGuard): Promise<boolean>;
   /** The ids of every thread with a stored record. */
   threads(): Promise<string[]>;
 }
@@ -240,6 +249,7 @@ export interface SessionStore {
 /** @internal */
 export function createSessionStore(storage: StorageAdapter): SessionStore {
   const swap = storage.swap?.bind(storage);
+  const guarded = storage.swapGuarded?.bind(storage);
   return {
     load: async (threadId) => {
       const raw = await storage.get<unknown>(sessionKey(threadId));
@@ -258,6 +268,7 @@ export function createSessionStore(storage: StorageAdapter): SessionStore {
     save: async (threadId, record) => {
       await storage.set(sessionKey(threadId), record);
     },
+    allows: async (guard) => guard.check(await storage.get(guard.key)),
     read: async (threadId) => {
       const raw = await storage.get<unknown>(sessionKey(threadId));
       const parsed = raw === null ? undefined : SessionRecordSchema.safeParse(raw);
@@ -269,6 +280,15 @@ export function createSessionStore(storage: StorageAdapter): SessionStore {
     ...(swap
       ? {
           swap: (threadId, prev, next) => swap(sessionKey(threadId), prev, next),
+        }
+      : {}),
+    ...(guarded
+      ? {
+          swapGuarded: (write) =>
+            guarded({
+              ...write,
+              key: sessionKey(write.key),
+            }),
         }
       : {}),
     threads: async () =>

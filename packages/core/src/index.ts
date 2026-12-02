@@ -591,6 +591,7 @@ export type {
   SpawnParams,
   SpawnResult,
   StorageAdapter,
+  StorageGuard,
   StoreParams,
   StoreResult,
 } from '@noetic-tools/context';

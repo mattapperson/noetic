@@ -12,6 +12,10 @@ import type {
  *  session runner processes it. The effective `DeliveryMode` is resolved at
  *  enqueue time so the runner never has to look at harness defaults again. */
 export interface QueuedMessage {
+  /** The stored execution selected by wake, even before the runner restores it. */
+  readonly resumeId?: string;
+  /** The message came from storage after a cancelled park. Claim it under the lease. */
+  readonly kept?: true;
   readonly id: string;
   readonly input: ExecuteInput;
   readonly deliveryMode: DeliveryMode;
@@ -103,11 +107,11 @@ export class MessageQueue {
     this.notify();
   }
 
-  drainAll(): QueuedMessage[] {
+  drainAll(count = this.items.length): QueuedMessage[] {
     if (this.items.length === 0) {
       return [];
     }
-    const drained = this.items.splice(0, this.items.length);
+    const drained = this.items.splice(0, count);
     this.notify();
     return drained;
   }

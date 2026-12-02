@@ -503,6 +503,11 @@ export class ContextImpl implements Context<ContextData> {
     return this._node.path;
   }
 
+  /** Keep step IDs with path punctuation distinct from actual branch boundaries. */
+  dispatchPath(): readonly string[] {
+    return this._node.segments();
+  }
+
   /** Mark a child sent through an adapter, where it may run outside this context. */
   noteChildDispatch(): void {
     this._node.noteChild();
@@ -795,6 +800,16 @@ export class PathNode {
       this.text = (this.parent?.path ?? '') + this.segment;
     }
     return this.text;
+  }
+
+  segments(): string[] {
+    const segments: string[] = [];
+    for (let node: PathNode | undefined = this; node; node = node.parent) {
+      if (node.segment) {
+        segments.push(node.segment);
+      }
+    }
+    return segments.reverse();
   }
 }
 

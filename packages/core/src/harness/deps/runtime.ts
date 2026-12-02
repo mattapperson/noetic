@@ -27,16 +27,18 @@ export {
 } from '../../runtime/durable/step-ledger';
 export type { TurnLeaseOptions } from '../../runtime/durable/turn-lease';
 export {
+  cancelSpawn,
   canSwap,
   DEFAULT_LEASE_TTL_MS,
   heldElsewhere,
   heldElsewhereUntil,
+  storedCancellation,
   TurnLease,
 } from '../../runtime/durable/turn-lease';
 export type { EventBroadcaster } from '../../runtime/event-broadcaster';
 export { createInMemoryStorage } from '../../runtime/in-memory-storage';
 export type { QueuedMessage, SessionCtxExtension } from '../../runtime/message-queue';
-export { INTERRUPT_REASON, isSteer } from '../../runtime/message-queue';
+export { INTERRUPT_REASON, inputToItems, isSteer } from '../../runtime/message-queue';
 export {
   buildItemStream,
   filterReasoningStream,

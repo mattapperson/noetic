@@ -69,6 +69,7 @@ import {
   heldElsewhereUntil,
   INTERRUPT_REASON,
   isSteer,
+  laneBase,
   resolveStepLedgerRetention,
   restoreFromCheckpoint,
   rootIdOf,
@@ -85,6 +86,7 @@ import type {
   TurnTools,
 } from './deps/turns';
 import {
+  answerRecorded,
   awaitApproval,
   buildItemSchemaRegistry,
   closeHarness,
@@ -100,6 +102,7 @@ import {
   StoredFlows,
   stopNestedAgent,
   storedTurnOf,
+  wakeKept,
 } from './deps/turns';
 import type {
   AgentConfig,
@@ -602,7 +605,7 @@ export class AgentHarness<
       if (busy.length === 0) {
         return;
       }
-      await Promise.allSettled(busy.map((session) => session.runner.getAgentResponse()));
+      await Promise.all(busy.map((session) => session.runner.whenIdle()));
     }
   }
 
@@ -822,7 +825,9 @@ export class AgentHarness<
     if (deliveryMode === 'interrupt' && session.runner.getStatus().kind === 'generating') {
       session.runner.queue.prepend(message);
       // Abort kicks the runner via queue subscription after the in-flight turn settles.
-      void session.runner.abort(INTERRUPT_REASON);
+      void session.runner.abort(INTERRUPT_REASON, {
+        interrupt: true,
+      });
       return Promise.resolve();
     }
 
@@ -1006,18 +1011,21 @@ export class AgentHarness<
     const { runner } = session;
     const ctx = runner.context;
     if (!ctx) {
-      await runner.abort(scope?.reason);
-      // Nothing is running, but a parked turn is still the thread's turn: drop it,
-      // or the next wake would bring back what the host just cancelled.
-      await runner.whenIdle();
-      if ((await session.record?.turn())?.parked) {
-        this.storedSessions.parkWatchers?.stop(threadId);
-        if (isContextThread(threadId)) {
-          await this.storedSessions.dropContext(threadId);
-        } else {
-          await session.record?.drop();
-        }
-        await this.announceWakeTimeQuietly();
+      const delivery = runner.delivery;
+      if (delivery) {
+        await runner.abort(scope?.reason);
+      }
+      // A startup abort may have raced a queued replacement. Only stop its own delivery.
+      const turn = delivery
+        ? await session.record?.redelivered(delivery.ids)
+        : await session.record?.turn();
+      if (delivery?.resumeId !== undefined && turn?.executionId !== delivery.resumeId) {
+        return undefined;
+      }
+      if (turn?.parked) {
+        await this.dropCancelledPark(threadId, turn.executionId);
+      } else if (turn) {
+        await this.storedSessions.cancelSpawn(threadId, turn.executionId);
       }
       return undefined;
     }
@@ -1026,16 +1034,40 @@ export class AgentHarness<
       return draining;
     }
     if (!scope?.drainMs) {
-      await runner.abort(scope?.reason);
+      await this.abortLive(session, ctx, scope?.reason);
       return undefined;
     }
     // The drained turn may end on its own; then the runner has moved on and
     // there is nothing left to abort.
     return this.drains.run(ctx, scope.drainMs, async () => {
       if (runner.context === ctx) {
-        await runner.abort(scope.reason);
+        await this.abortLive(session, ctx, scope.reason);
       }
     });
+  }
+
+  private async abortLive(session: Session, ctx: Context, reason?: string): Promise<void> {
+    await session.runner.abort(reason);
+    if (this.storedSessions.leaseOptions?.storage.swapGuarded) {
+      await this.finishCancelledPark(ctx);
+    }
+  }
+
+  private async finishCancelledPark(ctx: Context): Promise<void> {
+    const turn = await this.sessions.get(ctx.threadId)?.record?.turn();
+    if (turn?.executionId === ctx.id && turn.parked) {
+      await this.dropCancelledPark(ctx.threadId, ctx.id);
+    }
+  }
+
+  private async dropCancelledPark(threadId: string, executionId: string): Promise<void> {
+    await this.storedSessions.dropParked(threadId, executionId);
+    this.storedSessions.parkWatchers?.stop(threadId, executionId);
+    const session = this.sessions.get(threadId);
+    if (session && this.storedSessions.leaseOptions?.storage.swapGuarded) {
+      await wakeKept(session);
+    }
+    await this.announceWakeTimeQuietly();
   }
 
   getStatus(scope: ExecutionScope): ExecutionStatus;
@@ -1279,12 +1311,26 @@ export class AgentHarness<
    * now: the time to come back if the process running it is gone.
    */
   private async turnDueAt(threadId: string, now: number): Promise<number | undefined> {
-    const turn = (await this.storedSessions.store?.load(threadId))?.turn;
-    if (!turn || turn.stuck || (turn.stopped && !turn.parked)) {
+    const row = await this.storedSessions.store?.load(threadId);
+    const turn = row?.turn;
+    if (!turn) {
+      return row?.steers?.length ? this.keptDueAt(threadId, now) : undefined;
+    }
+    if (turn.stuck) {
       return undefined;
     }
-    if (turn.parked && turn.parked.until === undefined) {
-      return undefined;
+    if (turn.stopped && !turn.parked) {
+      return row?.steers?.length
+        ? this.cancelledKeptDue(threadId, turn.executionId, now)
+        : undefined;
+    }
+    if (turn.parked) {
+      if (await this.storedSessions.wasCancelled(threadId, turn.executionId)) {
+        return now;
+      }
+      if (turn.parked.until === undefined) {
+        return undefined;
+      }
     }
     // A turn with no park on record is cut off, unless it is simply running here.
     // (One that is parked, or cut, may still be closing out in this process: it counts.)
@@ -1302,10 +1348,29 @@ export class AgentHarness<
     const due =
       turn.parked?.until ??
       (cut && this.storedSessions.cuts ? this.storedSessions.cuts.dueAt(cut) : now);
-    const heldUntil = this.storedSessions.leaseOptions
-      ? await heldElsewhereUntil(this.storedSessions.leaseOptions, threadId)
+    return this.wakeAfterLease(threadId, due);
+  }
+
+  private keptDueAt(threadId: string, now: number): Promise<number> | undefined {
+    if (this.storedSessions.leaseOptions?.storage.swapGuarded && !isContextThread(threadId)) {
+      return this.wakeAfterLease(threadId, now);
+    }
+  }
+
+  private async cancelledKeptDue(
+    threadId: string,
+    executionId: string,
+    now: number,
+  ): Promise<number | undefined> {
+    return (await this.storedSessions.wasCancelled(threadId, executionId))
+      ? this.keptDueAt(threadId, now)
       : undefined;
-    return heldUntil === undefined ? due : Math.max(due, heldUntil);
+  }
+
+  private async wakeAfterLease(threadId: string, at: number): Promise<number> {
+    const lease = this.storedSessions.leaseOptions;
+    const heldUntil = lease ? await heldElsewhereUntil(lease, threadId) : undefined;
+    return Math.max(at, heldUntil ?? at);
   }
 
   /**
@@ -1786,18 +1851,12 @@ export class AgentHarness<
     if (text === undefined) {
       return false;
     }
-    session.runner.answerWith(
-      {
-        items: await record.history(),
-        usage: {
-          inputTokens: 0,
-          outputTokens: 0,
-        },
-        text,
-        replayed: true,
-      },
-      message.id,
-    );
+    await answerRecorded({
+      session,
+      record,
+      id: message.id,
+      text,
+    });
     return true;
   }
 
@@ -1864,7 +1923,16 @@ export class AgentHarness<
     if (!turn?.parked || turn.messageIds.includes(message.id)) {
       return false;
     }
-    await keepForLater(session, record, message);
+    if (
+      !(await keepForLater({
+        session,
+        record,
+        message,
+        parked: turn.executionId,
+      }))
+    ) {
+      return false;
+    }
     if (isSteer(message)) {
       await this.wake({
         threadId: session.runner.threadId,
@@ -2933,6 +3001,7 @@ export class AgentHarness<
       return draining;
     }
     if (ctx.aborted) {
+      await this.saveCancellation(ctx);
       return undefined;
     }
     if (drainMs) {
@@ -2945,19 +3014,37 @@ export class AgentHarness<
   /** Abort `ctx`'s tree and tear its layers down. The abort happens before the first `await`. */
   private async cancelNow(ctx: Context, reason: string | undefined): Promise<void> {
     if (ctx.aborted) {
+      await this.saveCancellation(ctx);
       return;
     }
     // Snapshot the tree first: `abort()` cascades and clears each context's
     // child registry, so collecting afterwards would find nothing.
     const tree = collectContextTree(ctx);
+    const saved = this.saveCancellation(ctx);
     ctx.abort(reason);
-    for (const node of tree.reverse()) {
-      await this.teardownCancelledContext(node);
+    try {
+      if (saved) {
+        await saved;
+      }
+    } finally {
+      for (const node of tree.reverse()) {
+        await this.teardownCancelledContext(node);
+      }
+      // Cancellation completes the root execution (spec 06 Lifecycle): close
+      // its external channels so handles flip `closed` and streams end.
+      if (ctx.parent === null) {
+        this.channelStore.closeExecution(ctx.id);
+      }
     }
-    // Cancellation completes the root execution (spec 06 Lifecycle): close
-    // its external channels so handles flip `closed` and streams end.
-    if (ctx.parent === null) {
-      this.channelStore.closeExecution(ctx.id);
+  }
+
+  private saveCancellation(ctx: Context): Promise<void> | undefined {
+    const scope = laneBase(ctx);
+    if (scope instanceof ContextImpl && scope.harness === this) {
+      if (scope.parent !== null) {
+        return scope.ledger?.cancelSpawn(scope.dispatchPath());
+      }
+      return scope.ledger?.cancelSpawn()?.then(() => this.finishCancelledPark(scope));
     }
   }
 

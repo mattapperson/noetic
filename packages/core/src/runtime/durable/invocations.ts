@@ -1,8 +1,9 @@
-import type { Context, Item } from '@noetic-tools/types';
-import { Result, TaggedError } from 'better-result';
+import type { Context, Item, StorageGuard } from '@noetic-tools/types';
+import { Panic, Result, TaggedError } from 'better-result';
 import { jsonDigest } from '../../util/json-digest';
 import { ContextImpl, rootIdOf } from '../context-impl';
 import type { Invocation, SessionRecord, SessionStore } from './session-store';
+import { leaseKey } from './turn-lease';
 
 const PREFIX = 'noetic:context:v1:';
 
@@ -57,7 +58,7 @@ export interface InvocationTicket {
 }
 
 /** @public Receipt kept across executor restarts. */
-export type InvocationReceipt = Omit<Invocation, 'input' | 'digest'>;
+export type InvocationReceipt = Omit<Invocation, 'input' | 'digest' | 'caller'>;
 
 /** @public A refused or unavailable durable handoff. */
 export class InvocationError extends TaggedError('InvocationError')<{
@@ -87,18 +88,24 @@ export class ContextInvocations {
     if (!(parent instanceof ContextImpl) || parent.threadId === threadId || parent.aborted) {
       return refused('conflict');
     }
-    const path = parent.currentDispatch()?.path;
     const fence = parent.ledger?.writerTerm;
-    if (!path || fence === undefined) {
+    if (!parent.currentDispatch() || fence === undefined || !this.store?.swapGuarded) {
       return refused('unavailable');
     }
-    await parent.ledger?.verifyHeld();
     const ticket = {
       threadId,
-      id: invocationId(rootIdOf(parent), path, revision),
+      id: childId(parent, revision),
       fence,
     };
-    return (await this.prepare(ticket, revision, input)).map(() => ticket);
+    return (
+      await this.stage({
+        ticket,
+        revision,
+        input,
+        caller: parent.threadId,
+        guard: this.callerGuard(parent, ticket),
+      })
+    ).map(() => ticket);
   }
 
   /** Read the revision and identity of a thread's next runnable or in-flight invocation. */
@@ -112,36 +119,66 @@ export class ContextInvocations {
   }
 
   /** Save the resolved input and revision before attempting the handoff. */
-  async prepare(
+  prepare(
     ticket: InvocationTicket,
     revision: string,
     input: readonly Item[],
   ): Promise<Result<InvocationReceipt, InvocationError>> {
-    const digest = await jsonDigest(input);
-    return this.change(ticket, (prior) => {
-      if (prior && prior.revision !== revision) {
-        return refused('conflict');
-      }
-      if (prior?.digest && prior.digest !== digest) {
-        return refused('conflict');
-      }
-      return Result.ok(
-        prior
-          ? {
-              ...prior,
-              fence: ticket.fence,
-            }
-          : {
-              ...identity(ticket),
-              revision,
-              digest,
-              input: [
-                ...input,
-              ],
-              status: 'pending',
-            },
-      );
+    return this.stage({
+      ticket,
+      revision,
+      input,
     });
+  }
+
+  private async stage({
+    ticket,
+    revision,
+    input,
+    caller,
+    guard,
+  }: {
+    ticket: InvocationTicket;
+    revision: string;
+    input: readonly Item[];
+    caller?: string;
+    guard?: StorageGuard;
+  }): Promise<Result<InvocationReceipt, InvocationError>> {
+    const digest = await jsonDigest(input);
+    return this.change(
+      ticket,
+      (prior) => {
+        if (
+          prior &&
+          (prior.revision !== revision || (prior.status !== 'withdrawn' && prior.caller !== caller))
+        ) {
+          return refused('conflict');
+        }
+        if (prior?.digest && prior.digest !== digest) {
+          return refused('conflict');
+        }
+        return Result.ok(
+          prior
+            ? {
+                ...prior,
+                fence: ticket.fence,
+              }
+            : {
+                ...identity(ticket),
+                revision,
+                caller,
+                digest,
+                input: [
+                  ...input,
+                ],
+                status: 'pending',
+              },
+        );
+      },
+      {
+        guard,
+      },
+    );
   }
 
   /** Make the prepared input durably runnable. A replay repairs wake scheduling. */
@@ -157,26 +194,47 @@ export class ContextInvocations {
     if (!(parent instanceof ContextImpl) || !parent.ledger || parent.threadId === ticket.threadId) {
       return refused('conflict');
     }
+    if (!this.store?.swapGuarded) {
+      return refused('unavailable');
+    }
+    return this.admit(
+      ticket,
+      this.callerGuard(parent, ticket),
+      (prior) =>
+        !parent.aborted && prior !== undefined && ticket.id === childId(parent, prior.revision),
+    );
+  }
+
+  private callerGuard(parent: ContextImpl, ticket: InvocationTicket): StorageGuard {
     const ledger = parent.ledger;
-    return this.admit(ticket, async (prior) => {
-      if (
-        !prior ||
-        parent.aborted ||
-        ticket.fence !== ledger.writerTerm ||
-        ticket.id !== invocationId(rootIdOf(parent), parent.currentPath(), prior.revision)
-      ) {
-        return false;
-      }
-      await ledger.verifyHeld();
-      return !parent.aborted;
-    });
+    const executionId = rootIdOf(parent);
+    const path = parent.dispatchPath();
+    return {
+      key: leaseKey(parent.threadId),
+      check: (stored) =>
+        !parent.aborted &&
+        (ticket.until === undefined || this.now() < ticket.until) &&
+        ledger?.writerTerm === ticket.fence &&
+        ledger.ownsWriter(stored, executionId, path),
+    };
   }
 
   private async admit(
     ticket: InvocationTicket,
-    allowed?: (prior: Invocation | undefined) => Promise<boolean>,
+    guard?: StorageGuard,
+    allowed?: (prior: Invocation | undefined) => boolean,
   ): Promise<Result<InvocationReceipt, InvocationError>> {
-    if (!this.store?.swap || !(await this.ensureWake(ticket.threadId))) {
+    if (!this.store?.swap) {
+      return refused('unavailable');
+    }
+    const wake = await Result.tryPromise({
+      try: () => this.ensureWake(ticket.threadId),
+      catch: storageError,
+    });
+    if (wake.isErr()) {
+      return Result.err(wake.error);
+    }
+    if (!wake.value) {
       return refused('unavailable');
     }
     return this.change(
@@ -184,6 +242,9 @@ export class ContextInvocations {
       (prior) => {
         if (!prior) {
           return refused('missing');
+        }
+        if (guard?.key !== (prior.caller === undefined ? undefined : leaseKey(prior.caller))) {
+          return refused('conflict');
         }
         if (prior.fence !== ticket.fence) {
           return refused('stale');
@@ -197,7 +258,10 @@ export class ContextInvocations {
             : prior,
         );
       },
-      allowed,
+      {
+        guard,
+        allowed,
+      },
     );
   }
 
@@ -229,11 +293,16 @@ export class ContextInvocations {
   async receipt(
     ticket: Pick<InvocationTicket, 'threadId' | 'id'>,
   ): Promise<Result<InvocationReceipt, InvocationError>> {
-    const record = (await this.store?.read(ticket.threadId))?.record;
-    const invocation = record?.invocations?.find((row) => row.id === ticket.id);
-    return invocation
-      ? Result.ok(receiptOf(invocation))
-      : refused(record?.retired ? 'retired' : 'missing');
+    const read = await Result.tryPromise({
+      try: async () => (await this.store?.read(ticket.threadId))?.record,
+      catch: storageError,
+    });
+    return read.andThen((record) => {
+      const invocation = record?.invocations?.find((row) => row.id === ticket.id);
+      return invocation
+        ? Result.ok(receiptOf(invocation))
+        : refused(record?.retired ? 'retired' : 'missing');
+    });
   }
 
   /** Drop the result after the parent can no longer replay it, leaving its admission fence. */
@@ -255,7 +324,10 @@ export class ContextInvocations {
   private async change(
     ticket: InvocationTicket,
     change: (prior: Invocation | undefined) => Result<Invocation, InvocationError>,
-    allowed?: (prior: Invocation | undefined) => Promise<boolean>,
+    check?: {
+      guard?: StorageGuard;
+      allowed?(prior: Invocation | undefined): boolean;
+    },
   ): Promise<Result<InvocationReceipt, InvocationError>> {
     const store = this.store;
     if (!store?.swap || !isContextThread(ticket.threadId)) {
@@ -264,33 +336,32 @@ export class ContextInvocations {
     if (!Number.isSafeInteger(ticket.fence) || ticket.fence < 0) {
       return refused('stale');
     }
-    for (let attempt = 0; attempt < 12; attempt += 1) {
-      const { raw, record } = await store.read(ticket.threadId);
-      if (ticket.until !== undefined && this.now() >= ticket.until) {
-        return refused('stale');
-      }
-      if (record?.retired) {
-        return refused('retired');
-      }
-      if (raw !== null && !record) {
-        return refused('unavailable');
-      }
-      const invocations = record?.invocations ?? [];
-      const prior = invocations.find((row) => row.id === ticket.id);
-      if (prior && ticket.fence < prior.fence) {
-        return refused('stale');
-      }
-      if (allowed && !(await allowed(prior))) {
-        return refused('stale');
-      }
-      const result = change(prior);
-      if (result.isErr()) {
-        return Result.err(result.error);
-      }
-      const next = result.value;
-      if (
-        prior === next ||
-        (await store.swap(ticket.threadId, raw, {
+    const swap = store.swap.bind(store);
+    const guard = check?.guard;
+    return Result.gen(async function* (this: ContextInvocations) {
+      for (let attempt = 0; attempt < 12; attempt += 1) {
+        const { raw, record } = yield* Result.await(
+          Result.tryPromise({
+            try: () => store.read(ticket.threadId),
+            catch: storageError,
+          }),
+        );
+        if (ticket.until !== undefined && this.now() >= ticket.until) {
+          return refused('stale');
+        }
+        if (record?.retired) {
+          return refused('retired');
+        }
+        if (raw !== null && !record) {
+          return refused('unavailable');
+        }
+        const invocations = record?.invocations ?? [];
+        const prior = invocations.find((row) => row.id === ticket.id);
+        if ((prior && ticket.fence < prior.fence) || (check?.allowed && !check.allowed(prior))) {
+          return refused('stale');
+        }
+        const next = yield* change(prior);
+        const updated = {
           items: [],
           ...record,
           invocations: prior
@@ -299,12 +370,27 @@ export class ContextInvocations {
                 ...invocations,
                 next,
               ],
-        }))
-      ) {
-        return Result.ok(receiptOf(next));
+        };
+        const saved = yield* Result.await(
+          Result.tryPromise({
+            try: async () =>
+              guard
+                ? ((await store.swapGuarded?.({
+                    key: ticket.threadId,
+                    prev: raw,
+                    next: updated,
+                    guard,
+                  })) ?? false)
+                : prior === next || (await swap(ticket.threadId, raw, updated)),
+            catch: storageError,
+          }),
+        );
+        if (saved) {
+          return Result.ok(receiptOf(next));
+        }
       }
-    }
-    return refused('unavailable');
+      return refused('unavailable');
+    }, this);
   }
 }
 
@@ -380,7 +466,16 @@ function identity(ticket: InvocationTicket) {
   };
 }
 
-function receiptOf({ input: _input, digest: _digest, ...receipt }: Invocation): InvocationReceipt {
+function childId(parent: ContextImpl, revision: string): string {
+  return invocationId(rootIdOf(parent), JSON.stringify(parent.dispatchPath()), revision);
+}
+
+function receiptOf({
+  input: _input,
+  digest: _digest,
+  caller: _caller,
+  ...receipt
+}: Invocation): InvocationReceipt {
   return receipt;
 }
 
@@ -391,4 +486,14 @@ function refused(reason: InvocationError['reason']): Result<never, InvocationErr
       message: 'Context invocation: ' + reason,
     }),
   );
+}
+
+function storageError(error: unknown): InvocationError {
+  if (Panic.is(error)) {
+    throw error;
+  }
+  return new InvocationError({
+    reason: 'unavailable',
+    message: 'Context invocation storage needs recovery.',
+  });
 }

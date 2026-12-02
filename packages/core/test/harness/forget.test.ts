@@ -234,6 +234,46 @@ async function kindOf(run: () => Promise<unknown>): Promise<string | undefined> 
 //#endregion
 
 describe('forget({ threadId })', () => {
+  it('does not recreate a thread when abort overlaps forgetting its parked turn', async () => {
+    const disk = createInMemoryStorage();
+    const scope = {
+      threadId: 'parent',
+    };
+    const key = 'session:parent';
+    await disk.set(key, {
+      items: [],
+      turn: {
+        executionId: 'parked',
+        messageIds: [
+          'input',
+        ],
+        parked: {},
+      },
+    });
+    const reading = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    let reads = 0;
+    const stopper = harnessOver({
+      ...disk,
+      async get<T>(name: string) {
+        if (name === key && ++reads === 3) {
+          reading.resolve();
+          await resume.promise;
+        }
+        return disk.get<T>(name);
+      },
+    });
+    const other = harnessOver(disk);
+    const abort = stopper.abort(scope);
+    await reading.promise;
+    await other.forget(scope);
+    resume.resolve();
+    await abort;
+    expect(await disk.get(key)).toBeNull();
+    await stopper.close();
+    await other.close();
+  });
+
   it('deletes every record of the thread and settles its spend, leaving other threads alone', async () => {
     const storage = createInMemoryStorage({
       swap: true,

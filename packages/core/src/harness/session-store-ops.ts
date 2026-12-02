@@ -9,18 +9,21 @@ import {
 import type { ConnectionGate } from './connection-gate';
 import type { RestoreCheckpointOptions, SessionStore, TurnLeaseOptions } from './deps/runtime';
 import {
+  cancelSpawn,
   canSwap,
   createInMemoryStorage,
   createSessionStore,
   DEFAULT_LEASE_TTL_MS,
   DEFAULT_PARK_GRACE_MS,
   heldElsewhere,
+  storedCancellation,
   TurnLease,
 } from './deps/runtime';
 import type { Context, ExecuteOptions, Item, StorageAdapter, StoredTurn } from './deps/types';
 import type { ParkConfig, TurnLeaseConfig } from './harness-options';
 import { DEFAULT_TASK_POLL_MS, DEFAULT_WAKE_DEBOUNCE_MS, ParkWatchers } from './park-watchers';
 import type { Session } from './session';
+import { wakeKept } from './session';
 import type { StoredTurnRecord } from './thread-record';
 import { ThreadRecord } from './thread-record';
 import { TurnCuts } from './turn-cuts';
@@ -91,17 +94,46 @@ export class SessionStoreOps {
     );
   }
 
-  /** A parked context can be cancelled only by a writer holding its lease. */
-  async dropContext(threadId: string): Promise<void> {
+  cancelSpawn(threadId: string, executionId: string): Promise<void> | undefined {
+    const opts = this.leaseOptions;
+    if (opts?.storage.swapGuarded) {
+      return cancelSpawn(opts, {
+        threadId,
+        executionId,
+      });
+    }
+  }
+
+  async wasCancelled(threadId: string, executionId: string): Promise<boolean> {
+    const opts = this.leaseOptions;
+    return opts !== undefined && storedCancellation(opts, threadId, executionId);
+  }
+
+  /** Order cancellation against another runner waking the same parked turn. */
+  async dropParked(threadId: string, executionId: string): Promise<void> {
     const record = this.record(threadId);
-    if (!record || !this.leaseOptions) {
+    if (!record) {
       return;
     }
-    const lease = await TurnLease.take(this.leaseOptions, threadId, {
+    const opts = this.leaseOptions;
+    if (opts?.storage.swapGuarded) {
+      // The mark fences admission. The parked row can be dropped without taking a live lease.
+      await cancelSpawn(opts, {
+        threadId,
+        executionId,
+      });
+      await record.drop(executionId);
+      return;
+    }
+    if (!opts || !isContextThread(threadId)) {
+      await record.drop(executionId);
+      return;
+    }
+    const lease = await TurnLease.take(opts, threadId, {
       above: await record.term(),
     });
     try {
-      await record.drop(lease);
+      await record.drop(executionId, lease);
     } finally {
       await lease.release();
     }
@@ -144,32 +176,75 @@ export class SessionStoreOps {
       await runner.whenIdle();
     }
     const store = this.store;
+    const context = isContextThread(id);
+    const row = await store?.load(id);
     const turn =
-      store && this.leaseOptions && isContextThread(id)
+      !row?.turn && store && this.leaseOptions && context
         ? await runnableInvocation(store, id, this.host.version())
-        : (await store?.load(id))?.turn;
+        : row?.turn;
+    const cancelled =
+      (turn?.parked || turn?.stopped) && (await this.wasCancelled(id, turn.executionId));
+    if (turn?.parked && cancelled) {
+      await this.dropParked(id, turn.executionId);
+      return (
+        !context &&
+        wakeKept(threads.open(id), {
+          options: scope?.options,
+        })
+      );
+    }
+    if (!turn) {
+      return this.leaseOptions?.storage.swapGuarded && !context && row?.steers?.length
+        ? wakeKept(threads.open(id), {
+            options: scope?.options,
+          })
+        : false;
+    }
     // A stuck turn waits for the host to settle it, however the wake was asked for.
-    if (!turn || turn.stuck || (turn.invocationId && turn.version !== this.host.version())) {
+    if (turn.stuck || (turn.invocationId && turn.version !== this.host.version())) {
       return false;
     }
     const cut = turn.parked ? undefined : this.cuts?.markOf(id, turn);
     // A routine wake leaves alone a parked turn that is not due, one with no
     // deadline at all (it waits for an answer, not for a time), and one that
     // failed or was cancelled here: only a turn cut off by a crash resumes unasked.
-    if (!named && this.waitToWake(id, turn, cut, now, scope?.options)) {
+    if (!named && !cancelled && this.waitToWake(id, turn, cut, now, scope?.options)) {
       return false;
     }
+    return this.queueWake({
+      id,
+      turn,
+      scope,
+      cut,
+      threads,
+    });
+  }
+
+  private async queueWake({
+    id,
+    turn,
+    scope,
+    cut,
+    threads,
+  }: {
+    id: string;
+    turn: StoredTurnRecord;
+    scope: WakeScope | undefined;
+    cut: StoredTurn['cut'];
+    threads: WakeThreads;
+  }): Promise<boolean> {
     const session = threads.open(id);
-    if (session.runner.getStatus().kind !== 'idle' || session.runner.queue.size > 0) {
+    const idle = () =>
+      session.runner.getStatus().kind === 'idle' && session.runner.queue.size === 0;
+    if (!idle()) {
       return false;
     }
     // A named wake waits for the lease in the runner, where a timeout is visible.
-    const held = this.leaseOptions && (await heldElsewhere(this.leaseOptions, id));
-    if (held && !named) {
+    if (!scope?.threadId && this.leaseOptions && (await heldElsewhere(this.leaseOptions, id))) {
       return false;
     }
     const options = scope?.options ?? (await threads.options(id, turn, cut));
-    if (session.runner.getStatus().kind !== 'idle' || session.runner.queue.size > 0) {
+    if (!idle()) {
       return false;
     }
     session.runner.queue.enqueueAll(
@@ -178,6 +253,7 @@ export class SessionStoreOps {
         input: [],
         deliveryMode: 'next-turn',
         options,
+        resumeId: turn.executionId,
         enqueuedAt: Date.now(),
       })),
     );

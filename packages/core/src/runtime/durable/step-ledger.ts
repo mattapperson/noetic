@@ -667,6 +667,19 @@ export class StepLedger {
     return this.held?.term;
   }
 
+  ownsWriter(stored: unknown, executionId: string, path: readonly string[]): boolean {
+    return (
+      this.held?.owns?.(stored, {
+        executionId,
+        path,
+      }) === true
+    );
+  }
+
+  cancelSpawn(path?: readonly string[]): Promise<void> | undefined {
+    return this.held?.cancel?.(path);
+  }
+
   async verifyHeld(): Promise<void> {
     await this.held?.verify();
   }

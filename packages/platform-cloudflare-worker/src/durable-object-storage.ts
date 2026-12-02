@@ -1,4 +1,4 @@
-import type { StorageAdapter, StorageEnvironmentConfig } from '@noetic-tools/core';
+import type { StorageAdapter, StorageEnvironmentConfig, StorageGuard } from '@noetic-tools/core';
 
 import type { DurableObjectStateLike } from './alarm-wake';
 import { durableObjectHolder } from './alarm-wake';
@@ -139,6 +139,22 @@ export function createDurableObjectStorage(
     sql.exec(statements.upsert, ...statements.scope, key, encoded);
   }
 
+  async function swap<T>(
+    key: string,
+    prev: T | null,
+    next: T,
+    guard?: StorageGuard,
+  ): Promise<boolean> {
+    const expected = prev === null ? undefined : JSON.stringify(prev);
+    const encoded = JSON.stringify(next);
+    // No await between either check and the write: all rows belong to this object.
+    if (raw(key) !== expected || (guard && !guard.check(read(guard.key)))) {
+      return false;
+    }
+    write(key, encoded);
+    return true;
+  }
+
   const storage: StorageAdapter = {
     async get<T>(key: string): Promise<T | null> {
       return read<T>(key);
@@ -165,16 +181,8 @@ export function createDurableObjectStorage(
       }
       return found;
     },
-    async swap<T>(key: string, prev: T | null, next: T): Promise<boolean> {
-      // No `await` from the read to the write: the object runs them as one step.
-      const stored = raw(key);
-      const expected = prev === null ? undefined : JSON.stringify(prev);
-      if (stored !== expected) {
-        return false;
-      }
-      write(key, JSON.stringify(next));
-      return true;
-    },
+    swap,
+    swapGuarded: ({ key, prev, next, guard }) => swap(key, prev, next, guard),
   };
   return withSpill({
     storage,

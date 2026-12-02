@@ -146,6 +146,8 @@ const perObject = createDurableObjectStorage({ sql: ctx.storage.sql }); // one D
 
 Both implement `swap`, so sessions on them run under a [turn lease](/docs/framework/durability#one-writer-per-turn). Both also implement `getMany`.
 
+Durable Object SQLite and core's in-memory adapter with `swap` enabled also support optional `swapGuarded`. This lets one storage owner check a second key at the atomic compare-and-set.
+
 #### One table for many tenants
 
 Pass `scope` to keep each tenant's rows apart in a shared table. A scoped storage reads, lists and swaps only its own rows.
