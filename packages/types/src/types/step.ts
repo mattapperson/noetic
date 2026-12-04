@@ -1,6 +1,5 @@
 import type { StandardSchemaV1 } from '@standard-schema/spec';
-import type { Claim, Constraint } from '../verify/ovp';
-import type { VerifyClose, VerifyMatcher } from '../verify/verifier';
+import type { Claim, Constraint, VerifyClose, VerifyMatcher } from '../verify';
 import type {
   AcpAgent,
   AcpClientCapabilityConfig,

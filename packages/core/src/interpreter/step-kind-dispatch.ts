@@ -14,7 +14,6 @@ import {
 } from '../runtime/durable/cassette-helpers';
 import { executeAcpAgent } from './execute-acp-agent';
 import { executeCall } from './execute-call';
-import { executeCallModel } from './execute-call-model';
 import {
   executeConditional,
   executeInParallel,
@@ -22,14 +21,13 @@ import {
   executeSchedule,
   executeSequence,
 } from './execute-control';
-import { executeDecide } from './execute-decide';
-import { executeExtract } from './execute-extract';
 import { executeInvokeTool } from './execute-invoke-tool';
 import { executeRunCode } from './execute-run-code';
 import { executeSpawn } from './execute-spawn';
 import { executeVerify } from './execute-verify';
 import { executeWait } from './execute-wait';
 import { executeWithContext } from './execute-with-context';
+import { executeCallModel, executeDecide, executeExtract } from './model-steps';
 import { dispatchViaAdapter } from './step-subprocess';
 
 //#region Types
