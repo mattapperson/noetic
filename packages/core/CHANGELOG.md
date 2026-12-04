@@ -1,3 +1,7 @@
+## @noetic-tools/core-v5.22.0-next.27 (2026-12-04)
+
+* feat(core): add Clairic extraction workflow step (#194) ([57acb03](https://github.com/mattapperson/noetic/commit/57acb03)), closes [#194](https://github.com/mattapperson/noetic/issues/194)
+
 ## @noetic-tools/core-v5.22.0-next.26 (2026-12-04)
 
 * feat: support native scored decisions and workflow observations (#193) ([cd73480](https://github.com/mattapperson/noetic/commit/cd73480)), closes [#193](https://github.com/mattapperson/noetic/issues/193)
