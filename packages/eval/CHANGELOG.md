@@ -1,3 +1,7 @@
+## @noetic-tools/eval-v1.4.0-next.2 (2026-12-04)
+
+* feat(core): add Clairic extraction workflow step (#194) ([57acb03](https://github.com/mattapperson/noetic/commit/57acb03)), closes [#194](https://github.com/mattapperson/noetic/issues/194)
+
 ## @noetic-tools/eval-v1.4.0-next.1 (2026-11-27)
 
 * feat: say in a JSON workflow document everything a TypeScript workflow can (#185) ([d448249](https://github.com/mattapperson/noetic/commit/d448249)), closes [#185](https://github.com/mattapperson/noetic/issues/185) [#184](https://github.com/mattapperson/noetic/issues/184) [#182](https://github.com/mattapperson/noetic/issues/182) [#184](https://github.com/mattapperson/noetic/issues/184) [#184](https://github.com/mattapperson/noetic/issues/184)
