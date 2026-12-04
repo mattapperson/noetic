@@ -140,7 +140,7 @@ Replayed work keeps its usage figures but costs nothing now, so usage reports bo
 | `tokens`, `usage`, `cost` | What the work cost. Budgets such as `until.maxCost` count it, so a resumed run stops where an uninterrupted one would. | The recorded figures |
 | `billedCost` | What was actually paid now. | `0` |
 
-`billedCost` sits next to `cost` on `LLMResponse`, `StepMeta`, `Context`, `HarnessResponse`, and `SessionUsage`. A context's `billedCost` counts this attempt's live calls — a restored context starts at `0` — so after a resume, `ctx.cost - ctx.billedCost` is what replay saved. A session's `billedCost` sums what storage knows its turns paid, plus the bills of cut-off calls once they are settled (see [Paid Calls](#paid-calls)).
+`billedCost` sits next to `cost` on `LLMResponse`, `DecideResponse`, `StepMeta`, `Context`, `HarnessResponse`, and `SessionUsage`. A context's `billedCost` counts this attempt's live calls — a restored context starts at `0` — so after a resume, `ctx.cost - ctx.billedCost` is what replay saved. A session's `billedCost` sums what storage knows its turns paid, plus the bills of cut-off calls once they are settled (see [Paid Calls](#paid-calls)).
 
 ### Model Rounds
 
@@ -791,6 +791,38 @@ With the full durable stack configured:
 - Every paid model call is recorded before it is sent. One cut off after its response headers arrived settles at the provider's exact cost; one cut off earlier is held at its ceiling. Neither is lost to a discard.
 
 Without the full stack, the surfaces that depend on it are no-ops and the harness behaves as though durability were never requested.
+
+## Cassette Replay Mode
+
+For local debugging, prompt iteration, and deterministic CI tests, pass `cassette: true` (or `cassette: { strict: true }`) alongside `environment.storage.adapter`:
+
+```ts validate=none
+import { AgentHarness, callModel } from '@noetic-tools/core';
+import { createFileStorage } from '@noetic-tools/platform-node';
+
+const harness = new AgentHarness({
+  name: 'my-agent',
+  params: {},
+  agentGraph: callModel({ id: 'chat', model: 'openai/gpt-4o-mini' }),
+  environment: {
+    storage: {
+      adapter: createFileStorage({ root: './fixtures/cassettes', pretty: true }),
+    },
+  },
+  cassette: process.env.CI ? { strict: true } : true,
+});
+
+// Always close the harness so in-flight turns commit and strict mode verifies
+// unconsumed trailing turns and unobserved errors.
+await harness.close();
+```
+
+- `environment.storage.adapter` stores **only** `cassette:*` records; all non-cassette runtime state runs on isolated in-memory storage (no double storage).
+- Matching provider boundaries (model rounds, tool calls, decisions, ACP agents, connections, embeddings, approval and result holds, held-call settle order, loop elapsed time, and `inParallel` settle order) replay with `billedCost: 0` and zero live calls. Result holds (`hold()`) re-raise through `pending()` without re-running the tool body, preserve the body's recorded side channels across answer changes, and enforce the durable-effect prefix guard on subsequent live calls.
+- In default mode (`cassette: true`), the first divergence emits a `step_diverged` framework event (`{ threadId, path?, stepId?, reason, diff? }`), switches to live execution, and updates the recorded turn on commit.
+- In `cassette: { strict: true }`, any miss, request/schema change, unconsumed entry, or unconsumed trailing turn throws `NoeticError` (`kind: 'replay_diverged'`) without making live calls or writing to storage.
+- Always call `await harness.close()` when done: it closes context streams and ends the event stream of every thread nothing can still write to (no turn in flight and, on an interactive harness, no root `run()`), also ends a stream that a ring of waits hangs on (a turn reading its own thread's stream, or threads each waiting on the next), waits for in-flight turns to finish and commit, abandons turns still held for a decision (or blocked awaiting another held turn) without committing them or ending their streams, and (in `strict: true` mode) throws `unconsumed_turns` or any unobserved/swallowed strict replay error.
+- Bump `Tool.version` on a `tool()` to invalidate recorded calls when a tool's implementation changes.
 
 ## Related Pages
 

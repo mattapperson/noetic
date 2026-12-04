@@ -28,10 +28,15 @@ export async function executeRunCode<TContext, I, O>(
           }
         : retry,
     canRetry: () => commandLaunchers.get(frameworkCast<Context>(ctx))?.canRetry() ?? true,
-    run: async () =>
-      frameworkCast<O>(
+    run: async (attempt) => {
+      if (attempt > 0 && ctx instanceof ContextImpl && ctx.cassetteTurn && !ctx.cassetteCollector) {
+        ctx.resetBoundaryOrdinals();
+        ctx.cassetteTurn.dropSubtree(ctx.currentPath());
+      }
+      return frameworkCast<O>(
         await runToReturn(step.execute(input, ctx), (event) => emitStepEvent(step.id, event, ctx)),
-      ),
+      );
+    },
   });
 }
 

@@ -1,4 +1,5 @@
-import type { ContextData } from '@noetic-tools/context';
+import type { ContextData, LayerStateStore } from '@noetic-tools/context';
+import { layerStateId } from '@noetic-tools/context';
 import type { AgentHooks, Context, Item, Step, StorageAdapter } from '@noetic-tools/types';
 import {
   frameworkCast,
@@ -23,6 +24,17 @@ import {
 import { ContextImpl } from '../runtime/context-impl';
 import { drainsOf } from '../runtime/drain';
 import {
+  isCassetteTainted,
+  normalizeLayerStateExecId,
+  reapplyCassetteSideChannels,
+} from '../runtime/durable/cassette-helpers';
+import type { CassetteLayerWrite } from '../runtime/durable/cassette-policy';
+import {
+  deepEqualStructural,
+  fingerprintRequest,
+  safeCloneState,
+} from '../runtime/durable/cassette-policy';
+import {
   loadAcceptedNamespace,
   markNamespaceState,
   publishNamespaceState,
@@ -43,6 +55,19 @@ import { pinAroundStep, replayAroundStep } from './wait-around';
 //#region Constants
 
 const MAX_DEPTH = 64;
+
+const CASSETTE_KEY_OWNING_KINDS = new Set<string>([
+  'callModel',
+  'decide',
+  'invokeTool',
+  'acp-agent',
+  'call',
+  'wait',
+  'verify',
+  'loop',
+  'inParallel',
+  'conditional',
+]);
 
 //#endregion
 
@@ -491,6 +516,18 @@ async function runStep<TContext, I, O>(
    * context cannot interleave each other's paths. Steps with empty ids stay on the
    * caller's lane — they are not reattachable by id and add no path segment. */
   const impl = asContextImpl(baseCtx);
+  if (
+    impl?.cassetteTurn &&
+    !impl.cassetteCollector &&
+    step.id.length === 0 &&
+    CASSETTE_KEY_OWNING_KINDS.has(step.kind)
+  ) {
+    throw new NoeticConfigError({
+      code: 'CASSETTE_EMPTY_STEP_ID',
+      message: `Step kind '${step.kind}' requires a non-empty id in cassette mode.`,
+      hint: 'Set a stable, non-empty `id` on this step so cassette entries have a unique path.',
+    });
+  }
   const frame = {
     stepId: step.id,
     input,
@@ -722,6 +759,56 @@ async function verifyUnrecordedWriter(ctx: ContextImpl): Promise<void> {
   }
 }
 
+function snapshotAncestorLayerStates(ctx: ContextImpl): Map<string, unknown> {
+  const out = new Map<string, unknown>();
+  const store =
+    'layerStateStore' in ctx.harness
+      ? frameworkCast<LayerStateStore>(ctx.harness.layerStateStore)
+      : undefined;
+  if (!store) {
+    return out;
+  }
+  for (let cur: Context | null = ctx; cur !== null; cur = cur.parent) {
+    const execId = layerStateId(cur);
+    for (const layer of cur.layers ?? []) {
+      const val = store.get(execId, layer.id);
+      const cloned = safeCloneState(val);
+      out.set(`${execId}\0${layer.id}`, cloned.ok ? cloned.value : val);
+    }
+  }
+  return out;
+}
+
+function diffAncestorLayerStates(
+  ctx: ContextImpl,
+  before: Map<string, unknown>,
+): CassetteLayerWrite[] {
+  const writes: CassetteLayerWrite[] = [];
+  const store =
+    'layerStateStore' in ctx.harness
+      ? frameworkCast<LayerStateStore>(ctx.harness.layerStateStore)
+      : undefined;
+  if (!store) {
+    return writes;
+  }
+  for (let cur: Context | null = ctx; cur !== null; cur = cur.parent) {
+    const execId = layerStateId(cur);
+    for (const layer of cur.layers ?? []) {
+      const after = store.get(execId, layer.id);
+      const prev = before.get(`${execId}\0${layer.id}`);
+      if (!deepEqualStructural(prev, after)) {
+        const cloned = safeCloneState(after);
+        writes.push({
+          executionId: normalizeLayerStateExecId(execId, ctx),
+          layerId: layer.id,
+          state: cloned.ok ? cloned.value : after,
+        });
+      }
+    }
+  }
+  return writes;
+}
+
 function dispatchWithRetry<TContext, I, O>({
   step,
   ctx,
@@ -740,7 +827,42 @@ function dispatchWithRetry<TContext, I, O>({
   if (!retry || step.kind === 'runCode') {
     return dispatch();
   }
+  const cassetteTurn = lane?.cassetteTurn;
+  const cassetteActive = cassetteTurn !== undefined && lane?.cassetteCollector === undefined;
+  const stepPath = lane?.currentPath() ?? '';
+
+  // On replay, reapply any recorded retry#<k> side-channel folds before attempt 0 runs.
+  const preloadedRetryKeys: string[] = [];
+  if (cassetteActive && cassetteTurn.recorded && !isCassetteTainted(lane!)) {
+    const prefix = `${stepPath}/retry#`;
+    const retryKeys = Object.keys(cassetteTurn.recorded.entries)
+      .filter((k) => k.startsWith(prefix))
+      .sort((a, b) => Number(a.slice(prefix.length)) - Number(b.slice(prefix.length)));
+    for (const rk of retryKeys) {
+      const entry = cassetteTurn.recorded.entries[rk];
+      if (entry) {
+        cassetteTurn.readPaths.add(rk);
+        preloadedRetryKeys.push(rk);
+        reapplyCassetteSideChannels({
+          ctx: lane!,
+          entry,
+        });
+      }
+    }
+  }
+
   let rewind: (() => Promise<void>) | undefined;
+  let itemStart = 0;
+  let beforeLayers: Map<string, unknown> | undefined;
+  let beforeCwd:
+    | {
+        cwd: string;
+        previousCwd?: string;
+      }
+    | undefined;
+  let beforeMeta: unknown;
+  const currentRetryKeys = new Set<string>();
+
   return retryStep({
     stepId: step.id,
     ctx,
@@ -752,6 +874,68 @@ function dispatchWithRetry<TContext, I, O>({
       await release();
       if (attempt > 0) {
         await rewind?.();
+        if (cassetteActive && lane) {
+          lane.resetBoundaryOrdinals();
+          for (const rk of preloadedRetryKeys) {
+            if (!currentRetryKeys.has(rk)) {
+              cassetteTurn.readPaths.delete(rk);
+            }
+          }
+          cassetteTurn.dropSubtree(stepPath, false, (key) => currentRetryKeys.has(key));
+          if (lane.contextNamespace === undefined) {
+            const appendedItems = lane.itemLog.items.slice(itemStart);
+            const layerWrites = beforeLayers ? diffAncestorLayerStates(lane, beforeLayers) : [];
+            const cwdChanged =
+              beforeCwd !== undefined &&
+              (lane.cwdState.cwd !== beforeCwd.cwd ||
+                lane.cwdState.previousCwd !== beforeCwd.previousCwd);
+            const metaChanged = !deepEqualStructural(beforeMeta, lane.lastStepMeta);
+            if (appendedItems.length > 0 || layerWrites.length > 0 || cwdChanged || metaChanged) {
+              const retryPath = `${stepPath}/retry#${attempt}`;
+              const req = {
+                attempt,
+              };
+              currentRetryKeys.add(retryPath);
+              cassetteTurn.record({
+                path: retryPath,
+                stepId: step.id,
+                kind: 'retry',
+                request: req,
+                requestHash: fingerprintRequest(req),
+                output: null,
+                ...(layerWrites.length > 0 && {
+                  layerWrites,
+                }),
+                ...(metaChanged &&
+                  lane.lastStepMeta !== undefined && {
+                    lastStepMeta: lane.lastStepMeta,
+                  }),
+                ...(cwdChanged && {
+                  cwd: {
+                    cwd: lane.cwdState.cwd,
+                    ...(lane.cwdState.previousCwd !== undefined && {
+                      previousCwd: lane.cwdState.previousCwd,
+                    }),
+                  },
+                }),
+                ...(appendedItems.length > 0 && {
+                  appendedItems,
+                }),
+              });
+            }
+          }
+        }
+      }
+      if (cassetteActive && lane && lane.contextNamespace === undefined) {
+        itemStart = lane.itemLog.items.length;
+        beforeLayers = snapshotAncestorLayerStates(lane);
+        beforeCwd = {
+          cwd: lane.cwdState.cwd,
+          ...(lane.cwdState.previousCwd !== undefined && {
+            previousCwd: lane.cwdState.previousCwd,
+          }),
+        };
+        beforeMeta = lane.lastStepMeta;
       }
       return dispatch();
     },

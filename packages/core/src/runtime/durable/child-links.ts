@@ -16,7 +16,7 @@ import type {
   StorageAdapter,
   SubprocessAdapter,
 } from '@noetic-tools/types';
-import { frameworkCast } from '@noetic-tools/types';
+import { frameworkCast, realHarnessOf } from '@noetic-tools/types';
 import { z } from 'zod';
 import { ContextImpl, rootIdOf } from '../context-impl';
 
@@ -44,21 +44,22 @@ export function runsInProcess(adapter: SubprocessAdapter): boolean {
 const ranBy = new WeakMap<object, Map<string, SubprocessAdapter>>();
 
 function noteAdapter(harness: object, childId: string, adapter: SubprocessAdapter): void {
-  const children = ranBy.get(harness) ?? new Map<string, SubprocessAdapter>();
+  const real = realHarnessOf(harness);
+  const children = ranBy.get(real) ?? new Map<string, SubprocessAdapter>();
   children.set(childId, adapter);
-  ranBy.set(harness, children);
+  ranBy.set(real, children);
 }
 
 /** @internal The out-of-process adapters `harness` has dispatched a child through. */
 export function adaptersUsedBy(harness: object): ReadonlyArray<SubprocessAdapter> {
   return [
-    ...new Set(ranBy.get(harness)?.values()),
+    ...new Set(ranBy.get(realHarnessOf(harness))?.values()),
   ];
 }
 
 /** @internal The adapter `harness` dispatched the child `childId` through, when it did. */
 export function adapterOfChild(harness: object, childId: string): SubprocessAdapter | undefined {
-  return ranBy.get(harness)?.get(childId);
+  return ranBy.get(realHarnessOf(harness))?.get(childId);
 }
 
 //#endregion

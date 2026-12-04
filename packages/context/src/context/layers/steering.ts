@@ -317,7 +317,7 @@ export function steering(config: SteeringConfig) {
 
         const entry: LedgerEntry = {
           kind: LedgerEntryKind.ToolCall,
-          timestamp: Date.now(),
+          timestamp: ctx.now?.() ?? Date.now(),
           toolName,
           toolArgs,
           ruleId: decision.action !== SteeringAction.Allow ? 'steering' : undefined,

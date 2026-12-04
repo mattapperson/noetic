@@ -148,6 +148,8 @@ function formatMessage(error: NoeticError): string {
       return `Held call '${error.callId}' refused the answer: ${error.reason}`;
     case 'verify_act_failed':
       return `Verify '${error.stepId}' act failed: ${error.cause.message}`;
+    case 'replay_diverged':
+      return `Cassette replay diverged for thread '${error.threadId}'${error.path ? ` at '${error.path}'` : ''}: ${error.reason}`;
     default: {
       const _exhaustive: never = error;
       void _exhaustive;

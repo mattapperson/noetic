@@ -5,11 +5,11 @@
 import { describe, expect, test } from 'bun:test';
 import assert from 'node:assert';
 import type { ApproveToolCallParams, ExternalChannel } from '@noetic-tools/types';
-import { frameworkCast, NoeticErrorImpl } from '@noetic-tools/types';
+import { frameworkCast, NoeticErrorImpl, registerHarnessFacade } from '@noetic-tools/types';
 import { z } from 'zod';
 import { fromAiSdkTool } from '../src/ai-tools';
 import type { ApprovalRequest, HeldApprovalHarness } from '../src/approvals';
-import { answerApproval, approvalRequests, chatApprover } from '../src/approvals';
+import { answerApproval, approvalRequests, chatApprover, noteWaiting } from '../src/approvals';
 
 interface Sent {
   channel: string;
@@ -263,6 +263,34 @@ describe('answerApproval', () => {
       }),
     ).toBe(false);
     expect(executed).toEqual([]);
+  });
+
+  test('delivers a channel decision when noteWaiting was called on a registered harness facade', async () => {
+    const sent: unknown[] = [];
+    const real = frameworkCast<HeldApprovalHarness>({
+      getChannelHandle: () => ({
+        closed: false,
+        send: (value: unknown) => {
+          sent.push(value);
+        },
+      }),
+    });
+    const facade = new Proxy(real, {});
+    registerHarnessFacade(facade, real);
+    const done = noteWaiting(facade, click.requestId);
+    try {
+      expect(
+        await answerApproval({
+          harness: real,
+          decision: click,
+        }),
+      ).toBe(true);
+      expect(sent).toEqual([
+        click,
+      ]);
+    } finally {
+      done();
+    }
   });
 });
 

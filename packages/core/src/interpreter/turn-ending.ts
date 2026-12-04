@@ -18,6 +18,7 @@ export const TURN_ENDING_KINDS: ReadonlySet<string> = new Set([
   'acp_outcome_unknown',
   'connection_outcome_unknown',
   'subprocess_outcome_unknown',
+  'replay_diverged',
 ]);
 
 function endingIn(error: NoeticError): NoeticError | undefined {

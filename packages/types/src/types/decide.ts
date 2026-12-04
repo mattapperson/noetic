@@ -216,6 +216,8 @@ export interface DecideResponse {
     outputTokens: number;
   };
   cost?: number;
+  /** Out-of-pocket cost billed for this call (`0` on cassette replay). */
+  billedCost?: number;
 }
 
 /** @public Decision metadata recorded on `ctx.lastStepMeta.decision`. */

@@ -800,7 +800,7 @@ function buildPlanHooks(options: PlanLayerOptions): ContextLayer<PlanState>['hoo
       };
     },
 
-    async onComplete({ state, outcome }) {
+    async onComplete({ state, outcome, ctx }) {
       if (state.phase !== PlanPhase.Executing) {
         return;
       }
@@ -812,7 +812,7 @@ function buildPlanHooks(options: PlanLayerOptions): ContextLayer<PlanState>['hoo
           executionLog: trimExecutionLog([
             ...state.executionLog,
             {
-              timestamp: Date.now(),
+              timestamp: ctx.now?.() ?? Date.now(),
               version: state.version,
               outcome,
             },

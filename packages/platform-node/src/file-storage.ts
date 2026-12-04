@@ -74,6 +74,12 @@ export interface CreateFileStorageOptions {
    * parent components). Defaults to `~/.noetic/checkpoints` when omitted.
    */
   root?: string;
+  /**
+   * Pretty-print JSON with 2-space indentation and a trailing newline so stored
+   * cassette files produce clean, line-by-line git diffs. Applied consistently
+   * to both `set` and `swap`. Default `false`.
+   */
+  pretty?: boolean;
 }
 
 function defaultRoot(): string {
@@ -200,7 +206,12 @@ function ensureDir(dir: string): void {
  */
 export function createFileStorage(options: CreateFileStorageOptions = {}): StorageAdapter {
   const root = options.root ?? defaultRoot();
+  const pretty = options.pretty ?? false;
   ensureDir(root);
+
+  function encode(value: unknown): string {
+    return pretty ? `${JSON.stringify(value, null, 2)}\n` : JSON.stringify(value);
+  }
 
   function readKey<T>(key: string): T | null {
     const file = keyToPath(root, key);
@@ -226,22 +237,74 @@ export function createFileStorage(options: CreateFileStorageOptions = {}): Stora
     renameSync(tmp, file);
   }
 
+  function jsonValuesEqual(a: unknown, b: unknown): boolean {
+    if (Object.is(a, b)) {
+      return true;
+    }
+    if (typeof a !== typeof b || a === null || b === null || typeof a !== 'object') {
+      return false;
+    }
+    if (Array.isArray(a)) {
+      if (!Array.isArray(b) || a.length !== b.length) {
+        return false;
+      }
+      for (let i = 0; i < a.length; i++) {
+        if (!jsonValuesEqual(a[i], b[i])) {
+          return false;
+        }
+      }
+      return true;
+    }
+    if (Array.isArray(b)) {
+      return false;
+    }
+    const aRec = typedCast<Record<string, unknown>>(a);
+    const bRec = typedCast<Record<string, unknown>>(b);
+    const aKeys = Object.keys(aRec);
+    const bKeys = Object.keys(bRec);
+    if (aKeys.length !== bKeys.length) {
+      return false;
+    }
+    for (const key of aKeys) {
+      if (!Object.hasOwn(bRec, key) || !jsonValuesEqual(aRec[key], bRec[key])) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   return {
     async get<T>(key: string): Promise<T | null> {
       return readKey<T>(key);
     },
     // Compare-and-set under a per-key lock directory, so two processes sharing
-    // `root` cannot both win. Values compare by their JSON encoding.
+    // `root` cannot both win. Values compare structurally after JSON parsing,
+    // so formatting changes (pretty vs compact, CRLF, key order) do not cause
+    // spurious mismatches.
     async swap<T>(key: string, prev: T | null, next: T): Promise<boolean> {
       ensureDir(root);
       const file = keyToPath(root, key);
       return withLock(`${file}.lock`, () => {
         const stored = existsSync(file) ? readFileSync(file, 'utf8') : '';
-        const expected = prev === null ? '' : JSON.stringify(prev);
-        if (stored !== expected) {
-          return false;
+        if (prev === null) {
+          if (stored.length !== 0) {
+            return false;
+          }
+        } else {
+          if (stored.length === 0) {
+            return false;
+          }
+          let parsedStored: unknown;
+          try {
+            parsedStored = JSON.parse(stored);
+          } catch {
+            return false;
+          }
+          if (!jsonValuesEqual(parsedStored, JSON.parse(JSON.stringify(prev)))) {
+            return false;
+          }
         }
-        writeKey(file, JSON.stringify(next));
+        writeKey(file, encode(next));
         return true;
       });
     },
@@ -253,7 +316,7 @@ export function createFileStorage(options: CreateFileStorageOptions = {}): Stora
       // file found on restart" window to the rename itself. On crash mid-
       // write the main file either still holds the previous value, or the
       // rename completed.
-      writeFileSync(tmp, JSON.stringify(value));
+      writeFileSync(tmp, encode(value));
       // `renameSync` is the atomic step on POSIX filesystems.
       renameSync(tmp, file);
     },

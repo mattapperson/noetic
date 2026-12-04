@@ -28,7 +28,7 @@ import { z } from 'zod';
 import { stepPathOf } from '../connections/durability';
 import type { ResolvedConnection } from '../connections/registry-types';
 import { createInMemoryArtifactStore } from '../runtime/in-memory-artifact-store';
-import { harnessInternal } from '../util/harness-internals';
+import { harnessInternal, realHarnessOf } from '../util/harness-internals';
 import { idempotencyKeyFor, runRootOf } from './connection-steps';
 
 //#region Constants
@@ -181,7 +181,7 @@ export function artifactsOf(ctx: Context): ArtifactStore {
   if (configured) {
     return configured;
   }
-  const key = frameworkCast<object>(ctx.harness);
+  const key = frameworkCast<object>(realHarnessOf(ctx.harness));
   const existing = FALLBACK_STORES.get(key);
   if (existing) {
     return existing;

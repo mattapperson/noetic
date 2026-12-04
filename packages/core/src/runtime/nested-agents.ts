@@ -4,16 +4,19 @@
  * turn runs in this process.
  */
 
+import { realHarnessOf } from '../util/harness-internals';
+
 /** Stops one nested agent, the turn that runs it going on: false when it has already stopped. */
 type Stop = () => Promise<boolean>;
 
 const registries = new WeakMap<object, Map<string, Stop>>();
 
 function registryOf(harness: object): Map<string, Stop> {
-  let registry = registries.get(harness);
+  const real = realHarnessOf(harness);
+  let registry = registries.get(real);
   if (!registry) {
     registry = new Map();
-    registries.set(harness, registry);
+    registries.set(real, registry);
   }
   return registry;
 }
@@ -31,6 +34,6 @@ export function offerStop(harness: object, scopeId: string, stop: Stop): () => v
 
 /** Stop the nested agent `scopeId`: false when no running turn here offers to, or it already stopped. */
 export async function stopNestedAgent(harness: object, scopeId: string): Promise<boolean> {
-  const stop = registries.get(harness)?.get(scopeId);
+  const stop = registries.get(realHarnessOf(harness))?.get(scopeId);
   return stop ? await stop() : false;
 }

@@ -307,6 +307,7 @@ interface Tool<I extends StandardSchemaV1 = StandardSchemaV1, O extends Standard
     toolCtx: ToolExecutionContext,
   ) => Promise<InferSchemaOutput<O>> | AsyncGenerator<unknown, InferSchemaOutput<O>>;
   needsApproval?: boolean;  // every call needs the harness approver's go-ahead; see below
+  version?: string;         // optional version tag included in cassette fingerprints (39-cassette-replay)
   toModelOutput?: (result: InferSchemaOutput<O>, args: InferSchemaOutput<I>) => ToolModelOutput;  // see below
   context?: ToolContextDeclaration;
   presentation?: ToolPresentationDeclaration<I, O>;  // how a call presents to a host; see below

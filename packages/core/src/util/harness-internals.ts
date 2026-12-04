@@ -6,7 +6,7 @@
  * not exported from any package entry point.
  */
 
-import { frameworkCast } from '@noetic-tools/types';
+import { frameworkCast, realHarnessOf, registerHarnessFacade } from '@noetic-tools/types';
 
 //#region Types
 
@@ -37,10 +37,13 @@ const INTERNALS = new WeakMap<object, Partial<HarnessInternalSlots>>();
 
 //#region Public API
 
+export { realHarnessOf, registerHarnessFacade };
+
 /** Records internal slots of a harness, merged over any it already has. */
 export function setHarnessInternals(harness: object, slots: Partial<HarnessInternalSlots>): void {
-  INTERNALS.set(harness, {
-    ...INTERNALS.get(harness),
+  const real = realHarnessOf(harness);
+  INTERNALS.set(real, {
+    ...INTERNALS.get(real),
     ...slots,
   });
 }
@@ -53,7 +56,8 @@ export function harnessInternal<T>(harness: unknown, key: HarnessInternalKey): T
   if (typeof harness !== 'object' || harness === null) {
     return undefined;
   }
-  const value = INTERNALS.get(harness)?.[key];
+  const real = realHarnessOf(harness);
+  const value = INTERNALS.get(real)?.[key];
   if (value === undefined) {
     return undefined;
   }

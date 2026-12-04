@@ -85,6 +85,8 @@ export interface ExecCtxOverrides {
   cost?: number;
   /** Execution id to scope `readLayerState` to (defaults to `ctx.id`). */
   readLayerStateId?: string;
+  /** Optional harness override (e.g. per-call tool facade in cassette mode). */
+  harness?: Context['harness'];
 }
 
 /**
@@ -93,6 +95,7 @@ export interface ExecCtxOverrides {
  * spawn interpreter.
  */
 export function contextToExecCtx(ctx: Context, overrides?: ExecCtxOverrides): ExecutionContext {
+  const harness = overrides?.harness ?? ctx.harness;
   const readLayerStateId = overrides?.readLayerStateId ?? ctx.id;
   const exec: ExecutionContext = {
     executionId: overrides?.executionId ?? ctx.id,
@@ -109,19 +112,25 @@ export function contextToExecCtx(ctx: Context, overrides?: ExecCtxOverrides): Ex
       output: ctx.tokens.output,
     },
     cost: overrides?.cost ?? ctx.cost,
-    fs: ctx.harness.fs,
-    shell: ctx.harness.shell,
-    adapters: ctx.harness.adapters,
+    fs: harness.fs,
+    shell: harness.shell,
+    adapters: harness.adapters,
     callModel: overrides?.callModel,
-    approve: approverOf(ctx),
+    approve: approverOf(ctx, harness),
     tokenize: estimateTokens,
     trace: {
       setAttribute: (key, value) => ctx.span.setAttribute(key, value),
       addEvent: (name, attributes) => ctx.span.addEvent(name, attributes),
       createSpan: (name) => openSpan(ctx, name),
     },
+    ...(ctx.contentNow !== undefined && {
+      now: ctx.contentNow,
+    }),
+    ...(ctx.contentTzOffsetMinutes !== undefined && {
+      tzOffsetMinutes: ctx.contentTzOffsetMinutes,
+    }),
     readLayerState: <T>(layerId: string): T | undefined =>
-      ctx.harness.getLayerState<T>(
+      harness.getLayerState<T>(
         ctx.contextNamespace === undefined ? readLayerStateId : layerStateId(ctx),
         layerId,
       ),
@@ -137,8 +146,8 @@ export function contextToExecCtx(ctx: Context, overrides?: ExecCtxOverrides): Ex
 }
 
 /** The harness's approval seam, bound to `ctx`, when the harness has one. */
-function approverOf(ctx: Context): ExecutionContext['approve'] {
-  const approve = ctx.harness.approve?.bind(ctx.harness);
+function approverOf(ctx: Context, harness: Context['harness']): ExecutionContext['approve'] {
+  const approve = harness.approve?.bind(harness);
   if (!approve) {
     return undefined;
   }

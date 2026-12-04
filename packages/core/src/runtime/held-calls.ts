@@ -25,6 +25,7 @@ import type {
 } from '@noetic-tools/types';
 import { NoeticErrorImpl } from '@noetic-tools/types';
 import { z } from 'zod';
+import { realHarnessOf } from '../util/harness-internals';
 import { emitFrameworkEvent, getBroadcaster } from './broadcaster-utils';
 import { ContextImpl, rootIdOf } from './context-impl';
 import { hashStepInput } from './durable/step-ledger';
@@ -368,6 +369,58 @@ export class HeldCalls {
       }
     }
     return found;
+  }
+
+  private readonly activeWaiters = new Map<symbol, string>();
+  private readonly waiterListeners = new Set<() => void>();
+
+  /** Register a context currently suspended in `waitOnHeldCalls` (waiting on a non-overdue hold). */
+  enterActiveWaiter(threadId: string): () => void {
+    const token = Symbol('held-waiter');
+    this.activeWaiters.set(token, threadId);
+    this.notifyWaiterChange();
+    return () => {
+      this.activeWaiters.delete(token);
+    };
+  }
+
+  /** Thread ids currently suspended inside `waitOnHeldCalls` waiting on a person or future deadline. */
+  activeWaiterThreads(): ReadonlySet<string> {
+    return new Set(this.activeWaiters.values());
+  }
+
+  /** Notify close-drain listeners that a held-call waiter or blocked-on edge was added. */
+  notifyWaiterChange(): void {
+    for (const listener of [
+      ...this.waiterListeners,
+    ]) {
+      listener();
+    }
+  }
+
+  /** Resolves the next time a held-call waiter or blocked-on edge is registered. */
+  whenWaiterAdded(): {
+    promise: Promise<void>;
+    cancel: () => void;
+  } {
+    let listener: (() => void) | undefined;
+    const promise = new Promise<void>((resolve) => {
+      listener = () => {
+        if (listener) {
+          this.waiterListeners.delete(listener);
+        }
+        resolve();
+      };
+      this.waiterListeners.add(listener);
+    });
+    return {
+      promise,
+      cancel: () => {
+        if (listener) {
+          this.waiterListeners.delete(listener);
+        }
+      },
+    };
   }
 
   /**
@@ -797,15 +850,16 @@ const stores = new WeakMap<object, HeldCalls>();
 
 /** @internal The held calls of `harness`, over its storage and clock. */
 export function heldCallsOf(harness: HoldHost): HeldCalls {
-  const existing = stores.get(harness);
+  const real = realHarnessOf(harness);
+  const existing = stores.get(real);
   if (existing) {
     return existing;
   }
   const created = new HeldCalls(
-    harness.config.storage ?? createInMemoryStorage(),
-    () => harness.config.now?.() ?? Date.now(),
+    real.config.storage ?? createInMemoryStorage(),
+    () => real.config.now?.() ?? Date.now(),
   );
-  stores.set(harness, created);
+  stores.set(real, created);
   return created;
 }
 
@@ -849,6 +903,7 @@ export async function waitOnHeldCalls(opts: {
   // Listen before reading: an answer that lands in between must still wake this.
   const listening = holds.listen(executionId, signal);
   let stopWaiting: (() => void) | undefined;
+  let stopActiveWaiter: (() => void) | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     let earliest = Number.POSITIVE_INFINITY;
@@ -861,13 +916,17 @@ export async function waitOnHeldCalls(opts: {
         earliest = Math.min(earliest, record.dueAt);
       }
     }
+    const untilDue = earliest - holds.now();
+    if (untilDue <= 0) {
+      return;
+    }
     stopWaiting =
       opts.park === false
         ? undefined
         : impl?.ledger?.parking.wait(impl.currentDispatch()?.path, earliest);
+    stopActiveWaiter = holds.enterActiveWaiter(ctx.threadId);
     // Another process answering cannot wake this one, so shared storage is read again
     // every so often. A deadline wakes it too.
-    const untilDue = earliest - holds.now();
     const wakeIn = Math.min(untilDue, holds.shared ? HELD_POLL_MS : Number.POSITIVE_INFINITY);
     await Promise.race([
       listening.changed,
@@ -879,6 +938,7 @@ export async function waitOnHeldCalls(opts: {
     ]);
   } finally {
     clearTimeout(timer);
+    stopActiveWaiter?.();
     stopWaiting?.();
     listening.stop();
   }
@@ -1182,7 +1242,7 @@ function messageOf(e: unknown): string {
 }
 
 /** True once a hold with a `deny` deadline has run out. */
-export function isOverdue(record: HeldRecord, now: number): boolean {
+export function isOverdue(record: Pick<HeldRecord, 'dueAt' | 'onDue'>, now: number): boolean {
   return record.dueAt !== undefined && record.onDue !== 'keep' && record.dueAt <= now;
 }
 

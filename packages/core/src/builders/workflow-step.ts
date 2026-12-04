@@ -25,6 +25,7 @@ import type {
 } from '@noetic-tools/types';
 import { frameworkCast, NoeticConfigError } from '@noetic-tools/types';
 import type { ExpressionLimits } from '../expression/jsonata';
+import { realHarnessOf } from '../util/harness-internals';
 import { flowFrom } from './flow-source';
 import { outputText } from './output-text';
 import { spawn } from './spawn-builder';
@@ -175,10 +176,11 @@ function workflowStep(opts: WorkflowOpts): StepRunCode<ContextData, string, stri
           hint: 'Execute this step via AgentHarness.run() or ensure ctx.harness is set.',
         });
       }
+      const realHarness = realHarnessOf(harness);
       const executeStep: ExecuteStepFn = frameworkCast(harness.run.bind(harness));
-      if (!cached || cached.harness !== harness) {
+      if (!cached || cached.harness !== realHarness) {
         cached = {
-          harness,
+          harness: realHarness,
           step: hydrate(opts, executeStep),
         };
       }

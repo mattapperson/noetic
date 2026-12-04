@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'bun:test';
 import type { StreamEvent } from '@noetic-tools/types';
-import { EventBroadcaster } from '../../src/runtime/event-broadcaster';
+import { EventBroadcaster, withBroadcastParkHook } from '../../src/runtime/event-broadcaster';
 
 function textDelta(text: string): StreamEvent {
   return {
@@ -363,5 +363,85 @@ describe('BroadcastIterator pipelined next() (C9)', () => {
       bc.emit(textDelta('late'));
       expect(heard).toEqual([]);
     });
+  });
+});
+
+describe('withBroadcastParkHook', () => {
+  function counting(): {
+    onPark: () => () => void;
+    parked: () => number;
+    released: () => number;
+  } {
+    let parked = 0;
+    let released = 0;
+    return {
+      onPark: () => {
+        parked += 1;
+        return () => {
+          released += 1;
+        };
+      },
+      parked: () => parked,
+      released: () => released,
+    };
+  }
+
+  it('calls the hook only when next() parks, and releases it when an event arrives', async () => {
+    const bc = new EventBroadcaster();
+    const hook = counting();
+    const iter = withBroadcastParkHook(hook.onPark, () => bc[Symbol.asyncIterator]());
+
+    bc.emit(textDelta('buffered'));
+    await iter.next();
+    expect(hook.parked()).toBe(0);
+
+    const parked = iter.next();
+    await Promise.resolve();
+    expect(hook.parked()).toBe(1);
+    expect(hook.released()).toBe(0);
+
+    bc.emit(textDelta('late'));
+    expect((await parked).value?.data.delta).toBe('late');
+    expect(hook.released()).toBe(1);
+  });
+
+  it('releases a parked hook when the stream completes, errors, or the reader leaves', async () => {
+    const ends: Array<(bc: EventBroadcaster, iter: AsyncIterator<StreamEvent>) => void> = [
+      (bc) => bc.complete(),
+      (bc) => bc.error(new Error('boom')),
+      (_bc, iter) => void iter.return?.(),
+    ];
+    for (const end of ends) {
+      const bc = new EventBroadcaster();
+      const hook = counting();
+      const iter = withBroadcastParkHook(hook.onPark, () => bc[Symbol.asyncIterator]());
+      const parked = iter.next().catch(() => undefined);
+      await Promise.resolve();
+      expect(hook.parked()).toBe(1);
+      end(bc, iter);
+      await parked;
+      expect(hook.released()).toBe(1);
+    }
+  });
+
+  it('gives no hook to an iterator opened outside it, and puts the outer hook back', async () => {
+    const bc = new EventBroadcaster();
+    const outer = counting();
+    const inner = counting();
+    const viaOuter = withBroadcastParkHook(outer.onPark, () => {
+      withBroadcastParkHook(inner.onPark, () => undefined);
+      return bc[Symbol.asyncIterator]();
+    });
+    const plain = bc[Symbol.asyncIterator]();
+
+    const waits = [
+      viaOuter.next(),
+      plain.next(),
+    ];
+    await Promise.resolve();
+    expect(outer.parked()).toBe(1);
+    expect(inner.parked()).toBe(0);
+    bc.complete();
+    await Promise.all(waits);
   });
 });

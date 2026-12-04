@@ -1,5 +1,6 @@
 import { frameworkCast } from '@noetic-tools/types';
 import { acpSessionsOf } from '../runtime/acp-session-store';
+import { taintCassette } from '../runtime/durable/cassette-helpers';
 import {
   keepChildNamespaces,
   restoreChildNamespaces,
@@ -199,6 +200,9 @@ export async function executeSpawn<TContext, I, O>(
         input,
         frameworkCast<Context<TContext>>(childCtx),
       );
+      if (childCtx.cassetteTainted) {
+        taintCassette(baseCtx);
+      }
 
       // Pipeline result through layer onReturn hooks
       if (!hasLayers || !parentExecutionCtx) {
@@ -221,6 +225,9 @@ export async function executeSpawn<TContext, I, O>(
     }
     throw error;
   } finally {
+    if (childCtx.cassetteTainted) {
+      taintCassette(baseCtx);
+    }
     // Clean up child execution state to prevent memory leaks — runs on success and error
     try {
       await closeChildNamespaces(childCtx);

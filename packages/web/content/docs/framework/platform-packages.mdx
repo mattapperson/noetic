@@ -44,7 +44,7 @@ const harness = new AgentHarness({
 | `createLocalSubprocessAdapter(options?)` | A `SubprocessAdapter` for this machine. It runs steps in a child runtime, runs commands to completion, and — through `open` — starts a process and holds its stdio, which is how an [ACP agent](/docs/framework/acp-agents) runs. See [Local subprocess adapter](#local-subprocess-adapter). |
 | `createWebSocketSubprocessAdapter({ url, token, ca? })` | A `SubprocessAdapter` whose processes run through a [remote runner](/docs/framework/acp-agents#where-the-agent-runs) (`noetic-acp serve`) dialled over WebSocket. Every upgrade carries the bearer token; `ws://` is allowed only to a loopback host. |
 | `createCommandSubprocessAdapter({ command, args, env? })` | The same, for a runner started by a local command and spoken to over its stdio: `ssh host npx -y @noetic-tools/acp serve --stdio`, `docker exec -i ctr noetic-acp serve --stdio`. |
-| `createFileStorage()` | A file-backed `StorageAdapter`, for [durable execution](/docs/framework/durability). |
+| `createFileStorage({ root, pretty })` | A file-backed `StorageAdapter`, for [durable execution](/docs/framework/durability) and [cassette replay](/docs/framework/durability#cassette-replay-mode). Pass `pretty: true` to pretty-print JSON files for clean diffs. |
 | `createSqliteStorage({ database, table? })` | A `StorageAdapter` over one SQLite table. Pass an open `bun:sqlite`, `node:sqlite` or `better-sqlite3` database; the package imports no driver. |
 | `createDurableOutboundQueue()` | The durable outbound frame queue for out-of-process runs. |
 | `AgentIpcServer` / `AgentIpcClient` | Per-task IPC for live chat with a running agent. |

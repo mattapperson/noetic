@@ -14,6 +14,20 @@ import type { OpenRouter } from '@openrouter/agent';
 import { extractOutputItems, itemsToInput } from '../adapters/openrouter';
 import { emitFrameworkEvent, getBroadcaster } from '../runtime/broadcaster-utils';
 import { drainsOf } from '../runtime/drain';
+import {
+  cassetteCollectorOf,
+  cassettePathOf,
+  cassetteTurnOf,
+  fingerprintToolList,
+  handleCassetteMiss,
+  isCassetteTainted,
+  safeSchemaFingerprint,
+} from '../runtime/durable/cassette-helpers';
+import {
+  canonicalizeItems,
+  canonicalizeValue,
+  fingerprintRequest,
+} from '../runtime/durable/cassette-policy';
 import { markSpent } from '../util/spent';
 import { CallSpanCollector } from './call-span-collector';
 import { CallSpend } from './call-spend';
@@ -114,6 +128,61 @@ export class AgentHarnessModelCaller {
     }
   }
 
+  /** Emit replayed model items on the broadcaster: `item_appended` plus synthetic text/reasoning deltas (with `itemId`, no `outputIndex`). */
+  private emitCassetteReplayItems(ctx: Context | undefined, items: readonly Item[]): void {
+    const broadcaster = getBroadcaster(ctx);
+    for (const item of items) {
+      this.emitItemAppended(ctx, item);
+      if (!broadcaster) {
+        continue;
+      }
+      const itemId = 'id' in item && typeof item.id === 'string' ? item.id : 'cassette';
+      if (item.type === 'message' && item.role === 'assistant' && Array.isArray(item.content)) {
+        for (const part of item.content) {
+          if (
+            part &&
+            typeof part === 'object' &&
+            'type' in part &&
+            part.type === 'output_text' &&
+            'text' in part &&
+            typeof part.text === 'string' &&
+            part.text.length > 0
+          ) {
+            broadcaster.emit({
+              source: 'sdk',
+              type: 'response.output_text.delta',
+              data: {
+                itemId,
+                delta: part.text,
+              },
+            });
+          }
+        }
+      } else if (item.type === 'reasoning') {
+        const text =
+          'summary' in item && Array.isArray(item.summary)
+            ? item.summary
+                .map((s) =>
+                  s && typeof s === 'object' && 'text' in s && typeof s.text === 'string'
+                    ? s.text
+                    : '',
+                )
+                .join('')
+            : '';
+        if (text.length > 0) {
+          broadcaster.emit({
+            source: 'sdk',
+            type: 'response.reasoning.delta',
+            data: {
+              itemId,
+              delta: text,
+            },
+          });
+        }
+      }
+    }
+  }
+
   /** What the tool-round functions need from this caller. */
   private toolRoundScope(): ToolRoundScope {
     return {
@@ -127,6 +196,59 @@ export class AgentHarnessModelCaller {
     if (!this.opts.callModelOverride) {
       throw new Error('No callModel override configured.');
     }
+    const turn = request.ctx ? cassetteTurnOf(request.ctx) : undefined;
+    const cassetteActive = turn !== undefined && !cassetteCollectorOf(request.ctx!);
+    const stepPath = request.ctx ? cassettePathOf(request.ctx) : '';
+    const stepId = request.nodeId ?? 'callModel';
+    const cassettePath = stepPath ? `${stepPath}/call` : 'call';
+    const itemSchemas = buildItemSchemaRegistry({
+      base: this.opts.itemSchemas,
+      layers: request.layers,
+      tools: request.tools,
+    });
+    const canonicalReq = cassetteActive
+      ? canonicalizeValue({
+          model: request.model,
+          instructions: request.instructions,
+          input: canonicalizeItems(request.items),
+          tools: fingerprintToolList(request.tools),
+          toolChoice: request.toolChoice,
+          allowedToolNames: request.allowedToolNames,
+          serverTools: request._serverTools,
+          outputJsonSchema: request.outputJsonSchema ?? safeSchemaFingerprint(request.outputSchema),
+          params: request.params,
+        })
+      : undefined;
+
+    if (cassetteActive) {
+      const lookup = turn.lookup({
+        path: cassettePath,
+        stepId,
+        kind: 'callModel',
+        request: canonicalReq,
+        tainted: isCassetteTainted(request.ctx!),
+      });
+      if (lookup.hit) {
+        const recorded = frameworkCast<LLMResponse>(lookup.entry.output);
+        const parsedItems = itemSchemas.parseMany(recorded.items);
+        this.emitCassetteReplayItems(request.ctx, parsedItems);
+        return {
+          ...recorded,
+          items: parsedItems,
+          billedCost: 0,
+        };
+      }
+      handleCassetteMiss({
+        turn,
+        ctx: request.ctx!,
+        path: cassettePath,
+        stepId,
+        reason: lookup.reason,
+        expected: lookup.expected,
+        actual: canonicalReq,
+      });
+    }
+
     const spans = this.newSpanCollector(request);
     const modelSpan = spans.startModelSpan(request.model);
     const finished = drainsOf(request.ctx)?.track(request.ctx, {
@@ -159,16 +281,24 @@ export class AgentHarnessModelCaller {
         });
       }
       response = await this.opts.callModelOverride(request);
-      const itemSchemas = buildItemSchemaRegistry({
-        base: this.opts.itemSchemas,
-        layers: request.layers,
-        tools: request.tools,
-      });
-      spans.finishModelSpan(modelSpan, response.usage, response.cost);
-      return {
+      const parsed: LLMResponse = {
         ...response,
         items: itemSchemas.parseMany(response.items),
       };
+      spans.finishModelSpan(modelSpan, response.usage, response.cost);
+      if (cassetteActive) {
+        turn.record({
+          path: cassettePath,
+          stepId,
+          kind: 'callModel',
+          request: canonicalReq,
+          requestHash: fingerprintRequest(canonicalReq),
+          output: parsed,
+          usage: parsed.usage,
+          cost: parsed.cost,
+        });
+      }
+      return parsed;
     } finally {
       finished?.(
         response && {
@@ -191,7 +321,11 @@ export class AgentHarnessModelCaller {
     if (this.opts.callModelOverride) {
       return this.callOverriddenModel(request);
     }
-    const client = this.requireModelClient();
+    const cassetteActive =
+      request.ctx !== undefined &&
+      cassetteTurnOf(request.ctx) !== undefined &&
+      !cassetteCollectorOf(request.ctx);
+    const client = cassetteActive ? this.opts.client : this.requireModelClient();
     const spans = this.newSpanCollector(request);
     const spend = new CallSpend();
     const roundLedger = RoundLedger.open(request.ctx);
@@ -218,7 +352,7 @@ export class AgentHarnessModelCaller {
     roundLedger,
   }: {
     request: CallModelRequest;
-    client: OpenRouter;
+    client: OpenRouter | undefined;
     spans: CallSpanCollector;
     spend: CallSpend;
     roundLedger: RoundLedger | undefined;
@@ -275,6 +409,11 @@ export class AgentHarnessModelCaller {
     });
 
     const restaged = request.ctx?.contextNamespace === undefined ? undefined : new Set<string>();
+    const cassetteTurn = request.ctx ? cassetteTurnOf(request.ctx) : undefined;
+    const cassetteActive = cassetteTurn !== undefined && !cassetteCollectorOf(request.ctx!);
+    const cassetteStepPath = request.ctx ? cassettePathOf(request.ctx) : '';
+    const cassetteStepId = request.nodeId ?? 'callModel';
+    let firstAttemptInput: ReturnType<typeof itemsToInput> | undefined;
     while (!request.signal?.aborted) {
       const replayed = roundLedger?.take(round, replaySchemas);
       if (replayed) {
@@ -350,13 +489,103 @@ export class AgentHarnessModelCaller {
         }
       }
 
+      if (cassetteActive && !recoveryContinuation) {
+        firstAttemptInput = [
+          ...conversationInput,
+        ];
+      }
+      const roundCassettePath = cassetteStepPath
+        ? `${cassetteStepPath}/round#${round}`
+        : `round#${round}`;
+      const roundCanonicalReq = cassetteActive
+        ? canonicalizeValue({
+            model: request.model,
+            instructions: prepared.instructions,
+            input: canonicalizeItems(firstAttemptInput ?? conversationInput),
+            tools: fingerprintToolList(request.tools),
+            toolChoice: round === 0 ? prepared.toolChoice.first : prepared.toolChoice.rest,
+            allowedToolNames: request.allowedToolNames,
+            serverTools: request._serverTools,
+            textFormat,
+            params: request.params,
+          })
+        : undefined;
+
+      if (cassetteActive && !recoveryContinuation) {
+        const lookup = cassetteTurn.lookup({
+          path: roundCassettePath,
+          stepId: cassetteStepId,
+          kind: 'model_round',
+          request: roundCanonicalReq,
+          tainted: isCassetteTainted(request.ctx!),
+        });
+        if (lookup.hit) {
+          const recorded = frameworkCast<{
+            items: Item[];
+            usage?: {
+              inputTokens: number;
+              outputTokens: number;
+              cachedTokens?: number;
+            };
+            cost?: number;
+            serviceTier?: string;
+          }>(lookup.entry.output);
+          const roundItems = this.parseRoundItems(request, recorded.items);
+          this.emitCassetteReplayItems(request.ctx, roundItems);
+          if (recorded.usage || recorded.cost) {
+            spend.replay({
+              usage: recorded.usage ?? {
+                inputTokens: 0,
+                outputTokens: 0,
+              },
+              cost: recorded.cost ?? 0,
+            });
+          }
+          servedTier = recorded.serviceTier ?? servedTier;
+          prepared.emitIfAllowed('model_round_replayed', {
+            round,
+          });
+          allItems.push(...roundItems);
+          const ranTools = await runToolRound(this.toolRoundScope(), {
+            roundItems,
+            request,
+            prepared,
+            allItems,
+            conversationInput,
+            round,
+            spans,
+            modelSpan: null,
+            steers,
+            calls: roundLedger?.calls(round),
+          });
+          if (!ranTools && !steers?.hasStaged()) {
+            break;
+          }
+          if (!ranTools) {
+            replayOutput(conversationInput, roundItems);
+          }
+          round += 1;
+          continue;
+        }
+        handleCassetteMiss({
+          turn: cassetteTurn,
+          ctx: request.ctx!,
+          path: roundCassettePath,
+          stepId: cassetteStepId,
+          reason: lookup.reason,
+          expected: lookup.expected,
+          actual: roundCanonicalReq,
+        });
+      }
+
+      const liveClient = client ?? this.requireModelClient();
       const modelInput = recoveryContinuation
         ? withEphemeralContinueInput(conversationInput)
         : frameworkCast<OpenRouterAgent.Item[]>(conversationInput);
       const discard = prepared.broadcaster?.discardCompletions?.();
       const { sdkResponse, finishedItems, modelSpan } = await dispatchRound({
         request,
-        client,
+        client: liveClient,
         round,
         prepared,
         modelInput,
@@ -445,6 +674,25 @@ export class AgentHarnessModelCaller {
         itemCount: sdkResponse.output?.length ?? 0,
       });
       servedTier = sdkResponse.serviceTier ?? undefined;
+      if (cassetteActive) {
+        cassetteTurn.record({
+          path: roundCassettePath,
+          stepId: cassetteStepId,
+          kind: 'model_round',
+          request: roundCanonicalReq,
+          requestHash: fingerprintRequest(roundCanonicalReq),
+          output: {
+            items: roundItems,
+            usage: bill.usage,
+            cost: bill.cost,
+            ...(servedTier !== undefined && {
+              serviceTier: servedTier,
+            }),
+          },
+          usage: bill.usage,
+          cost: bill.cost,
+        });
+      }
       allItems.push(...roundItems);
 
       // As above: no cut record may land after a call of this round is recorded.

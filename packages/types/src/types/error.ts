@@ -208,4 +208,29 @@ export type NoeticError =
       cause: Error;
       /** The recorded verification run, when it could be stored. */
       run?: BlobRef;
+    }
+  | {
+      /**
+       * Cassette replay diverged from the recorded session, hit a blocked live call
+       * under `strict: true`, or hit an unreplayable stateful/effect prefix (spec 39).
+       */
+      kind: 'replay_diverged';
+      threadId: string;
+      path?: string;
+      stepId?: string;
+      reason:
+        | 'missing'
+        | 'step_changed'
+        | 'request_changed'
+        | 'schema_changed'
+        | 'unconsumed_entries'
+        | 'unconsumed_turns'
+        | 'live_call_blocked'
+        | 'effect_prefix_required'
+        | 'stateful_prefix_required'
+        | 'steer_unsupported';
+      diff?: {
+        expected: unknown;
+        actual: unknown;
+      };
     };

@@ -109,7 +109,7 @@ function observations(config?: ObservationsConfig): ContextLayer<ObservationsSta
 
 ## `temporal()`
 
-Non-atomic, LLM-backed long-term memory for time-anchored recall. Distills the conversation into a key-value ledger of timestamped facts and answers temporal queries on demand. Addresses the failure class that pure recall cannot fix: relative-date arithmetic and event ordering ("what did I do three weeks ago?").
+Non-atomic, LLM-backed long-term memory for time-anchored recall. Distills the conversation into a key-value ledger of timestamped facts and answers temporal queries on demand. Addresses the failure class that pure recall cannot fix: relative-date arithmetic and event ordering ("what did I do three weeks ago?"). When `ctx.now` and `ctx.tzOffsetMinutes` are provided (as under cassette replay, `39-cassette-replay`), `temporal()` uses them instead of wall-clock `Date.now()` across `recall`, `store`, `onItemAppend`, and `searchMemory` so prompts and extracted timestamps stay deterministic across machines and timezones.
 
 ```typescript
 interface TemporalFact { ts: string; fact: string }        // ts = ISO-8601

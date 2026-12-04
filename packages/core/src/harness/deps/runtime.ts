@@ -3,6 +3,43 @@ export { ChannelStore, warnToConsole } from '../../runtime/channel-store';
 export { ContextImpl, collectContextTree, laneBase, rootIdOf } from '../../runtime/context-impl';
 export { snapshotCwdState } from '../../runtime/cwd-helpers';
 export { Drains } from '../../runtime/drain';
+export {
+  ANY_CASSETTE_SESSION,
+  cassetteBlockedByOf,
+  cassetteCollectorOf,
+  cassettePathOf,
+  cassetteTurnOf,
+  createCassetteHarnessFacade,
+  createCassetteToolCollector,
+  DEFAULT_CASSETTE_THREAD_ID,
+  enterSuppressedCassetteLane,
+  fingerprintToolList,
+  handleCassetteMiss,
+  isCassetteTainted,
+  reapplyCassetteSideChannels,
+  safeSchemaFingerprint,
+  stepIdFromCassettePath,
+  taintCassette,
+  wrapHarnessForCassetteTracking,
+  wrapLayerStoreForCassette,
+} from '../../runtime/durable/cassette-helpers';
+export type {
+  CassetteConfig,
+  CassetteEntry,
+  CassetteToolCollector,
+} from '../../runtime/durable/cassette-policy';
+export {
+  asRecordedItems,
+  CassetteManager,
+  CassetteTurnSession,
+  canonicalizeItems,
+  canonicalizeValue,
+  fingerprintRequest,
+  persistBlobsInValue,
+  replayDivergedError,
+  restoreBlobsInValue,
+  safeCloneState,
+} from '../../runtime/durable/cassette-policy';
 export type { CheckpointStore } from '../../runtime/durable/checkpoint-store';
 export { createCheckpointStore } from '../../runtime/durable/checkpoint-store';
 export type {

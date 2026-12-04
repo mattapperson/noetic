@@ -109,6 +109,7 @@ The insight: six patterns (ReAct, Ralph Wiggum, Task Trees, A2A, Recursive LLMs,
 | `35-connections` | `connection()`, `step.call`, `step.wait`, `secret()`, `defineSource()`, `cron()`, `mcp()` | Named MCP-backed connections (browsers, devices, apps, chat, sources) as tools, steps, triggers and JSON nodes |
 | `36-connection-profiles` | `defineProfile`, `defineExtension`, `ui`/`screen`/`browser`/`app`/`device`/`chat` profiles | Shared, versioned vocabularies with vendor extensions |
 | `37-verification` | `step.verify`, `verifier()`, matchers (`net`, `ui`, …) | Evidence-backed verdicts over connections, implementing the Open Verification Protocol |
+| `39-cassette-replay` | `AgentHarnessOpts.cassette`, `CassetteConfig`, `Tool.version`, `replay_diverged` | Dev-tooling and deterministic CI cassette replay over isolated `cassette:*` storage |
 
 ## Dependency Graph
 

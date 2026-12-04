@@ -291,6 +291,7 @@ export { DEFAULT_TASK_POLL_MS, DEFAULT_WAKE_DEBOUNCE_MS } from './harness/park-w
 /** @public */
 export type {
   AfterFirstTurnContext,
+  CassetteConfig,
   CheckpointStore,
   CreateCheckpointStoreOptions,
   CreateNudgeMessageOpts,

@@ -3,6 +3,19 @@ import { frameworkCast } from '@noetic-tools/types';
 import { callDecide, decisionsServerUrl } from './decide-call';
 import { HTTPClient, OpenRouter, OpenRouterSdk } from './deps/adapters';
 import { someStep } from './deps/interpreter';
+import {
+  ContextImpl,
+  canonicalizeValue,
+  cassetteCollectorOf,
+  cassettePathOf,
+  cassetteTurnOf,
+  createCassetteToolCollector,
+  enterSuppressedCassetteLane,
+  fingerprintRequest,
+  handleCassetteMiss,
+  isCassetteTainted,
+  stepIdFromCassettePath,
+} from './deps/runtime';
 import type {
   AgentHarnessContract,
   CallModelRequest,
@@ -277,7 +290,77 @@ export class LlmGateway {
     }).callModel(request);
   }
 
-  decide(
+  async decide(
+    request: DecideRequest,
+    callModel: (request: CallModelRequest) => Promise<LLMResponse>,
+  ): Promise<DecideResponse> {
+    const ctx = request._billTo;
+    const turn = ctx ? cassetteTurnOf(ctx) : undefined;
+    const cassetteActive = turn !== undefined && !cassetteCollectorOf(ctx!);
+    if (cassetteActive && ctx) {
+      const basePath = cassettePathOf(ctx);
+      const ordinal =
+        ctx instanceof ContextImpl ? ctx.nextBoundaryOrdinal(`${basePath}/decide`) : 0;
+      const path = basePath ? `${basePath}/decide#${ordinal}` : `decide#${ordinal}`;
+      const stepId = stepIdFromCassettePath(basePath, 'decide');
+      const canonicalReq = canonicalizeValue({
+        model: request.model,
+        instructions: request.instructions,
+        state: request.state,
+        questions: request.questions,
+        samples: request.samples,
+        headersHash: request.headers
+          ? fingerprintRequest(canonicalizeValue(request.headers))
+          : undefined,
+      });
+      const lookup = turn.lookup({
+        path,
+        stepId,
+        kind: 'decide',
+        request: canonicalReq,
+        tainted: isCassetteTainted(ctx),
+      });
+      if (lookup.hit) {
+        const recorded = frameworkCast<DecideResponse>(lookup.entry.output);
+        return {
+          ...recorded,
+          billedCost: 0,
+        };
+      }
+      handleCassetteMiss({
+        turn,
+        ctx,
+        path,
+        stepId,
+        reason: lookup.reason,
+        expected: lookup.expected,
+        actual: canonicalReq,
+      });
+      const suppressedCtx = enterSuppressedCassetteLane(ctx, createCassetteToolCollector(ctx));
+      const response = await this.executeDecideLive(request, (r) =>
+        callModel(
+          frameworkCast<CallModelRequest>({
+            ...r,
+            ctx: suppressedCtx,
+          }),
+        ),
+      );
+      turn.record({
+        path,
+        stepId,
+        kind: 'decide',
+        request: canonicalReq,
+        requestHash: fingerprintRequest(canonicalReq),
+        output: response,
+        usage: response.usage,
+        cost: response.cost,
+      });
+      return response;
+    }
+    return this.executeDecideLive(request, callModel);
+  }
+
+  private executeDecideLive(
     request: DecideRequest,
     callModel: (request: CallModelRequest) => Promise<LLMResponse>,
   ): Promise<DecideResponse> {

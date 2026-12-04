@@ -36,10 +36,25 @@ import { NoeticAttr, NoeticEvent } from '../observability/genai-attributes';
 import type { ChannelStore } from '../runtime/channel-store';
 import { ContextImpl, PathNode } from '../runtime/context-impl';
 import { snapshotCwdState } from '../runtime/cwd-helpers';
+import {
+  cassetteCollectorOf,
+  cassettePathOf,
+  cassetteTurnOf,
+  handleCassetteMiss,
+  isCassetteTainted,
+  taintCassette,
+} from '../runtime/durable/cassette-helpers';
+import {
+  canonicalizeValue,
+  fingerprintRequest,
+  replayDivergedError,
+} from '../runtime/durable/cassette-policy';
 import { watchLayerPlans } from '../runtime/layer-plans';
 import { toUntil } from '../until/decider';
 import type { ItemSchemaRegistry, LayerStateStore } from './action-deps';
 import { contextToExecCtx, returnLayers, spawnLayers } from './action-deps';
+import type { ParallelCassetteController } from './cassette-parallel';
+import { openParallelCassette } from './cassette-parallel';
 import { closeUnstartedSpan, openChildSpan, traceChild } from './child-span';
 import { cloneWithGuard } from './clone-guard';
 import { releasePathLeases } from './connection-steps';
@@ -115,6 +130,13 @@ function createChildContexts(
         // see `createForkLayerBridge`.
         layers: ctx.layers,
         unifiedTools: ctx.unifiedTools,
+        ...(isContextImpl(ctx) && ctx.cassetteTurn
+          ? {
+              id: ctx.cassetteTurn.idFactory('fork', `${ctx.currentPath()}[${index}]`),
+              cassetteTurn: ctx.cassetteTurn,
+              cassetteCollector: ctx.cassetteCollector,
+            }
+          : {}),
       }),
   );
 }
@@ -271,12 +293,18 @@ function createForkLayerBridge({
  * layer child boundary. Contexts that are not one of this inParallel's children
  * (nested steps within a path) pass straight through.
  */
-function withForkLayers(
-  executeStep: ExecuteStepFn,
-  childContexts: ContextImpl[],
-  bridge: ForkLayerBridge | null,
-): ExecuteStepFn {
-  if (!bridge) {
+function withForkLayers({
+  executeStep,
+  childContexts,
+  bridge,
+  cassette,
+}: {
+  executeStep: ExecuteStepFn;
+  childContexts: ContextImpl[];
+  bridge: ForkLayerBridge | null;
+  cassette?: ParallelCassetteController;
+}): ExecuteStepFn {
+  if (!bridge && !cassette) {
     return executeStep;
   }
   const indexByContext = new Map<Context, number>(
@@ -295,12 +323,33 @@ function withForkLayers(
     if (index === undefined) {
       return executeStep<TContext, I, O>(step, input, childCtx);
     }
-    await bridge.seed(index);
+    await bridge?.seed(index);
+    let advanced = false;
     try {
       const output = await executeStep<TContext, I, O>(step, input, childCtx);
-      return await bridge.settle(index, output);
+      // Acquire settle gate AFTER raw executeStep fulfils and BEFORE bridge.settle (spec 39).
+      if (cassette?.gate) {
+        if (childContexts[index]!.cassetteTainted) {
+          cassette.gate.releaseAll();
+        } else {
+          await cassette.gate.waitForTurn(index);
+        }
+      }
+      const settled = bridge ? await bridge.settle(index, output) : output;
+      cassette?.noteFulfilled(index);
+      cassette?.gate?.advance(index);
+      advanced = true;
+      return settled;
+    } catch (error) {
+      const isCancelled = isNoeticError(error) && error.noeticError.kind === 'cancelled';
+      cassette?.noteRejected(index, isCancelled);
+      advanced = true;
+      throw error;
     } finally {
-      bridge.cleanup(index);
+      if (!advanced) {
+        cassette?.gate?.releaseAll();
+      }
+      bridge?.cleanup(index);
     }
   };
 }
@@ -338,18 +387,27 @@ export async function executeInParallel<TContext, I, O>(
 
   const childContexts = createChildContexts(baseCtx, paths, step.id);
   const concurrency = step.concurrency ?? paths.length;
+  const cassette = openParallelCassette({
+    ctx: baseCtx,
+    stepId: step.id,
+    mode: step.mode,
+    concurrency,
+    paths: frameworkCast<readonly Step<unknown, unknown, unknown>[]>(paths),
+    childContexts,
+  });
   const traced = tracePaths(
     baseCtx,
-    withForkLayers(
-      rawExecuteStep,
+    withForkLayers({
+      executeStep: rawExecuteStep,
       childContexts,
-      createForkLayerBridge({
+      bridge: createForkLayerBridge({
         stepId: step.id,
         ctx: baseCtx,
         childContexts,
         opts,
       }),
-    ),
+      cassette,
+    }),
     childContexts,
   );
   const executeStep = traced.executeStep;
@@ -357,9 +415,27 @@ export async function executeInParallel<TContext, I, O>(
   try {
     switch (step.mode) {
       case 'all':
-        return await executeAll(step, paths, input, ctx, childContexts, executeStep, concurrency);
+        return await executeAll(
+          step,
+          paths,
+          input,
+          ctx,
+          childContexts,
+          executeStep,
+          concurrency,
+          cassette,
+        );
       case 'race':
-        return await executeRace(step, paths, input, ctx, childContexts, executeStep, concurrency);
+        return await executeRace(
+          step,
+          paths,
+          input,
+          ctx,
+          childContexts,
+          executeStep,
+          concurrency,
+          cassette,
+        );
       case 'settle':
         return await executeSettle(
           step,
@@ -381,6 +457,7 @@ export async function executeInParallel<TContext, I, O>(
       }
     }
   } finally {
+    cassette?.finalize(baseCtx, childContexts);
     // Every path has settled (or been abandoned in `race`): leave the parent's
     // abort cascade so it retains only children that are still cancellable.
     for (const child of childContexts) {
@@ -503,6 +580,7 @@ async function executeAll<TContext, I, O>(
   childContexts: ContextImpl[],
   executeStep: ExecuteStepFn,
   concurrency: number,
+  cassette?: ParallelCassetteController,
 ): Promise<O> {
   // Fail-fast (specs 03/09): the first genuine path failure aborts every
   // sibling child context. Cancellation is cooperative — in-flight siblings
@@ -511,9 +589,23 @@ async function executeAll<TContext, I, O>(
   // still queued behind the concurrency limit are skipped outright. Skipped
   // and aborted paths appear in `failed` with kind 'cancelled'.
   let firstFailureSeen = false;
+  const recordedOutcomes = cassette?.recorded?.outcomes;
+  const deferredIndices: number[] = [];
+  const initialIndices: number[] = [];
+  for (let i = 0; i < paths.length; i++) {
+    if (recordedOutcomes?.[i] === 'cancelled' && !childContexts[i]!.cassetteTainted) {
+      deferredIndices.push(i);
+    } else {
+      initialIndices.push(i);
+    }
+  }
 
-  const tasks = paths.map((path, i) => async (): Promise<O> => {
-    if (firstFailureSeen) {
+  const makeTask = (i: number) => async (): Promise<O> => {
+    const recOutcome = recordedOutcomes?.[i];
+    if (
+      firstFailureSeen &&
+      (!recOutcome || recOutcome === 'cancelled' || childContexts[i]!.cassetteTainted)
+    ) {
       throw new NoeticErrorImpl({
         kind: 'cancelled',
         reason: `inParallel '${step.id}' sibling failed`,
@@ -521,7 +613,7 @@ async function executeAll<TContext, I, O>(
     }
     try {
       return await executeStep<TContext, I, O>(
-        path,
+        paths[i],
         _input,
         frameworkCast<Context<TContext>>(childContexts[i]),
       );
@@ -532,14 +624,70 @@ async function executeAll<TContext, I, O>(
         const reason = recoverableAbort(e, `inParallel '${step.id}' sibling failed`);
         for (let j = 0; j < childContexts.length; j++) {
           if (j !== i) {
-            childContexts[j].abort(reason);
+            const sibOutcome = recordedOutcomes?.[j];
+            if (!sibOutcome || sibOutcome === 'cancelled' || childContexts[j]!.cassetteTainted) {
+              childContexts[j].abort(reason);
+            }
           }
         }
       }
       throw e;
     }
-  });
-  const settled = await runWithConcurrency(tasks, concurrency);
+  };
+
+  const settled: PromiseSettledResult<O>[] = new Array<PromiseSettledResult<O>>(paths.length);
+  const initialSettled = await runWithConcurrency(
+    initialIndices.map((i) => makeTask(i)),
+    concurrency,
+  );
+  for (let k = 0; k < initialIndices.length; k++) {
+    settled[initialIndices[k]!] = initialSettled[k]!;
+  }
+
+  if (deferredIndices.length > 0) {
+    if (firstFailureSeen) {
+      for (const i of deferredIndices) {
+        settled[i] = {
+          status: 'rejected',
+          reason: new NoeticErrorImpl({
+            kind: 'cancelled',
+            reason: `inParallel '${step.id}' sibling failed`,
+          }),
+        };
+      }
+    } else if (cassette?.turn.strict) {
+      throw cassette.turn.latchStrict(
+        replayDivergedError({
+          threadId: cassette.turn.threadId,
+          path: cassette.path,
+          stepId: step.id,
+          reason: 'request_changed',
+          diff: {
+            expected: recordedOutcomes,
+            actual: 'deferred_legs_needed',
+          },
+        }),
+      );
+    } else {
+      taintCassette(ctx, {
+        path: cassette?.path,
+        stepId: step.id,
+        reason: 'request_changed',
+        expected: recordedOutcomes,
+        actual: 'deferred_legs_needed',
+      });
+      for (const i of deferredIndices) {
+        childContexts[i]!.cassetteTainted = true;
+      }
+      const deferredSettled = await runWithConcurrency(
+        deferredIndices.map((i) => makeTask(i)),
+        concurrency,
+      );
+      for (let k = 0; k < deferredIndices.length; k++) {
+        settled[deferredIndices[k]!] = deferredSettled[k]!;
+      }
+    }
+  }
   throwTurnEnding(settled);
   const { succeeded, failed } = classifyResults(settled, paths);
 
@@ -561,6 +709,9 @@ async function executeAll<TContext, I, O>(
     });
   }
 
+  if (childContexts.some((c) => c.cassetteTainted)) {
+    taintCassette(ctx);
+  }
   const results: O[] = succeeded.map((s) => s.value);
   return step.merge(results, ctx);
 }
@@ -573,82 +724,194 @@ async function executeRace<TContext, I, O>(
   childContexts: ContextImpl[],
   executeStep: ExecuteStepFn,
   concurrency: number,
+  cassette?: ParallelCassetteController,
 ): Promise<O> {
   const raceBaseCtx = frameworkCast<Context<ContextData>>(ctx);
+  let pinnedWinner = cassette?.recorded?.winner;
   return new Promise<O>((resolve, reject) => {
     let settled = false;
     let failedCount = 0;
     let nextIndex = 0;
+    const deferredIndices: number[] = [];
+    const deferredQueue: number[] = [];
+    let dispatchedDeferred = false;
     const errors: StepError[] = [];
+    const bufferedWinners: Array<{
+      index: number;
+      result: O;
+    }> = [];
     const totalPaths = paths.length;
     const active = new Set<Promise<void>>();
 
-    function startNext(): void {
-      if (settled || nextIndex >= totalPaths) {
+    function settleWithWinner(index: number, result: O): void {
+      if (settled) {
         return;
       }
-      const i = nextIndex++;
-
-      const task = executeStep<TContext, I, O>(
-        paths[i],
-        input,
-        frameworkCast<Context<TContext>>(childContexts[i]),
-      )
-        .then((result) => {
-          if (settled) {
-            return;
+      settled = true;
+      cassette?.noteWinner(index);
+      // Winner's state replaces parent's
+      if (isContextImpl(raceBaseCtx)) {
+        raceBaseCtx.state = childContexts[index].state;
+      }
+      const recordedOutcomes = cassette?.recorded?.outcomes;
+      const untaintedPinnedWin =
+        recordedOutcomes !== undefined &&
+        index === pinnedWinner &&
+        !childContexts[index]!.cassetteTainted;
+      for (let j = 0; j < childContexts.length; j++) {
+        if (j !== index) {
+          const keepFulfilled =
+            untaintedPinnedWin &&
+            recordedOutcomes[j] === 'fulfilled' &&
+            !childContexts[j]!.cassetteTainted;
+          if (!keepFulfilled) {
+            childContexts[j].abort('race lost');
           }
+        }
+      }
+      // In cassette mode, wait for aborted losers (and recorded-fulfilled siblings) to settle
+      // before resolving so draft recording and strict-mode consumption are deterministic.
+      if (cassette) {
+        void Promise.allSettled(active).then(() => resolve(result));
+      } else {
+        resolve(result);
+      }
+    }
+
+    function maybeSettle(): void {
+      if (settled) {
+        return;
+      }
+      if (bufferedWinners.length > 0 && pinnedWinner === undefined) {
+        const fallback = bufferedWinners.shift()!;
+        settleWithWinner(fallback.index, fallback.result);
+        return;
+      }
+      if (
+        !dispatchedDeferred &&
+        deferredIndices.length > 0 &&
+        failedCount === totalPaths - deferredIndices.length
+      ) {
+        dispatchedDeferred = true;
+        if (cassette?.turn.strict) {
           settled = true;
-          // Winner's state replaces parent's
-          if (isContextImpl(raceBaseCtx)) {
-            raceBaseCtx.state = childContexts[i].state;
-          }
-          // Resolve first, then abort losers (non-critical path)
-          resolve(result);
-          for (let j = 0; j < childContexts.length; j++) {
-            if (j !== i) {
-              childContexts[j].abort('race lost');
-            }
-          }
-        })
-        .catch((err: unknown) => {
-          const ending = turnEndingIn(err);
-          if (ending && !settled) {
-            settled = true;
-            const reason = recoverableAbort(ending, 'parallel path failed');
-            for (let j = 0; j < childContexts.length; j++) {
-              if (j !== i) {
-                childContexts[j].abort(reason);
-              }
-            }
-            void Promise.allSettled(active).then(() => reject(ending));
-            return;
-          }
-          failedCount++;
-          errors.push({
-            stepId: paths[i].id,
-            error: toNoeticError(err, paths[i].id),
-          });
-
-          // Start next task if available
-          if (!settled) {
-            startNext();
-          }
-
-          if (failedCount === totalPaths && !settled) {
-            settled = true;
-            reject(
-              new NoeticErrorImpl({
-                kind: 'fork_partial',
+          reject(
+            cassette.turn.latchStrict(
+              replayDivergedError({
+                threadId: cassette.turn.threadId,
+                path: cassette.path,
                 stepId: step.id,
-                succeeded: [],
-                failed: errors,
+                reason: 'request_changed',
+                diff: {
+                  expected: cassette.recorded?.outcomes,
+                  actual: 'deferred_legs_needed',
+                },
               }),
-            );
-          }
+            ),
+          );
+          return;
+        }
+        taintCassette(raceBaseCtx, {
+          path: cassette?.path,
+          stepId: step.id,
+          reason: 'request_changed',
+          expected: cassette?.recorded?.outcomes,
+          actual: 'deferred_legs_needed',
         });
-      active.add(task);
-      void task.then(() => active.delete(task));
+        for (const idx of deferredIndices) {
+          childContexts[idx]!.cassetteTainted = true;
+          deferredQueue.push(idx);
+        }
+        for (let k = 0; k < Math.min(concurrency, deferredQueue.length); k++) {
+          startNext();
+        }
+        return;
+      }
+      if (failedCount === totalPaths) {
+        settled = true;
+        reject(
+          new NoeticErrorImpl({
+            kind: 'fork_partial',
+            stepId: step.id,
+            succeeded: [],
+            failed: errors,
+          }),
+        );
+      }
+    }
+
+    function startNext(): void {
+      while (!settled && (nextIndex < totalPaths || deferredQueue.length > 0)) {
+        const i = nextIndex < totalPaths ? nextIndex++ : deferredQueue.shift()!;
+        if (
+          !dispatchedDeferred &&
+          cassette?.recorded?.outcomes[i] === 'cancelled' &&
+          !childContexts[i]!.cassetteTainted
+        ) {
+          deferredIndices.push(i);
+          maybeSettle();
+          continue;
+        }
+
+        const task = executeStep<TContext, I, O>(
+          paths[i],
+          input,
+          frameworkCast<Context<TContext>>(childContexts[i]),
+        )
+          .then((result) => {
+            if (settled) {
+              return;
+            }
+            // On untainted replay, buffer fast losers while the pinned winner is still running.
+            if (
+              pinnedWinner !== undefined &&
+              i !== pinnedWinner &&
+              !childContexts[i]!.cassetteTainted
+            ) {
+              bufferedWinners.push({
+                index: i,
+                result,
+              });
+              if (!settled) {
+                startNext();
+              }
+              return;
+            }
+            settleWithWinner(i, result);
+          })
+          .catch((err: unknown) => {
+            const ending = turnEndingIn(err);
+            if (ending && !settled) {
+              settled = true;
+              const reason = recoverableAbort(ending, 'parallel path failed');
+              for (let j = 0; j < childContexts.length; j++) {
+                if (j !== i) {
+                  childContexts[j].abort(reason);
+                }
+              }
+              void Promise.allSettled(active).then(() => reject(ending));
+              return;
+            }
+            failedCount++;
+            errors.push({
+              stepId: paths[i].id,
+              error: toNoeticError(err, paths[i].id),
+            });
+            if (pinnedWinner === i) {
+              pinnedWinner = undefined;
+            }
+
+            // Start next task if available
+            if (!settled) {
+              startNext();
+            }
+
+            maybeSettle();
+          });
+        active.add(task);
+        void task.then(() => active.delete(task));
+        return;
+      }
     }
 
     // Launch initial batch respecting concurrency
@@ -721,6 +984,9 @@ async function executeSettle<TContext, I, O>(
     };
   });
 
+  if (childContexts.some((c) => c.cassetteTainted)) {
+    taintCassette(ctx);
+  }
   return step.merge(results, ctx);
 }
 
@@ -835,6 +1101,11 @@ export async function executeLoop<TContext, I, O>(
   let lastText = '';
   const history: unknown[] = [];
   const startTime = Date.now();
+  const cassetteTurn = cassetteTurnOf(baseCtx);
+  const cassetteActive = cassetteTurn !== undefined && !cassetteCollectorOf(baseCtx);
+  const loopPath = cassettePathOf(baseCtx);
+  let lastReplayedElapsed = 0;
+  let iterStartTime = startTime;
   let stepCount = 0;
   const maxIterations = step.maxIterations ?? 1e3;
   const maxHistory = step.maxHistorySize ?? DEFAULT_MAX_HISTORY;
@@ -928,13 +1199,59 @@ export async function executeLoop<TContext, I, O>(
       lastText = output === undefined ? '' : JSON.stringify(output);
     }
 
+    let elapsed = Date.now() - startTime;
+    if (cassetteActive) {
+      const untilPath = loopPath
+        ? `${loopPath}/until#${totalIterations}`
+        : `until#${totalIterations}`;
+      const untilReq = canonicalizeValue({
+        iteration: totalIterations,
+      });
+      const lookup = cassetteTurn.lookup({
+        path: untilPath,
+        stepId: step.id,
+        kind: 'loop_until',
+        request: untilReq,
+        tainted: isCassetteTainted(baseCtx),
+      });
+      if (lookup.hit) {
+        elapsed = frameworkCast<{
+          elapsed: number;
+        }>(lookup.entry.output).elapsed;
+        lastReplayedElapsed = elapsed;
+        iterStartTime = Date.now();
+      } else {
+        handleCassetteMiss({
+          turn: cassetteTurn,
+          ctx: baseCtx,
+          path: untilPath,
+          stepId: step.id,
+          reason: lookup.reason,
+          expected: lookup.expected,
+          actual: untilReq,
+          checkEffectGuard: false,
+        });
+        elapsed = lastReplayedElapsed + (Date.now() - iterStartTime);
+        cassetteTurn.record({
+          path: untilPath,
+          stepId: step.id,
+          kind: 'loop_until',
+          request: untilReq,
+          requestHash: fingerprintRequest(untilReq),
+          output: {
+            elapsed,
+          },
+        });
+      }
+    }
+
     // Build snapshot
     const snapshot: Snapshot = {
       stepCount,
       tokens: {
         ...ctx.tokens,
       },
-      elapsed: Date.now() - startTime,
+      elapsed,
       cost: ctx.cost,
       heldCost: ctx.heldCost,
       lastOutput: output,
