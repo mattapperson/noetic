@@ -140,7 +140,7 @@ What `decide()` returns: a `StepDecide` that keeps its literal question map, so 
 
 ```ts validate=none
 type DecideQuestions = Readonly<Record<string, DecideQuestion>>;
-type DecideQuestion = BooleanQuestion | ChoiceQuestion | ScoreQuestion;
+type DecideQuestion = BooleanQuestion | ChoiceQuestion | ScoreQuestion | BoxQuestion;
 
 interface BooleanQuestion {
   type: 'boolean';
@@ -161,12 +161,23 @@ interface ScoreQuestion<L extends string = string> {
   levels: readonly L[] | ReadonlyArray<{ label: L; description?: string }>;
 }
 
-type DecideAnswer = BooleanAnswer | ChoiceAnswer | ScoreAnswer | Refusal;
+interface BoxQuestion {
+  type: 'box';
+  instructions: string;
+}
+
+type DecideAnswer = BooleanAnswer | ChoiceAnswer | ScoreAnswer | BoxAnswer | Refusal;
+
+interface MissingDecisionFields<K extends string = string> {
+  confidence?: true;
+  probabilities?: 'all' | readonly K[];
+}
 
 interface BooleanAnswer {
   type: 'boolean';
   value: boolean;
   probability: number;
+  confidence?: number;
 }
 
 interface ChoiceAnswer<K extends string = string> {
@@ -174,6 +185,7 @@ interface ChoiceAnswer<K extends string = string> {
   value: K;
   confidence: number;
   probabilities: Readonly<Record<K, number>>;
+  missing?: MissingDecisionFields<K>;
 }
 
 interface ScoreAnswer<L extends string = string> {
@@ -182,6 +194,13 @@ interface ScoreAnswer<L extends string = string> {
   level: L;
   confidence: number;
   probabilities: Readonly<Record<L, number>>;
+  missing?: MissingDecisionFields<L>;
+}
+
+interface BoxAnswer {
+  type: 'box';
+  box: { top: number; bottom: number; left: number; right: number };
+  confidence?: number;
 }
 
 interface Refusal {

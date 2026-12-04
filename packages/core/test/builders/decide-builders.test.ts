@@ -5,13 +5,16 @@ import type {
   Context,
   DecideAnswer,
   DecideResponse,
+  ScoreAnswer,
   Step,
   StepConditional,
 } from '@noetic-tools/types';
 import { frameworkCast, isNoeticConfigError } from '@noetic-tools/types';
+import { conditional, inParallel } from '../../src/builders/control-flow-builders';
 import { decide, routeSwitch } from '../../src/builders/decide-builders';
 import { runCode } from '../../src/builders/step-builders';
 import { AgentHarness } from '../../src/harness/agent-harness';
+import { EventBroadcaster } from '../../src/runtime/event-broadcaster';
 
 //#region Helpers
 
@@ -354,13 +357,19 @@ describe('routeSwitch — key form', () => {
       minConfidence: 0.6,
       uncertain: echo('ask-human'),
     });
-    const at = (confidence: number) =>
+    const at = (
+      confidence: number,
+      missing?: {
+        confidence: true;
+      },
+    ) =>
       run(
         {
           destination: {
             type: 'choice',
             value: 'billing',
             confidence,
+            missing,
             probabilities: {
               billing: 0.9,
               sales: 0.1,
@@ -372,6 +381,11 @@ describe('routeSwitch — key form', () => {
     expect(await at(0.59)).toBe('ask-human:x');
     expect(await at(0.6)).toBe('billing:x');
     expect(await at(0.61)).toBe('billing:x');
+    expect(
+      await at(1, {
+        confidence: true,
+      }),
+    ).toBe('ask-human:x');
   });
 
   it("measures a boolean's confidence as the probability of the side it picked, so threshold counts", async () => {
@@ -700,3 +714,175 @@ describe('routeSwitch — function form', () => {
     expect(await run(refused, without)).toBe('default:x');
   });
 });
+
+describe('decision routing with existing control flow', () => {
+  it('runs every candidate above the score cutoff in parallel and reports each actual path', async () => {
+    const question = {
+      type: 'score',
+      levels: [
+        'weak',
+        'strong',
+      ],
+    } as const;
+    const ask = decide({
+      id: 'score-candidates',
+      model: 'm/x',
+      questions: {
+        billing: question,
+        support: question,
+        sales: question,
+        legal: question,
+        shipping: question,
+      },
+    });
+    const scores = {
+      billing: score(0.9),
+      support: score(0.8),
+      sales: score(0.6),
+      legal: {
+        type: 'refusal',
+      } as const,
+      shipping: score(0.2),
+    };
+    const { promise: bothStarted, resolve: release } = Promise.withResolvers<void>();
+    let count = 0;
+    type Routes = {
+      selectedRouteIds: string[];
+    };
+    const candidates = [
+      'billing',
+      'support',
+      'sales',
+      'legal',
+      'shipping',
+    ] as const;
+    const paths = candidates.map((questionId) => ({
+      questionId,
+      step: runCode({
+        id: `route-${questionId}`,
+        execute: async (input: string): Promise<Routes> => {
+          expect(input).toBe('ticket');
+          count++;
+          if (count === 2) {
+            release();
+          }
+          await bothStarted;
+          if (questionId === 'support') {
+            throw new Error('support path failed');
+          }
+          return {
+            selectedRouteIds: [],
+          };
+        },
+      }),
+    }));
+    const graph = conditional<ContextData, string, Routes>({
+      id: 'route-scores',
+      async route(input, ctx, run) {
+        const answers = await run(ask, input, ctx);
+        const selected = paths.filter(({ questionId }) => {
+          const answer = answers[questionId];
+          return answer.type === 'score' && answer.value > 0.6;
+        });
+        return inParallel({
+          id: 'selected-routes',
+          mode: 'settle',
+          paths: () => selected.map(({ step }) => step),
+          merge: (results) => ({
+            selectedRouteIds: results.map((result) => result.stepId),
+          }),
+        });
+      },
+    });
+
+    const broadcaster = new EventBroadcaster();
+    const started = new Set();
+    const stop = broadcaster.observe((event) => {
+      if (event.type.endsWith(':step_started')) {
+        started.add(event.data.stepId);
+      }
+    });
+    const { harness } = harnessAnswering(scores);
+    const empty = harnessAnswering({
+      ...scores,
+      billing: score(0.6),
+      support: score(0.5),
+    }).harness;
+    try {
+      const result = await harness.run(
+        graph,
+        'ticket',
+        harness.createContext({
+          _broadcaster: broadcaster,
+        }),
+      );
+      const selectedRouteIds = [
+        'route-billing',
+        'route-support',
+      ];
+      expect(result.selectedRouteIds).toEqual(selectedRouteIds);
+      expect(paths.map(({ step }) => step.id).filter((id) => started.has(id))).toEqual(
+        selectedRouteIds,
+      );
+      expect(count).toBe(2);
+      expect(await empty.run(graph, 'ticket', empty.createContext())).toEqual({
+        selectedRouteIds: [],
+      });
+      expect(count).toBe(2);
+    } finally {
+      stop();
+      await harness.close();
+      await empty.close();
+    }
+  });
+
+  it('routes true and false to distinct exclusive targets', async () => {
+    const graph = routeSwitch({
+      id: 'route-urgent',
+      decide: triage,
+      on: 'isUrgent',
+      cases: {
+        true: echo('page'),
+        false: echo('queue'),
+      },
+      uncertain: echo('review'),
+    });
+    expect(
+      await run(
+        {
+          isUrgent: {
+            type: 'boolean',
+            value: true,
+            probability: 0.9,
+          },
+        },
+        graph,
+      ),
+    ).toBe('page:x');
+    expect(
+      await run(
+        {
+          isUrgent: {
+            type: 'boolean',
+            value: false,
+            probability: 0.2,
+          },
+        },
+        graph,
+      ),
+    ).toBe('queue:x');
+  });
+});
+
+function score(value: number): ScoreAnswer<'weak' | 'strong'> {
+  return {
+    type: 'score',
+    value,
+    level: value >= 0.5 ? 'strong' : 'weak',
+    confidence: 0.85,
+    probabilities: {
+      weak: 1 - value,
+      strong: value,
+    },
+  };
+}

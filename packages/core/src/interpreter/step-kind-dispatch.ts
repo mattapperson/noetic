@@ -39,6 +39,8 @@ export interface StepKindScope<TContext> {
   stepCtx: Context<TContext>;
   /** The dispatching context, which carries the layers and the harness. */
   baseCtx: Context;
+  /** Joins a decision completion to its step's lifecycle events. */
+  invocationId?: string;
   /** The ledger key `execute()` resolved for this dispatch. */
   ledgerKey: string | undefined;
   /** Release a handler's recovery resources once its result has been recorded, or it failed. */
@@ -137,7 +139,7 @@ export async function dispatchStepKind<TContext, I, O>(
     case 'invokeTool':
       return executeInvokeTool(step, input, stepCtx, baseCtx.harness, baseCtx.layers);
     case 'decide':
-      return executeDecide(step, input, stepCtx, stepCtx.layers);
+      return executeDecide(step, input, stepCtx, stepCtx.layers, scope.invocationId);
     case 'conditional':
       return executeConditional(step, input, stepCtx, executeStep);
     case 'inParallel':

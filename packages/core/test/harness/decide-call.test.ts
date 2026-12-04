@@ -380,6 +380,46 @@ describe('callDecide — native path', () => {
     });
   });
 
+  it('sends asset references as top-level state entries without inline media', async () => {
+    const fake = fakeClient({
+      modality: 'decisions',
+      answers: NATIVE_ANSWERS,
+    });
+    const assets = {
+      photo: {
+        dataBase64: 'AAAA',
+        format: 'png' as const,
+      },
+    };
+    await callDecide(
+      {
+        ...REQUEST,
+        assets,
+        state: [
+          {
+            type: 'text',
+            text: 'photo',
+          },
+        ],
+      },
+      {
+        client: fake.client,
+        callModel: noChatModel(),
+        nativeModels: new Map(),
+      },
+    );
+
+    expect(fake.sent[0]).toMatchObject({
+      decisionsRequest: {
+        assets,
+        state: [
+          'Support triage.',
+          'photo',
+        ],
+      },
+    });
+  });
+
   it('maps answers back: noul by threshold, score probabilities from level index to label', async () => {
     const fake = fakeClient({
       modality: 'decisions',
@@ -423,17 +463,12 @@ describe('callDecide — native path', () => {
     });
   });
 
-  it('maps an explicit refusal to Refusal, and leaves a missing or mistyped answer out for validation to catch', async () => {
+  it('rejects missing and mistyped answers instead of treating them as refusals', async () => {
     const fake = fakeClient({
       modality: 'decisions',
       answers: {
-        // The SDK parses answer types it does not model into `UNKNOWN`, keeping the payload.
         damaged: {
-          type: 'UNKNOWN',
-          isUnknown: true,
-          raw: {
-            type: 'refusal',
-          },
+          type: 'refusal',
         },
         queue: {
           type: 'score',
@@ -441,16 +476,56 @@ describe('callDecide — native path', () => {
         },
       },
     });
-    const response = await callDecide(REQUEST, {
+    const error = await callDecide(REQUEST, {
       client: fake.client,
       callModel: noChatModel(),
       nativeModels: new Map(),
+    }).catch((error: unknown) => error);
+    assert(error instanceof DecideOutputError, String(error));
+    expect(error.zodError.issues.map((issue) => issue.path)).toEqual([
+      [
+        'queue',
+      ],
+      [
+        'urgency',
+      ],
+    ]);
+    expect(error.usage?.inputTokens).toBe(397);
+  });
+
+  it('rejects unknown probability keys for choices and scores', async () => {
+    const fake = fakeClient({
+      modality: 'decisions',
+      answers: {
+        ...NATIVE_ANSWERS,
+        queue: {
+          ...NATIVE_ANSWERS.queue,
+          probabilities: {
+            other: 1,
+          },
+        },
+        urgency: {
+          ...NATIVE_ANSWERS.urgency,
+          probabilities: {
+            '3': 1,
+          },
+        },
+      },
     });
-    expect(response.answers.damaged).toEqual({
-      type: 'refusal',
-    });
-    expect('queue' in response.answers).toBe(false);
-    expect('urgency' in response.answers).toBe(false);
+    const error = await callDecide(REQUEST, {
+      client: fake.client,
+      callModel: noChatModel(),
+      nativeModels: new Map(),
+    }).catch((error: unknown) => error);
+    assert(error instanceof DecideOutputError, String(error));
+    expect(error.zodError.issues.map((issue) => issue.path)).toEqual([
+      [
+        'queue',
+      ],
+      [
+        'urgency',
+      ],
+    ]);
   });
 
   it('gives a choice a probability for every option, even when the provider sends none', async () => {
@@ -477,6 +552,10 @@ describe('callDecide — native path', () => {
         billing: 0,
         shipping: 1,
       },
+      missing: {
+        confidence: true,
+        probabilities: 'all',
+      },
     });
   });
 
@@ -499,12 +578,23 @@ describe('callDecide — native path', () => {
     const urgency = response.answers.urgency;
     assert(urgency?.type === 'score');
     expect(urgency.level).toBe('high');
+    expect(urgency.missing).toEqual({
+      confidence: true,
+      probabilities: 'all',
+    });
   });
 
   it('folds a one-sided boolean criteria into instructions', async () => {
     const fake = fakeClient({
       modality: 'decisions',
-      answers: {},
+      answers: {
+        spam: {
+          type: 'refusal',
+        },
+        late: {
+          type: 'refusal',
+        },
+      },
     });
     await callDecide(
       {
@@ -669,6 +759,46 @@ describe('callDecide — estimated path', () => {
         medium: 0,
         high: 1,
       },
+    });
+  });
+
+  it('keeps a remote document URL in the Responses file URL field', async () => {
+    const chat = scriptedChat([
+      JSON.stringify({
+        damaged: {
+          yes: 0.8,
+        },
+      }),
+    ]);
+    await callDecide(
+      {
+        model: 'text-model',
+        questions: {
+          damaged: {
+            type: 'boolean',
+            instructions: 'Is the item damaged?',
+          },
+        },
+        state: [
+          {
+            type: 'file',
+            fileUrl: 'https://example.com/report.pdf',
+          },
+        ],
+      },
+      {
+        callModel: chat.callModel,
+        nativeModels: new Map(),
+      },
+    );
+    expect(chat.requests[0]?.items[0]).toMatchObject({
+      type: 'message',
+      content: [
+        {
+          type: 'input_file',
+          fileUrl: 'https://example.com/report.pdf',
+        },
+      ],
     });
   });
 

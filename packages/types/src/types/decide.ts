@@ -41,12 +41,18 @@ export interface ScoreLevel<L extends string = string> {
 export interface ScoreQuestion<L extends string = string> {
   type: 'score';
   instructions?: string;
-  /** 2–10 levels, lowest first. */
+  /** 2–255 levels (some providers accept fewer), lowest first. */
   levels: readonly L[] | ReadonlyArray<ScoreLevel<L>>;
 }
 
+/** @public Locate an object in an image using a native decision model. */
+export interface BoxQuestion {
+  type: 'box';
+  instructions: string;
+}
+
 /** @public Any decide question. */
-export type DecideQuestion = BooleanQuestion | ChoiceQuestion | ScoreQuestion;
+export type DecideQuestion = BooleanQuestion | ChoiceQuestion | ScoreQuestion | BoxQuestion;
 
 /** @public Question map keyed by question id. */
 export type DecideQuestions = Readonly<Record<string, DecideQuestion>>;
@@ -62,6 +68,19 @@ export interface BooleanAnswer {
   value: boolean;
   /** Probability of yes, in `[0, 1]`. */
   probability: number;
+  /** Certainty reported by the provider, when supplied. */
+  confidence?: number;
+}
+
+/**
+ * @public Fields the native provider omitted. The answer keeps its numeric
+ * defaults for callers that rely on them. Use this marker when displaying
+ * provider data.
+ */
+export interface MissingDecisionFields<K extends string = string> {
+  confidence?: true;
+  /** All probabilities were absent, or these outcome keys were absent. */
+  probabilities?: 'all' | readonly K[];
 }
 
 /** @public Answer to a choice question. */
@@ -69,9 +88,10 @@ export interface ChoiceAnswer<K extends string = string> {
   type: 'choice';
   /** The most probable choice. */
   value: K;
-  /** The provider's own certainty measure — not the top probability. */
+  /** Provider certainty when supplied. See `missing` for native defaults. */
   confidence: number;
   probabilities: Readonly<Record<K, number>>;
+  missing?: MissingDecisionFields<K>;
 }
 
 /** @public Answer to a score question. */
@@ -79,11 +99,24 @@ export interface ScoreAnswer<L extends string = string> {
   type: 'score';
   /** Probability-weighted level index, 0 = lowest. */
   value: number;
-  /** The most probable level. Not `value` rounded: a split distribution can differ. */
+  /** Most probable level, or nearest level when the provider omits the distribution. */
   level: L;
-  /** The provider's own certainty measure — not the top probability. */
+  /** Provider certainty when supplied. See `missing` for native defaults. */
   confidence: number;
   probabilities: Readonly<Record<L, number>>;
+  missing?: MissingDecisionFields<L>;
+}
+
+/** @public Answer to a box question. Coordinates are fractions from the top-left corner. */
+export interface BoxAnswer {
+  type: 'box';
+  box: {
+    top: number;
+    bottom: number;
+    left: number;
+    right: number;
+  };
+  confidence?: number;
 }
 
 /** @public The model declined to answer this question. */
@@ -92,7 +125,7 @@ export interface Refusal {
 }
 
 /** @public Any answer, untyped by question. */
-export type DecideAnswer = BooleanAnswer | ChoiceAnswer | ScoreAnswer | Refusal;
+export type DecideAnswer = BooleanAnswer | ChoiceAnswer | ScoreAnswer | BoxAnswer | Refusal;
 
 /** @public Choice values declared by a choice question's `choices`. */
 export type ChoiceValues<C> = C extends readonly (infer K extends string)[]
@@ -127,7 +160,9 @@ export type AnswerFor<Q> = Q extends {
           levels: infer L;
         }
       ? ScoreAnswer<LevelLabels<L>>
-      : never;
+      : Q extends BoxQuestion
+        ? BoxAnswer
+        : never;
 
 /** @public Typed answers for a question map. Any question may be refused. */
 export type DecideAnswers<Q extends DecideQuestions> = {
@@ -175,7 +210,42 @@ export type DecideStatePart =
   | {
       type: 'image';
       imageUrl: string;
-    };
+    }
+  | {
+      type: 'audio';
+      data: string;
+      format: string;
+    }
+  | {
+      type: 'video';
+      videoUrl: string;
+    }
+  | ({
+      type: 'file';
+      filename?: string;
+    } & (
+      | {
+          fileData: string;
+          fileUrl?: string;
+        }
+      | {
+          fileData?: string;
+          fileUrl: string;
+        }
+    ));
+
+/** @public A provider citation that applies to the whole decision. */
+export interface DecisionCitation {
+  url: string;
+  title?: string;
+  content?: string;
+}
+
+/** @public A named image that native requests can refer to from their state or questions. */
+export interface DecideImageAsset {
+  format: 'png' | 'jpg' | 'jpeg';
+  dataBase64: string;
+}
 
 /**
  * @public `native`: a decision model's own distribution. `estimated`: a chat
@@ -189,6 +259,8 @@ export interface DecideRequest {
   instructions?: string;
   state: ReadonlyArray<DecideStatePart>;
   questions: DecideQuestions;
+  /** Native image assets, keyed by the references used in state or questions. */
+  assets?: Readonly<Record<string, DecideImageAsset>>;
   /** Runs averaged on the estimated path. Ignored on the native path. Default 1. */
   samples?: number;
   /**
@@ -218,6 +290,10 @@ export interface DecideResponse {
   cost?: number;
   /** Out-of-pocket cost billed for this call (`0` on cassette replay). */
   billedCost?: number;
+  /** Present when this result came from a cassette. */
+  replayed?: true;
+  /** Citations supplied for the whole request by a web-grounded provider. */
+  citations?: readonly DecisionCitation[];
 }
 
 /** @public Decision metadata recorded on `ctx.lastStepMeta.decision`. */
@@ -233,6 +309,7 @@ export interface DecisionRecord {
   stepId: string;
   /** Epoch ms. */
   at: number;
+  citations?: readonly DecisionCitation[];
   modelId: string;
   source: DecisionSource;
   answers: Readonly<Record<string, DecideAnswer>>;
@@ -241,7 +318,7 @@ export interface DecisionRecord {
 //#endregion
 
 /**
- * A chat model's estimate did not match the requested shape. The interpreter
+ * A decision response did not match the requested shape. The interpreter
  * turns it into `model_parse_error`, which needs the step id this layer lacks.
  * @public
  */
@@ -260,7 +337,7 @@ export class DecideOutputError extends Error {
     usage?: DecideResponse['usage'];
     cost?: number;
   }) {
-    super(`decision estimate did not match its schema: ${opts.zodError.message}`);
+    super(`decision response did not match its schema: ${opts.zodError.message}`);
     this.name = 'DecideOutputError';
     this.raw = opts.raw;
     this.schema = opts.schema;
@@ -274,11 +351,11 @@ export class DecideOutputError extends Error {
 
 //#region Schemas
 
-/** Choice and level limits shared by the OpenAI and TypeSafe decision APIs. */
+/** Bounds for workflow questions. Native providers may enforce narrower bounds. */
 export const DECIDE_LIMITS = {
   maxChoices: 255,
   minLevels: 2,
-  maxLevels: 10,
+  maxLevels: 255,
 } as const;
 
 const InstructionsSchema = z.string().min(1).optional();
@@ -343,11 +420,18 @@ export const ScoreQuestionSchema = z
     message: 'score level labels must be unique.',
   });
 
+/** @public Zod schema for a box question. */
+export const BoxQuestionSchema = z.object({
+  type: z.literal('box'),
+  instructions: z.string().min(1),
+});
+
 /** @public Zod schema for any decide question. */
 export const DecideQuestionSchema = z.union([
   BooleanQuestionSchema,
   ChoiceQuestionSchema,
   ScoreQuestionSchema,
+  BoxQuestionSchema,
 ]);
 
 /** @public Zod schema for a question map: at least one question. */
@@ -396,6 +480,8 @@ export function routeOutcomes(question: DecideQuestion): string[] {
       return choiceValues(question.choices);
     case 'score':
       return levelLabels(question.levels);
+    case 'box':
+      return [];
   }
 }
 

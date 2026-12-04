@@ -525,9 +525,15 @@ The invocation is pinned to another compiled entry revision. Select the matching
 
 #### INVALID_DECIDE_QUESTIONS
 
-**Cause:** `decide()` got an invalid question map: no questions, a boolean question with neither `instructions` nor `criteria`, a choice question with fewer than 1 or more than 255 values or duplicates, or a score question with fewer than 2 or more than 10 levels or duplicates.
+**Cause:** `decide()` got an invalid question map: no questions, a boolean question with neither `instructions` nor `criteria`, a choice question with fewer than 1 or more than 255 values or duplicates, or a score question with fewer than 2 or more than 255 levels or duplicates, or a box question without instructions.
 
 **Fix:** Correct the question named in the error message.
+
+#### NATIVE_DECISION_REQUIRED
+
+**Cause:** The selected model does not expose the native Decisions API, and the request needs a box question, audio input, or named image assets.
+
+**Fix:** Choose a native model with support for the requested question and media types.
 
 #### INVALID_UNTIL_DECIDER
 
@@ -546,6 +552,12 @@ The invocation is pinned to another compiled entry revision. Select the matching
 **Cause:** `routeSwitch()` routes `on` a question its decide step does not ask.
 
 **Fix:** Set `on` to one of the decide step's question ids.
+
+#### INVALID_ROUTE_QUESTION
+
+**Cause:** The key form of `routeSwitch()` names a box question. Box coordinates have no fixed set of case keys.
+
+**Fix:** Pass a routing function that picks a case from the answer.
 
 #### INCOMPLETE_ROUTE_CASES
 

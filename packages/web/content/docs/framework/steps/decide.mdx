@@ -80,9 +80,18 @@ Questions are the keys of `questions`. Each has a `type`:
 | --- | --- | --- | --- |
 | `type` | `'score'` | Yes | |
 | `instructions` | `string` | No | The question |
-| `levels` | `readonly L[] \| { label: L; description?: string }[]` | Yes | 2–10 levels, lowest first |
+| `levels` | `readonly L[] \| { label: L; description?: string }[]` | Yes | 2–255 levels, lowest first |
 
 Levels are an array, never a record: JavaScript puts integer-like keys (`'1'`, `'2'`) ahead of all others, so a record cannot keep an order. Choices have no order, so a record is fine there.
+
+### box
+
+Use `{ type: 'box', instructions: 'Locate the dent in the vehicle photo.' }`
+with a native model that supports boxes, such as TypeSafe Jev 1.14. Include the
+image in the decision view. The response has `box: { top, bottom, left, right }`
+and may include `confidence`. Coordinates are fractions from the top-left
+corner, with top ≤ bottom and left ≤ right. The question identifies the image
+in state. Use a routing function for a box.
 
 ## Answers
 
@@ -142,10 +151,14 @@ if (answers.isUrgent.type === 'refusal') {
 }
 ```
 
-Two fields are easy to misread:
-
-- **`confidence` is not the top probability.** It is the provider's own certainty measure. A decision model can answer `billing: 0.6, sales: 0.4` with `confidence: 0.2`. On the estimated path (below), `confidence` is the top probability.
-- **`level` is not `value` rounded.** `level` is the most probable level. A split answer such as `low: 0.45, high: 0.55` has `value` 1.1 but `level` `'high'`.
+For native choice and score, check `missing` when showing provider statistics.
+`missing.confidence` means the confidence value is a framework default.
+`missing.probabilities` gives omitted outcome keys or `'all'` for an omitted
+distribution. Score `value` is the provider's continuous score and `level` is
+the most probable declared level, or the nearest level if no probabilities
+were reported. A route with a confidence floor uses the uncertain branch when a
+choice or score has no provider confidence. Supported media and score limits
+vary by model.
 
 ## What the Model Sees
 
@@ -310,7 +323,7 @@ const triage = decide({
 | --- | --- |
 | `EMPTY_STEP_ID` | empty `id` |
 | `MISSING_MODEL` | `model` is an empty string |
-| `INVALID_DECIDE_QUESTIONS` | no questions (also a type error); a boolean question with neither `instructions` nor `criteria`; a choice count outside 1–255; a level count outside 2–10; duplicate choices or levels; a `threshold` outside `[0, 1]` |
+| `INVALID_DECIDE_QUESTIONS` | no questions (also a type error); a boolean question with neither `instructions` nor `criteria`; a choice count outside 1–255; a level count outside 2–255; duplicate choices or levels; a `threshold` outside `[0, 1]` |
 | `INVALID_DECIDE_SAMPLES` | `samples` is not a positive integer |
 
 At run time:
@@ -318,16 +331,25 @@ At run time:
 | Condition | Error |
 | --- | --- |
 | No model on the step or the harness | `NoeticConfigError` `MISSING_MODEL` |
-| Malformed or incomplete response (a question unanswered, an unknown choice or level, a probability outside `[0, 1]`) | `NoeticError` `model_parse_error` |
+| Invalid decision JSON (a question unanswered, an unknown choice or level, a probability outside `[0, 1]`) | `NoeticError` `model_parse_error` |
 | Provider rate limit | `NoeticError` `model_rate_limit` |
-| Provider rejects the request (for example, images sent to a text-only model) | `NoeticError` `step_failed` |
+| Provider rejects the request or its HTTP response cannot be read | `NoeticError` `step_failed` |
 | Context aborted mid-call | `NoeticError` `cancelled` |
 
 A refusal is an answer, not an error.
 
 ## Observability
 
-Each decide step opens a `decide.call` span with the step id, `gen_ai.request.model`, token usage and cost, `noetic.decision.source`, and per question `noetic.decision.<id>.value` plus `.confidence` (or `.probability` for booleans). `noetic.decision.refused` lists refused question ids. See [Observability](/docs/framework/observability).
+On an interactive harness, `getFullStream({ threadId })` includes the
+`<name>:decision_completed` framework event. Check it with
+`isDecisionCompletedEvent(event)`. Its data includes `stepId`, `invocationId`,
+`modelId`, `source`, and `answers`, plus any request-level citations. The step
+events use the same invocation ID. A cassette hit emits the same answer data
+with a fresh invocation ID and `replayed: true`. In-turn memo hits reuse the
+prior answer without a new completion event. Subscribe after creating the
+thread context and before calling `run()`.
+
+Each decide step opens a `decide.call` span with the step id, `gen_ai.request.model`, token usage and cost, `noetic.decision.source`, and per-question values. Booleans log `.probability`, scores log `.level`, and boxes log `.box`. Confidence appears when available. `noetic.decision.refused` lists refused question ids. See [Observability](/docs/framework/observability).
 
 ## Related
 

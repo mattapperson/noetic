@@ -95,6 +95,20 @@ function resolveStepEmit<TContext, I, O>(step: Step<TContext, I, O>): EmitOption
   return undefined;
 }
 
+function stepEventData<TContext, I, O>(
+  step: Step<TContext, I, O>,
+  broadcaster: EventSink | undefined,
+) {
+  const invocationId = step.kind === 'decide' && broadcaster ? crypto.randomUUID() : undefined;
+  return {
+    stepId: step.id,
+    kind: step.kind,
+    ...(invocationId && {
+      invocationId,
+    }),
+  };
+}
+
 /**
  * @internal
  * Dispatch a step at the per-kind handler level without adapter routing.
@@ -496,10 +510,7 @@ async function runStep<TContext, I, O>(
   // Emit step_started framework event (respects step.emit option)
   const broadcaster = getBroadcaster(baseCtx);
   const agentName = baseCtx.harness.config.name;
-  const startedData = {
-    stepId: step.id,
-    kind: step.kind,
-  };
+  const startedData = stepEventData(step, broadcaster);
   const emit = emitOn(resolveStepEmit(step), baseCtx);
   if (shouldEmit(emit, 'step_started', startedData)) {
     emitFrameworkEvent({
@@ -609,6 +620,7 @@ async function runStep<TContext, I, O>(
           stepCtx,
           baseCtx,
           ledgerKey,
+          invocationId: startedData.invocationId,
           onRecorded: (release) => {
             const prior = cleanup;
             cleanup = prior

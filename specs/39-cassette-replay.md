@@ -46,7 +46,12 @@ All keys live under `cassette:<encodeURIComponent(threadId)>:`:
 
 - **Model rounds**: `<stepPath>/round#<n>` (or `<stepPath>/call` for `_testCallModel`). Replays emit `item_appended` plus synthetic `response.output_text.delta` / `response.reasoning.delta` (carrying `itemId`, no `outputIndex`) so text/reasoning/item streams match live runs.
 - **Tool calls**: `<roundPath>/call#<ordinal>:<toolName>` and `<stepPath>/tool:<toolName>` for `invokeTool`. Replays regardless of `Tool.durable`, validates against `tool.output` (`schema_changed` on mismatch), and captures/reapplies `layerWrites`, `lastStepMeta`, `cwd`, and `appendedItems` (without re-running `onItemAppend`). Tools that mutate `ctx.state` or write to foreign layer state are marked non-replayable and re-run live.
-- **Decisions**: `<stepPath>/decide#<ordinal>` via `DecideRequest._billTo`.
+- **Decisions**: `<stepPath>/decide#<ordinal>` via `DecideRequest._billTo`. A hit
+  returns the recorded answers and provenance with zero billed cost and no
+  provider lookup. The decide step emits `decision_completed` with a fresh
+  invocation ID and `replayed: true`. Older recordings lack provider omission
+  markers. Provider and parse failures are surfaced during recording rather
+  than stored as successful decision answers.
 - **Layer model calls**: `<stepPath>/layer-call#<ordinal>`.
 - **Embeddings**: `ctx.memoizeEmbed` per-text content-hashed cache in `cassette:<tid>:embeds`.
 - **Connections & ACP**: `<stepPath>/call`, `<stepPath>/wait`, `<stepPath>/verify:<id>` (or `<stepPath>/verify` for list-subject `verify`), `<stepPath>/acp` (hashing `cwd` only when `step.cwd` is explicitly configured so cassettes stay portable across working directories), with native `BlobRef` persistence/restoration and stateful prefix guards (`stateful_prefix_required`).

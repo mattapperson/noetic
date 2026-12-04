@@ -1,5 +1,6 @@
 import type {
   BooleanQuestion,
+  BoxQuestion,
   CallModelRequest,
   ChoiceQuestion,
   DecideAnswer,
@@ -9,6 +10,7 @@ import type {
   DecideStatePart,
   InputContentPart,
   LLMResponse,
+  MissingDecisionFields,
   ScoreQuestion,
 } from '@noetic-tools/types';
 import {
@@ -17,11 +19,19 @@ import {
   DecideOutputError,
   extractAssistantText,
   frameworkCast,
+  NoeticConfigError,
   SpendKind,
   scoreLevels,
 } from '@noetic-tools/types';
 import type { OpenRouter } from '@openrouter/sdk';
+import {
+  DecisionsResponse$inboundSchema,
+  DecisionsResponseUsage$inboundSchema,
+} from '@openrouter/sdk/models';
+import { ResponseValidationError } from '@openrouter/sdk/models/errors';
+import { Result, TaggedError } from 'better-result';
 import { z } from 'zod';
+import { answersSchema } from '../util/decide-answers';
 import { isErrorStatus, statusOf } from '../util/status-code';
 import type { Spend } from './spend';
 
@@ -60,6 +70,15 @@ type NativeQuestion = Parameters<
 type NativeResponse = Awaited<ReturnType<OpenRouter['alpha']['decisions']['create']>>;
 
 type NativeAnswer = NativeResponse['answers'][string];
+type EstimateQuestion = Exclude<DecideQuestion, BoxQuestion>;
+type EstimateRequest = DecideRequest & {
+  questions: Readonly<Record<string, EstimateQuestion>>;
+};
+
+class BadDecision extends TaggedError('BadDecision')<{
+  message: string;
+  issue: z.ZodError;
+}> {}
 
 //#endregion
 
@@ -112,6 +131,13 @@ export async function callDecide(
       spend: deps.spend,
     });
   }
+  if (!canEstimate(request)) {
+    throw new NoeticConfigError({
+      code: 'NATIVE_DECISION_REQUIRED',
+      message: 'Box questions, audio, and image assets require a native decision model.',
+      hint: 'Choose a native decision model that supports the requested question and media types.',
+    });
+  }
   return callEstimated(request, deps);
 }
 
@@ -162,38 +188,74 @@ async function lookupDecisionModel(
 //#region Native path
 
 async function callNative(request: DecideRequest, route: NativeRoute): Promise<DecideResponse> {
-  const questions: Record<string, NativeQuestion> = {};
-  for (const [id, question] of Object.entries(request.questions)) {
-    questions[id] = toNativeQuestion(question);
-  }
   const decisionsRequest = {
     model: request.model,
-    state: toNativeState(request.instructions, request.state),
-    questions,
+    state: toNativeState(request.instructions, request.state, request.assets !== undefined),
+    questions: Object.fromEntries(
+      Object.entries(request.questions).map(([id, question]) => [
+        id,
+        toNativeQuestion(question),
+      ]),
+    ),
+    ...(request.assets && {
+      assets: request.assets,
+    }),
   };
   const response = await sendNative({
     ...route,
     decisionsRequest,
     request,
   });
-
-  const answers: Record<string, DecideAnswer> = {};
-  for (const [id, question] of Object.entries(request.questions)) {
-    const answer = fromNativeAnswer(question, response.answers[id]);
-    if (answer) {
-      answers[id] = answer;
-    }
+  const usage = {
+    inputTokens: response.usage.inputTokens,
+    outputTokens: response.usage.outputTokens,
+  };
+  const schema = answersSchema(request.questions);
+  const result = readNative(request, response, schema);
+  if (result.isErr()) {
+    throw new DecideOutputError({
+      raw: JSON.stringify(response.answers),
+      schema,
+      zodError: result.error.issue,
+      usage,
+      cost: response.usage.cost,
+    });
   }
   return {
-    answers,
+    answers: result.value,
     source: 'native',
     modelId: response.model,
-    usage: {
-      inputTokens: response.usage.inputTokens,
-      outputTokens: response.usage.outputTokens,
-    },
+    usage,
     cost: response.usage.cost,
+    ...(response.annotations && {
+      citations: response.annotations.map((annotation) => annotation.urlCitation),
+    }),
   };
+}
+
+function readNative(
+  request: DecideRequest,
+  response: NativeResponse,
+  schema: z.ZodType<Record<string, DecideAnswer>>,
+): Result<Record<string, DecideAnswer>, BadDecision> {
+  const mapped = Object.fromEntries(
+    Object.entries(request.questions).map(([id, question]) => [
+      id,
+      fromNativeAnswer(
+        question,
+        Object.hasOwn(response.answers, id) ? response.answers[id] : undefined,
+      ),
+    ]),
+  );
+  const parsed = schema.safeParse(mapped);
+  return parsed.success
+    ? Result.ok(parsed.data)
+    : Result.err(
+        new BadDecision({
+          message: 'Invalid native decision answers.',
+          issue: parsed.error,
+        }),
+      );
 }
 
 /**
@@ -244,6 +306,26 @@ async function sendNative({
     await dispatch?.settle();
     return response;
   } catch (e) {
+    if (e instanceof ResponseValidationError && e.statusCode === 200) {
+      const parsed = DecisionsResponse$inboundSchema.safeParse(e.rawValue);
+      if (!parsed.success) {
+        const rawUsage =
+          typeof e.rawValue === 'object' && e.rawValue !== null && 'usage' in e.rawValue
+            ? e.rawValue.usage
+            : undefined;
+        const usage = DecisionsResponseUsage$inboundSchema.safeParse(rawUsage);
+        if (usage.success) {
+          await dispatch?.settle();
+        }
+        throw new DecideOutputError({
+          raw: e.body,
+          schema: DecisionsResponse$inboundSchema,
+          zodError: parsed.error,
+          usage: usage.success ? usage.data : undefined,
+          cost: usage.success ? usage.data.cost : undefined,
+        });
+      }
+    }
     if (isErrorStatus(e)) {
       await dispatch?.settle();
     }
@@ -290,16 +372,20 @@ function toNativeQuestion(question: DecideQuestion): NativeQuestion {
     case 'boolean':
       return toNativeBoolean(question);
     case 'choice': {
-      const criteria: Record<string, string | null> = {};
-      for (const value of choiceValues(question.choices)) {
-        criteria[value] = describeChoice(question, value) ?? null;
-      }
+      const criteria = Object.fromEntries(
+        choiceValues(question.choices).map((value) => [
+          value,
+          describeChoice(question, value) ?? null,
+        ]),
+      );
       return {
         type: 'choice',
         instructions: question.instructions ?? 'Pick the option that best fits the state.',
         criteria,
       };
     }
+    case 'box':
+      return question;
     case 'score':
       return {
         type: 'score',
@@ -345,40 +431,102 @@ function describeChoice(question: ChoiceQuestion, value: string): string | undef
   return frameworkCast<Record<string, string>>(question.choices)[value];
 }
 
-/** Named parts become keys; unnamed text and images run in order under `conversation`. */
+/**
+ * Keep the named text/JSON state shape for text-only calls. Most providers read
+ * media only as direct entries in a top-level state array.
+ */
 function toNativeState(
   instructions: string | undefined,
   parts: ReadonlyArray<DecideStatePart>,
-): Record<string, unknown> {
-  const state: Record<string, unknown> = {};
-  if (instructions) {
-    state.instructions = instructions;
+  hasAssets: boolean,
+): Record<string, unknown> | unknown[] {
+  if (hasAssets || parts.some((part) => part.type !== 'text' && part.type !== 'json')) {
+    return [
+      ...(instructions
+        ? [
+            instructions,
+          ]
+        : []),
+      ...parts.map(nativePart),
+    ];
   }
-  const conversation: unknown[] = [];
+  const named: Array<
+    [
+      string,
+      unknown,
+    ]
+  > = instructions
+    ? [
+        [
+          'instructions',
+          instructions,
+        ],
+      ]
+    : [];
+  const conversation: string[] = [];
   for (const part of parts) {
-    if (part.type === 'image') {
-      conversation.push({
+    if (part.type === 'json') {
+      named.push([
+        part.name,
+        part.value,
+      ]);
+    } else if (part.type === 'text') {
+      if (part.name) {
+        named.push([
+          part.name,
+          part.text,
+        ]);
+      } else {
+        conversation.push(part.text);
+      }
+    }
+  }
+  if (conversation.length > 0) {
+    named.push([
+      'conversation',
+      conversation,
+    ]);
+  }
+  return Object.fromEntries(named);
+}
+
+function nativePart(part: DecideStatePart): unknown {
+  switch (part.type) {
+    case 'text':
+      return part.name ? `${part.name}: ${part.text}` : part.text;
+    case 'json':
+      return `${part.name}: ${JSON.stringify(part.value)}`;
+    case 'image':
+      return {
         type: 'image_url',
         image_url: {
           url: part.imageUrl,
         },
-      });
-      continue;
-    }
-    if (part.type === 'json') {
-      state[part.name] = part.value;
-      continue;
-    }
-    if (part.name) {
-      state[part.name] = part.text;
-      continue;
-    }
-    conversation.push(part.text);
+      };
+    case 'audio':
+      return {
+        type: 'input_audio',
+        input_audio: {
+          data: part.data,
+          format: part.format,
+        },
+      };
+    case 'video':
+      return {
+        type: 'video_url',
+        video_url: {
+          url: part.videoUrl,
+        },
+      };
+    case 'file':
+      return {
+        type: 'file',
+        file: {
+          file_data: part.fileData ?? part.fileUrl,
+          filename: part.filename,
+        },
+      };
   }
-  if (conversation.length > 0) {
-    state.conversation = conversation;
-  }
-  return state;
 }
 
 /**
@@ -391,54 +539,119 @@ function fromNativeAnswer(
   question: DecideQuestion,
   answer: NativeAnswer | undefined,
 ): DecideAnswer | undefined {
-  if (isRefusal(answer)) {
+  if (answer?.type === 'refusal') {
     return {
       type: 'refusal',
     };
   }
   if (question.type === 'boolean' && answer?.type === 'noul') {
-    return booleanAnswer(question, answer.noul);
+    return {
+      ...booleanAnswer(question, answer.noul),
+      ...(answer.confidence !== undefined && {
+        confidence: answer.confidence,
+      }),
+    };
+  }
+  if (question.type === 'box' && answer?.type === 'box') {
+    return answer;
   }
   if (question.type === 'choice' && answer?.type === 'choice') {
-    const probabilities = everyOutcome(
-      choiceValues(question.choices),
-      answer.probabilities ?? {
-        [answer.choice]: 1,
-      },
+    const choices = choiceValues(question.choices);
+    const distribution = readDistribution({
+      labels: choices,
+      keys: choices,
+      selected: answer.choice,
+      given: answer.probabilities,
+      confidence: answer.confidence,
+    });
+    return (
+      distribution && {
+        type: 'choice',
+        value: answer.choice,
+        ...distribution,
+      }
     );
-    return {
-      type: 'choice',
-      value: answer.choice,
-      confidence: answer.confidence ?? top(probabilities),
-      probabilities,
-    };
   }
   if (question.type === 'score' && answer?.type === 'score') {
-    const labels = scoreLevels(question.levels).map((l) => l.label);
+    const labels = scoreLevels(question.levels).map((level) => level.label);
     const rounded = labels[Math.round(answer.score)] ?? '';
-    // Score probabilities arrive keyed by level index ('0', '1', …). Without
-    // a distribution, all the weight goes on the level the score rounds to.
-    const byIndex = answer.probabilities ?? {
-      [String(Math.round(answer.score))]: 1,
-    };
-    const probabilities = everyOutcome(
+    const keys = labels.map((_, index) => String(index));
+    const distribution = readDistribution({
       labels,
-      Object.fromEntries(
-        labels.map((label, i) => [
-          label,
-          byIndex[String(i)] ?? 0,
-        ]),
-      ),
+      keys,
+      selected: rounded,
+      given: answer.probabilities,
+      confidence: answer.confidence,
+    });
+    if (!distribution) {
+      return undefined;
+    }
+    const scored = labels.filter(
+      (_, index) => answer.probabilities && Object.hasOwn(answer.probabilities, keys[index] ?? ''),
     );
     return {
       type: 'score',
       value: answer.score,
-      level: answer.probabilities ? (argmax(probabilities) ?? rounded) : rounded,
-      confidence: answer.confidence ?? top(probabilities),
-      probabilities,
+      level: argmax(distribution.probabilities, scored) ?? rounded,
+      ...distribution,
     };
   }
   return undefined;
+}
+
+/** Fill the public defaults while keeping track of the values the provider did not send. */
+function readDistribution({
+  labels,
+  keys,
+  selected,
+  given,
+  confidence,
+}: {
+  labels: readonly string[];
+  keys: readonly string[];
+  selected: string;
+  given?: Readonly<Record<string, number>>;
+  confidence?: number;
+}) {
+  if (given && Object.keys(given).some((key) => !keys.includes(key))) {
+    return undefined;
+  }
+  const absent: string[] = [];
+  const probabilities = Object.fromEntries(
+    labels.map((label, index) => {
+      const key = keys[index] ?? '';
+      if (given && Object.hasOwn(given, key)) {
+        return [
+          label,
+          given[key] ?? 0,
+        ];
+      }
+      absent.push(label);
+      return [
+        label,
+        given === undefined && label === selected ? 1 : 0,
+      ];
+    }),
+  );
+  const missing: MissingDecisionFields = {
+    ...(confidence === undefined && {
+      confidence: true,
+    }),
+    ...(given === undefined
+      ? {
+          probabilities: 'all',
+        }
+      : absent.length > 0 && {
+          probabilities: absent,
+        }),
+  };
+  return {
+    probabilities,
+    confidence: confidence ?? top(probabilities),
+    ...(Object.keys(missing).length > 0 && {
+      missing,
+    }),
+  };
 }
 
 //#endregion
@@ -451,7 +664,7 @@ function fromNativeAnswer(
  * not for measurement.
  */
 async function callEstimated(
-  request: DecideRequest,
+  request: EstimateRequest,
   deps: DecideCallerDeps,
 ): Promise<DecideResponse> {
   const schema = estimateSchema(request.questions);
@@ -552,7 +765,7 @@ function parseEstimate(
   return result.data;
 }
 
-function estimateSchema(questions: DecideRequest['questions']): z.ZodType<EstimateShape> {
+function estimateSchema(questions: EstimateRequest['questions']): z.ZodType<EstimateShape> {
   const shape: Record<string, z.ZodType<Record<string, number>>> = {};
   for (const [id, question] of Object.entries(questions)) {
     const keys = outcomeKeys(question);
@@ -569,7 +782,7 @@ function estimateSchema(questions: DecideRequest['questions']): z.ZodType<Estima
 }
 
 /** Booleans estimate `{ yes }`; choices and scores estimate one probability per outcome. */
-function outcomeKeys(question: DecideQuestion): string[] {
+function outcomeKeys(question: EstimateQuestion): string[] {
   switch (question.type) {
     case 'boolean':
       return [
@@ -582,7 +795,7 @@ function outcomeKeys(question: DecideQuestion): string[] {
   }
 }
 
-function estimateInstructions(request: DecideRequest): string {
+function estimateInstructions(request: EstimateRequest): string {
   const lines = [
     'You answer questions about the state you are given. For each question, return a probability for every outcome.',
     'For a yes/no question, return the probability of yes. For other questions, the probabilities should sum to 1.',
@@ -597,7 +810,7 @@ function estimateInstructions(request: DecideRequest): string {
   return lines.join('\n');
 }
 
-function describeQuestion(question: DecideQuestion): string {
+function describeQuestion(question: EstimateQuestion): string {
   const ask = question.instructions ?? '';
   switch (question.type) {
     case 'boolean': {
@@ -623,6 +836,14 @@ function describeLevels(question: ScoreQuestion): string {
     .join('; ');
 }
 
+function canEstimate(request: DecideRequest): request is EstimateRequest {
+  return (
+    !request.assets &&
+    request.state.every((part) => part.type !== 'audio') &&
+    Object.values(request.questions).every((question) => question.type !== 'box')
+  );
+}
+
 function stateMessage(parts: ReadonlyArray<DecideStatePart>) {
   const content: InputContentPart[] = parts.map((part) => {
     if (part.type === 'image') {
@@ -637,6 +858,23 @@ function stateMessage(parts: ReadonlyArray<DecideStatePart>) {
         text: `${part.name}: ${JSON.stringify(part.value)}`,
       };
     }
+    if (part.type === 'video') {
+      return {
+        type: 'input_video',
+        videoUrl: part.videoUrl,
+      };
+    }
+    if (part.type === 'file') {
+      return {
+        type: 'input_file',
+        fileData: part.fileData,
+        fileUrl: part.fileUrl,
+        filename: part.filename,
+      };
+    }
+    if (part.type === 'audio') {
+      throw new Error('Audio reached the estimated decisions path.');
+    }
     return {
       type: 'input_text',
       text: part.name ? `${part.name}: ${part.text}` : part.text,
@@ -649,7 +887,7 @@ function stateMessage(parts: ReadonlyArray<DecideStatePart>) {
 }
 
 function averageAnswer(
-  question: DecideQuestion,
+  question: EstimateQuestion,
   samples: ReadonlyArray<Record<string, number> | undefined>,
 ): DecideAnswer {
   const present = samples.filter((s): s is Record<string, number> => s !== undefined);
@@ -667,7 +905,7 @@ function averageAnswer(
     return booleanAnswer(question, mean.yes ?? 0);
   }
   const probabilities = normalize(mean);
-  const best = argmax(probabilities) ?? keys[0] ?? '';
+  const best = argmax(probabilities, keys) ?? keys[0] ?? '';
   if (question.type === 'choice') {
     return {
       type: 'choice',
@@ -689,34 +927,20 @@ function averageAnswer(
 
 //#region Helpers
 
-function booleanAnswer(question: BooleanQuestion, probability: number): DecideAnswer {
+function booleanAnswer(
+  question: BooleanQuestion,
+  probability: number,
+): Extract<
+  DecideAnswer,
+  {
+    type: 'boolean';
+  }
+> {
   return {
     type: 'boolean',
     value: probability >= (question.threshold ?? 0.5),
     probability,
   };
-}
-
-/** The SDK surfaces answer types it does not model as `UNKNOWN`, keeping the payload in `raw`. */
-function isRefusal(answer: NativeAnswer | undefined): boolean {
-  if (answer?.type !== 'UNKNOWN' || !('raw' in answer)) {
-    return false;
-  }
-  const raw = answer.raw;
-  return typeof raw === 'object' && raw !== null && 'type' in raw && raw.type === 'refusal';
-}
-
-/** One entry per outcome, so a caller can index any choice or level; missing ones read 0. */
-function everyOutcome(
-  outcomes: readonly string[],
-  given: Readonly<Record<string, number>>,
-): Record<string, number> {
-  return Object.fromEntries(
-    outcomes.map((o) => [
-      o,
-      Object.hasOwn(given, o) ? (given[o] ?? 0) : 0,
-    ]),
-  );
 }
 
 function normalize(probabilities: Record<string, number>): Record<string, number> {
@@ -729,10 +953,14 @@ function normalize(probabilities: Record<string, number>): Record<string, number
   return out;
 }
 
-function argmax(probabilities: Record<string, number>): string | undefined {
+function argmax(
+  probabilities: Record<string, number>,
+  keys: readonly string[],
+): string | undefined {
   let best: string | undefined;
   let bestP = -1;
-  for (const [key, p] of Object.entries(probabilities)) {
+  for (const key of keys) {
+    const p = probabilities[key] ?? 0;
     if (p > bestP) {
       best = key;
       bestP = p;

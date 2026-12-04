@@ -1,4 +1,5 @@
 import type { LastLayerUsage } from './context-parts/layer-usage';
+import type { DecisionRecord } from './decide';
 import type { HeldCall } from './harness-judgment';
 import type { Item } from './items';
 
@@ -38,6 +39,21 @@ export interface FrameworkStreamEvent {
   readonly data: Record<string, unknown>;
   /** The nested agent this event belongs to; absent for the run's own events. */
   readonly scope?: AgentScope;
+}
+
+/** @public One completed decision, with an id unique to this call in the stream. */
+export interface DecisionCompletedEvent extends FrameworkStreamEvent {
+  readonly type: `${string}:decision_completed`;
+  readonly data: FrameworkStreamEvent['data'] &
+    DecisionRecord & {
+      readonly invocationId: string;
+      readonly replayed?: true;
+    };
+}
+
+/** @public Check for the framework's decision completion event. */
+export function isDecisionCompletedEvent(event: StreamEvent): event is DecisionCompletedEvent {
+  return event.source === 'framework' && event.type.endsWith(':decision_completed');
 }
 
 /** @public Union of all stream event types emitted during execution. */

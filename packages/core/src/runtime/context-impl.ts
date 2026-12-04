@@ -1138,7 +1138,7 @@ export class ContextImpl implements Context<ContextData> {
           event.type === 'response.completed' ||
           event.type === 'response.incomplete' ||
           event.type === 'response.failed'
-        : event.type.endsWith(':item_appended');
+        : event.type.endsWith(':item_appended') || event.type.endsWith(':decision_completed');
     if (!final) {
       sink.emit(event);
     } else if (this._lane && this.ownsLayerState()) {

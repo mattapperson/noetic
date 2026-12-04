@@ -20,6 +20,7 @@ import { z } from 'zod';
 import { inParallel } from '../../src/builders/control-flow-builders';
 import { decide } from '../../src/builders/decide-builders';
 import { runCode } from '../../src/builders/step-builders';
+import { workflow } from '../../src/builders/workflow-step';
 import { AgentHarness } from '../../src/harness/agent-harness';
 import { execute } from '../../src/interpreter/execute';
 import { isMutableContext } from '../../src/interpreter/typeguards';
@@ -725,6 +726,66 @@ describe('executeDecide — review fixes', () => {
     ]);
   });
 
+  it.each([
+    false,
+    true,
+  ])('only publishes an accepted named decision (reject=%s)', async (reject) => {
+    const broadcaster = new EventBroadcaster();
+    const events: StreamEvent[] = [];
+    const stop = broadcaster.observe((event) => {
+      if (event.type.endsWith(':decision_completed')) {
+        events.push(event);
+      }
+    });
+    const harness = new AgentHarness({
+      name: 'named-decision',
+      params: {},
+      _testDecide: async () => answered(),
+      hooks: {
+        async afterStep(step) {
+          if (step.id === 'named') {
+            expect(events).toHaveLength(0);
+            if (reject) {
+              throw new Error('reject named decision');
+            }
+          }
+        },
+      },
+    });
+    const flow = workflow({
+      id: 'named-flow',
+      document: {
+        version: 1,
+        root: {
+          kind: 'decide',
+          id: 'named',
+          context: 'review',
+          model: 'm/x',
+          questions: QUESTIONS,
+        },
+      },
+    });
+    try {
+      const run = harness.run(
+        flow,
+        'x',
+        harness.createContext({
+          _broadcaster: broadcaster,
+        }),
+      );
+      if (reject) {
+        await expect(run).rejects.toThrow('reject named decision');
+        expect(events).toHaveLength(0);
+      } else {
+        await run;
+        expect(events).toHaveLength(1);
+      }
+    } finally {
+      stop();
+      await harness.close();
+    }
+  });
+
   it('honours emit: false, and emits step events by default', async () => {
     const eventsFor = async (emit: boolean | undefined): Promise<StreamEvent[]> => {
       const { harness } = harnessWith({});
@@ -750,7 +811,12 @@ describe('executeDecide — review fixes', () => {
       return events;
     };
     expect(await eventsFor(false)).toHaveLength(0);
-    expect((await eventsFor(undefined)).length).toBeGreaterThan(0);
+    const events = await eventsFor(undefined);
+    const started = events.find((event) => event.type.endsWith(':step_started'));
+    const decided = events.find((event) => event.type.endsWith(':decision_completed'));
+    expect(decided?.data.stepId).toBe('quiet');
+    expect(typeof decided?.data.invocationId).toBe('string');
+    expect(decided?.data.invocationId).toBe(started?.data.invocationId);
   });
 });
 

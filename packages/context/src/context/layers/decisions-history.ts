@@ -187,9 +187,17 @@ function renderAnswer(answer: DecideAnswer): string {
     case 'boolean':
       return `${answer.value ? 'yes' : 'no'} (${round(answer.probability)})`;
     case 'choice':
+      if (
+        answer.missing?.probabilities === 'all' ||
+        answer.missing?.probabilities?.includes(answer.value)
+      ) {
+        return answer.value;
+      }
       return `${answer.value} (${round(frameworkCast<Record<string, number>>(answer.probabilities)[answer.value] ?? 0)})`;
     case 'score':
       return `${answer.level} (${round(answer.value)})`;
+    case 'box':
+      return JSON.stringify(answer.box);
     case 'refusal':
       return 'refused';
   }
