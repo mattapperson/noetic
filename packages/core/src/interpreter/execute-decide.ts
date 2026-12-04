@@ -97,6 +97,7 @@ export async function executeDecide<TContext, I, O>(
       items: [],
       usage: response.usage,
       cost: response.cost,
+      billedCost: response.billedCost,
     });
     answers = validateAnswers(step.id, step.questions, response.answers);
     stampSpan({

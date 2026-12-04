@@ -45,6 +45,7 @@ They are mandatory, not optional.
 | `36-connection-profiles.md` | `packages/types/src/types/profile.ts` (`defineProfile`, `defineExtension`), `packages/profile-*/src/` | `framework/connection-profiles.mdx` |
 | `37-verification.md` | `packages/types/src/verify/` (`Verifier`, OVP document types), `interpreter/execute-verify`, `builders/step-builders` (`step.verify`), `packages/verify/src/` | `framework/verification.mdx`, `framework/json-runtime.mdx` (+ run `bun run gen:schema`, see Requirement 6) |
 | `38-acp-tools.md` | `packages/types/src/types/acp.ts` (`AcpToolHost`), `runtime/tool-call`, `interpreter/acp-tools`, `builders/acp-agent-checks`, `packages/acp/src/` (`tool-bridge`, `tool-wiring`, `tool-permissions`, `mcp/`) | `framework/acp-agents.mdx` |
+| `39-cassette-replay.md` | `runtime/durable/cassette-policy.ts`, `runtime/durable/cassette-helpers.ts`, `runtime/durable/cassette-tool.ts`, `interpreter/cassette-parallel.ts`, `harness/agent-harness.ts` (`cassette`), `packages/platform-node/src/file-storage.ts` (`pretty`) | `framework/durability.mdx`, `framework/errors.mdx` |
 
 **Paths are relative to**: Specs → `specs/`, Source → `packages/core/src/` (except rows that name a full `packages/...` path), Docs → `packages/web/content/docs/`
 

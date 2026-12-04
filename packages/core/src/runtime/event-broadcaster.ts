@@ -36,6 +36,27 @@ export function completeItemId(event: StreamEvent): string | undefined {
 interface Waiter {
   resolve: (result: IteratorResult<StreamEvent>) => void;
   reject: (err: unknown) => void;
+  release?: () => void;
+}
+
+type ParkHook = () => () => void;
+
+let activeParkHook: ParkHook | undefined;
+
+/**
+ * Run `fn` so any `EventBroadcaster[Symbol.asyncIterator]()` opened synchronously
+ * inside it inherits `onPark` (invoked ONLY when `BroadcastIterator.next()` parks
+ * on an exhausted, unfinished buffer).
+ * @internal
+ */
+export function withBroadcastParkHook<T>(onPark: ParkHook, fn: () => T): T {
+  const prev = activeParkHook;
+  activeParkHook = onPark;
+  try {
+    return fn();
+  } finally {
+    activeParkHook = prev;
+  }
 }
 
 type Observer = (event: StreamEvent) => void;
@@ -147,7 +168,7 @@ export class EventBroadcaster {
 
   [Symbol.asyncIterator](): AsyncIterator<StreamEvent> {
     this.hasHadConsumers = true;
-    const iter = new BroadcastIterator(this);
+    const iter = new BroadcastIterator(this, activeParkHook);
     this.iterators.add(iter);
     return iter;
   }
@@ -193,9 +214,11 @@ class BroadcastIterator implements AsyncIterator<StreamEvent> {
   private readonly waiters: Waiter[] = [];
   private returned = false;
   private readonly broadcaster: EventBroadcaster;
+  private readonly onPark?: ParkHook;
 
-  constructor(broadcaster: EventBroadcaster) {
+  constructor(broadcaster: EventBroadcaster, onPark?: ParkHook) {
     this.broadcaster = broadcaster;
+    this.onPark = onPark;
   }
 
   /** Adjust cursor when buffer is trimmed. */
@@ -213,13 +236,17 @@ class BroadcastIterator implements AsyncIterator<StreamEvent> {
         // Reject so the error propagates through the async iterator. The
         // broadcaster stays finished-with-error, so the loop drains every
         // remaining waiter with the same rejection.
-        this.waiters.shift()!.reject(err);
+        const waiter = this.waiters.shift()!;
+        waiter.release?.();
+        waiter.reject(err);
         continue;
       }
       if (!result) {
         return;
       }
-      this.waiters.shift()!.resolve(result);
+      const waiter = this.waiters.shift()!;
+      waiter.release?.();
+      waiter.resolve(result);
     }
   }
 
@@ -240,9 +267,11 @@ class BroadcastIterator implements AsyncIterator<StreamEvent> {
     }
 
     return new Promise<IteratorResult<StreamEvent>>((resolve, reject) => {
+      const release = this.onPark?.();
       this.waiters.push({
         resolve,
         reject,
+        release,
       });
     });
   }
@@ -251,6 +280,7 @@ class BroadcastIterator implements AsyncIterator<StreamEvent> {
   private settleWaiters(): void {
     const drained = this.waiters.splice(0, this.waiters.length);
     for (const waiter of drained) {
+      waiter.release?.();
       waiter.resolve({
         done: true,
         value: undefined,

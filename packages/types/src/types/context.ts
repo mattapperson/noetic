@@ -118,6 +118,15 @@ export interface Context<TContext = ContextData, TState = unknown> {
   readonly unifiedTools?: ReadonlyArray<Tool>;
   /** Runtime item schema registry active for this context. */
   readonly itemSchemas?: ItemSchemaRegistry;
+  /** @internal Per-turn content clock (epoch ms) injected in cassette mode (spec 39). */
+  readonly contentNow?: () => number;
+  /** @internal Per-turn timezone offset in minutes paired with `contentNow` (spec 39). */
+  readonly contentTzOffsetMinutes?: number;
+  /** @internal Per-text embed memoization seam for semantic conditions in cassette mode (spec 39). */
+  readonly memoizeEmbed?: (
+    texts: string[],
+    embed: (texts: string[]) => Promise<number[][]>,
+  ) => Promise<number[][]>;
   /**
    * Receive a value from a channel. Waits up to `opts.timeout` ms (default
    * 30s) before rejecting with `channel_timeout`; `timeout: 0` waits with no

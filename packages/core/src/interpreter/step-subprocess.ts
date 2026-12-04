@@ -8,6 +8,8 @@ import type {
 } from '@noetic-tools/types';
 import { frameworkCast, SubprocessLaunchError } from '@noetic-tools/types';
 import { ContextImpl } from '../runtime/context-impl';
+import { cassettePathOf, cassetteTurnOf } from '../runtime/durable/cassette-helpers';
+import { replayDivergedError } from '../runtime/durable/cassette-policy';
 import { ChildAdapterSource, runsInProcess, spawnLinked } from '../runtime/durable/child-links';
 import { DetachedHandleImpl } from '../util/detached-handle';
 import { retryStep } from './execute-run-code';
@@ -59,6 +61,19 @@ export async function dispatchViaAdapter<TContext, I, O>({
   const adapter = resolveStepAdapter(step, ctx);
   const plainCtx = frameworkCast<Context>(ctx);
   const external = !runsInProcess(adapter);
+  if (external && step.kind === 'spawn') {
+    const turn = cassetteTurnOf(plainCtx);
+    if (turn?.strict) {
+      throw turn.latchStrict(
+        replayDivergedError({
+          threadId: turn.threadId,
+          path: cassettePathOf(plainCtx),
+          stepId: step.id,
+          reason: 'live_call_blocked',
+        }),
+      );
+    }
+  }
   const launch =
     step.kind === 'runCode'
       ? stepLaunch({

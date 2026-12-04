@@ -1,3 +1,38 @@
+export {
+  cassetteCollectorOf,
+  cassettePathOf,
+  cassetteTurnOf,
+  createCassetteHarnessFacade,
+  createCassetteToolCollector,
+  isCassetteTainted,
+  reapplyCassetteSideChannels,
+  taintCassette,
+  wrapLayerStoreForCassette,
+} from './cassette-helpers';
+export type {
+  CassetteConfig,
+  CassetteEntry,
+  CassetteIdFactory,
+  CassetteLayerWrite,
+  CassetteLookupResult,
+  CassetteToolCollector,
+  CassetteTurnDocument,
+  ReplayDivergedReason,
+} from './cassette-policy';
+export {
+  asRecordedItems,
+  CassetteManager,
+  CassetteTurnSession,
+  canonicalizeItems,
+  canonicalizeValue,
+  createCassetteIdFactory,
+  deepEqualStructural,
+  fingerprintRequest,
+  persistBlobsInValue,
+  replayDivergedError,
+  restoreBlobsInValue,
+  safeCloneState,
+} from './cassette-policy';
 export type { CheckpointStore, CreateCheckpointStoreOptions } from './checkpoint-store';
 export { CheckpointKeys, createCheckpointStore } from './checkpoint-store';
 export type { DetachedSignal } from './detached-signal';

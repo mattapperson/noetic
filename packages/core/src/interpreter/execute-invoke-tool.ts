@@ -17,6 +17,8 @@ import {
 import { orderedCallId } from '../connections/durability';
 import { ToolAttr } from '../observability/genai-attributes';
 import { ContextImpl } from '../runtime/context-impl';
+import { cassettePathOf } from '../runtime/durable/cassette-helpers';
+import { runToolWithCassette } from '../runtime/durable/cassette-tool';
 import type { HeldRecord, HoldHost } from '../runtime/held-calls';
 import {
   heldArgsHash,
@@ -418,24 +420,17 @@ async function runApprovedTool<TContext, I, O>({
     args: parsedArgs,
   });
   try {
-    // The step's place in the run is its key: a resumed step sends the same one.
-    const toolCtx = buildToolExecutionContext(baseCtx, harness, {
-      recordId: held.callId,
-    });
-    const execResult = step.tool.execute(parsedArgs, toolCtx);
-
-    const ran = isAsyncGenerator(execResult)
-      ? await consumeToolGenerator({
-          generator: execResult,
-          stepId: step.id,
-          tool: step.tool,
-          ctx: baseCtx,
-          args: parsedArgs,
-        })
-      : await execResult;
-    // The tool did its part and left the result for a person to give.
-    const result = isToolHold(ran)
-      ? await heldResult(
+    const stepPath = cassettePathOf(baseCtx);
+    const cassettePath = stepPath ? `${stepPath}/tool:${step.tool.name}` : `tool:${step.tool.name}`;
+    const outcome = await runToolWithCassette<unknown>({
+      ctx: baseCtx,
+      harness,
+      tool: step.tool,
+      parsedArgs,
+      cassettePath,
+      stepId: step.id,
+      awaitResultHoldReplay: (request) =>
+        heldResult(
           {
             harness,
             ctx: baseCtx,
@@ -444,24 +439,72 @@ async function runApprovedTool<TContext, I, O>({
           {
             ...held,
             reason: 'result',
-            ...(ran.dueAt === undefined
+            ...(request === undefined
               ? {}
               : {
-                  dueAt: ran.dueAt,
-                }),
-            ...(ran.onDue === undefined
-              ? {}
-              : {
-                  onDue: ran.onDue,
-                }),
-            ...(ran.request === undefined
-              ? {}
-              : {
-                  request: ran.request,
+                  request,
                 }),
           },
-        )
-      : ran;
+        ),
+      runLive: async (viewCtx, facadeHarness) => {
+        // The step's place in the run is its key: a resumed step sends the same one.
+        const toolCtx = buildToolExecutionContext(viewCtx, facadeHarness, {
+          recordId: held.callId,
+        });
+        const execResult = step.tool.execute(parsedArgs, toolCtx);
+
+        const ran = isAsyncGenerator(execResult)
+          ? await consumeToolGenerator({
+              generator: execResult,
+              stepId: step.id,
+              tool: step.tool,
+              ctx: baseCtx,
+              args: parsedArgs,
+            })
+          : await execResult;
+        // The tool did its part and left the result for a person to give.
+        if (isToolHold(ran)) {
+          const result = await heldResult(
+            {
+              harness,
+              ctx: baseCtx,
+              stepId: step.id,
+            },
+            {
+              ...held,
+              reason: 'result',
+              ...(ran.dueAt === undefined
+                ? {}
+                : {
+                    dueAt: ran.dueAt,
+                  }),
+              ...(ran.onDue === undefined
+                ? {}
+                : {
+                    onDue: ran.onDue,
+                  }),
+              ...(ran.request === undefined
+                ? {}
+                : {
+                    request: ran.request,
+                  }),
+            },
+          );
+          return {
+            output: result,
+            resultHold: {
+              source: 'decision',
+              request: ran.request,
+              resolution: result,
+            },
+          };
+        }
+        return {
+          output: ran,
+        };
+      },
+    });
+    const result = outcome.output;
 
     emitToolUi({
       ctx: baseCtx,

@@ -20,7 +20,7 @@ import {
 } from './deps/adapters';
 import type { LayerStateStore } from './deps/context';
 import { createLayerStateStore } from './deps/context';
-import type { CheckpointStore, StepLedgerRetention } from './deps/runtime';
+import type { CassetteConfig, CheckpointStore, StepLedgerRetention } from './deps/runtime';
 import { createCheckpointStore } from './deps/runtime';
 import type {
   AgentHooks,
@@ -237,6 +237,14 @@ export interface AgentHarnessOpts<
    * persistence.
    */
   durability?: boolean;
+  /**
+   * Cassette replay mode for dev debugging and deterministic testing (spec 39).
+   * Requires `environment.storage.adapter` to store cassette recordings (`cassette:*`),
+   * and keeps all non-cassette runtime state in isolated throwaway memory.
+   * `true` replays matching provider boundaries and re-records on divergence;
+   * `{ strict: true }` guarantees zero live calls and throws `replay_diverged` on any mismatch.
+   */
+  cassette?: boolean | CassetteConfig;
   hooks?: AgentHooks;
   /**
    * Harness-wide tool pool. Merged (identity-deduplicated) with tools

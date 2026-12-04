@@ -86,6 +86,20 @@ async function getLabelVectors(
   return vectors;
 }
 
+function memoizedEmbed(ctx: Context, embed: EmbedFn): EmbedFn {
+  if (!ctx.memoizeEmbed) {
+    return embed;
+  }
+  const memoize = ctx.memoizeEmbed;
+  return (texts) =>
+    memoize(
+      [
+        ...texts,
+      ],
+      (missing) => embed(missing).then((vecs) => vecs.map((v) => Array.from(v))),
+    );
+}
+
 //#endregion
 
 //#region Clause Builders
@@ -234,13 +248,14 @@ export function semanticSwitch<TContext = ContextData, I = unknown, O = unknown>
     storage: opts.cache,
   };
 
-  return async (input: I, _ctx: Context): Promise<Step<TContext, I, O> | null> => {
+  return async (input: I, ctx: Context): Promise<Step<TContext, I, O> | null> => {
+    const embedFn = memoizedEmbed(ctx, opts.embed);
     const text = serializeInput(input);
-    const [inputVector] = await opts.embed([
+    const [inputVector] = await embedFn([
       text,
     ]);
 
-    const labelVectors = await getLabelVectors(opts.embed, allLabels, vectorCache);
+    const labelVectors = await getLabelVectors(embedFn, allLabels, vectorCache);
 
     let bestScore = Number.NEGATIVE_INFINITY;
     let bestCaseIndex = -1;
@@ -310,12 +325,13 @@ export function embeddingMatch<I>(
       memory: null,
     };
 
-    return async (input: I, _ctx: Context): Promise<boolean> => {
+    return async (input: I, ctx: Context): Promise<boolean> => {
+      const embedFn = memoizedEmbed(ctx, embed);
       const text = serializeInput(input);
 
       // On first call, batch input + label into one embed request
       if (!vectorCache.memory) {
-        const [inputVector, labelVector] = await embed([
+        const [inputVector, labelVector] = await embedFn([
           text,
           singleLabel,
         ]);
@@ -325,7 +341,7 @@ export function embeddingMatch<I>(
         return cosineSimilarity(inputVector, labelVector) >= thresh;
       }
 
-      const [inputVector] = await embed([
+      const [inputVector] = await embedFn([
         text,
       ]);
       return cosineSimilarity(inputVector, vectorCache.memory[0]) >= thresh;
@@ -340,13 +356,14 @@ export function embeddingMatch<I>(
     storage: opts.cache,
   };
 
-  return async (input: I, _ctx: Context): Promise<boolean> => {
+  return async (input: I, ctx: Context): Promise<boolean> => {
+    const embedFn = memoizedEmbed(ctx, opts.embed);
     const text = serializeInput(input);
-    const [inputVector] = await opts.embed([
+    const [inputVector] = await embedFn([
       text,
     ]);
 
-    const labelVectors = await getLabelVectors(opts.embed, opts.labels, vectorCache);
+    const labelVectors = await getLabelVectors(embedFn, opts.labels, vectorCache);
 
     if (matchMode === 'any') {
       return labelVectors.some((vec) => cosineSimilarity(inputVector, vec) >= opts.threshold);

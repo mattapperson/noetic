@@ -7,6 +7,11 @@
 import type { ContextLayer, LayerStateStore } from '@noetic-tools/context';
 import type { Context, ExecuteStepFn, Step, StorageAdapter } from '@noetic-tools/types';
 import { frameworkCast, NoeticErrorImpl } from '@noetic-tools/types';
+import {
+  cassettePathOf,
+  cassetteTurnOf,
+  wrapLayerStoreForCassette,
+} from '../runtime/durable/cassette-helpers';
 import { executeAcpAgent } from './execute-acp-agent';
 import { executeCall } from './execute-call';
 import { executeCallModel } from './execute-call-model';
@@ -76,7 +81,7 @@ function buildSpawnOpts<TContext>(ctx: Context<TContext>): {
   return {
     itemSchemas: baseCtx.itemSchemas,
     parentLayers: baseCtx.layers,
-    layerStore: harnessWithLayerStore(baseCtx).layerStateStore,
+    layerStore: wrapLayerStoreForCassette(harnessWithLayerStore(baseCtx).layerStateStore, baseCtx),
   };
 }
 
@@ -139,12 +144,16 @@ export async function dispatchStepKind<TContext, I, O>(
       return executeInParallel(step, input, stepCtx, executeStep, {
         // Fork paths are child executions: the layer store lets their
         // `onSpawn`/`onReturn` boundary run (see `createForkLayerBridge`).
-        layerStore: harnessWithLayerStore(baseCtx).layerStateStore,
+        layerStore: wrapLayerStoreForCassette(
+          harnessWithLayerStore(baseCtx).layerStateStore,
+          stepCtx,
+        ),
         itemSchemas: baseCtx.itemSchemas,
       });
     case 'spawn': {
       // Allocated here so the adapter request names the child it runs.
-      const childId = crypto.randomUUID();
+      const turn = cassetteTurnOf(stepCtx);
+      const childId = turn ? turn.idFactory('spawn', cassettePathOf(stepCtx)) : crypto.randomUUID();
       return dispatchViaAdapter({
         step,
         input,
@@ -159,7 +168,10 @@ export async function dispatchStepKind<TContext, I, O>(
     }
     case 'withContext':
       return executeWithContext(step, input, stepCtx, executeStep, {
-        layerStore: harnessWithLayerStore(baseCtx).layerStateStore,
+        layerStore: wrapLayerStoreForCassette(
+          harnessWithLayerStore(baseCtx).layerStateStore,
+          stepCtx,
+        ),
         storage: harnessWithLayerStore(baseCtx).config?.storage,
       });
     case 'loop':

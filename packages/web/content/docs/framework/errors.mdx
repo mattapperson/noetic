@@ -56,6 +56,7 @@ Noetic wraps every framework-level failure in a structured `NoeticError` discrim
 | `turn_stuck` | `executionId`, `path`, `from`, `to` | A turn resumed under a newer flow version would have to redo a step that already had a lasting effect, so it stopped. A turn that began on a JSON workflow resumes on that workflow and does not reach this unless it could not be rebuilt. See [flow versions](/docs/framework/durability#flow-versions). |
 | `ledger_write_failed` | `executionId`, `path`, `cause` | Under a turn lease, a durable record could not be written, so the turn stopped. It is cut and runs again after a back-off; only once it has been cut `lease.cut.attempts` times does it fail with this error. Also thrown by `harness.forget()` when a spend record (`path` `spend:<id>`) could not be settled; nothing was deleted. |
 | `verify_act_failed` | `stepId`, `cause: Error`, `run?: BlobRef` | A `step.verify`'s `act` threw. The verification run is recorded first, with the failure as evidence, and `run` points at it. |
+| `replay_diverged` | `threadId`, optional `path`, optional `stepId`, `reason`, optional `diff` | A cassette replay diverged in `strict: true` mode (miss, request/schema change, unconsumed entries/turns, blocked live call), hit an effect/stateful prefix guard before going live, or received an unsupported mid-turn steer. |
 
 ### Full Type Definition
 
@@ -87,7 +88,8 @@ type NoeticError =
   | { kind: 'lease_lost'; executionId: string; term: number; reason: string }
   | { kind: 'turn_stuck'; executionId: string; path: string; from: string; to: string }
   | { kind: 'ledger_write_failed'; executionId: string; path: string; cause: Error }
-  | { kind: 'verify_act_failed'; stepId: string; cause: Error; run?: BlobRef };
+  | { kind: 'verify_act_failed'; stepId: string; cause: Error; run?: BlobRef }
+  | { kind: 'replay_diverged'; threadId: string; path?: string; stepId?: string; reason: 'missing' | 'step_changed' | 'request_changed' | 'schema_changed' | 'unconsumed_entries' | 'unconsumed_turns' | 'live_call_blocked' | 'effect_prefix_required' | 'stateful_prefix_required' | 'steer_unsupported'; diff?: { expected: unknown; actual: unknown } };
 ```
 
 ### Model provider failures
@@ -368,6 +370,38 @@ The invocation is pinned to another compiled entry revision. Select the matching
 **Cause:** A command was given `stdin` and sent to a subprocess adapter that reaches a remote runner — most often a JSON workflow `runCode` node, which passes its input on stdin. The runner's frames carry no end of input, so the command would wait for one and never finish.
 
 **Fix:** Run it through an adapter on this machine (`createLocalSubprocessAdapter()`), or give the command its input as an argument or a file.
+
+### Cassette Replay Mode
+
+#### CASSETTE_STORAGE_REQUIRED
+
+**Cause:** `cassette` was enabled on `AgentHarness` without `environment.storage.adapter`.
+
+**Fix:** Pass a `StorageAdapter` in `environment.storage.adapter` (for example `createFileStorage({ root, pretty: true })` or `createInMemoryStorage()`).
+
+#### CASSETTE_DURABILITY_CONFLICT
+
+**Cause:** `cassette` was combined with explicit durability options (`durability: true`, `environment.storage.checkpointStore`, `environment.storage.layerStateStore`, `environment.storage.lease`, or `environment.storage.park`).
+
+**Fix:** Remove those durability options when `cassette` is enabled. Cassette mode isolates runtime state in memory and stores only `cassette:*` records in `environment.storage.adapter`.
+
+#### CASSETTE_THREAD_ID_REQUIRED
+
+**Cause:** `harness.createContext()` was called for a root context without a `threadId` while `cassette` is enabled.
+
+**Fix:** Pass `{ threadId }` to `harness.createContext()`, or drive the harness through `harness.execute()`.
+
+#### CASSETTE_EMPTY_STEP_ID
+
+**Cause:** A key-owning step (`callModel`, `decide`, `invokeTool`, `acp-agent`, `call`, `wait`, `verify`, `loop`, `inParallel`, or `conditional`) was dispatched with an empty `id` in cassette mode.
+
+**Fix:** Give every key-owning step a stable, non-empty `id` so its cassette entries have a unique path.
+
+#### CASSETTE_CONCURRENT_ROOT
+
+**Cause:** Two distinct root `harness.run()` calls ran concurrently on the same `threadId` while `cassette` is enabled.
+
+**Fix:** Await the first `harness.run()` on a `threadId` before starting another root run on the same `threadId`.
 
 ### Step Builders
 

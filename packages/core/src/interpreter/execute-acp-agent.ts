@@ -28,6 +28,25 @@ import {
   SteeringAction,
 } from '@noetic-tools/types';
 import { assertAgentTakesTools } from '../builders/acp-agent-checks';
+import { ContextImpl } from '../runtime/context-impl';
+import {
+  cassetteCollectorOf,
+  cassettePathOf,
+  cassetteTurnOf,
+  collectCassetteSideChannels,
+  createCassetteToolCollector,
+  enterSuppressedCassetteLane,
+  handleCassetteMiss,
+  hasCassetteStateMutated,
+  isCassetteTainted,
+  reapplyCassetteSideChannels,
+  snapshotCassetteSideChannels,
+} from '../runtime/durable/cassette-helpers';
+import {
+  canonicalizeItems,
+  canonicalizeValue,
+  fingerprintRequest,
+} from '../runtime/durable/cassette-policy';
 import { acpAdapterNames } from './acp-adapters';
 import { AcpEventBridge } from './acp-events';
 import { withHistoryPrompt } from './acp-history';
@@ -119,6 +138,109 @@ export async function executeAcpAgent<TContext, I, O>(
   const baseCtx = frameworkCast<Context<ContextData>>(ctx);
   assertReuseIsKeptAlive(step);
   const agent = await resolveAgent(step, ctx);
+  const turn = cassetteTurnOf(baseCtx);
+  const collector = cassetteCollectorOf(baseCtx);
+  const stepPath = cassettePathOf(baseCtx);
+  const cassettePath = stepPath ? `${stepPath}/acp` : 'acp';
+  const cassetteActive = turn !== undefined && collector === undefined;
+  let preResolved:
+    | {
+        resolvedPrompt: string | undefined;
+        blocks: readonly AcpContentBlock[] | undefined;
+        cwd: string;
+        settings: Awaited<ReturnType<typeof resolveSessionSettings>>;
+        tools: Awaited<ReturnType<typeof resolveServedTools>>;
+        mode: string | undefined;
+        model: string | undefined;
+      }
+    | undefined;
+  let canonicalReq: unknown;
+  if (cassetteActive) {
+    const resolvedPrompt = await resolveLazy(step.prompt, ctx);
+    const blocks = await resolveLazy(step.content, ctx);
+    const resolvedCwd = step.cwd !== undefined ? await resolveLazy(step.cwd, ctx) : undefined;
+    const mode = await resolveLazy(step.mode, ctx);
+    const model = await resolveLazy(step.model, ctx);
+    const settings = await resolveSessionSettings(step, ctx);
+    const tools = await resolveServedTools(step, ctx, baseCtx.layers, agent);
+    preResolved = {
+      resolvedPrompt,
+      blocks,
+      cwd: resolvedCwd ?? baseCtx.cwdState.cwd,
+      settings,
+      tools,
+      mode,
+      model,
+    };
+    canonicalReq = canonicalizeValue({
+      agentId: agent.agentId,
+      prompt: resolvedPrompt,
+      content: blocks,
+      input,
+      priorHistory: canonicalizeItems(baseCtx.itemLog.items),
+      layerIds: baseCtx.layers?.map((l) => l.id),
+      ...(resolvedCwd !== undefined && {
+        cwd: resolvedCwd,
+      }),
+      ...(mode !== undefined && {
+        mode,
+      }),
+      ...(model !== undefined && {
+        model,
+      }),
+      settings,
+      tools: tools?.tools.map((t) => ({
+        name: t.name,
+        description: t.description,
+        inputSchema: t.inputSchema,
+      })),
+      clientCapabilities: step.clientCapabilities,
+    });
+  }
+
+  if (collector) {
+    collector.acpSessions.add(agent.agentId);
+  }
+  if (cassetteActive) {
+    const lookup = turn.lookup({
+      path: cassettePath,
+      stepId: step.id,
+      kind: 'acp-agent',
+      request: canonicalReq,
+      tainted: isCassetteTainted(baseCtx),
+    });
+    if (lookup.hit) {
+      reapplyCassetteSideChannels({
+        ctx: baseCtx,
+        entry: lookup.entry,
+      });
+      return frameworkCast<O>(lookup.entry.output);
+    }
+    handleCassetteMiss({
+      turn,
+      ctx: baseCtx,
+      path: cassettePath,
+      stepId: step.id,
+      reason: lookup.reason,
+      expected: lookup.expected,
+      actual: canonicalReq,
+      acpSession: agent.agentId,
+    });
+  } else if (turn) {
+    turn.checkStatefulPrefixGuard({
+      path: cassettePath,
+      stepId: step.id,
+      acpSession: agent.agentId,
+    });
+  }
+
+  const sideChannelSnapshot = cassetteActive ? snapshotCassetteSideChannels(baseCtx) : undefined;
+  const acpCollector =
+    cassetteActive && baseCtx instanceof ContextImpl
+      ? createCassetteToolCollector(baseCtx)
+      : undefined;
+  const acpCtx = acpCollector ? enterSuppressedCassetteLane(ctx, acpCollector) : ctx;
+
   const questions = questionAsker({
     ctx: baseCtx,
     agentId: agent.agentId,
@@ -131,12 +253,54 @@ export async function executeAcpAgent<TContext, I, O>(
     const output = await runAcpStep({
       step,
       input,
-      ctx,
+      ctx: acpCtx,
       agent,
       questions,
-      scope,
+      scope: {
+        ...scope,
+        stepCtx: acpCtx,
+      },
+      preResolved,
     });
+    if (acpCollector) {
+      acpCollector.settled = true;
+    }
     await questions.release().catch(() => undefined);
+    if (cassetteActive && sideChannelSnapshot) {
+      if (acpCollector?.nonReplayable || hasCassetteStateMutated(baseCtx, sideChannelSnapshot)) {
+        turn.dropSubtree(cassettePath, true);
+      } else {
+        const sideChannels = collectCassetteSideChannels({
+          ctx: baseCtx,
+          snapshot: sideChannelSnapshot,
+          collector: acpCollector,
+        });
+        const acpSessions = [
+          ...new Set([
+            agent.agentId,
+            ...(acpCollector?.acpSessions ?? []),
+          ]),
+        ].sort();
+        const connections = acpCollector
+          ? [
+              ...acpCollector.connections,
+            ].sort()
+          : [];
+        turn.record({
+          path: cassettePath,
+          stepId: step.id,
+          kind: 'acp-agent',
+          request: canonicalReq,
+          requestHash: fingerprintRequest(canonicalReq),
+          output,
+          acpSessions,
+          ...(connections.length > 0 && {
+            connections,
+          }),
+          ...sideChannels,
+        });
+      }
+    }
     return output;
   } catch (error) {
     // The keeper can ask the next attachment the same question.
@@ -151,6 +315,10 @@ export async function executeAcpAgent<TContext, I, O>(
       await questions.release().catch(() => undefined);
     }
     throw error;
+  } finally {
+    if (acpCollector) {
+      acpCollector.settled = true;
+    }
   }
 }
 
@@ -161,12 +329,23 @@ async function runAcpStep<TContext, I, O>(params: {
   agent: AcpAgent;
   questions: QuestionAsker;
   scope: StepKindScope<TContext>;
+  preResolved?: {
+    resolvedPrompt: string | undefined;
+    blocks: readonly AcpContentBlock[] | undefined;
+    cwd: string;
+    settings: Awaited<ReturnType<typeof resolveSessionSettings>>;
+    tools: Awaited<ReturnType<typeof resolveServedTools>>;
+    mode: string | undefined;
+    model: string | undefined;
+  };
 }): Promise<O> {
-  const { step, input, ctx, agent, questions, scope } = params;
+  const { step, input, ctx, agent, questions, scope, preResolved } = params;
   const baseCtx = frameworkCast<Context<ContextData>>(ctx);
   const { layers } = baseCtx;
-  const resolvedPrompt = await resolveLazy(step.prompt, ctx);
-  const blocks = await resolveLazy(step.content, ctx);
+  const resolvedPrompt = preResolved
+    ? preResolved.resolvedPrompt
+    : await resolveLazy(step.prompt, ctx);
+  const blocks = preResolved ? preResolved.blocks : await resolveLazy(step.content, ctx);
   const promptText =
     resolvedPrompt && resolvedPrompt.length > 0
       ? resolvedPrompt
@@ -182,9 +361,13 @@ async function runAcpStep<TContext, I, O>(params: {
   }
 
   const adapters = acpAdapterNames(step, agent, baseCtx);
-  const cwd = (await resolveLazy(step.cwd, ctx)) ?? baseCtx.cwdState.cwd;
-  const settings = await resolveSessionSettings(step, ctx);
-  const tools = await resolveServedTools(step, ctx, layers, agent);
+  const cwd = preResolved
+    ? preResolved.cwd
+    : ((await resolveLazy(step.cwd, ctx)) ?? baseCtx.cwdState.cwd);
+  const settings = preResolved ? preResolved.settings : await resolveSessionSettings(step, ctx);
+  const tools = preResolved
+    ? preResolved.tools
+    : await resolveServedTools(step, ctx, layers, agent);
 
   // Capture the conversation so far BEFORE appending this turn's prompt, so a
   // fresh session can be seeded with it and the agent is not left guessing at
@@ -202,8 +385,8 @@ async function runAcpStep<TContext, I, O>(params: {
   const policy = selectTranscript(step.session?.transcript);
   const selection = policy
     ? {
-        mode: await resolveLazy(step.mode, ctx),
-        model: await resolveLazy(step.model, ctx),
+        mode: preResolved ? preResolved.mode : await resolveLazy(step.mode, ctx),
+        model: preResolved ? preResolved.model : await resolveLazy(step.model, ctx),
       }
     : undefined;
   const transcriptBinding = await bindTranscript(policy, {

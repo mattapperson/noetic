@@ -771,6 +771,10 @@ interface ExecutionContext {
   };
   layerStorage?: ScopedStorage;
   readLayerState<T>(layerId: string): T | undefined;
+  /** Content clock in epoch ms (pinned to the recorded turn clock under cassette replay, `39-cassette-replay`). */
+  now?: () => number;
+  /** Content timezone offset in minutes (pinned alongside `now` under cassette replay, `39-cassette-replay`). */
+  tzOffsetMinutes?: number;
 }
 ```
 

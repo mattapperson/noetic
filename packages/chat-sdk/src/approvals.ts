@@ -4,7 +4,7 @@ import type {
   ExternalChannel,
   ToolApprover,
 } from '@noetic-tools/types';
-import { isNoeticError } from '@noetic-tools/types';
+import { isNoeticError, realHarnessOf } from '@noetic-tools/types';
 import { z } from 'zod';
 
 /**
@@ -186,8 +186,9 @@ const waiting = new WeakMap<object, Set<string>>();
  * function it returns when the wait ends, however it ends.
  */
 export function noteWaiting(harness: object, requestId: string): () => void {
-  const ids = waiting.get(harness) ?? new Set<string>();
-  waiting.set(harness, ids);
+  const real = realHarnessOf(harness);
+  const ids = waiting.get(real) ?? new Set<string>();
+  waiting.set(real, ids);
   ids.add(requestId);
   return () => {
     ids.delete(requestId);
@@ -275,7 +276,7 @@ export async function answerApproval(params: {
   // A decision sent on the channel reaches whoever listens, and nobody may be: a
   // send that succeeds is not a call that took it. Only a tool that is waiting on
   // this request, in this process, makes it delivered.
-  if (waiting.get(params.harness)?.has(params.decision.requestId) !== true) {
+  if (waiting.get(realHarnessOf(params.harness))?.has(params.decision.requestId) !== true) {
     return false;
   }
   return resolveApproval(params);

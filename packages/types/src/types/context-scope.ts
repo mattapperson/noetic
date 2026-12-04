@@ -74,6 +74,10 @@ export interface ExecutionContext {
      */
     createSpan?(name: string): ExecutionSpan;
   };
+  /** Optional content clock (epoch ms) injected by cassette replay so layers render deterministically (spec 39). */
+  now?: () => number;
+  /** Optional timezone offset in minutes (matching `Date.prototype.getTimezoneOffset()`) paired with `now` (spec 39). */
+  tzOffsetMinutes?: number;
   /** This layer's storage, bound to the current named step's writer fence. */
   layerStorage?: ScopedStorage;
   /** Snapshot a sibling context layer's state by its `layer.id`. */

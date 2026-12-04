@@ -25,6 +25,7 @@ import type {
   Tool,
 } from './context-deps';
 import { buildContextData, defaultItemSchemaRegistry } from './context-deps';
+import type { CassetteToolCollector, CassetteTurnSession } from './durable/cassette-policy';
 import type { StepLedger, StepLedgerEntry } from './durable/step-ledger';
 import { hashStepInput } from './durable/step-ledger';
 import { leaseKey } from './durable/turn-lease';
@@ -265,6 +266,12 @@ export class ContextImpl implements Context<ContextData> {
    * run that failed — that run is what a resume repeats.
    * @internal
    */
+  /** @internal Active cassette turn session, shared with child contexts by reference (spec 39). */
+  cassetteTurn?: CassetteTurnSession;
+  /** @internal True once this context has diverged and transitioned to live execution (spec 39). */
+  cassetteTainted = false;
+  /** @internal Per-call collector inherited by suppressed nested runs inside `tool.execute` (spec 39). */
+  readonly cassetteCollector?: CassetteToolCollector;
   private _baseline?: RunBaseline;
 
   constructor(opts: {
@@ -284,6 +291,10 @@ export class ContextImpl implements Context<ContextData> {
     path?: PathNode;
     /** The execution's completion ledger, shared with children by reference. */
     ledger?: StepLedger;
+    /** Active cassette turn session, inherited from `parent` when omitted. */
+    cassetteTurn?: CassetteTurnSession;
+    /** Per-call cassette collector, inherited from `parent` when omitted. */
+    cassetteCollector?: CassetteToolCollector;
     layers?: ContextLayer[];
     unifiedTools?: ReadonlyArray<Tool>;
     itemSchemas?: ItemSchemaRegistry;
@@ -298,7 +309,15 @@ export class ContextImpl implements Context<ContextData> {
      */
     id?: string;
   }) {
-    this.id = opts.id ?? crypto.randomUUID();
+    const parentImpl = opts.parent instanceof ContextImpl ? opts.parent : null;
+    this.cassetteTurn = opts.cassetteTurn ?? parentImpl?.cassetteTurn;
+    this.cassetteCollector = opts.cassetteCollector ?? parentImpl?.cassetteCollector;
+    this.cassetteTainted = parentImpl?.cassetteTainted ?? false;
+    this.id =
+      opts.id ??
+      (this.cassetteTurn && !this.cassetteCollector
+        ? this.cassetteTurn.idFactory('ctx', opts.path?.toString() ?? '')
+        : crypto.randomUUID());
     this._createdAt = Date.now();
     this.harness = opts.harness;
     this.state = opts.state ?? {};
@@ -400,8 +419,24 @@ export class ContextImpl implements Context<ContextData> {
     return this.harness.adapters;
   }
 
+  get contentNow(): (() => number) | undefined {
+    return this.cassetteTurn?.contentNow;
+  }
+
+  get contentTzOffsetMinutes(): number | undefined {
+    return this.cassetteTurn?.tzOffsetMinutes;
+  }
+
+  get memoizeEmbed(): Context['memoizeEmbed'] {
+    const turn = this.cassetteTurn;
+    if (!turn) {
+      return undefined;
+    }
+    return (texts, embed) => turn.manager.memoizeEmbed(turn, texts, embed);
+  }
+
   get context(): ContextData {
-    if (this.contextNamespace !== undefined) {
+    if (this.contextNamespace !== undefined || this._lane?.harnessFacade !== undefined) {
       return this.layers ? buildContextData(this.layers, this) : EMPTY_CONTEXT;
     }
     if (!this._contextData) {
@@ -530,6 +565,12 @@ export class ContextImpl implements Context<ContextData> {
       namespace,
       inputHash: this.ledger ? hashStepInput(frame.input) : undefined,
       recorded: true,
+      ...(this._lane?.propagateHarnessFacade && {
+        harnessFacade: this._lane.harnessFacade,
+        propagateHarnessFacade: true,
+      }),
+      cassetteCollector: this._lane?.cassetteCollector ?? this.cassetteCollector,
+      boundaryOrdinals: new Map(),
       appended: new AppendRecord(
         this._lane?.appended,
         this.isolateNamespaces ? undefined : enclosing,
@@ -538,6 +579,116 @@ export class ContextImpl implements Context<ContextData> {
           : undefined,
       ),
     });
+  }
+
+  /** @internal Reset per-attempt boundary ordinals before a step retry (spec 39). */
+  resetBoundaryOrdinals(): void {
+    if (this._lane) {
+      this._lane.boundaryOrdinals?.clear();
+    } else {
+      this._rootBoundaryOrdinals.clear();
+    }
+  }
+
+  /** @internal Synchronous per-lane ordinal counter for `decide#` / `layer:...#` (resets per dispatch attempt). */
+  nextBoundaryOrdinal(prefix: string): number {
+    if (this._lane) {
+      let map = this._lane.boundaryOrdinals;
+      if (!map) {
+        map = new Map();
+        this._lane.boundaryOrdinals = map;
+      }
+      const n = map.get(prefix) ?? 0;
+      map.set(prefix, n + 1);
+      return n;
+    }
+    const n = this._rootBoundaryOrdinals.get(prefix) ?? 0;
+    this._rootBoundaryOrdinals.set(prefix, n + 1);
+    return n;
+  }
+
+  private readonly _rootBoundaryOrdinals = new Map<string, number>();
+
+  /**
+   * @internal
+   * Per-call forwarding lane view for `tool.execute`: holds only `harnessFacade` and
+   * `cassetteCollector` as own fields and forwards every read/write of mutable `Lane`
+   * fields to the underlying round lane.
+   */
+  enterToolView(facade: AgentHarnessContract, collector: CassetteToolCollector): ContextImpl {
+    const baseLane = this._lane;
+    const forwardingLane: Lane = baseLane
+      ? new Proxy(baseLane, {
+          get(target, prop, receiver) {
+            if (prop === 'harnessFacade') {
+              return facade;
+            }
+            if (prop === 'propagateHarnessFacade') {
+              return undefined;
+            }
+            if (prop === 'cassetteCollector') {
+              return collector;
+            }
+            return Reflect.get(target, prop, receiver);
+          },
+          set(target, prop, value, receiver) {
+            return Reflect.set(target, prop, value, receiver);
+          },
+        })
+      : {
+          node: this._node,
+          parent: this._node,
+          occurrence: 0,
+          slot: 0,
+          stepId: '',
+          inputHash: undefined,
+          recorded: true,
+          harnessFacade: facade,
+          cassetteCollector: collector,
+          appended: new AppendRecord(),
+        };
+    return laneOf(this, forwardingLane);
+  }
+
+  /** @internal Forwarding lane carrying `collector` (and optional layer-capture facade) for suppressed nested calls. */
+  enterSuppressedLane(
+    collector: CassetteToolCollector,
+    harnessFacade?: Context['harness'],
+  ): ContextImpl {
+    const baseLane = this._lane;
+    const propagate: true | undefined = harnessFacade !== undefined ? true : undefined;
+    const forwardingLane: Lane = baseLane
+      ? new Proxy(baseLane, {
+          get(target, prop, receiver) {
+            if (prop === 'harnessFacade') {
+              return harnessFacade;
+            }
+            if (prop === 'propagateHarnessFacade') {
+              return propagate;
+            }
+            if (prop === 'cassetteCollector') {
+              return collector;
+            }
+            return Reflect.get(target, prop, receiver);
+          },
+          set(target, prop, value, receiver) {
+            return Reflect.set(target, prop, value, receiver);
+          },
+        })
+      : {
+          node: this._node,
+          parent: this._node,
+          occurrence: 0,
+          slot: 0,
+          stepId: '',
+          inputHash: undefined,
+          recorded: true,
+          harnessFacade,
+          propagateHarnessFacade: propagate,
+          cassetteCollector: collector,
+          appended: new AppendRecord(),
+        };
+    return laneOf(this, forwardingLane);
   }
 
   /**
@@ -769,6 +920,9 @@ export class ContextImpl implements Context<ContextData> {
 
   /** Serialize writers of a named log and its layer state. Nested steps cannot wait on a writer. */
   async writeNamespace<T>(name: string, run: () => Promise<T>): Promise<T> {
+    if (this.cassetteCollector && !this.cassetteCollector.settled) {
+      this.cassetteCollector.nonReplayable = true;
+    }
     const writers = this.namespaceOwner().namespaceWriters;
     const prior = writers.get(name);
     if (prior && this._node.insideNamespace()) {
@@ -839,6 +993,9 @@ export class ContextImpl implements Context<ContextData> {
   }
 
   useScopedLayers(name: string): void {
+    if (this.cassetteCollector && !this.cassetteCollector.settled) {
+      this.cassetteCollector.nonReplayable = true;
+    }
     const users = this.namespaceOwner().scopedLayerUsers;
     for (const scope of this._node.layerScopes()) {
       if (scope.names.has(name)) {
@@ -1494,6 +1651,14 @@ interface Lane {
   inputHash: string | undefined;
   /** False once the interpreter keeps this step out of the ledger — see `skipLedger`. */
   recorded: boolean;
+  /** Per-call facade (non-inherited for tool views; inherited when `propagateHarnessFacade` is true). */
+  harnessFacade?: AgentHarnessContract;
+  /** True for transparent suppressed-lane layer-capture facades that must propagate across `enterStep`. */
+  propagateHarnessFacade?: true;
+  /** Per-call collector inherited across suppressed nested runs inside `tool.execute`. */
+  cassetteCollector?: CassetteToolCollector;
+  /** Per-attempt synchronous ordinal counters for `decide#` / `layer:...#`. */
+  boundaryOrdinals?: Map<string, number>;
   appended: AppendRecord;
 }
 
@@ -1662,6 +1827,12 @@ function laneOf(ctx: ContextImpl, lane: Lane): ContextImpl {
       }
       if (prop === 'layers' && lane.layers) {
         return lane.layers;
+      }
+      if (prop === 'harness' && lane.harnessFacade) {
+        return lane.harnessFacade;
+      }
+      if (prop === 'cassetteCollector') {
+        return lane.cassetteCollector ?? base.cassetteCollector;
       }
       return Reflect.get(base, prop, receiver);
     },

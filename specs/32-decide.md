@@ -452,6 +452,8 @@ interface DecideResponse {
   modelId: string;             // the model that answered, as the provider reports it
   usage: { inputTokens: number; outputTokens: number };
   cost?: number;
+  /** What was actually billed on this call (`0` when replayed from a cassette, `39-cassette-replay`). */
+  billedCost?: number;
 }
 ```
 

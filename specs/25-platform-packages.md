@@ -241,7 +241,7 @@ Mechanical migration:
 
 Both Node storage adapters implement `StorageAdapter.swap` (`23-durable-execution` § One writer per turn), so sessions on them run under a turn lease.
 
-- **`createFileStorage({ root })`** — one JSON file per key. `swap` holds a per-key lock directory (`mkdir` is the atomic step) while it compares and writes, so processes sharing `root` agree. A lock older than 10 s was left by a process that died and is removed.
+- **`createFileStorage({ root, pretty })`** — one JSON file per key. Pass `pretty: true` to pretty-print stored JSON (useful for diff-friendly cassette files under `39-cassette-replay`). `swap` holds a per-key lock directory (`mkdir` is the atomic step) while it compares and writes, so processes sharing `root` agree. A lock older than 10 s was left by a process that died and is removed.
 - **`createSqliteStorage({ database, table? })`** — one row per key in one table (default `noetic_storage`, created when missing). `database` is an open handle the caller owns: a `Database` from `bun:sqlite`, a `DatabaseSync` from `node:sqlite`, or a `better-sqlite3` database. The package imports no SQLite driver. Each statement is atomic across the processes that open the file, and a write that fails throws.
 
 ## File Artifact Store

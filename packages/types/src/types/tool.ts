@@ -252,6 +252,8 @@ export interface Tool<
   context?: ToolContextDeclaration;
   /** Optional UI declaration — the runtime emits the rendered fragments at call/progress/result points. */
   ui?: ToolUiDeclaration<I, O>;
+  /** Optional version tag to invalidate cached cassette results when the tool body changes without changing schemas (spec 39). */
+  version?: string;
   /** How a call presents to a host: title, kind, files, progress, structured results. */
   presentation?: ToolPresentationDeclaration<I, O>;
   /** @deprecated Use `presentation`, read in its place when `presentation` is absent. */

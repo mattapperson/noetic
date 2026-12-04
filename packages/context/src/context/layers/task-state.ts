@@ -242,7 +242,7 @@ export function taskState(opts: TaskStateOptions = {}) {
           checkpoints: trimCheckpoints([
             ...currentState.checkpoints,
             {
-              timestamp: Date.now(),
+              timestamp: ctx.now?.() ?? Date.now(),
               depth: ctx.depth,
             },
           ]),

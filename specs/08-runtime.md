@@ -439,7 +439,7 @@ interface ArtifactRetention {
 
 ## The `AgentHarness` Interface
 
-The agent harness is the engine. It's behind an interface with methods covering execution, session-scoped stream accessors, context management, channels, durability, context layer lifecycle, cancellation, and tracing.
+The agent harness is the engine. It's behind an interface with methods covering execution, session-scoped stream accessors, context management, channels, durability, cassette replay (`AgentHarnessOpts.cassette?: boolean | CassetteConfig`, see `39-cassette-replay`), context layer lifecycle, cancellation, and tracing.
 
 ```typescript
 // TItem: the custom items `agentGraph` declares (its `'~customItems'` brand, spec 34);
@@ -1089,6 +1089,7 @@ its events, and pass the step's `emit` filter.
 | `{name}:model_call_steered` | Emitted when a steer stops a round's stream at an item boundary. Data: `{ round, itemCount }` |
 | `{name}:step_started` | Emitted before each step executes. Data: `{ stepId, kind }` |
 | `{name}:step_completed` | Emitted after each step completes. Data: `{ stepId, kind }` |
+| `{name}:step_diverged` | Emitted on the first non-strict cassette replay miss for a recorded lane (`39-cassette-replay`). Data: `{ threadId, path?, stepId?, reason, diff? }` |
 | `{name}:tool_round_started` | Emitted before a tool execution round. Data: `{ round, toolCount }` |
 | `{name}:tool_call_started` | Emitted before each tool call. Data: `{ name, callId, toolId, toolServer?, title?, kind?, locations?, status? }` (§ Tool calls, plans and agent settings) |
 | `{name}:tool_progress` | A running tool call reported progress (§ Tool calls, plans and agent settings). Data: `{ name, callId, toolId, toolServer?, status?, title?, kind?, locations?, progress?, content?, input?, event? }`; an `invokeTool` step's also carries `{ stepId, toolName }`, its `callId` the step id |

@@ -43,6 +43,8 @@ type ToolConfig<I extends StandardSchemaV1, O extends StandardSchemaV1> = {
   needsApproval?: boolean;
   /** See `Tool.durable`: `true` holds an interrupted call for a person, `false` records nothing. */
   durable?: boolean;
+  /** Optional version string included in cassette fingerprints (spec 39). */
+  version?: string;
   /** Optional context declaration — the runtime generates a ContextLayer from this via toolCalls(). */
   context?: ToolContextDeclaration;
   /** Optional UI declaration — the runtime emits the rendered fragments at call/progress/result points. */
@@ -81,6 +83,8 @@ type GeneratorToolConfig<
   needsApproval?: boolean;
   /** See `Tool.durable`: `true` holds an interrupted call for a person, `false` records nothing. */
   durable?: boolean;
+  /** Optional version string included in cassette fingerprints (spec 39). */
+  version?: string;
   /** Optional context declaration — the runtime generates a ContextLayer from this via toolCalls(). */
   context?: ToolContextDeclaration;
   /** Optional UI declaration — the runtime emits the rendered fragments at call/progress/result points. */
@@ -142,6 +146,7 @@ export function tool<I extends StandardSchemaV1, O extends StandardSchemaV1>(
     execute: config.execute,
     needsApproval: config.needsApproval,
     durable: config.durable,
+    version: config.version,
     context: config.context,
     ui: config.ui,
     presentation: config.presentation,
@@ -174,6 +179,7 @@ export function toolWithGenerator<
     execute: config.execute,
     needsApproval: config.needsApproval,
     durable: config.durable,
+    version: config.version,
     context: config.context,
     ui: config.ui,
     presentation: config.presentation,

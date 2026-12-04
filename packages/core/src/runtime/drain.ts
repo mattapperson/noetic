@@ -1,4 +1,5 @@
 import type { Context, DrainCall, DrainReport, RoundUsage } from '@noetic-tools/types';
+import { realHarnessOf } from '../util/harness-internals';
 import { emitFrameworkEvent, getBroadcaster } from './broadcaster-utils';
 import { ContextImpl } from './context-impl';
 
@@ -234,7 +235,7 @@ export class Drains {
 
 /** The harness's drains, when `ctx` runs on a harness that has them. */
 export function drainsOf(ctx: Context | undefined): Drains | undefined {
-  const harness = ctx?.harness;
+  const harness = realHarnessOf(ctx?.harness);
   if (!harness || !('drains' in harness)) {
     return undefined;
   }

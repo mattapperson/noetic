@@ -16,6 +16,7 @@ import type {
   Tool,
 } from '@noetic-tools/types';
 import {
+  frameworkCast,
   identifyToolCall,
   presentToolCall,
   presentToolContent,
@@ -27,8 +28,22 @@ import { itemsToInput, toolModelOutputToProvider } from '../adapters/openrouter'
 import { isFunctionCall } from '../interpreter/typeguards';
 import { drainsOf } from '../runtime/drain';
 import {
+  cassetteCollectorOf,
+  cassettePathOf,
+  cassetteTurnOf,
+  isCassetteTainted,
+  stepIdFromCassettePath,
+} from '../runtime/durable/cassette-helpers';
+import type { CassetteEntry } from '../runtime/durable/cassette-policy';
+import {
+  canonicalizeValue,
+  deepEqualStructural,
+  fingerprintRequest,
+} from '../runtime/durable/cassette-policy';
+import {
   heldCallsOf,
   heldScopeOf,
+  isOverdue,
   mayWriteHolds,
   noticeHeld,
   waitOnHeldCalls,
@@ -185,7 +200,7 @@ async function executeToolRound(scope: ToolRoundScope, params: ToolRound): Promi
       arguments: fc.arguments,
     });
   }
-  const heldCalls: FunctionCallItem[] = [];
+  const heldCalls: HeldCallEntry[] = [];
   /** What each held call was last announced as held for. */
   const announcedAs = new Map<string, HeldCall['reason']>();
   for (const [index, fc] of functionCalls.entries()) {
@@ -194,8 +209,9 @@ async function executeToolRound(scope: ToolRoundScope, params: ToolRound): Promi
       break;
     }
     const remaining = functionCalls.slice(index);
+    const inCassette = request.ctx !== undefined && cassetteTurnOf(request.ctx) !== undefined;
     // A call an earlier attempt finished is not up for skipping: it already ran.
-    const finished = params.calls?.take(fc) !== undefined;
+    const finished = !inCassette && params.calls?.take(fc) !== undefined;
     if (
       !finished &&
       steers?.hasQueued() &&
@@ -223,9 +239,14 @@ async function executeToolRound(scope: ToolRoundScope, params: ToolRound): Promi
       conversationInput,
       emitIfAllowed: params.emitIfAllowed,
       calls: params.calls,
+      round: params.round,
+      callIndex: index,
     });
     if (call.held) {
-      heldCalls.push(fc);
+      heldCalls.push({
+        fc,
+        callIndex: index,
+      });
       announcedAs.set(fc.callId, call.held);
       continue;
     }
@@ -262,6 +283,168 @@ type ToolRound = {
   calls?: CallLedger;
 };
 
+type HeldCallEntry = {
+  fc: FunctionCallItem;
+  callIndex: number;
+};
+
+interface HeldOrderCassetteState {
+  turn: NonNullable<ReturnType<typeof cassetteTurnOf>>;
+  path: string;
+  stepId: string;
+  request: unknown;
+  recordedEntry?: CassetteEntry;
+  recordedOrder?: number[];
+}
+
+function openHeldOrderCassette(
+  ctx: Context | undefined,
+  round: number,
+  heldCalls: ReadonlyArray<HeldCallEntry>,
+): HeldOrderCassetteState | undefined {
+  if (!ctx) {
+    return undefined;
+  }
+  const turn = cassetteTurnOf(ctx);
+  if (!turn || cassetteCollectorOf(ctx)) {
+    return undefined;
+  }
+  const basePath = cassettePathOf(ctx);
+  const path = basePath ? `${basePath}/round#${round}/held-order` : `round#${round}/held-order`;
+  const stepId = stepIdFromCassettePath(basePath, 'callModel');
+  const request = canonicalizeValue({
+    round,
+    callIndices: heldCalls.map((h) => h.callIndex),
+  });
+  const lookup = turn.lookup({
+    path,
+    stepId,
+    kind: 'held_order',
+    request,
+    tainted: isCassetteTainted(ctx),
+    deferHit: true,
+  });
+  let recordedEntry: CassetteEntry | undefined;
+  let recordedOrder: number[] | undefined;
+  if (lookup.hit) {
+    recordedEntry = lookup.entry;
+    const out = frameworkCast<{
+      settleOrder?: number[];
+    }>(lookup.entry.output);
+    if (Array.isArray(out.settleOrder)) {
+      recordedOrder = out.settleOrder;
+    }
+  }
+  return {
+    turn,
+    path,
+    stepId,
+    request,
+    recordedEntry,
+    recordedOrder,
+  };
+}
+
+function hasEarlierPendingCall(
+  entry: HeldCallEntry,
+  heldCalls: ReadonlyArray<HeldCallEntry>,
+  recordedOrder: ReadonlyArray<number>,
+): boolean {
+  const position = recordedOrder.indexOf(entry.callIndex);
+  if (position <= 0) {
+    return false;
+  }
+  return heldCalls.some((other) => {
+    if (other === entry) {
+      return false;
+    }
+    const otherPosition = recordedOrder.indexOf(other.callIndex);
+    return otherPosition !== -1 && otherPosition < position;
+  });
+}
+
+function compareRecordedOrder(
+  a: HeldCallEntry,
+  b: HeldCallEntry,
+  recordedOrder: ReadonlyArray<number>,
+): number {
+  const positionA = recordedOrder.indexOf(a.callIndex);
+  const positionB = recordedOrder.indexOf(b.callIndex);
+  const rankA = positionA === -1 ? Number.MAX_SAFE_INTEGER : positionA;
+  const rankB = positionB === -1 ? Number.MAX_SAFE_INTEGER : positionB;
+  return rankA - rankB;
+}
+
+/**
+ * On cassette replay, defer already-overdue deadline holds while any held call
+ * recorded as settling earlier is still open, and sort eligible calls by their
+ * recorded settle position so early answers cannot flip deadline-first ordering.
+ */
+async function partitionHeldCallsForReplay(params: {
+  heldCalls: ReadonlyArray<HeldCallEntry>;
+  recordedOrder: ReadonlyArray<number> | undefined;
+  harness: AgentHarnessContract;
+  ctx: Context;
+}): Promise<{
+  eligible: HeldCallEntry[];
+  deferred: HeldCallEntry[];
+}> {
+  const { heldCalls, recordedOrder, harness, ctx } = params;
+  if (!recordedOrder || heldCalls.length <= 1) {
+    return {
+      eligible: [
+        ...heldCalls,
+      ],
+      deferred: [],
+    };
+  }
+  const holds = heldCallsOf(harness);
+  const scopeKey = heldScopeOf(ctx);
+  const now = holds.now();
+  const eligible: HeldCallEntry[] = [];
+  const deferred: HeldCallEntry[] = [];
+  for (const entry of heldCalls) {
+    const record = await holds.load(scopeKey, entry.fc.callId);
+    const shouldDefer =
+      record !== undefined &&
+      isOverdue(record, now) &&
+      hasEarlierPendingCall(entry, heldCalls, recordedOrder);
+    if (shouldDefer) {
+      deferred.push(entry);
+    } else {
+      eligible.push(entry);
+    }
+  }
+  eligible.sort((a, b) => compareRecordedOrder(a, b, recordedOrder));
+  return {
+    eligible,
+    deferred,
+  };
+}
+
+function commitHeldOrderCassette(
+  state: HeldOrderCassetteState | undefined,
+  actualSettleOrder: number[],
+): void {
+  if (!state || actualSettleOrder.length === 0) {
+    return;
+  }
+  if (state.recordedEntry && deepEqualStructural(state.recordedOrder, actualSettleOrder)) {
+    state.turn.acceptHit(state.recordedEntry);
+    return;
+  }
+  state.turn.record({
+    path: state.path,
+    stepId: state.stepId,
+    kind: 'held_order',
+    request: state.request,
+    requestHash: fingerprintRequest(state.request),
+    output: {
+      settleOrder: actualSettleOrder,
+    },
+  });
+}
+
 async function finishHeldCalls({
   scope,
   params,
@@ -270,19 +453,26 @@ async function finishHeldCalls({
 }: {
   scope: ToolRoundScope;
   params: ToolRound;
-  heldCalls: FunctionCallItem[];
+  heldCalls: Array<HeldCallEntry>;
   announcedAs: Map<string, HeldCall['reason']>;
 }): Promise<void> {
+  if (heldCalls.length === 0) {
+    return;
+  }
   const { request, allowedTools, allItems, conversationInput, spans, modelSpan, steers } = params;
+  const cassetteState = openHeldOrderCassette(request.ctx, params.round, heldCalls);
+  const actualSettleOrder: number[] = [];
+
   // Calls held for a person: the round goes no further until each has an answer.
   while (heldCalls.length > 0) {
     // A message that arrives while calls are held is a steer like any other: the
     // context layers decide. Applied, the held calls are skipped and the round goes on.
-    if (steers?.hasQueued() && (await steers.offer(SteerPoint.Held, heldCalls))) {
-      await dropHolds(scope, request, heldCalls);
+    const pendingFcs = heldCalls.map((h) => h.fc);
+    if (steers?.hasQueued() && (await steers.offer(SteerPoint.Held, pendingFcs))) {
+      await dropHolds(scope, request, pendingFcs);
       for (const skipped of heldCalls.splice(0)) {
         recordUnrunToolCall(scope, {
-          fc: skipped,
+          fc: skipped.fc,
           output: SKIPPED_FOR_STEER_OUTPUT,
           request,
           allowedTools,
@@ -296,13 +486,22 @@ async function finishHeldCalls({
     if (!request.ctx) {
       throw new Error('A held tool call needs a context to wait on.');
     }
+
+    const { eligible, deferred } = await partitionHeldCallsForReplay({
+      heldCalls,
+      recordedOrder: cassetteState?.recordedOrder,
+      harness: scope.harness,
+      ctx: request.ctx,
+    });
     await waitOnHeldCalls({
       harness: scope.harness,
       ctx: request.ctx,
-      callIds: heldCalls.map((fc) => fc.callId),
+      callIds: eligible.map((h) => h.fc.callId),
       signal: request.signal,
     });
-    for (const fc of heldCalls.splice(0)) {
+    const remaining: HeldCallEntry[] = [];
+    for (const entry of eligible) {
+      const { fc, callIndex } = entry;
       const toolForCall = findTool(allowedTools, fc.name);
       const call = await executeFunctionCall(scope, {
         fc,
@@ -312,16 +511,22 @@ async function finishHeldCalls({
         conversationInput,
         emitIfAllowed: params.emitIfAllowed,
         calls: params.calls,
+        round: params.round,
+        callIndex,
         announced: announcedAs.get(fc.callId),
       });
       if (call.held) {
-        heldCalls.push(fc);
+        remaining.push(entry);
         announcedAs.set(fc.callId, call.held);
         continue;
       }
+      actualSettleOrder.push(callIndex);
       spans.recordToolSpan(modelSpan, fc.name, toolForCall?.needsApproval ?? false, call.approval);
     }
+    heldCalls.splice(0, heldCalls.length, ...remaining, ...deferred);
   }
+
+  commitHeldOrderCassette(cassetteState, actualSettleOrder);
 }
 
 async function executeFunctionCall(
@@ -339,6 +544,8 @@ async function executeFunctionCall(
     conversationInput: ReturnType<typeof itemsToInput>;
     emitIfAllowed: (eventType: string, data: Record<string, unknown>) => void;
     calls?: CallLedger;
+    round?: number;
+    callIndex?: number;
     /**
      * The call was held and is being looked at again: its start was already
      * announced, and so was its hold, for this reason. A hold for another reason
@@ -381,7 +588,8 @@ async function executeFunctionCall(
     params.calls?.noteEffect(fc);
   }
   // A tool that opts out of recording (`durable: false`) always runs again.
-  const keeps = toolForCall?.durable !== false;
+  const inCassette = request.ctx !== undefined && cassetteTurnOf(request.ctx) !== undefined;
+  const keeps = !inCassette && toolForCall?.durable !== false;
   const recorded = keeps ? params.calls?.take(fc) : undefined;
   const toolResult =
     recorded ??
@@ -394,6 +602,8 @@ async function executeFunctionCall(
       layers: request.layers,
       callId: fc.callId,
       keyScope: params.calls?.scope,
+      cassetteRound: params.round,
+      cassetteOrdinal: params.callIndex,
       onProgress: (progress) =>
         params.emitIfAllowed('tool_progress', {
           ...callIdentity(fc, toolForCall),

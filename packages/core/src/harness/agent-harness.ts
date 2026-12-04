@@ -4,10 +4,11 @@ import type {
   ContextStreamEvent,
   ContextWindow,
 } from '@noetic-tools/types';
+import { isNoeticError } from '@noetic-tools/types';
 import type { TriggerOutcome } from '../connections/trigger-outcomes';
 import type { HeldAnswerRequest } from '../runtime/held-calls';
 import { heldCallsOf, toHeldCall } from '../runtime/held-calls';
-import { setHarnessInternals } from '../util/harness-internals';
+import { realHarnessOf, setHarnessInternals } from '../util/harness-internals';
 import { ConnectionGate } from './connection-gate';
 import { previewContext } from './context-preview';
 import { ContextStreams } from './context-stream';
@@ -50,6 +51,9 @@ import {
   toStep,
 } from './deps/interpreter';
 import type {
+  CassetteConfig,
+  CassetteToolCollector,
+  CassetteTurnSession,
   ChannelWarning,
   CheckpointStore,
   EventBroadcaster,
@@ -59,31 +63,49 @@ import type {
   StepLedgerStore,
 } from './deps/runtime';
 import {
+  ANY_CASSETTE_SESSION,
   buildItemStream,
+  CassetteManager,
   ChannelStore,
   ContextImpl,
+  canonicalizeItems,
+  canonicalizeValue,
   captureCheckpoint,
+  cassetteBlockedByOf,
+  cassettePathOf,
+  cassetteTurnOf,
   clearCheckpoint,
   clearNamedRecall,
   collectContextTree,
+  createCassetteToolCollector,
   createInMemoryStorage,
   createSpendLog,
   createStepLedgerStore,
+  DEFAULT_CASSETTE_THREAD_ID,
   Drains,
+  enterSuppressedCassetteLane,
   filterReasoningStream,
   filterTextStream,
+  fingerprintRequest,
+  fingerprintToolList,
+  handleCassetteMiss,
   heldElsewhereUntil,
   INTERRUPT_REASON,
+  isCassetteTainted,
   isSteer,
   laneBase,
+  replayDivergedError,
   resolveStepLedgerRetention,
   restoreFromCheckpoint,
   rewindNamespaceState,
   rootIdOf,
   StepLedger,
+  safeSchemaFingerprint,
   seedNamespaceBaseline,
   snapshotCwdState,
   snapshotNamespace,
+  wrapHarnessForCassetteTracking,
+  wrapLayerStoreForCassette,
 } from './deps/runtime';
 import type {
   OutputSnapshot,
@@ -221,7 +243,7 @@ import { Spend } from './spend';
 
 //#endregion
 
-const DEFAULT_THREAD_ID = '__default__';
+const DEFAULT_THREAD_ID = DEFAULT_CASSETTE_THREAD_ID;
 
 /** True when `execute()` was handed a list. `Array.isArray` does not narrow a readonly one. */
 function isItemList(
@@ -298,6 +320,20 @@ export class AgentHarness<
    * @internal
    */
   readonly stepLedgerStore?: StepLedgerStore;
+  /** @internal Cassette replay coordinator, present when `opts.cassette` is enabled (spec 39). */
+  readonly cassetteManager?: CassetteManager;
+  /**
+   * In-flight cassette root `run()`s, each under the promise that resolves once
+   * its `finally` has run. A `nested` one runs inside a tool of another turn,
+   * which owns what it records.
+   */
+  private readonly pendingRootDone = new Map<
+    Promise<void>,
+    {
+      threadId: string;
+      nested: boolean;
+    }
+  >();
   /**
    * Resolved retention bounds for that ledger. Validated at construction so a bad cap
    * is a loud config error rather than a run that silently records nothing.
@@ -417,15 +453,45 @@ export class AgentHarness<
     const validatedParams = opts.paramsSchema ? opts.paramsSchema.parse(opts.params) : opts.params;
     const environment = opts.environment;
     const storageEnv = environment?.storage;
+    const cassetteConfig: CassetteConfig | undefined =
+      opts.cassette === true ? {} : opts.cassette || undefined;
+
+    if (cassetteConfig) {
+      if (!storageEnv?.adapter) {
+        throw new NoeticConfigError({
+          code: 'CASSETTE_STORAGE_REQUIRED',
+          message: 'Cassette mode requires environment.storage.adapter.',
+          hint: 'Pass a StorageAdapter in environment.storage.adapter (for example createFileStorage({ root }) or createInMemoryStorage()).',
+        });
+      }
+      if (
+        opts.durability === true ||
+        storageEnv.checkpointStore !== undefined ||
+        storageEnv.layerStateStore !== undefined ||
+        storageEnv.lease !== undefined ||
+        storageEnv.park !== undefined
+      ) {
+        throw new NoeticConfigError({
+          code: 'CASSETTE_DURABILITY_CONFLICT',
+          message: 'Cassette mode cannot be combined with explicit durability options.',
+          hint: 'Remove durability: true, checkpointStore, layerStateStore, lease, and park when cassette is enabled.',
+        });
+      }
+      this.cassetteManager = new CassetteManager(storageEnv.adapter, cassetteConfig);
+    }
+
+    const runtimeStorage = cassetteConfig
+      ? createInMemoryStorage()
+      : (storageEnv?.adapter ?? createInMemoryStorage());
 
     this.config = {
       name: opts.name,
-      storage: storageEnv?.adapter ?? createInMemoryStorage(),
+      storage: runtimeStorage,
       hooks: opts.hooks,
       params: validatedParams,
       itemSchemas: opts.itemSchemas,
       projection: opts.projection,
-      forceAtomicRecall: opts.forceAtomicRecall,
+      forceAtomicRecall: cassetteConfig ? true : opts.forceAtomicRecall,
       contextCache: opts.contextCache,
       model: opts.model,
       decisionModel: opts.decisionModel,
@@ -443,7 +509,9 @@ export class AgentHarness<
     this.fs = adapters.fs.get();
     this.shell = adapters.shell.get();
     this.subprocess = adapters.subprocess.get();
-    this.checkpointStore = resolveCheckpointStore(storageEnv, opts.durability);
+    this.checkpointStore = cassetteConfig
+      ? undefined
+      : resolveCheckpointStore(storageEnv, opts.durability);
     this.stepLedgerStore = this.checkpointStore
       ? createStepLedgerStore({
           storage: this.config.storage ?? createInMemoryStorage(),
@@ -467,9 +535,9 @@ export class AgentHarness<
       },
       {
         now: opts.now,
-        ...storageEnv?.lease,
+        ...(cassetteConfig ? {} : storageEnv?.lease),
       },
-      storageEnv?.park,
+      cassetteConfig ? undefined : storageEnv?.park,
     );
     bindContextRunHost(this, {
       journal: (ensureWake) => this.storedSessions.contextInvocations(ensureWake),
@@ -501,7 +569,11 @@ export class AgentHarness<
       onWarning: (warning) => this.recordChannelWarning(warning),
     });
     this.traceExporter = resolveTraceExporter(opts.traceExporter);
-    const layers = harnessLayerStore(this, storageEnv?.layerStateStore, this.durableLayerIds);
+    const layers = harnessLayerStore(
+      this,
+      cassetteConfig ? undefined : storageEnv?.layerStateStore,
+      this.durableLayerIds,
+    );
     this.layerStateStore = layers.store;
     this.layerPlans = layers.plans;
     setHarnessInternals(this, {
@@ -616,15 +688,30 @@ export class AgentHarness<
    * @public
    */
   async waitForIdle(): Promise<void> {
-    for (;;) {
-      await this.#connections.triggers.idle();
-      const busy = [
-        ...this.sessions.values(),
-      ].filter((session) => session.runner.getStatus().kind !== 'idle');
-      if (busy.length === 0) {
-        return;
+    const releases = this.cassetteManager
+      ? [
+          ...this.sessions.values(),
+        ].map((session) => session.runner.enterShortfallWait())
+      : [];
+    try {
+      for (;;) {
+        await this.#connections.triggers.idle();
+        const busy = [
+          ...this.sessions.values(),
+        ].filter((session) =>
+          this.cassetteManager
+            ? !session.runner.isIdle()
+            : session.runner.getStatus().kind !== 'idle',
+        );
+        if (busy.length === 0) {
+          return;
+        }
+        await Promise.all(busy.map((session) => session.runner.whenIdle()));
       }
-      await Promise.all(busy.map((session) => session.runner.whenIdle()));
+    } finally {
+      for (const release of releases) {
+        release();
+      }
     }
   }
 
@@ -640,12 +727,20 @@ export class AgentHarness<
    * Shuts down everything the harness holds open: stops triggers, releases
    * every connection and pool lease, and closes every ACP session. Call it when
    * the host is done with the harness; anything left open can keep the process
-   * alive. Everything is closed even when one part throws; the first failure is
-   * then rethrown. Idempotent.
+   * alive. In cassette mode (`spec 39`), waits for in-flight turns to settle
+   * (ending the event stream of every thread nothing can still write to, so its
+   * readers finish and commit, and abandoning turns still held for a decision
+   * without committing them) and, in
+   * `strict: true` mode, rethrows `unconsumed_turns` or any unobserved/latched
+   * strict replay error. Everything is closed even when one part throws; the
+   * first failure is then rethrown. Idempotent.
    * @public
    */
   async close(): Promise<void> {
     this.contextStreams.close();
+    if (this.cassetteManager) {
+      await this.drainCassetteForClose();
+    }
     this.storedSessions.parkWatchers?.stopAll();
     await closeHarness(this, [
       ...[
@@ -653,6 +748,196 @@ export class AgentHarness<
       ].map((output) => () => output.flush()),
       () => this.#connections.close(),
     ]);
+    await this.cassetteManager?.verifyStrictClose();
+  }
+
+  /**
+   * Compute every thread currently blocked on a person-waiting hold: threads
+   * directly suspended inside `waitOnHeldCalls` plus their transitive closure
+   * over `cassetteBlockedByOf(this)`. `waitForIdle()` (`ANY_CASSETTE_SESSION`)
+   * matches only when a blocked thread has a non-idle session, never when only
+   * a root `run()` is held.
+   */
+  private blockedCassetteThreads(): Set<string> {
+    const blocked = new Set(heldCallsOf(this).activeWaiterThreads());
+    if (blocked.size === 0) {
+      return blocked;
+    }
+    const graph = cassetteBlockedByOf(this);
+    const hasBlockedSession = (): boolean => {
+      for (const tid of blocked) {
+        const s = this.sessions.get(tid);
+        if (s && !s.runner.isIdle()) {
+          return true;
+        }
+      }
+      return false;
+    };
+    let changed = true;
+    while (changed) {
+      changed = false;
+      const blockedSession = hasBlockedSession();
+      for (const [waiterThread, targets] of graph) {
+        if (blocked.has(waiterThread)) {
+          continue;
+        }
+        for (const target of targets.keys()) {
+          if (target === ANY_CASSETTE_SESSION ? blockedSession : blocked.has(target)) {
+            blocked.add(waiterThread);
+            changed = true;
+            break;
+          }
+        }
+      }
+    }
+    return blocked;
+  }
+
+  /**
+   * Threads whose stream a ring of waits hangs on: some thread is parked
+   * reading the stream while the stream's own thread waits, directly or through
+   * other threads, on that reader. The shortest ring is a root reading its own
+   * thread's stream. No thread in a ring can move, so only ending the stream
+   * breaks it.
+   *
+   * A thread that waits on a ring from outside it is left alone: it wakes once
+   * the ring breaks, and may still write.
+   *
+   * The waits are kept per thread, so a thread at work while one of its reads
+   * is parked in a ring cannot be told from one that is all in the ring.
+   */
+  private ringReadThreads(busy: ReadonlySet<string>, held: ReadonlySet<string>): Set<string> {
+    const graph = cassetteBlockedByOf(this);
+    const inPlay = (threadId: string): boolean => busy.has(threadId) && !held.has(threadId);
+    const turnThreads = (): string[] =>
+      [
+        ...this.sessions,
+      ]
+        .filter(([, session]) => !session.runner.isIdle())
+        .map(([threadId]) => threadId);
+    const waitsOn = (threadId: string): string[] =>
+      [
+        ...(graph.get(threadId)?.keys() ?? []),
+      ]
+        .flatMap((target) => (target === ANY_CASSETTE_SESSION ? turnThreads() : target))
+        .filter(inPlay);
+    const reaches = (from: string, to: string): boolean => {
+      const seen = new Set([
+        from,
+      ]);
+      const left = [
+        from,
+      ];
+      for (let at = left.pop(); at !== undefined; at = left.pop()) {
+        if (at === to) {
+          return true;
+        }
+        for (const next of waitsOn(at)) {
+          if (!seen.has(next)) {
+            seen.add(next);
+            left.push(next);
+          }
+        }
+      }
+      return false;
+    };
+    const read = new Set<string>();
+    for (const [reader, targets] of graph) {
+      if (!inPlay(reader)) {
+        continue;
+      }
+      for (const [target, waits] of targets) {
+        if (target === ANY_CASSETTE_SESSION || waits.reads === 0 || !inPlay(target)) {
+          continue;
+        }
+        if (reaches(target, reader)) {
+          read.add(target);
+        }
+      }
+    }
+    return read;
+  }
+
+  /**
+   * Wait until every in-flight cassette root `run()` and session turn settles.
+   *
+   * Each pass ends the stream of every thread nothing can still write to, so a
+   * reader of it finishes and commits: a thread with no turn in flight and, on
+   * an interactive harness, no root `run()` (only there does a root write to
+   * its thread's stream), or one a ring of waits hangs on. It then abandons
+   * the threads waiting, directly or through other threads, on a hold; their
+   * streams stay open. Unrelated turns finish and commit.
+   */
+  private async drainCassetteForClose(): Promise<void> {
+    const releases = [
+      ...this.sessions.values(),
+    ].map((session) => session.runner.enterShortfallWait());
+    const abandoned = new Set<string>();
+    try {
+      for (;;) {
+        // Listen before reading the wait graph, so a wait added later wakes this pass.
+        const waiterWait = heldCallsOf(this).whenWaiterAdded();
+        try {
+          const roots = [
+            ...this.pendingRootDone,
+          ].filter(([, { threadId }]) => !abandoned.has(threadId));
+          const turns = [
+            ...this.sessions,
+          ].filter(([threadId, session]) => !abandoned.has(threadId) && !session.runner.isIdle());
+          const rootThreads = new Set(roots.map(([, { threadId }]) => threadId));
+          const busy = new Set([
+            ...rootThreads,
+            ...turns.map(([threadId]) => threadId),
+          ]);
+          const held = this.blockedCassetteThreads();
+          const ringRead = this.ringReadThreads(busy, held);
+          for (const [threadId, session] of this.sessions) {
+            // A held thread's stream stays open: ending it would wake a reader
+            // that is abandoned with it.
+            if (held.has(threadId) || abandoned.has(threadId)) {
+              continue;
+            }
+            const writing =
+              !session.runner.isIdle() || (this.interactive && rootThreads.has(threadId));
+            if (!writing || ringRead.has(threadId)) {
+              session.runner.broadcaster.complete();
+            }
+          }
+          if (busy.size === 0) {
+            return;
+          }
+          const owners = new Set([
+            ...roots.filter(([, { nested }]) => !nested).map(([, { threadId }]) => threadId),
+            ...turns.map(([threadId]) => threadId),
+          ]);
+          let abandonedAny = false;
+          for (const threadId of busy) {
+            if (!held.has(threadId)) {
+              continue;
+            }
+            if (owners.has(threadId)) {
+              this.cassetteManager?.closeTurn(threadId, 'held');
+            }
+            abandoned.add(threadId);
+            abandonedAny = true;
+          }
+          if (abandonedAny) {
+            continue;
+          }
+          await Promise.race([
+            ...roots.map(([done]) => done),
+            ...turns.map(([, session]) => session.runner.whenIdle()),
+            waiterWait.promise,
+          ]);
+        } finally {
+          waiterWait.cancel();
+        }
+      }
+    } finally {
+      for (const release of releases) {
+        release();
+      }
+    }
   }
 
   /**
@@ -798,9 +1083,11 @@ export class AgentHarness<
         }),
       );
     }
-    const missingModel = this.llm.missingModelFor(this.agentGraph);
-    if (missingModel) {
-      return Promise.reject(missingModel);
+    if (!this.cassetteManager) {
+      const missingModel = this.llm.missingModelFor(this.agentGraph);
+      if (missingModel) {
+        return Promise.reject(missingModel);
+      }
     }
     const unknownParam = unknownFlowParam(frameworkCast<Step>(this.agentGraph), this.config.params);
     if (unknownParam) {
@@ -815,6 +1102,20 @@ export class AgentHarness<
     }
     const deliveryMode = options?.deliveryMode ?? this.defaultDeliveryMode;
     const session = this.getOrCreateSession(threadId);
+    if (
+      this.cassetteManager &&
+      session.runner.getStatus().kind !== 'idle' &&
+      (deliveryMode === 'between-rounds' ||
+        deliveryMode === 'next-item' ||
+        deliveryMode === 'interrupt')
+    ) {
+      return Promise.reject(
+        replayDivergedError({
+          threadId,
+          reason: 'steer_unsupported',
+        }),
+      );
+    }
     const message: QueuedMessage = {
       id: options?.messageId ?? `msg-${crypto.randomUUID()}`,
       input,
@@ -897,8 +1198,25 @@ export class AgentHarness<
   getAgentResponse(
     scope?: SessionScope,
   ): Promise<HarnessResponse<Item | CustomItemOf<DeclaredItems<TItem>>>> {
+    const threadId = scope?.threadId ?? DEFAULT_THREAD_ID;
     const session = this.requireSession(scope);
-    return frameworkCast(session.runner.getAgentResponse());
+    const pending = session.runner.getAgentResponse();
+    if (!this.cassetteManager) {
+      return frameworkCast(pending);
+    }
+    const manager = this.cassetteManager;
+    return frameworkCast(
+      pending.then(
+        (res) => {
+          manager.markStrictErrorObserved(threadId);
+          return res;
+        },
+        (err) => {
+          manager.markStrictErrorObserved(threadId);
+          throw err;
+        },
+      ),
+    );
   }
 
   /**
@@ -1216,6 +1534,7 @@ export class AgentHarness<
         wakeIfAnswered: (id, executionId) => this.wakeIfAnswered(id, executionId),
         wake: (opts) => this.wake(opts),
         now: () => this.now(),
+        cassette: this.cassetteManager,
       },
       threadId,
       record,
@@ -1721,6 +2040,7 @@ export class AgentHarness<
     );
     try {
       const report = await forgetting;
+      await this.cassetteManager?.forget(threadId);
       dropNamedThreadRecalls(this.recallCache, threadId);
       dropNamedThreadLineages(this.contextCache, threadId);
       await closeThreadAgents(this, threadId);
@@ -2043,7 +2363,7 @@ export class AgentHarness<
 
   //#region callModel
 
-  async callModel(request: CallModelRequest): Promise<LLMResponse> {
+  private callModelLive(request: CallModelRequest): Promise<LLMResponse> {
     return this.llm.callModel(request, {
       itemSchemas: this.itemSchemas,
       harness: this,
@@ -2051,12 +2371,28 @@ export class AgentHarness<
     });
   }
 
+  async callModel(request: CallModelRequest): Promise<LLMResponse> {
+    if (this.cassetteManager?.strict && (!request.ctx || !cassetteTurnOf(request.ctx))) {
+      throw replayDivergedError({
+        threadId: request.ctx?.threadId ?? 'unknown',
+        reason: 'live_call_blocked',
+      });
+    }
+    return this.callModelLive(request);
+  }
+
   //#endregion
 
   //#region decide
 
   async decide(request: DecideRequest): Promise<DecideResponse> {
-    return this.llm.decide(request, (r) => this.callModel(r));
+    if (this.cassetteManager?.strict && (!request._billTo || !cassetteTurnOf(request._billTo))) {
+      throw replayDivergedError({
+        threadId: request._billTo?.threadId ?? 'unknown',
+        reason: 'live_call_blocked',
+      });
+    }
+    return this.llm.decide(request, (r) => this.callModelLive(r));
   }
 
   /**
@@ -2088,7 +2424,7 @@ export class AgentHarness<
         layers,
         record,
         ctx: this.toExecCtx(ctx),
-        store: this.layerStateStore,
+        store: this.storeFor(ctx),
         recallCache: this.recallCacheFor(ctx),
       }),
     );
@@ -2119,16 +2455,37 @@ export class AgentHarness<
     if (ctx.parent === null && !this.liveRoots.has(ctx.id) && isRootRunning(ctx)) {
       return execute(root, input, ctx);
     }
+    // Register in `pendingRootDone` synchronously BEFORE `prepareRun` so `close()` called
+    // on the same tick still waits for this root run to finish and commit.
+    let resolveRootDone: (() => void) | undefined;
+    if (
+      this.cassetteManager &&
+      ctx.parent === null &&
+      ctx instanceof ContextImpl &&
+      !this.liveRoots.has(ctx.id)
+    ) {
+      const donePromise = new Promise<void>((resolve) => {
+        resolveRootDone = resolve;
+      });
+      this.pendingRootDone.set(donePromise, {
+        threadId: ctx.threadId,
+        nested: ctx.cassetteCollector !== undefined,
+      });
+      void donePromise.finally(() => {
+        this.pendingRootDone.delete(donePromise);
+      });
+    }
     let restore: (() => void) | undefined;
-    await this.dropRerunsOnFailure(ctx, async () => {
-      restore = await this.prepareRun(root, ctx);
-    });
     try {
+      await this.dropRerunsOnFailure(ctx, async () => {
+        restore = await this.prepareRun(root, ctx);
+      });
       return await this.executeClosingChannels(root, input, {
         ctx,
       });
     } finally {
       restore?.();
+      resolveRootDone?.();
     }
   }
 
@@ -2142,9 +2499,11 @@ export class AgentHarness<
     root: Step<ContextData, I, O>,
     ctx: Context,
   ): Promise<(() => void) | undefined> {
-    const missingModel = this.llm.missingModelFor(root);
-    if (missingModel) {
-      throw missingModel;
+    if (!this.cassetteManager) {
+      const missingModel = this.llm.missingModelFor(root);
+      if (missingModel) {
+        throw missingModel;
+      }
     }
     const unknownParam = unknownFlowParam(frameworkCast<Step>(root), this.config.params);
     if (unknownParam) {
@@ -2281,6 +2640,38 @@ export class AgentHarness<
     };
     entry.depth += 1;
     this.liveRoots.set(ctx.id, entry);
+
+    let rootCassetteTurn: CassetteTurnSession | undefined;
+    if (!live && this.cassetteManager && ctx instanceof ContextImpl && !ctx.cassetteCollector) {
+      const existingTurn = this.cassetteManager.activeTurnOf(ctx.threadId);
+      if (!existingTurn || existingTurn !== ctx.cassetteTurn) {
+        const activeRoot = this.cassetteManager.activeRootOf(ctx.threadId);
+        if (existingTurn || (activeRoot && activeRoot !== ctx.id)) {
+          this.liveRoots.delete(ctx.id);
+          throw new NoeticConfigError({
+            code: 'CASSETTE_CONCURRENT_ROOT',
+            message: `Thread '${ctx.threadId}' already has an active root run in cassette mode.`,
+            hint: 'Await the first harness.run() on this threadId before starting another root run on the same threadId.',
+          });
+        }
+        try {
+          rootCassetteTurn = await this.cassetteManager.openTurn({
+            threadId: ctx.threadId,
+            messageCount: 1,
+            rootContextId: ctx.id,
+          });
+        } catch (openError) {
+          this.liveRoots.delete(ctx.id);
+          throw openError;
+        }
+        const base = frameworkCast<ContextImpl>(laneBase(ctx));
+        frameworkCast<{
+          cassetteTurn?: CassetteTurnSession;
+        }>(base).cassetteTurn = rootCassetteTurn;
+        base.cassetteTainted = false;
+      }
+    }
+
     if (!live) {
       // A restored or sequentially re-run root context reuses its id — clear
       // any closure from a previous completion so its channels work again.
@@ -2293,9 +2684,27 @@ export class AgentHarness<
     try {
       await entry.ready;
       const result = await execute(s, input, ctx);
+      if (rootCassetteTurn) {
+        await rootCassetteTurn.commit();
+        this.cassetteManager?.closeTurn(ctx.threadId, 'committed');
+        rootCassetteTurn = undefined;
+      }
       return result;
     } catch (error) {
       entry.failed = true;
+      if (rootCassetteTurn) {
+        const strictErr =
+          isNoeticError(error) && error.noeticError.kind === 'replay_diverged'
+            ? error
+            : rootCassetteTurn.latchedStrictError;
+        // `run()` directly rejects its returned promise, so the caller observes the error;
+        // do not queue it in `unobservedStrictErrors` or `close()` would rethrow it.
+        this.cassetteManager?.closeTurn(ctx.threadId, 'failed');
+        rootCassetteTurn = undefined;
+        if (strictErr) {
+          throw strictErr;
+        }
+      }
       throw error;
     } finally {
       entry.depth -= 1;
@@ -2320,6 +2729,9 @@ export class AgentHarness<
         await this.#connections.release(ctx.id);
         await this.saveOutputOfRun(ctx.threadId);
         this.forgetOwnThread(ctx.threadId);
+        if (rootCassetteTurn) {
+          this.cassetteManager?.closeTurn(ctx.threadId, 'failed');
+        }
       }
     }
   }
@@ -2466,7 +2878,7 @@ export class AgentHarness<
       layers,
       ctx: this.toExecCtx(ctx),
       storage,
-      store: this.layerStateStore,
+      store: this.storeFor(ctx),
       keep,
     });
   }
@@ -2527,12 +2939,37 @@ export class AgentHarness<
     _connectionViews?: ContextLayer[];
     _preview?: true;
     _broadcaster?: EventBroadcaster;
+    _cassetteTurn?: CassetteTurnSession;
+    _cassetteTainted?: boolean;
+    _cassetteCollector?: CassetteToolCollector;
   }): Context {
     const resolved = opts ?? {};
     // `ContextImpl` takes the layers as `layers`, so the option spelling is
     // dropped from `rest` rather than spread through under the wrong name.
-    const { contextLayers, extraContextLayers, cwdInit, _connectionViews, _preview, ...rest } =
-      resolved;
+    const {
+      contextLayers,
+      extraContextLayers,
+      cwdInit,
+      _connectionViews,
+      _preview,
+      _cassetteTurn,
+      _cassetteTainted,
+      _cassetteCollector,
+      ...rest
+    } = resolved;
+    if (
+      this.cassetteManager &&
+      !_preview &&
+      !_cassetteCollector &&
+      !opts?.parent &&
+      !opts?.threadId
+    ) {
+      throw new NoeticConfigError({
+        code: 'CASSETTE_THREAD_ID_REQUIRED',
+        message: 'Cassette mode requires a threadId on root contexts.',
+        hint: 'Pass { threadId } to harness.createContext() or use harness.execute().',
+      });
+    }
     const configuredLayers = contextLayers ?? this._contextLayers;
     const views = [
       ...this.#connections.views,
@@ -2556,10 +2993,17 @@ export class AgentHarness<
       base: this.itemSchemas,
       layers: effectiveLayers,
     });
+    const inheritedTurn =
+      _cassetteTurn ?? (opts?.parent instanceof ContextImpl ? opts.parent.cassetteTurn : undefined);
     /* The execution id is chosen here rather than inside ContextImpl so the ledger
      * can be keyed to it — the ledger's storage keys and `ctx.id` must agree for a
      * later `restore()` to find what this run recorded. */
-    const executionId = crypto.randomUUID();
+    const executionId = inheritedTurn
+      ? inheritedTurn.idFactory(
+          'ctx',
+          opts?.parent instanceof ContextImpl ? opts.parent.currentPath() : '',
+        )
+      : crypto.randomUUID();
     const ledger =
       !_preview && this.stepLedgerStore
         ? new StepLedger({
@@ -2569,11 +3013,13 @@ export class AgentHarness<
           })
         : undefined;
     ledger?.runAs(this.version);
+    const resolvedThreadId = rest.threadId ?? opts?.parent?.threadId ?? crypto.randomUUID();
     const ctx = new ContextImpl({
       ...rest,
+      threadId: resolvedThreadId,
       id: executionId,
       ...(!_preview && this.interactiveThread(resolved, executionId)),
-      harness: this,
+      harness: this.cassetteManager ? wrapHarnessForCassetteTracking(this, resolvedThreadId) : this,
       channelStore: this.channelStore,
       layers: effectiveLayers,
       itemSchemas,
@@ -2582,7 +3028,15 @@ export class AgentHarness<
       // persist anything (a no-op when no CheckpointStore is configured).
       checkpointFn: (c) => this.checkpoint(c),
       ledger,
+      cassetteTurn: inheritedTurn,
+      cassetteCollector: _cassetteCollector,
     });
+    const inheritedTaint =
+      _cassetteTainted ??
+      (opts?.parent instanceof ContextImpl ? opts.parent.cassetteTainted : false);
+    if (inheritedTaint) {
+      ctx.cassetteTainted = true;
+    }
     if (!_preview && !opts?.parent && opts?.threadId === undefined && !opts?._broadcaster) {
       this.ownContextRoots.add(ctx);
     }
@@ -2682,10 +3136,75 @@ export class AgentHarness<
     }
   }
 
+  private storeFor(ctx: Context): LayerStateStore {
+    return wrapLayerStoreForCassette(this.layerStateStore, ctx);
+  }
+
   private toExecCtx(ctx: Context): ExecutionContext {
     return contextToExecCtx(ctx, {
-      callModel: (request) => this.callModel(request),
+      callModel: (request) => this.callModelForLayer(ctx, request),
     });
+  }
+
+  private async callModelForLayer(ctx: Context, request: CallModelRequest): Promise<LLMResponse> {
+    const turn = cassetteTurnOf(ctx);
+    if (!turn || (ctx instanceof ContextImpl && ctx.cassetteCollector)) {
+      return this.callModel(request);
+    }
+    const basePath = cassettePathOf(ctx);
+    const ordinal =
+      ctx instanceof ContextImpl ? ctx.nextBoundaryOrdinal(`${basePath}/layer-call`) : 0;
+    const path = basePath ? `${basePath}/layer-call#${ordinal}` : `layer-call#${ordinal}`;
+    const rawItems = 'items' in request && Array.isArray(request.items) ? request.items : [];
+    const canonicalReq = canonicalizeValue({
+      model: request.model ?? this.config.model,
+      instructions: request.instructions,
+      input: canonicalizeItems(rawItems),
+      params: request.params,
+      tools: fingerprintToolList(request.tools),
+      toolChoice: request.toolChoice,
+      outputJsonSchema: request.outputJsonSchema ?? safeSchemaFingerprint(request.outputSchema),
+    });
+    const lookup = turn.lookup({
+      path,
+      stepId: 'layer-call',
+      kind: 'layer-call',
+      request: canonicalReq,
+      tainted: isCassetteTainted(ctx),
+    });
+    if (lookup.hit) {
+      return {
+        ...frameworkCast<LLMResponse>(lookup.entry.output),
+        billedCost: 0,
+      };
+    }
+    handleCassetteMiss({
+      turn,
+      ctx,
+      path,
+      stepId: 'layer-call',
+      reason: lookup.reason,
+      expected: lookup.expected,
+      actual: canonicalReq,
+    });
+    const suppressedCtx = enterSuppressedCassetteLane(ctx, createCassetteToolCollector(ctx));
+    const response = await this.callModelLive(
+      frameworkCast<CallModelRequest>({
+        ...request,
+        ctx: suppressedCtx,
+      }),
+    );
+    turn.record({
+      path,
+      stepId: 'layer-call',
+      kind: 'layer-call',
+      request: canonicalReq,
+      requestHash: fingerprintRequest(canonicalReq),
+      output: response,
+      usage: response.usage,
+      cost: response.cost,
+    });
+    return response;
   }
 
   /** Load the active layer set once per namespace in this execution. */
@@ -2763,7 +3282,7 @@ export class AgentHarness<
                 ],
                 ctx: exec,
                 storage,
-                store: this.layerStateStore,
+                store: this.storeFor(ctx),
                 keep: true,
                 readOnly: leased,
                 guard: leased ? ctx.layerWriterGuard() : undefined,
@@ -2831,7 +3350,7 @@ export class AgentHarness<
       layers,
       ctx: this.toExecCtx(ctx),
       storage,
-      store: this.layerStateStore,
+      store: this.storeFor(ctx),
     });
   }
 
@@ -2848,7 +3367,7 @@ export class AgentHarness<
         ctx: this.toExecCtx(ctx),
         log: ctx.itemLog,
         budgets: this.layerBudgets(layers),
-        store: this.layerStateStore,
+        store: this.storeFor(ctx),
         itemSchemas: this.itemSchemas,
       }),
     );
@@ -2886,7 +3405,7 @@ export class AgentHarness<
         ctx: this.toExecCtx(ctx),
         log: ctx.itemLog,
         budgets,
-        store: this.layerStateStore,
+        store: this.storeFor(ctx),
         itemSchemas: this.itemSchemas,
         forceAtomic: this.config.forceAtomicRecall,
         ...opts,
@@ -2909,7 +3428,7 @@ export class AgentHarness<
         ctx: this.toExecCtx(ctx),
         log: ctx.itemLog,
         budgets,
-        store: this.layerStateStore,
+        store: this.storeFor(ctx),
         itemSchemas: this.itemSchemas,
         forceAtomic: this.config.forceAtomicRecall,
         cache: this.recallCacheFor(ctx),
@@ -2947,7 +3466,7 @@ export class AgentHarness<
         response,
         ctx: this.toExecCtx(ctx),
         log: ctx.itemLog,
-        store: this.layerStateStore,
+        store: this.storeFor(ctx),
         storage,
         recallCache: this.recallCacheFor(ctx),
       }),
@@ -2961,7 +3480,7 @@ export class AgentHarness<
     await disposeLayers({
       layers,
       ctx: this.toExecCtx(ctx),
-      store: this.layerStateStore,
+      store: this.storeFor(ctx),
     });
     this.layerPlans.forget(ctx.id);
   }
@@ -2997,13 +3516,13 @@ export class AgentHarness<
               ctx: exec,
               log: view.itemLog,
               outcome: 'aborted',
-              store: this.layerStateStore,
+              store: this.storeFor(ctx),
             });
           }
           await disposeLayers({
             layers,
             ctx: exec,
-            store: this.layerStateStore,
+            store: this.storeFor(ctx),
           });
         } else {
           this.layerStateStore.cleanup(
@@ -3308,7 +3827,7 @@ export class AgentHarness<
 
   private saveCancellation(ctx: Context): Promise<void> | undefined {
     const scope = laneBase(ctx);
-    if (scope instanceof ContextImpl && scope.harness === this) {
+    if (scope instanceof ContextImpl && realHarnessOf(scope.harness) === this) {
       if (scope.parent !== null) {
         return scope.ledger?.cancelSpawn(scope.dispatchPath());
       }
@@ -3336,7 +3855,7 @@ export class AgentHarness<
       ctx: this.toExecCtx(ctx),
       log: ctx.itemLog,
       outcome: 'aborted',
-      store: this.layerStateStore,
+      store: this.storeFor(ctx),
     });
     await this.disposeLayers(
       [
@@ -3384,7 +3903,7 @@ export class AgentHarness<
         toolArgs,
         callId,
         ctx: this.toExecCtx(ctx),
-        store: this.layerStateStore,
+        store: this.storeFor(ctx),
       }),
     );
   }
@@ -3406,7 +3925,7 @@ export class AgentHarness<
         layers,
         response,
         ctx: this.toExecCtx(ctx),
-        store: this.layerStateStore,
+        store: this.storeFor(ctx),
       }),
     );
   }
@@ -3422,7 +3941,7 @@ export class AgentHarness<
         layers,
         ...params,
         ctx: this.toExecCtx(ctx),
-        store: this.layerStateStore,
+        store: this.storeFor(ctx),
       }),
     );
   }
@@ -3459,7 +3978,7 @@ export class AgentHarness<
       layers,
       items,
       ctx: this.toExecCtx(ctx),
-      store: this.layerStateStore,
+      store: this.storeFor(ctx),
     });
   }
 
@@ -3488,7 +4007,7 @@ export class AgentHarness<
       items,
       ctx: this.toExecCtx(ctx),
       log: ctx.itemLog,
-      store: this.layerStateStore,
+      store: this.storeFor(ctx),
     });
     // Layer state can mutate as items land, so the snapshot must follow the fold.
     await this.checkpoint(ctx);
@@ -3520,7 +4039,7 @@ export class AgentHarness<
       ctx: this.toExecCtx(ctx),
       log: ctx.itemLog,
       budgets,
-      store: this.layerStateStore,
+      store: this.storeFor(ctx),
       query,
       itemSchemas: this.itemSchemas,
       observe: opts?.observe,

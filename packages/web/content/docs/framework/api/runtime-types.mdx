@@ -393,6 +393,7 @@ interface DecideResponse {
   modelId: string;
   usage: { inputTokens: number; outputTokens: number };
   cost?: number;
+  billedCost?: number;
 }
 ```
 
@@ -403,6 +404,7 @@ interface DecideResponse {
 | `modelId` | `string` | Model that answered, as the provider reports it |
 | `usage` | `{ inputTokens, outputTokens }` | Token usage, summed across samples |
 | `cost` | `number` | Cost in USD (optional) |
+| `billedCost` | `number` | Cost actually billed now in USD (`0` when replayed from a cassette; optional) |
 
 `harness.decide()` returns the response as the provider gave it. A `decide` step then checks it (every question answered or refused, every choice and level known, every probability in `[0, 1]`) and throws `model_parse_error` on a mismatch. On the native path, only an explicit provider refusal becomes a `Refusal`; a missing or mistyped answer is left out, so the step's check fails with `model_parse_error`. Every answer's `probabilities` has an entry for each outcome (`0` when the provider sent none). On the estimated path, samples that fail or do not parse are dropped and the rest are averaged; when none parse, `harness.decide()` throws `DecideOutputError`, which carries the samples' `usage` and `cost`. A `decide` step counts that spend and turns the error into `model_parse_error`; `aiCondition` turns it into `model_parse_error` with step id `'aiCondition'`.
 

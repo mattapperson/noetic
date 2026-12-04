@@ -116,8 +116,19 @@ const WEEKDAYS = [
   'Sat',
 ] as const;
 
-/** Formats an instant as `YYYY/MM/DD (Ddd) HH:MM` using local fields. */
-function formatNow(date: Date): string {
+/** Formats an instant as `YYYY/MM/DD (Ddd) HH:MM` using local fields or an explicit UTC offset. */
+function formatNow(date: Date, tzOffsetMinutes?: number): string {
+  if (tzOffsetMinutes !== undefined) {
+    // getTimezoneOffset() is UTC - local in minutes, so local = UTC - tzOffsetMinutes.
+    const shifted = new Date(date.getTime() - tzOffsetMinutes * 60_000);
+    const yyyy = shifted.getUTCFullYear();
+    const mm = String(shifted.getUTCMonth() + 1).padStart(2, '0');
+    const dd = String(shifted.getUTCDate()).padStart(2, '0');
+    const day = WEEKDAYS[shifted.getUTCDay()];
+    const hh = String(shifted.getUTCHours()).padStart(2, '0');
+    const min = String(shifted.getUTCMinutes()).padStart(2, '0');
+    return `${yyyy}/${mm}/${dd} (${day}) ${hh}:${min}`;
+  }
   const yyyy = date.getFullYear();
   const mm = String(date.getMonth() + 1).padStart(2, '0');
   const dd = String(date.getDate()).padStart(2, '0');
@@ -127,10 +138,10 @@ function formatNow(date: Date): string {
   return `${yyyy}/${mm}/${dd} (${day}) ${hh}:${min}`;
 }
 
-function renderDateTimeBlock(date: Date): string {
+function renderDateTimeBlock(date: Date, tzOffsetMinutes?: number): string {
   return [
     '<current_datetime>',
-    `Now: ${formatNow(date)}`,
+    `Now: ${formatNow(date, tzOffsetMinutes)}`,
     'Resolve relative time ("N days/weeks/months ago", "last/next <weekday>",',
     '"before/after", "first/earliest/most recent", "how long since/until") against',
     'Now above and compute the difference explicitly before answering. Use the',
@@ -258,7 +269,10 @@ function renderLedgerBlock(facts: ReadonlyArray<TemporalFact>, budget: number): 
 interface AccumulateConfig {
   threshold: number;
   maxFacts: number;
-  now: () => Date;
+  resolveNow: () => {
+    date: Date;
+    tzOffsetMinutes?: number;
+  };
   extract?: FactExtractor;
 }
 
@@ -280,9 +294,10 @@ async function accumulate(
   const totalBufferTokens = s.bufferTokens + newTokens;
 
   if (cfg.extract && totalBufferTokens >= cfg.threshold && newBuffer.length > 0) {
+    const resolved = cfg.resolveNow();
     const extracted = await cfg.extract({
       transcript: newBuffer.join('\n'),
-      now: formatNow(cfg.now()),
+      now: formatNow(resolved.date, resolved.tzOffsetMinutes),
     });
     return {
       facts: mergeFacts(s, extracted, cfg.maxFacts),
@@ -320,7 +335,29 @@ async function accumulate(
  * @returns A `ContextLayer` with a fact-ledger store + `searchMemory` tool.
  */
 export function temporal(config?: TemporalConfig): ContextLayer<TemporalState> {
-  const now = config?.now ?? ((): Date => new Date());
+  const configuredNow = config?.now;
+  const resolveNow = (ctx?: {
+    now?: () => number;
+    tzOffsetMinutes?: number;
+  }): {
+    date: Date;
+    tzOffsetMinutes?: number;
+  } => {
+    if (configuredNow) {
+      return {
+        date: configuredNow(),
+      };
+    }
+    if (ctx?.now) {
+      return {
+        date: new Date(ctx.now()),
+        tzOffsetMinutes: ctx.tzOffsetMinutes,
+      };
+    }
+    return {
+      date: new Date(),
+    };
+  };
   const threshold = config?.bufferThreshold ?? DEFAULT_BUFFER_THRESHOLD_TOKENS;
   const maxFacts = config?.maxFacts ?? DEFAULT_MAX_FACTS;
   const groundDateTime = config?.groundDateTime ?? true;
@@ -368,7 +405,7 @@ export function temporal(config?: TemporalConfig): ContextLayer<TemporalState> {
           date: z.string().optional(),
           fuzzy: z.boolean().optional(),
         }),
-        execute: async (args, state) => {
+        execute: async (args, state, ctx) => {
           const facts = ledgerToFacts(state ?? emptyState());
           if (!search) {
             return {
@@ -377,10 +414,11 @@ export function temporal(config?: TemporalConfig): ContextLayer<TemporalState> {
               },
             };
           }
+          const resolved = resolveNow(ctx);
           const result = await search({
             query: args.query,
             facts,
-            now: formatNow(now()),
+            now: formatNow(resolved.date, resolved.tzOffsetMinutes),
           });
           return {
             result,
@@ -396,10 +434,11 @@ export function temporal(config?: TemporalConfig): ContextLayer<TemporalState> {
         };
       },
 
-      async recall({ state, budget }) {
+      async recall({ state, budget, ctx }) {
         const blocks: string[] = [];
         if (groundDateTime) {
-          blocks.push(renderDateTimeBlock(now()));
+          const resolved = resolveNow(ctx);
+          blocks.push(renderDateTimeBlock(resolved.date, resolved.tzOffsetMinutes));
         }
         if (injectLedger) {
           // Reserve whatever the grounding block (plus its `\n\n` separator)
@@ -426,21 +465,21 @@ export function temporal(config?: TemporalConfig): ContextLayer<TemporalState> {
       },
 
       // Captures assistant output text.
-      async store({ newItems, state }) {
+      async store({ newItems, state, ctx }) {
         const s = state ?? emptyState();
         const texts = collectOutputText(newItems);
         return {
           state: await accumulate(s, texts, {
             threshold,
             maxFacts,
-            now,
+            resolveNow: () => resolveNow(ctx),
             extract,
           }),
         };
       },
 
       // Captures user input and tool output text (pass-through; no transform).
-      async onItemAppend({ items, state }) {
+      async onItemAppend({ items, state, ctx }) {
         const s = state ?? emptyState();
         const texts = collectInputText(items);
         if (texts.length === 0) {
@@ -453,7 +492,7 @@ export function temporal(config?: TemporalConfig): ContextLayer<TemporalState> {
           state: await accumulate(s, texts, {
             threshold,
             maxFacts,
-            now,
+            resolveNow: () => resolveNow(ctx),
             extract,
           }),
         };

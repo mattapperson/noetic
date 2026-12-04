@@ -64,6 +64,7 @@ const harness = new AgentHarness({
 | `params` | `TParams` | required | Arbitrary key-value parameters (populates `config.params`). |
 | `contextLayers` | `ContextLayer[]` | `undefined` | Default context layers applied to every context created via `createContext()` / `execute()`. |
 | `durability` | `boolean` | `true` when `environment.storage` gives an adapter or store | Whether runs and sessions are checkpointed, recorded to the step ledger, and resumable on a later harness over the same storage. `false` turns every durability surface off; the adapter still backs context-layer persistence. See [Durability](/docs/framework/durability). |
+| `cassette` | `boolean \| CassetteConfig` | `false` | Enables cassette replay mode (`true` or `{ strict: true }`). Requires `environment.storage.adapter` (which stores only `cassette:*` keys) and cannot be combined with durability options. See [Cassette Replay Mode](/docs/framework/durability#cassette-replay-mode). |
 | `hooks` | `AgentHooks` | `undefined` | Before/after step hooks. |
 | `tools` | `Tool[]` | `undefined` | Harness-wide tool pool, merged (identity-deduplicated) with tools collected from `agentGraph` to form every context's `unifiedTools`. |
 | `paramsSchema` | `ZodType` | `undefined` | Optional Zod schema to validate `params` at construction time. |
@@ -372,6 +373,7 @@ Framework events emitted during execution:
 | `{name}:model_call_steered` | A steer stopped the round's stream at an item boundary. Data: `{ round, itemCount }`. |
 | `{name}:step_started` | Before each step executes. |
 | `{name}:step_completed` | After each step completes. |
+| `{name}:step_diverged` | First non-strict [cassette replay](/docs/framework/durability#cassette-replay-mode) miss on a recorded lane. Data: `{ threadId, path?, stepId?, reason, diff? }`. |
 | `{name}:tool_round_started` | Before a tool execution round. |
 | `{name}:tool_call_started` | Before each tool call. Data: `{ name, callId, toolId, toolServer?, title?, kind?, locations?, status? }` — see [Tool calls, plans and agent settings](#tool-calls-plans-and-agent-settings). |
 | `{name}:tool_progress` | A running tool call reported progress. Data: `{ name, callId, toolId, toolServer?, status?, title?, kind?, locations?, progress?, content?, input?, event? }`. |

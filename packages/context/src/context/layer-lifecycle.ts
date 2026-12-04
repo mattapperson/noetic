@@ -805,7 +805,7 @@ export async function recallLayers({
           layer,
           source: 'fresh',
           outcome: 'no-result',
-          at: Date.now(),
+          at: ctx.now?.() ?? Date.now(),
         });
         continue;
       }
@@ -834,7 +834,7 @@ export async function recallLayers({
         source: 'fresh',
         outcome: entry.items.length ? 'items' : 'empty',
         items: entry.items,
-        at: Date.now(),
+        at: ctx.now?.() ?? Date.now(),
       });
     } catch (e) {
       store.diagnostic(layer.id, 'recall', e);

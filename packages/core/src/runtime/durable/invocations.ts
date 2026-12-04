@@ -1,4 +1,5 @@
 import type { Item, StorageGuard } from '@noetic-tools/types';
+import { realHarnessOf } from '@noetic-tools/types';
 import { Panic, Result, TaggedError } from 'better-result';
 import { jsonDigest } from '../../util/json';
 import type { Invocation, SessionRecord, SessionStore } from './session-store';
@@ -80,7 +81,7 @@ interface ContextRunHost {
 
 const contextHosts = new WeakMap<object, ContextRunHost>();
 export function bindContextRunHost(harness: object, host: ContextRunHost): void {
-  contextHosts.set(harness, host);
+  contextHosts.set(realHarnessOf(harness), host);
 }
 
 /** @public Open durable intake for a channel route backed by a context session. */
@@ -89,7 +90,8 @@ export function contextInvocations(
   ensureWake: EnsureContextWake,
 ): ContextInvocations {
   return (
-    contextHosts.get(harness)?.journal(ensureWake) ?? new ContextInvocations(undefined, ensureWake)
+    contextHosts.get(realHarnessOf(harness))?.journal(ensureWake) ??
+    new ContextInvocations(undefined, ensureWake)
   );
 }
 

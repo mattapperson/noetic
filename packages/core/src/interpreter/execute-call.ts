@@ -10,6 +10,20 @@ import { frameworkCast, isNoeticError, NoeticErrorImpl } from '@noetic-tools/typ
 import { sameInstance } from '../connections/durability';
 import type { ConnectionCaller, GatedCallOptions } from '../connections/registry-types';
 import { ContextImpl } from '../runtime/context-impl';
+import {
+  artifactsOf,
+  cassetteCollectorOf,
+  cassettePathOf,
+  cassetteTurnOf,
+  handleCassetteMiss,
+  isCassetteTainted,
+} from '../runtime/durable/cassette-helpers';
+import {
+  canonicalizeValue,
+  fingerprintRequest,
+  persistBlobsInValue,
+  restoreBlobsInValue,
+} from '../runtime/durable/cassette-policy';
 import { hashStepInput } from '../runtime/durable/step-ledger';
 import type { PendingEntry, StepConnection } from './connection-steps';
 import {
@@ -103,6 +117,60 @@ export async function executeCall<TContext, I, O>(
   const baseCtx = frameworkCast<Context>(ctx);
   const target = await evaluateTarget(step.connection, input, ctx, step.id);
   const args = await resolveArgs(step, input, ctx);
+  const turn = cassetteTurnOf(baseCtx);
+  const collector = cassetteCollectorOf(baseCtx);
+  const targetName = target.name;
+  const stepPath = cassettePathOf(baseCtx);
+  const cassettePath = stepPath ? `${stepPath}/call` : 'call';
+  const cassetteActive = turn !== undefined && collector === undefined;
+  const canonicalReq = cassetteActive
+    ? canonicalizeValue({
+        connection: targetName,
+        op: step.op,
+        args,
+      })
+    : undefined;
+
+  if (collector && targetName) {
+    collector.connections.add(targetName);
+  }
+  if (cassetteActive) {
+    const lookup = turn.lookup({
+      path: cassettePath,
+      stepId: step.id,
+      kind: 'call',
+      request: canonicalReq,
+      tainted: isCassetteTainted(baseCtx),
+    });
+    if (lookup.hit) {
+      await restoreBlobsInValue({
+        storage: turn.manager.storage,
+        artifacts: artifactsOf(baseCtx.harness),
+        threadId: turn.threadId,
+        value: lookup.entry.output,
+      });
+      return frameworkCast<O>(lookup.entry.output);
+    }
+    handleCassetteMiss({
+      turn,
+      ctx: baseCtx,
+      path: cassettePath,
+      stepId: step.id,
+      reason: lookup.reason,
+      expected: lookup.expected,
+      actual: canonicalReq,
+      connections: [
+        targetName,
+      ],
+    });
+  } else if (turn && targetName) {
+    turn.checkStatefulPrefixGuard({
+      path: cassettePath,
+      stepId: step.id,
+      connection: targetName,
+    });
+  }
+
   const connection = await resolveStepConnection({
     ctx: baseCtx,
     stepId: step.id,
@@ -239,6 +307,29 @@ export async function executeCall<TContext, I, O>(
     });
   } finally {
     stopWaiting?.();
+  }
+  if (cassetteActive) {
+    const blobRes = await persistBlobsInValue({
+      turn,
+      artifacts: artifactsOf(baseCtx.harness),
+      value: output,
+    });
+    if (!blobRes.sensitive) {
+      turn.record({
+        path: cassettePath,
+        stepId: step.id,
+        kind: 'call',
+        request: canonicalReq,
+        requestHash: fingerprintRequest(canonicalReq),
+        output,
+        ...(effect && {
+          effect: true,
+        }),
+        connections: [
+          connection.resolved.name,
+        ],
+      });
+    }
   }
   return frameworkCast<O>(output);
 }

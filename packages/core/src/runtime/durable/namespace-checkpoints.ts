@@ -18,6 +18,7 @@ import { jsonCopy } from '../../util/json';
 import type { NamespaceCommit } from '../context-impl';
 import { ContextImpl, collectContextTree, mergeNamespaceCommit, rootIdOf } from '../context-impl';
 import { createInMemoryStorage } from '../in-memory-storage';
+import { wrapLayerStoreForCassette } from './cassette-helpers';
 import type { StepLedgerEntry } from './step-ledger';
 
 type NamespaceState = NonNullable<StepLedgerEntry['namespaceState']>;
@@ -123,9 +124,11 @@ export function childNamespaces(ctx: ContextImpl): CheckpointSnapshot['childName
 }
 
 function layerStoreOf(ctx: ContextImpl): LayerStateStore | undefined {
-  return 'layerStateStore' in ctx.harness
-    ? frameworkCast<LayerStateStore>(ctx.harness.layerStateStore)
-    : undefined;
+  if (!('layerStateStore' in ctx.harness)) {
+    return undefined;
+  }
+  const raw = frameworkCast<LayerStateStore>(ctx.harness.layerStateStore);
+  return wrapLayerStoreForCassette(raw, ctx);
 }
 
 function storageSuffix(name: string): string {

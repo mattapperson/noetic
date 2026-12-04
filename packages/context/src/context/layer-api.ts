@@ -28,7 +28,9 @@ interface ExecLayerFnParams {
 
 function executeLayerFn(params: ExecLayerFnParams): Promise<unknown> {
   const { fn, args, layerId, harness, ctx } = params;
-  const exec = contextToExecCtx(ctx);
+  const exec = contextToExecCtx(ctx, {
+    harness: frameworkCast<Context['harness']>(harness),
+  });
   if (!canSetLayerState(exec)) {
     return Promise.reject(
       new NoeticErrorImpl({
@@ -54,7 +56,6 @@ function buildLayerHandle(layer: ContextLayer, ctx: Context): Readonly<Record<st
   }
 
   const handle: Record<string, unknown> = {};
-  const harness = ctx.harness;
   const layerId = layer.id;
 
   for (const [name, decl] of Object.entries(provides)) {
@@ -64,7 +65,7 @@ function buildLayerHandle(layer: ContextLayer, ctx: Context): Readonly<Record<st
           if (ctx.contextNamespace !== undefined && !canSetLayerState(contextToExecCtx(ctx))) {
             return undefined;
           }
-          const state = harness.getLayerState(layerStateId(ctx), layerId);
+          const state = ctx.harness.getLayerState(layerStateId(ctx), layerId);
           return decl.read(ctx.contextNamespace === undefined ? state : snapshotLayerRead(state));
         },
         enumerable: true,
@@ -77,7 +78,7 @@ function buildLayerHandle(layer: ContextLayer, ctx: Context): Readonly<Record<st
         fn: decl,
         args,
         layerId,
-        harness,
+        harness: ctx.harness,
         ctx,
       });
   }
@@ -140,7 +141,7 @@ export function resolveLayerTools(
             fn: decl,
             args,
             layerId,
-            harness,
+            harness: _toolCtx.harness ?? harness,
             ctx: _toolCtx.ctx.contextNamespace === undefined ? ctx : _toolCtx.ctx,
           }),
       });
