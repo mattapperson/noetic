@@ -1,3 +1,7 @@
+## @noetic-tools/types-v3.19.0-next.24 (2026-12-04)
+
+* feat: support native scored decisions and workflow observations (#193) ([cd73480](https://github.com/mattapperson/noetic/commit/cd73480)), closes [#193](https://github.com/mattapperson/noetic/issues/193)
+
 ## @noetic-tools/types-v3.19.0-next.23 (2026-12-04)
 
 * feat: add cassette replay mode (#192) ([b303d6f](https://github.com/mattapperson/noetic/commit/b303d6f)), closes [#192](https://github.com/mattapperson/noetic/issues/192)
