@@ -18,6 +18,7 @@ const NODE_KINDS = [
   'runCode',
   'conditional',
   'decide',
+  'extract',
   'routeSwitch',
   'inParallel',
   'spawn',

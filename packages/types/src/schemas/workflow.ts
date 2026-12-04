@@ -16,6 +16,8 @@ import type { BlobRef, Ref } from '../types/connection';
 import { BlobRefSchema, RefSchema } from '../types/connection';
 import type { DecideQuestion } from '../types/decide';
 import { DecideQuestionsSchema, routeOutcomes } from '../types/decide';
+import type { ExtractOptions, ExtractTurnSource } from '../types/extract';
+import { checkExtractSource, ExtractInputSchema } from '../types/extract';
 import { isSenseId, parseProfileRequirement } from '../types/profile';
 import type { DecideView } from '../types/step';
 import { isValidRange } from '../util/semver';
@@ -999,12 +1001,20 @@ export interface WorkflowConnectionRequirement {
 
 //#endregion
 
+/** @public Extract typed fields from explicit text or the node input. */
+export interface ExtractWorkflowNode extends WorkflowNodeBase, ExtractOptions {
+  kind: 'extract';
+  fromParams?: WorkflowFromParams<'state'>;
+  state?: string | ExtractTurnSource;
+}
+
 /** @public Discriminated union of all JSON-serialisable workflow node kinds. */
 export type WorkflowNode =
   | CallModelWorkflowNode
   | InvokeToolWorkflowNode
   | RunCodeWorkflowNode
   | ComputeWorkflowNode
+  | ExtractWorkflowNode
   | ConditionalWorkflowNode
   | DecideWorkflowNode
   | RouteSwitchWorkflowNode
@@ -1268,6 +1278,18 @@ const ComputeNodeSchema = z.object({
   ...SHARED_FIELDS,
   expr: ExpressionSchema,
 });
+
+const ExtractNodeSchema = z
+  .strictObject({
+    kind: z.literal('extract'),
+    ...SHARED_FIELDS,
+    id: z.string().min(1).regex(/\S/),
+    ...ExtractInputSchema.shape,
+    fromParams: fromParams([
+      'state',
+    ]),
+  })
+  .superRefine(checkExtractSource);
 
 const ConditionalRouteSchema = z.object({
   match: z.string().min(1).optional(),
@@ -1907,6 +1929,7 @@ export const WorkflowNodeSchema: z.ZodType<WorkflowNode> = z
     InvokeToolNodeSchema,
     RunCodeNodeSchema,
     ComputeNodeSchema,
+    ExtractNodeSchema,
     ConditionalNodeSchema,
     DecideNodeSchema,
     RouteSwitchNodeSchema,

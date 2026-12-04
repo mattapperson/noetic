@@ -38,7 +38,7 @@ import type {
 } from '../schemas/workflow';
 import { shorthandStepId, stepEntryToNode, stepListEntries } from '../schemas/workflow';
 import { outputText } from './output-text';
-import { callModel, invokeTool, runCode } from './step-builders';
+import { callModel, invokeTool, runCode, step } from './step-builders';
 import {
   hydrateInParallelNode,
   hydrateSpawnNode,
@@ -434,6 +434,32 @@ const NODE_HYDRATORS: Record<string, NodeHydrator> = {
   compute: hydrateComputeNode,
   conditional: hydrateConditionalNode,
   decide: hydrateDecideNode,
+  extract: (node) => {
+    if (node.kind !== 'extract') {
+      return frameworkCast(undefined);
+    }
+    const { id, fields, state, assets, referenceDate, includeQuantiles, returnStateText } = node;
+    const param = paramFor(node, 'state');
+    return frameworkCast(
+      step.extract({
+        id,
+        fields,
+        state: param
+          ? async (input, ctx) =>
+              frameworkCast<string>(
+                await fromParam(ctx, param, [
+                  input,
+                  ctx,
+                ]),
+              )
+          : state,
+        assets,
+        referenceDate,
+        includeQuantiles,
+        returnStateText,
+      }),
+    );
+  },
   routeSwitch: hydrateRouteSwitchNode,
   inParallel: hydrateInParallelNode,
   spawn: hydrateSpawnNode,

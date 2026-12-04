@@ -245,6 +245,30 @@ Every `code` a `NoeticConfigError` can carry, with its cause and fix.
 
 **Fix:** Pass `callModelDefaults: { apiKey: '...' }` to `AgentHarness` (it defaults to the Noetic platform) or set `NOETIC_API_KEY`. For OpenRouter directly, pass `callModelDefaults: { provider: 'openrouter', apiKey: '...' }` or set `OPENROUTER_API_KEY`.
 
+#### MISSING_EXTRACT_KEY
+
+**Cause:** An `extract` step needs credentials for the OpenRouter Extractions API.
+
+**Fix:** Set `callModelDefaults: { provider: "openrouter" }` and supply `OPENROUTER_API_KEY` or `callModelDefaults.apiKey`.
+
+#### INVALID_EXTRACT_STEP
+
+**Cause:** The TypeScript step has an empty id, invalid field or image options, or invalid explicit source text.
+
+**Fix:** Give the step an id and check its fields and source against the [extract node options](/docs/framework/json-runtime#extract).
+
+#### INVALID_EXTRACT_SOURCE
+
+**Cause:** The text provided at runtime is missing, has the wrong type, or fails to reference one of the attached images.
+
+**Fix:** Supply text or images. Use `state: { from: "turn" }` for the current turn’s user text. When using both text and images, name each image in the text or in a field instruction.
+
+#### EXTRACT_HARNESS_REQUIRED
+
+**Cause:** The interpreter received an `extract` step on a context without an `AgentHarness` extraction client.
+
+**Fix:** Create the context with `AgentHarness` and run the step through that harness.
+
 #### MISSING_API_KEY
 
 **Cause:** `createOpenRouterEmbed()` was called without an OpenRouter API key.

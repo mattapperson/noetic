@@ -85,7 +85,7 @@ Point your editor or validator at the bundled file (resolve it from the package,
 
 ## Node Kinds
 
-Seventeen node kinds are available, plus the `acp-agent` kind documented in [ACP Agent Steps](/docs/framework/acp-agents). Leaf nodes (`callModel`, `invokeTool`, `runCode`, `compute`, `decide`) perform work; connection nodes (`call`, `wait`, `verify`) act on and check the document's [connections](#connections); structural nodes (`sequence`, `inParallel`, `conditional`, `routeSwitch`, `loop`, `spawn`, `withContext`, `schedule`, `subflow`) compose them into trees.
+The `acp-agent` kind is documented in [ACP Agent Steps](/docs/framework/acp-agents). Leaf nodes (`callModel`, `invokeTool`, `runCode`, `compute`, `decide`, `extract`) perform work; connection nodes (`call`, `wait`, `verify`) act on and check the document's [connections](#connections); structural nodes (`sequence`, `inParallel`, `conditional`, `routeSwitch`, `loop`, `spawn`, `withContext`, `schedule`, `subflow`) compose them into trees.
 
 Every node accepts an optional `execution` setting, plus `emitItems` and `customItems`. See [Replay Identity](/docs/framework/durability#replay-identity) and [Emitting items](#emitting-items).
 
@@ -526,6 +526,31 @@ An `expr` route makes a clean base case for a recursive named workflow. This `co
 ```
 
 Run with input `{"n":4,"total":0}`, it outputs `{"total":10}`.
+
+### extract
+
+Pull typed fields from text or images with Cloudflare Clairic through the [OpenRouter Extractions API](https://openrouter.ai/docs/guides/community/extractions). Set `callModelDefaults: { provider: "openrouter" }` on the harness and supply `OPENROUTER_API_KEY` or an explicit `apiKey`.
+
+```json
+{
+  "kind": "extract",
+  "id": "invoice",
+  "state": { "from": "turn" },
+  "fields": {
+    "invoiceNumber": { "type": "text" },
+    "total": { "type": "number", "unit": "USD", "decimals": 2 },
+    "dueDate": { "type": "date", "instructions": "Payment due date" }
+  }
+}
+```
+
+`fields` accepts `text`, `number`, `date`, `time`, `datetime`, `duration`, `list`, `estimate`, and `forecast`. Each field may have instructions. Scalar fields support `nullThreshold`. Lists specify `items` as `text`, `number`, or `date`. Estimates and forecasts require `min` and `max`. Forecasts also require `horizon` and `interval`.
+
+The node reads its input unless you supply `state`. Use `{ "from": "turn" }` to read text from the current turn's user messages in a session workflow, or supply a literal string. Supply named PNG, JPEG, or WebP images under `assets` as `{ "format": "png", "dataBase64": "…" }`. When using both text and images, name each image in the text or a field instruction. Set `state` to an empty string for images alone. Set `referenceDate` as `YYYY-MM-DD` to anchor relative dates.
+
+The response includes `answers`, usage, and provider metadata. If a durable call returns a generation id without a cost, the harness waits for the bill before charging its tokens and cost. A value can be `null`. Answers carry `confidence`, `pNull`, and spans when the provider supplies them. `returnStateText` asks for the text the spans index into. `includeQuantiles` asks for more percentiles. A following `compute` node can use `"expr": "answers.total.value"`.
+
+The TypeScript builder is `step.extract({ id, fields, ...options })`. It keeps the field names and value types and accepts a `state(input, ctx)` function. In JSON use `"fromParams": { "state": "source" }` to read the `source` harness param each time the node runs. A function receives the input and context and can return a string or a promise of a string. A string param supplies the text directly.
 
 ### decide
 
@@ -1028,6 +1053,8 @@ Combine multiple predicates with `any` (logical OR) or `all` (logical AND):
 ## dynamicWorkflow()
 
 The `dynamicWorkflow` pattern hands the planning to an LLM: it generates a workflow document as JSON, validates it, hydrates it, and executes it -- all within a single harness run. If validation fails, the planner retries with error feedback up to `maxRevisions` times.
+
+The planner offers `extract` when the harness has an OpenRouter extraction client. If the planner proposes extraction without one, it receives validation feedback and revises the plan. Use `state: { "from": "turn" }` to read the current user message at the start of a session workflow. A generated workflow that uses extraction returns its final value as text, with objects written as JSON.
 
 ```ts
 import { dynamicWorkflow, AgentHarness, type Tool } from '@noetic-tools/core';

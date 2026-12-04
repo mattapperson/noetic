@@ -121,6 +121,7 @@ function cloneAndReplace(step: Step, candidate: Candidate, prefix: string): Step
         ...step,
         _optimizable: cloneOptimizableChildren(step._optimizable, candidate, path),
       };
+    case 'extract':
     case 'runCode':
       return {
         ...step,

@@ -23,6 +23,7 @@ import {
   executeSequence,
 } from './execute-control';
 import { executeDecide } from './execute-decide';
+import { executeExtract } from './execute-extract';
 import { executeInvokeTool } from './execute-invoke-tool';
 import { executeRunCode } from './execute-run-code';
 import { executeSpawn } from './execute-spawn';
@@ -140,6 +141,8 @@ export async function dispatchStepKind<TContext, I, O>(
       return executeInvokeTool(step, input, stepCtx, baseCtx.harness, baseCtx.layers);
     case 'decide':
       return executeDecide(step, input, stepCtx, stepCtx.layers, scope.invocationId);
+    case 'extract':
+      return executeExtract(step, input, stepCtx);
     case 'conditional':
       return executeConditional(step, input, stepCtx, executeStep);
     case 'inParallel':

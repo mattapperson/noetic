@@ -1,5 +1,21 @@
 # Noetic Composition Patterns
 
+## Pattern: Extract invoice fields
+
+Use a JSON workflow node to pull a known set of fields out of a document. A following `compute` node can use `answers.total.value` directly. Configure the harness to use OpenRouter.
+
+```json
+{
+  "kind": "extract",
+  "id": "invoice",
+  "state": { "from": "turn" },
+  "fields": {
+    "total": { "type": "number", "unit": "USD", "decimals": 2 },
+    "due": { "type": "date", "instructions": "Payment due date" }
+  }
+}
+```
+
 ## Pattern: Basic Agent (ReAct)
 
 The simplest agent pattern. LLM calls tools in a loop until done.

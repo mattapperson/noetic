@@ -16,6 +16,10 @@ export interface HarnessInternalSlots {
   connectionRegistry: unknown;
   /** The verifier `step.verify` uses (spec 37). */
   verifier: unknown;
+  /** Runs an extraction under the harness’s provider and replay policy. */
+  extract: unknown;
+  /** Whether the planner may offer extraction on this turn. */
+  planExtract: unknown;
   /** The harness's `environment.secrets` resolver (spec 35 § Secrets). */
   secrets: unknown;
   /** The reporter that tells the plans context layers keep (spec 08 § Tool calls, plans and agent settings). */

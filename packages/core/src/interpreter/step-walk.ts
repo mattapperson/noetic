@@ -39,6 +39,7 @@ export function stepChildren(step: Step): ReadonlyArray<Step> {
     case 'runCode':
     case 'invokeTool':
     case 'decide':
+    case 'extract':
     case 'acp-agent':
     case 'call':
       return [];

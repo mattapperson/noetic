@@ -12,6 +12,7 @@ import type {
   Step,
   StepConditional,
   StepDecide,
+  StepExtract,
   StepInParallel,
   StepCallModel,
   StepLoop,
@@ -26,6 +27,7 @@ type _AssertShape<TContext, I, O> =
   | StepCallModel<TContext, I, O>
   | StepInvokeTool<TContext, I, O>
   | StepDecide<TContext, I, O>
+  | StepExtract<TContext, I, O>
   | StepConditional<TContext, I, O>
   | StepInParallel<TContext, I, O>
   | StepSpawn<TContext, I, O>
@@ -38,6 +40,10 @@ type _AssertSubset<TContext, I, O> = _AssertShape<TContext, I, O> extends Step<T
 ```
 
 The exported `Step` union additionally includes [`StepSchedule`](#stepschedule) for fixed-interval scheduling and [`StepSequence`](#stepsequence), what an array of steps becomes.
+
+### StepExtract
+
+`step.extract()` accepts `ExtractOpts` and builds a `StepExtract` of kind `extract`. Its output is an `ExtractResponse` whose answer keys and value types follow the declared fields. [Extract workflow options](/docs/framework/json-runtime#extract)
 
 ### StepReplay
 

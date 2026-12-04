@@ -14,6 +14,7 @@ type Step<I, O> =
   | { kind: 'runCode';     id: string; execute: (input: I, ctx: Context) => Promise<O>; retry?: RetryPolicy; subprocess?: SubprocessAdapter }
   | { kind: 'callModel';     id: string; model: string; instructions?: string; tools?: Tool[]; output?: StandardSchemaV1<unknown, O>; outputJsonSchema?: Record<string, unknown>; params?: ModelParams }
   | { kind: 'invokeTool';    id: string; tool: Tool<I, O>; args?: Partial<I> }
+  | { kind: 'extract'; id: string; fields: ExtractFields; state?: string | ExtractTurnSource | ((input: I, ctx: Context) => string | Promise<string>) }
   | { kind: 'decide';  id: string; model?: string; questions: DecideQuestions; view: 'full' | 'layers' | 'none'; samples: number }
   | { kind: 'conditional';  id: string; route: (input: I, ctx: Context, run: ExecuteStepFn) => Step<I, O> | null }
   | { kind: 'inParallel';    id: string; mode: 'race';   paths: (input: I, ctx: Context) => Step<I, O>[]; concurrency?: number }
@@ -133,6 +134,7 @@ Each variant is specified in its own feature spec:
 | `runCode` | `02-step-variants` | Arbitrary async work |
 | `callModel` | `02-step-variants` | Single LLM call |
 | `invokeTool` | `02-step-variants` | Single tool execution |
+| `extract` | `02-step-variants` | Typed fields extracted with Clairic |
 | `decide` | `32-decide` | Typed questions answered with probabilities |
 | `conditional` | `03-control-flow` | Conditional routing |
 | `inParallel` | `03-control-flow` | Parallel execution |
@@ -150,6 +152,7 @@ async function execute<I, O>(step: Step<I, O>, input: I, ctx: Context): Promise<
     case 'runCode':     return executeRun(step, input, ctx);
     case 'callModel':   return executeLLM(step, input, ctx);
     case 'invokeTool':  return executeTool(step, input, ctx);
+    case 'extract':     return executeExtract(step, input, ctx);
     case 'decide':      return executeDecide(step, input, ctx);
     case 'conditional': return executeBranch(step, input, ctx);
     case 'inParallel':  return executeFork(step, input, ctx);

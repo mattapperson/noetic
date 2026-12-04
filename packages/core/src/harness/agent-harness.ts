@@ -223,6 +223,7 @@ import {
   NoeticErrorImpl,
   SteeringAction,
 } from './deps/types';
+import { planExtract } from './extract-call';
 import { hasNamedContext, unknownFlowParam } from './flow-version';
 import type { ForgetHost } from './forget';
 import { forgetExecution, forgetThread, listStoredExecutions, listStoredThreads } from './forget';
@@ -580,6 +581,16 @@ export class AgentHarness<
       initLayerNamespace: this.initLayerNamespace.bind(this),
       disposeNamespaces: this.disposeNamespaces.bind(this),
       recallCacheFor: this.recallCacheFor.bind(this),
+      planExtract: (ctx: Context, stepId: string) => planExtract(ctx, stepId, this.llm.canExtract),
+      extract: (...[id, source, ctx]: Parameters<LlmGateway['extract']>) => {
+        if (this.cassetteManager?.strict && !cassetteTurnOf(ctx)) {
+          throw replayDivergedError({
+            threadId: ctx.threadId,
+            reason: 'live_call_blocked',
+          });
+        }
+        return this.llm.extract(id, source, ctx);
+      },
     });
 
     this.recallCache = createRecallCache();

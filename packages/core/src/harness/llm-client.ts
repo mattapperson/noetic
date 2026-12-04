@@ -19,6 +19,7 @@ import {
 import type {
   AgentHarnessContract,
   CallModelRequest,
+  Context,
   ContextCacheConfig,
   ContextData,
   DecideRequest,
@@ -28,6 +29,8 @@ import type {
   Step,
   TraceExporter,
 } from './deps/types';
+import type { ExtractClient, ExtractSource } from './extract-call';
+import { callExtract, missingExtractKey } from './extract-call';
 import { AgentHarnessModelCaller, noLlmProviderError } from './model-call';
 import type { Spend } from './spend';
 import { DISPATCH_HEADER, GENERATION_HEADER } from './spend';
@@ -254,6 +257,7 @@ function createSdkClient(
 export class LlmGateway {
   readonly #options: LlmGatewayOptions;
   private readonly client?: OpenRouter;
+  private readonly extractClient?: ExtractClient;
   /**
    * SDK 1.x client for the endpoints the agent's client predates: decisions, model
    * prices, and generation lookups.
@@ -270,11 +274,19 @@ export class LlmGateway {
     this.client = options.callModelOverride
       ? undefined
       : createClient(options.providerConfig, options.contextCache, http);
-    const resolved = options.callModelOverride
-      ? undefined
-      : resolveLlmClient(options.providerConfig, readLlmEnv());
-    this.sdkClient = createSdkClient(resolved, http);
+    const resolved = resolveLlmClient(options.providerConfig, readLlmEnv());
     this.decisionsServerUrl = decisionsServerUrl(resolved?.serverURL);
+    if (resolved && options.providerConfig?.provider === 'openrouter') {
+      this.extractClient = {
+        apiKey: resolved.apiKey,
+        serverURL: this.decisionsServerUrl,
+        http: http ?? new HTTPClient(),
+      };
+    }
+    this.sdkClient = createSdkClient(
+      options.callModelOverride && !this.extractClient ? undefined : resolved,
+      http,
+    );
   }
 
   callModel(request: CallModelRequest, host: ModelCallHost): Promise<LLMResponse> {
@@ -288,6 +300,20 @@ export class LlmGateway {
       traceExporter: host.traceExporter,
       spend: this.#options.spend,
     }).callModel(request);
+  }
+
+  get canExtract(): boolean {
+    return this.extractClient !== undefined;
+  }
+
+  extract(stepId: string, source: ExtractSource, ctx: Context) {
+    return callExtract({
+      stepId,
+      source,
+      ctx,
+      client: this.extractClient,
+      spend: this.#options.spend,
+    });
   }
 
   async decide(
@@ -378,7 +404,7 @@ export class LlmGateway {
       return this.#options.decideOverride(request);
     }
     return callDecide(request, {
-      client: this.sdkClient,
+      client: this.#options.callModelOverride ? undefined : this.sdkClient,
       serverUrl: this.decisionsServerUrl,
       callModel,
       nativeModels: this.decisionModels,
@@ -394,6 +420,9 @@ export class LlmGateway {
    * model call.
    */
   missingModelFor<I, O>(step: Step<ContextData, I, O>): NoeticConfigError | undefined {
+    if (!this.extractClient && someStep(frameworkCast<Step>(step), (s) => s.kind === 'extract')) {
+      return missingExtractKey();
+    }
     if (this.client || this.#options.callModelOverride) {
       return undefined;
     }

@@ -23,8 +23,15 @@ import { frameworkCast, isNoeticConfigError, NoeticConfigError } from '@noetic-t
 import { expressionErrors } from '../expression/check';
 import type { ExpressionLimits } from '../expression/jsonata';
 import { NoeticAttr } from '../observability/genai-attributes';
-import type { WorkflowDocument } from '../schemas/workflow';
-import { WorkflowDocumentSchema, workflowDepth, workflowGraph } from '../schemas/workflow';
+import type { WorkflowDocument, WorkflowNode } from '../schemas/workflow';
+import {
+  stepEntryToNode,
+  stepListEntries,
+  WorkflowDocumentSchema,
+  walkWorkflow,
+  workflowDepth,
+  workflowGraph,
+} from '../schemas/workflow';
 import { harnessInternal } from '../util/harness-internals';
 import { rootOf } from '../util/root-context';
 import { outputText } from './output-text';
@@ -102,7 +109,11 @@ export interface DynamicWorkflowOpts {
 const DEFAULT_MAX_DEPTH = 5;
 const DEFAULT_MAX_REVISIONS = 3;
 
-const PLANNER_INSTRUCTIONS = `You are a workflow planner. Given a task, generate a JSON workflow document that describes how to accomplish it.
+const EXTRACT_NODE = `- { "kind": "extract", "id": "<unique>", "fields": { "<name>": { "type": "text"|"number"|"date"|"time"|"datetime"|"duration"|"list"|"estimate"|"forecast", "instructions": "<optional>" } }, "state": "<source text or { "from": "turn" }; omit only to read a previous node’s output>" } (extract with Cloudflare Clairic; set "state": { "from": "turn" } when reading the user’s message, including at the start of a session workflow; a list needs "items": "text"|"number"|"date"; estimate and forecast need "min" and "max"; forecast also needs "horizon" and "interval". Read results at answers.<name>.value.)`;
+
+const plannerInstructions = (
+  extract: boolean,
+) => `You are a workflow planner. Given a task, generate a JSON workflow document that describes how to accomplish it.
 
 The workflow document must be valid JSON with this structure:
 {
@@ -115,7 +126,7 @@ A WorkflowNode is one of:
 - { "kind": "invokeTool", "id": "<unique>", "toolName": "<name>", "args": { ... } } (call one tool directly, no LLM; an arg may be { "$expr": "<JSONata on the input, or $steps.<node id> for an earlier node's output>" })
 - { "kind": "runCode", "id": "<unique>", "execute": "<source code>" } (runs the code in a subprocess with the step input on stdin; only emit if the task needs deterministic computation AND a subprocess adapter is available)
 - { "kind": "compute", "id": "<unique>", "expr": "<JSONata expression>" } (computes a value from the input, read as JSON, with no LLM; e.g. "{ 'n': n - 1, 'sum': sum + n }")
-- { "kind": "sequence", "id": "<unique>", "steps": [<WorkflowNode>, ...] } (run children in order, threading each output into the next)
+${extract ? `${EXTRACT_NODE}\n` : ''}- { "kind": "sequence", "id": "<unique>", "steps": [<WorkflowNode>, ...] } (run children in order, threading each output into the next)
 - { "kind": "inParallel", "id": "<unique>", "mode": "all"|"race"|"settle", "paths": [<WorkflowNode>, ...], "merge": "last"|"first"|"concat" } (fan out; supply exactly one of "paths" or "each": <WorkflowNode> — with "each", add "over": "<key>" to fan out over an array in the input JSON)
 - { "kind": "loop", "id": "<unique>", "body": <WorkflowNode>, "until": <UntilPredicate>, "maxIterations": <optional positive int, or "infinity" for no cap> } (repeat the body until the predicate holds)
 - { "kind": "conditional", "id": "<unique>", "routes": [{ "match": "<substring>", "target": <WorkflowNode> }], "default": <WorkflowNode> } (route on a substring of the input; a route may carry "expr": "<JSONata test, e.g. n > 3>" instead of "match", taken if the test gives true)
@@ -165,9 +176,10 @@ export function dynamicWorkflow(opts: DynamicWorkflowOpts): Step<ContextData, st
   const maxDepth = opts.maxDepth ?? DEFAULT_MAX_DEPTH;
   const maxRevisions = opts.maxRevisions ?? DEFAULT_MAX_REVISIONS;
   const toolMap = buildToolMap(opts.tools);
+  const id = 'dynamic-workflow';
 
   return runCode({
-    id: 'dynamic-workflow',
+    id,
     execute: async (input: string, ctx: Context): Promise<string> => {
       const harness = ctx.harness;
       if (!harness) {
@@ -192,9 +204,14 @@ export function dynamicWorkflow(opts: DynamicWorkflowOpts): Step<ContextData, st
         cwd,
       };
       const toolList = opts.tools.map((t) => `- ${t.name}: ${t.description}`).join('\n');
+      const planExtract = harnessInternal<(ctx: Context, stepId: string) => boolean>(
+        harness,
+        'planExtract',
+      );
+      const extract = planExtract?.(ctx, id) ?? false;
       const basePrompt = [
         opts.instructions,
-        PLANNER_INSTRUCTIONS,
+        plannerInstructions(extract),
         `\nAvailable tools:\n${toolList}`,
         grantsPrompt(grants, {
           connections: plannerConnections(grants.connections, ctx),
@@ -227,6 +244,8 @@ export function dynamicWorkflow(opts: DynamicWorkflowOpts): Step<ContextData, st
         const text = coerceToString(rawOutput);
 
         const parseResult = tryParseWorkflow(text, maxDepth, {
+          extract,
+          input,
           grants,
           ranges: profileVersions(ctx),
           secrets: harnessInternal<SecretResolver>(harness, 'secrets'),
@@ -260,7 +279,8 @@ export function dynamicWorkflow(opts: DynamicWorkflowOpts): Step<ContextData, st
         };
 
         const hydrated = hydrateDocument(parseResult.doc, hydrationCtx);
-        return frameworkCast(await executeStep(hydrated, input, ctx));
+        const output = await executeStep(hydrated, input, ctx);
+        return usesExtract(parseResult.doc.root) ? coerceToString(output) : frameworkCast(output);
       }
 
       throw new NoeticConfigError({
@@ -474,6 +494,8 @@ interface ParseFail {
 
 /** What a document is checked against. */
 interface DocumentCheck {
+  extract?: boolean;
+  input?: string;
   grants: Grants;
   /**
    * Harness connection → profile → installed version. When given, a manifest
@@ -559,6 +581,24 @@ function tryParseWorkflow(raw: unknown, maxDepth: number, check: DocumentCheck):
     };
   }
 
+  if (check.extract === false && usesExtract(result.data.root)) {
+    return {
+      ok: false,
+      error: 'This harness cannot run extract nodes. Use another node kind.',
+    };
+  }
+
+  if (
+    check.input !== undefined &&
+    startsWithSourcelessExtract(result.data.root, check.input.trim() === '')
+  ) {
+    return {
+      ok: false,
+      error:
+        'The first extract node has no input. For the user’s message, set state to { "from": "turn" }.',
+    };
+  }
+
   const depth = workflowDepth(result.data.root);
   if (depth > maxDepth) {
     return {
@@ -591,6 +631,94 @@ function tryParseWorkflow(raw: unknown, maxDepth: number, check: DocumentCheck):
     ok: true,
     doc: result.data,
   };
+}
+
+function usesExtract(root: WorkflowNode): boolean {
+  for (const node of walkWorkflow(root)) {
+    if (node.kind === 'extract') {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Follow children that receive the node's input before any step can replace it. */
+function startsWithSourcelessExtract(node: WorkflowNode, blank: boolean): boolean {
+  if (node.kind === 'extract') {
+    return (
+      blank &&
+      node.state === undefined &&
+      node.fromParams?.state === undefined &&
+      Object.keys(node.assets ?? {}).length === 0
+    );
+  }
+  if (node.kind === 'subflow') {
+    return (
+      node.document !== undefined &&
+      startsWithSourcelessExtract(
+        node.document.root,
+        node.input === undefined ? blank : node.input.trim() === '',
+      )
+    );
+  }
+  return inputChildren(node).some((child) => startsWithSourcelessExtract(child, blank));
+}
+
+function inputChildren(node: WorkflowNode): WorkflowNode[] {
+  switch (node.kind) {
+    case 'sequence':
+    case 'wait':
+    case 'verify': {
+      const list =
+        node.kind === 'sequence' ? node.steps : node.kind === 'wait' ? node.around : node.act;
+      const first = list === undefined ? undefined : stepListEntries(list)[0];
+      return first === undefined
+        ? []
+        : [
+            stepEntryToNode(first, node.id),
+          ];
+    }
+    case 'loop':
+      return [
+        node.body,
+      ];
+    case 'schedule':
+      return [
+        node.step,
+      ];
+    case 'spawn':
+    case 'withContext':
+      return [
+        node.child,
+      ];
+    case 'conditional':
+      return [
+        ...node.routes.map((route) => route.target),
+        ...(node.default
+          ? [
+              node.default,
+            ]
+          : []),
+      ];
+    case 'routeSwitch':
+      return [
+        ...Object.values(node.cases),
+        ...(node.default
+          ? [
+              node.default,
+            ]
+          : []),
+        ...(node.uncertain
+          ? [
+              node.uncertain,
+            ]
+          : []),
+      ];
+    case 'inParallel':
+      return node.paths ?? [];
+    default:
+      return [];
+  }
 }
 
 /** The error a document has, checked against the host's grants. */

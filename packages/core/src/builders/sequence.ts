@@ -10,6 +10,7 @@ const STEP_KINDS: Readonly<Record<Step['kind'], true>> = {
   'acp-agent': true,
   invokeTool: true,
   decide: true,
+  extract: true,
   conditional: true,
   inParallel: true,
   spawn: true,

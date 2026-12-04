@@ -156,6 +156,7 @@ function walkStep(step: Step, prefix: string, fields: OptimizableField[]): void 
     case 'inParallel':
       walkOptimizableChildren(step._optimizable, path, fields);
       return;
+    case 'extract':
     case 'runCode':
       return;
     // An ACP agent step carries its prompt as Lazy<string> — an eager form
