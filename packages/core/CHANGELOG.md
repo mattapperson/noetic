@@ -1,3 +1,7 @@
+## @noetic-tools/core-v5.22.0-next.25 (2026-12-04)
+
+* feat: add cassette replay mode (#192) ([b303d6f](https://github.com/mattapperson/noetic/commit/b303d6f)), closes [#192](https://github.com/mattapperson/noetic/issues/192)
+
 ## @noetic-tools/core-v5.22.0-next.24 (2026-12-02)
 
 * feat: add durable named contexts and channel routes (#191) ([66a17a8](https://github.com/mattapperson/noetic/commit/66a17a8)), closes [#191](https://github.com/mattapperson/noetic/issues/191)
