@@ -12,6 +12,7 @@ export type {
   ConditionalRoute,
   ConditionalWorkflowNode,
   DecideWorkflowNode,
+  ExtractWorkflowNode,
   InParallelWorkflowNode,
   InvokeToolWorkflowNode,
   LoopWorkflowNode,

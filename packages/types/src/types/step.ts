@@ -1,6 +1,5 @@
 import type { StandardSchemaV1 } from '@standard-schema/spec';
-import type { Claim, Constraint } from '../verify/ovp';
-import type { VerifyClose, VerifyMatcher } from '../verify/verifier';
+import type { Claim, Constraint, VerifyClose, VerifyMatcher } from '../verify';
 import type {
   AcpAgent,
   AcpClientCapabilityConfig,
@@ -22,6 +21,7 @@ import type { ContextConfig, ContextData, ContextLayer, ProjectionPolicy } from 
 import type { CustomItem, CustomItemMap, CustomItemType } from './custom-item';
 import type { DecideAnswers, DecideQuestions } from './decide';
 import type { NoeticError } from './error';
+import type { ExtractOptions, ExtractTurnSource } from './extract';
 import type { Item } from './items';
 import type { OutputCodec } from './output-codec';
 import type { SubprocessAdapter } from './subprocess-adapter';
@@ -281,6 +281,7 @@ export type Step<TContext = ContextData, I = unknown, O = unknown> =
   | StepAcpAgent<TContext, I, O>
   | StepInvokeTool<TContext, I, O>
   | StepDecide<TContext, I, O>
+  | StepExtract<TContext, I, O>
   | StepConditional<TContext, I, O>
   | StepInParallel<TContext, I, O>
   | StepSpawn<TContext, I, O>
@@ -731,6 +732,19 @@ export type DecideStep<TContext, I, Q extends DecideQuestions> = StepDecide<
  * @public
  */
 export type DecideView = 'full' | 'layers' | 'none';
+
+/** @public A native Clairic extraction over the step input or explicit source text. */
+export interface StepExtract<TContext = ContextData, I = unknown, O = unknown>
+  extends StepReplay<TContext, I>,
+    StepEmitItems<TContext, I, O>,
+    ExtractOptions {
+  kind: 'extract';
+  id: string;
+  state?:
+    | string
+    | ExtractTurnSource
+    | ((input: I, ctx: Context<TContext>) => string | Promise<string>);
+}
 
 /** @public A step that dynamically selects and executes one of several possible sub-steps. */
 export interface StepConditional<TContext = ContextData, I = unknown, O = unknown>

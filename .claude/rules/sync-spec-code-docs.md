@@ -16,7 +16,7 @@ They are mandatory, not optional.
 
 | Spec | Source | Docs |
 |------|--------|------|
-| `01-step-type.md`, `02-step-variants.md` | `types/`, `builders/` | `steps/`, `api/step-types.mdx` |
+| `01-step-type.md`, `02-step-variants.md` | `types/`, `builders/` (including `extract-builder.ts`), `interpreter/execute-extract.ts`, `harness/extract-call.ts`, `harness/extract-reply.ts`, `packages/types/src/types/extract.ts` | `steps/`, `api/step-types.mdx` |
 | `03-control-flow.md` | `interpreter/execute-branch`, `execute-fork` | `operators/conditional.mdx`, `operators/in-parallel.mdx` |
 | `04-spawn.md` | `interpreter/execute-spawn` | `operators/spawn.mdx` |
 | `05-loop-and-until.md` | `until/`, `interpreter/execute-loop` | `operators/loop-and-until.mdx`, `api/until-types.mdx` |

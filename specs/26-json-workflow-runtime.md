@@ -385,6 +385,10 @@ Routes of both kinds may mix in one node; they are tried in order.
 
 An `expr` route is the natural base case for a recursive named workflow (§ Recursion): the route that stops the recursion tests the state the previous steps computed.
 
+### `extract`
+
+The node takes a non-empty `fields` map and optional `state`, `assets`, `referenceDate`, `returnStateText`, and `includeQuantiles`. Use `fromParams.state` to read source text from a harness param at run time. A function param takes the input and context and can return text asynchronously. It hydrates to `step.extract` (spec 02). Its output is the extraction response object. Read a value with `answers.<field>.value` in a following expression, or use `$steps.<id>.answers.<field>.value` from elsewhere in the document.
+
 ### `decide` and `routeSwitch`
 
 Typed decisions and routing by them. The node shapes, validation rules, and
@@ -749,6 +753,7 @@ Each node kind maps to a single existing builder:
 | `invokeTool`      | `invokeTool({...})` | Tool resolved by name; throws `UNKNOWN_TOOL_REFERENCE`.|
 | `compute`   | `runCode` wrapper | Evaluates `expr` against the read input; output written as text. |
 | `conditional`    | `conditional({route: ...})` | Route function tests each route's `match` substring or `expr` expression. |
+| `extract`   | `step.extract(...)`   | Returns the native extraction response with typed answers and usage. |
 | `decide`    | `decide(...)`        | Questions pass through unchanged; output is the answers object. |
 | `routeSwitch` | `routeSwitch(...)` | The key form, or the function form when `fromParams.on` names the function; cases, `default` and `uncertain` hydrate recursively. |
 | `inParallel`      | `inParallel({...})` | `paths` becomes a static function. Merge via strategy, or via the function `fromParams.merge` names. |
@@ -826,6 +831,8 @@ Two high-level integration points connect JSON workflows to the harness.
 ### `dynamicWorkflow` -- LLM-Generated Workflows
 
 A `Step` that uses an LLM to generate a workflow document as structured output, validates it, hydrates it, and executes it within the same session.
+
+The planner offers `extract` when the harness has an OpenRouter extraction client. Without one, a proposed `extract` node sends the plan back for revision. For user-message text at the start of a session, the planner sets `state` to `{ "from": "turn" }`. A generated workflow that uses extraction returns its final value as text, with objects written as JSON.
 
 ```typescript
 function dynamicWorkflow(opts: {

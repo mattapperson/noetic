@@ -1,7 +1,7 @@
-# Step Variants: `runCode`, `callModel`, `invokeTool`, `withContext`
+# Step Variants: `runCode`, `callModel`, `invokeTool`, `withContext`, `extract`
 
 > **Depends On:** `01-step-type` (Step<I,O>, execute), `11-context-layer-system` (ContextLayer, ContextConfig)
-> **Exports:** `runCode()`, `callModel()`, `invokeTool()`, `withContext()`, `RunCodeOpts`, `CallModelOpts`, `InvokeToolOpts`, `WithContextOpts`, `Tool`, `RetryPolicy`, `ModelParams`
+> **Exports:** `runCode()`, `callModel()`, `invokeTool()`, `withContext()`, `RunCodeOpts`, `CallModelOpts`, `InvokeToolOpts`, `WithContextOpts`, `step.extract()`, `ExtractOpts`, `Tool`, `RetryPolicy`, `ModelParams`
 
 ---
 
@@ -484,3 +484,11 @@ The agent harness needs to treat them differently:
 - **withContext steps** are structural — they configure the context layer environment for a subtree without altering execution semantics or creating context boundaries.
 
 A single `step()` that inspects its arguments loses type safety and forces runtime introspection. Explicit variants mean the TypeScript compiler knows exactly what you're doing.
+
+## `step.extract`
+
+An `extract` step takes a map of fields and sends the source to `cloudflare/clairic` on OpenRouter's `POST /api/alpha/extractions`. Set `callModelDefaults.provider` to `openrouter`. An optional `callModelDefaults.baseUrl` can point to a proxy that serves the same route under its base path.
+
+The step reads its input as text, serializing objects as JSON. Set `state` to literal text, a TypeScript function of input and context, or `{ from: 'turn' }` to read the current turn's user-message text. Named image assets may accompany the text or serve as the whole input when `state` is empty. The provider receives only the source, the field definitions, and extraction options.
+
+The result carries the provider's answer map and metadata. The declared field determines the value type. Missing values can be null. If the reply omits an answer or its type disagrees with the field, the step fails with `model_parse_error`. The step charges reported usage to the current context. If a durable dispatch has a generation id but the response omits cost, settlement charges the run root or session when the provider makes the bill available. A completed step can replay from the step ledger, and cassette replay restores the recorded response without billing a new provider call.

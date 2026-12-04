@@ -4,6 +4,8 @@
 export { acpAgentTool } from '../builders/acp-agent-tool';
 export { conditional, inParallel } from '../builders/control-flow-builders';
 /** @public */
+export type { ExtractOpts } from '../builders/extract-builder';
+/** @public */
 export { layerData, layerFunction } from '../builders/layer-provides-builders';
 /** @public */
 export { loop } from '../builders/loop-builder';

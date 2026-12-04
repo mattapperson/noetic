@@ -33,9 +33,19 @@ function stepsIn(root: Step): Step[] {
 }
 
 /** A plain object's entries in key order, so two spellings of one document hash alike. */
-function sortKeys(_key: string, value: unknown): unknown {
+function sortKeys(this: unknown, key: string, value: unknown): unknown {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
     return value;
+  }
+  // Clairic reads image assets in the order the workflow gives them.
+  if (
+    key === 'assets' &&
+    typeof this === 'object' &&
+    this !== null &&
+    'kind' in this &&
+    this.kind === 'extract'
+  ) {
+    return Object.entries(value);
   }
   return Object.fromEntries(Object.entries(value).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
 }
@@ -125,7 +135,7 @@ export function unknownFlowParam(
 /**
  * The version of the flows in `graph`: a hash of the source of each step in it
  * that has one (a JSON workflow document and the named workflows it can refer
- * to), the same whatever order their keys were written in. Undefined when no step
+ * to). Key order matters only for Clairic image assets. Undefined when no step
  * of `graph` has a source, or one cannot be encoded.
  */
 export function flowVersionOf(graph: Step | undefined): string | undefined {

@@ -21,6 +21,7 @@ const GLYPHS: Record<GraphNodeKind, string> = {
   invokeTool: '⚙',
   runCode: '⌘',
   compute: 'ƒ',
+  extract: '⊞',
   sequence: '↓',
   inParallel: '⋔',
   join: '⋏',

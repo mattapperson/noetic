@@ -59,6 +59,7 @@ const MAX_DEPTH = 64;
 const CASSETTE_KEY_OWNING_KINDS = new Set<string>([
   'callModel',
   'decide',
+  'extract',
   'invokeTool',
   'acp-agent',
   'call',

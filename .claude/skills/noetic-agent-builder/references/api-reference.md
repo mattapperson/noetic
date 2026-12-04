@@ -152,6 +152,10 @@ type ExecuteStepFn = <TContext, I, O>(step: Step<TContext, I, O>, input: I, ctx:
 
 Use `run` when the route must run a step to choose, such as a decision. `run` goes through the interpreter, so the step gets its own span and ledger entry. `run` keeps the step's output type, so `await run(triage, input, ctx)` returns typed answers.
 
+### step.extract
+
+`step.extract({ id, fields, state?, assets?, referenceDate?, includeQuantiles?, returnStateText? })` calls Cloudflare Clairic through OpenRouter and returns an `ExtractResponse` typed from the field map. Read `result.answers.<field>.value`, which may be null, and any provider metadata such as `confidence` or `pNull`. `state` can be text or a function of `(input, ctx)`. The step reads its input by default. Use `state: { from: 'turn' }` to read current user-message text from a session. Set the harness's `callModelDefaults.provider` to `openrouter` and configure the key. In JSON use `kind: "extract"` with the same field map and a literal `state`, `{ "from": "turn" }`, or `fromParams.state` naming a harness param that supplies the text.
+
 ### decide
 
 Asks a model typed questions about the current context and returns typed answers with probabilities. Unlike `callModel`, it never appends to the item log, runs no steering hooks, and runs no layer `store()`. Use it to get a small value the program branches on. Spec: `specs/32-decide.md`.

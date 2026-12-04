@@ -42,6 +42,8 @@ export type { ScheduleOptions } from './builders/every';
 /** @public */
 export { schedule } from './builders/every';
 /** @public */
+export type { ExtractOpts } from './builders/extract-builder';
+/** @public */
 export { layerData, layerFunction } from './builders/layer-provides-builders';
 /** @public */
 export type { LoopConfig } from './builders/loop-builder';
@@ -359,6 +361,7 @@ export type {
   ConditionalRoute,
   ConditionalWorkflowNode,
   DecideWorkflowNode,
+  ExtractWorkflowNode,
   InParallelWorkflowNode,
   InvokeToolWorkflowNode,
   LoopWorkflowNode,
@@ -836,6 +839,13 @@ export type {
   DecisionMeta,
   DecisionRecord,
   DecisionSource,
+  ExtractAnswer,
+  ExtractAssets,
+  ExtractField,
+  ExtractFields,
+  ExtractOptions,
+  ExtractResponse,
+  ExtractTurnSource,
   LevelLabels,
   MissingDecisionFields,
   OnDecisionParams,
@@ -844,6 +854,7 @@ export type {
   ScoreLevel,
   ScoreQuestion,
   StepDecide,
+  StepExtract,
 } from '@noetic-tools/types';
 /** @public */
 export {

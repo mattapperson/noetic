@@ -1,9 +1,9 @@
 ---
 title: Steps
-description: The four step primitives -- runCode, callModel, decide, and invokeTool -- are the atomic units of work in Noetic.
+description: Typed steps are the atomic units of work in Noetic.
 ---
 
-Steps are the building blocks of every Noetic agent. Each step takes typed input, does one thing, and returns typed output. There are four kinds.
+Steps are the building blocks of every Noetic agent. Each step takes typed input, does one thing, and returns typed output.
 
 ## runCode -- Custom Logic
 
@@ -116,6 +116,10 @@ const getWeather = invokeTool({
 The optional `args` field lets you preset some or all of the tool's inputs. At runtime, preset args are merged with the step input.
 
 See [invokeTool deep dive](/docs/framework/steps/invoke-tool).
+
+## extract
+
+Use `step.extract` to read typed fields from text and images with Clairic. The field map sets the keys and value types in the response. See [extract workflow options](/docs/framework/json-runtime#extract) for field types and ways to supply source text.
 
 ## Comparison
 

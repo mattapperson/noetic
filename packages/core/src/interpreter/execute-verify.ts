@@ -87,6 +87,7 @@ const OUTCOME_RANK: Readonly<Record<RunOutcome, number>> = {
 const MODEL_KINDS = new Set<string>([
   'callModel',
   'decide',
+  'extract',
   'acp-agent',
 ]);
 

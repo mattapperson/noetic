@@ -52,6 +52,8 @@ All keys live under `cassette:<encodeURIComponent(threadId)>:`:
   invocation ID and `replayed: true`. Older recordings lack provider omission
   markers. Provider and parse failures are surfaced during recording rather
   than stored as successful decision answers.
+- **Extractions** use `<stepPath>/extract` (kind `extract`). The request fingerprint keeps the image assets in order because Clairic reads them by position.
+- **Extraction in dynamic plans** uses `<stepPath>/plan-extract` (kind `plan-extract`) when the planner offers extraction. Replay uses that entry to keep the planner prompt stable without an OpenRouter key.
 - **Layer model calls**: `<stepPath>/layer-call#<ordinal>`.
 - **Embeddings**: `ctx.memoizeEmbed` per-text content-hashed cache in `cassette:<tid>:embeds`.
 - **Connections & ACP**: `<stepPath>/call`, `<stepPath>/wait`, `<stepPath>/verify:<id>` (or `<stepPath>/verify` for list-subject `verify`), `<stepPath>/acp` (hashing `cwd` only when `step.cwd` is explicitly configured so cassettes stay portable across working directories), with native `BlobRef` persistence/restoration and stateful prefix guards (`stateful_prefix_required`).

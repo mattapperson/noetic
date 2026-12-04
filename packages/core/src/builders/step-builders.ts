@@ -47,6 +47,7 @@ import {
 import { getDefaultRegistrar } from '../types/step-registrar';
 import { assertAgentTakesTools, checkedAcpTools } from './acp-agent-checks';
 import { checkEmitItems, isGeneratorFunction } from './custom-item';
+import { extract } from './extract-builder';
 import { verify } from './verify-builder';
 
 //#region Types
@@ -513,6 +514,8 @@ export function invokeTool<TContext = ContextData, I = unknown, O = unknown>(
  * @public
  */
 export const step = {
+  extract,
+
   /**
    * Creates a step that delegates a turn to an external coding agent over the
    * Agent Client Protocol.

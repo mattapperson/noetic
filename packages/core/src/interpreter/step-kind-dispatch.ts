@@ -14,7 +14,6 @@ import {
 } from '../runtime/durable/cassette-helpers';
 import { executeAcpAgent } from './execute-acp-agent';
 import { executeCall } from './execute-call';
-import { executeCallModel } from './execute-call-model';
 import {
   executeConditional,
   executeInParallel,
@@ -22,13 +21,13 @@ import {
   executeSchedule,
   executeSequence,
 } from './execute-control';
-import { executeDecide } from './execute-decide';
 import { executeInvokeTool } from './execute-invoke-tool';
 import { executeRunCode } from './execute-run-code';
 import { executeSpawn } from './execute-spawn';
 import { executeVerify } from './execute-verify';
 import { executeWait } from './execute-wait';
 import { executeWithContext } from './execute-with-context';
+import { executeCallModel, executeDecide, executeExtract } from './model-steps';
 import { dispatchViaAdapter } from './step-subprocess';
 
 //#region Types
@@ -140,6 +139,8 @@ export async function dispatchStepKind<TContext, I, O>(
       return executeInvokeTool(step, input, stepCtx, baseCtx.harness, baseCtx.layers);
     case 'decide':
       return executeDecide(step, input, stepCtx, stepCtx.layers, scope.invocationId);
+    case 'extract':
+      return executeExtract(step, input, stepCtx);
     case 'conditional':
       return executeConditional(step, input, stepCtx, executeStep);
     case 'inParallel':
