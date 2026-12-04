@@ -1,31 +1,32 @@
 import type {
   ContextObservation,
   DecideAnswer,
-  DecideQuestion,
   DecideQuestions,
   DecideResponse,
   DecideStatePart,
 } from '@noetic-tools/types';
 import {
-  choiceValues,
   DecideOutputError,
   frameworkCast,
   hashString,
   NoeticConfigError,
   NoeticErrorImpl,
-  scoreLevels,
 } from '@noetic-tools/types';
-import { z } from 'zod';
 import { GenAI, NoeticAttr } from '../observability/genai-attributes';
+import { emitOn } from '../runtime/broadcaster-utils';
 import type { DrainBill } from '../runtime/drain';
 import { drainsOf } from '../runtime/drain';
+import { answersSchema } from '../util/decide-answers';
 import { chargeSpent } from '../util/spent';
 import {
   allocateBudgets,
   assembleView,
   DECISION_PROJECTION,
+  emitFrameworkEvent,
   exportSpans,
+  getBroadcaster,
   laneBase,
+  shouldEmit,
 } from './action-deps';
 import { resolveLazy } from './action-tools';
 import type {
@@ -55,6 +56,7 @@ export async function executeDecide<TContext, I, O>(
   input: I,
   ctx: Context<TContext>,
   layers?: ContextLayer[],
+  invocationId?: string,
 ): Promise<O> {
   const baseCtx = frameworkCast<Context<ContextData>>(ctx);
   const key = memoKey(step.id, input, baseCtx);
@@ -139,18 +141,37 @@ export async function executeDecide<TContext, I, O>(
   if (key !== undefined) {
     answered(baseCtx).set(key, answers);
   }
+  const record = {
+    stepId: step.id,
+    at: Date.now(),
+    modelId: response.modelId,
+    source: response.source,
+    answers,
+    ...(response.citations && {
+      citations: response.citations,
+    }),
+  };
   if (layers && layers.length > 0) {
-    await baseCtx.harness.notifyDecision(
-      layers,
-      {
-        stepId: step.id,
-        at: Date.now(),
-        modelId: response.modelId,
-        source: response.source,
-        answers,
-      },
-      baseCtx,
-    );
+    await baseCtx.harness.notifyDecision(layers, record, baseCtx);
+  }
+  const broadcaster = getBroadcaster(baseCtx);
+  if (broadcaster) {
+    const data = {
+      ...record,
+      invocationId: invocationId ?? crypto.randomUUID(),
+      ...(response.replayed && {
+        replayed: true,
+      }),
+    };
+    const eventType = 'decision_completed';
+    if (shouldEmit(emitOn(step.emit, baseCtx), eventType, data)) {
+      emitFrameworkEvent({
+        broadcaster,
+        agentName: baseCtx.harness.config.name,
+        eventType,
+        data,
+      });
+    }
   }
   return frameworkCast<O>(answers);
 }
@@ -443,6 +464,30 @@ function itemState(item: Item): DecideStatePart[] {
       });
       continue;
     }
+    if (part.type === 'input_video') {
+      parts.push({
+        type: 'video',
+        videoUrl: part.videoUrl,
+      });
+    }
+    if (part.type === 'input_file') {
+      const file = part.fileData
+        ? {
+            fileData: part.fileData,
+          }
+        : part.fileUrl
+          ? {
+              fileUrl: part.fileUrl,
+            }
+          : undefined;
+      if (file) {
+        parts.push({
+          type: 'file',
+          ...file,
+          filename: part.filename,
+        });
+      }
+    }
     if ('text' in part && typeof part.text === 'string') {
       texts.push(part.text);
     }
@@ -479,70 +524,6 @@ function validateAnswers(
   return result.data;
 }
 
-const Probability = z.number().min(0).max(1);
-const RefusalSchema = z.object({
-  type: z.literal('refusal'),
-});
-
-/** Every question answered or refused, every choice and level known, every probability in range. */
-function answersSchema(questions: DecideQuestions): z.ZodType<Record<string, DecideAnswer>> {
-  const shape: Record<string, z.ZodType<DecideAnswer>> = {};
-  for (const [id, question] of Object.entries(questions)) {
-    shape[id] = z.union([
-      RefusalSchema,
-      answerSchema(question),
-    ]);
-  }
-  return frameworkCast<z.ZodType<Record<string, DecideAnswer>>>(z.object(shape));
-}
-
-function answerSchema(question: DecideQuestion): z.ZodType<DecideAnswer> {
-  switch (question.type) {
-    case 'boolean':
-      return z.object({
-        type: z.literal('boolean'),
-        value: z.boolean(),
-        probability: Probability,
-      });
-    case 'choice': {
-      const values = choiceValues(question.choices);
-      return z.object({
-        type: z.literal('choice'),
-        value: z.enum(values),
-        confidence: Probability,
-        probabilities: knownKeys(values),
-      });
-    }
-    case 'score': {
-      const labels = scoreLevels(question.levels).map((l) => l.label);
-      return z.object({
-        type: z.literal('score'),
-        value: z
-          .number()
-          .min(0)
-          .max(labels.length - 1),
-        level: z.enum(labels),
-        confidence: Probability,
-        probabilities: knownKeys(labels),
-      });
-    }
-  }
-}
-
-/** A probability for every outcome and for nothing else. */
-function knownKeys(keys: readonly string[]) {
-  return z
-    .object(
-      Object.fromEntries(
-        keys.map((k) => [
-          k,
-          Probability,
-        ]),
-      ),
-    )
-    .strict();
-}
-
 //#endregion
 
 //#region Span
@@ -569,11 +550,20 @@ function stampSpan({
     if (answer.type === 'refusal') {
       continue;
     }
-    span.setAttribute(`${prefix}.value`, answer.value);
-    span.setAttribute(
-      answer.type === 'boolean' ? `${prefix}.probability` : `${prefix}.confidence`,
-      answer.type === 'boolean' ? answer.probability : answer.confidence,
-    );
+    if (answer.type === 'box') {
+      span.setAttribute(`${prefix}.box`, JSON.stringify(answer.box));
+    } else {
+      span.setAttribute(`${prefix}.value`, answer.value);
+    }
+    if (answer.type === 'boolean') {
+      span.setAttribute(`${prefix}.probability`, answer.probability);
+    }
+    if (answer.type === 'score') {
+      span.setAttribute(`${prefix}.level`, answer.level);
+    }
+    if (answer.confidence !== undefined && !('missing' in answer && answer.missing?.confidence)) {
+      span.setAttribute(`${prefix}.confidence`, answer.confidence);
+    }
   }
 }
 

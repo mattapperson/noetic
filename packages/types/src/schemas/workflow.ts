@@ -1369,6 +1369,16 @@ const RouteSwitchNodeSchema = z
       });
       return;
     }
+    if (question.type === 'box') {
+      issue.addIssue({
+        code: 'custom',
+        path: [
+          'on',
+        ],
+        message: 'routeSwitch needs a routing function for a box question.',
+      });
+      return;
+    }
     const missing = routeOutcomes(question).filter((o) => !Object.hasOwn(node.cases, o));
     if (missing.length > 0) {
       issue.addIssue({

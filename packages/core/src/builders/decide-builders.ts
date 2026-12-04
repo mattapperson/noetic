@@ -91,7 +91,7 @@ export interface RouteSwitchByKeyOpts<
 > extends StepReplay<TContext> {
   id: string;
   decide: DecideStep<TContext, unknown, Q>;
-  on: K;
+  on: CaseKeyOf<Q[K]> extends never ? never : K;
   cases: Cases & OnlyKeys<Cases, CaseKeyOf<Q[K]>>;
   /** Below this confidence, take `uncertain`. */
   minConfidence?: number;
@@ -150,7 +150,7 @@ export function decide<const Q extends DecideQuestions, TContext = ContextData, 
     throw new NoeticConfigError({
       code: 'INVALID_DECIDE_QUESTIONS',
       message: `decide(${JSON.stringify(opts.id)}) has invalid questions: ${parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ')}`,
-      hint: 'Give 1+ questions; booleans need instructions or criteria, choices 1–255 unique values, scores 2–10 unique levels.',
+      hint: 'Give 1+ questions; booleans need instructions or criteria, choices 1–255 unique values, scores 2–255 unique levels, and boxes need instructions.',
     });
   }
   const samples = opts.samples ?? 1;
@@ -309,6 +309,13 @@ function byKey(plan: SwitchPlan, on: string): (answers: Record<string, DecideAns
       hint: `Set \`on\` to one of: ${Object.keys(questions).join(', ')}.`,
     });
   }
+  if (question.type === 'box') {
+    throw new NoeticConfigError({
+      code: 'INVALID_ROUTE_QUESTION',
+      message: `routeSwitch(${JSON.stringify(plan.id)}) cannot route a box by case key.`,
+      hint: 'Pass a routing function to choose a case from its coordinates.',
+    });
+  }
   const missing = routeOutcomes(question).filter((o) => !caseFor(plan, o));
   if (missing.length > 0) {
     throw new NoeticConfigError({
@@ -320,10 +327,10 @@ function byKey(plan: SwitchPlan, on: string): (answers: Record<string, DecideAns
   const uncertain = requireUncertain(plan);
   return (answers) => {
     const answer = Object.hasOwn(answers, on) ? answers[on] : undefined;
-    if (!answer || answer.type === 'refusal') {
+    if (!answer || answer.type === 'refusal' || answer.type === 'box') {
       return uncertain;
     }
-    if (plan.minConfidence !== undefined && confidenceOf(answer) < plan.minConfidence) {
+    if (plan.minConfidence !== undefined && (confidenceOf(answer) ?? -1) < plan.minConfidence) {
       return uncertain;
     }
     const key = caseKey(answer);
@@ -374,7 +381,7 @@ function caseKey(
   answer: Exclude<
     DecideAnswer,
     {
-      type: 'refusal';
+      type: 'refusal' | 'box';
     }
   >,
 ): string {
@@ -397,12 +404,12 @@ function confidenceOf(
   answer: Exclude<
     DecideAnswer,
     {
-      type: 'refusal';
+      type: 'refusal' | 'box';
     }
   >,
-): number {
+): number | undefined {
   if (answer.type !== 'boolean') {
-    return answer.confidence;
+    return answer.missing?.confidence ? undefined : answer.confidence;
   }
   return answer.value ? answer.probability : 1 - answer.probability;
 }

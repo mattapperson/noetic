@@ -101,7 +101,12 @@ const triage = decide({
 
 ```typescript
 type DecideQuestions = Readonly<Record<string, DecideQuestion>>;
-type DecideQuestion = BooleanQuestion | ChoiceQuestion | ScoreQuestion;
+type DecideQuestion = BooleanQuestion | ChoiceQuestion | ScoreQuestion | BoxQuestion;
+
+interface BoxQuestion {
+  type: 'box';
+  instructions: string;
+}
 
 interface BooleanQuestion {
   type: 'boolean';
@@ -122,7 +127,7 @@ interface ChoiceQuestion<K extends string = string> {
 interface ScoreQuestion<L extends string = string> {
   type: 'score';
   instructions?: string;
-  /** 2–10 levels, lowest first. */
+  /** 2–255 levels, lowest first. */
   levels: readonly L[] | ReadonlyArray<{ label: L; description?: string }>;
 }
 ```
@@ -134,7 +139,7 @@ no order, so a record is safe there.
 Question ids are the keys of `questions`. `decide()` throws
 `NoeticConfigError` at build time for an empty question map, a boolean question
 with neither `instructions` nor `criteria`, a choice count outside 1–255, a
-level count outside 2–10, duplicate choices or levels, or a `threshold` outside
+level count outside 2–255, duplicate choices or levels, or a `threshold` outside
 `[0, 1]`.
 
 ### Answers
@@ -148,6 +153,7 @@ interface BooleanAnswer {
   type: 'boolean';
   value: boolean;          // probability >= threshold
   probability: number;     // P(yes), [0, 1]
+  confidence?: number;
 }
 
 interface ChoiceAnswer<K extends string> {
@@ -155,6 +161,7 @@ interface ChoiceAnswer<K extends string> {
   value: K;                // highest-probability choice
   confidence: number;
   probabilities: Readonly<Record<K, number>>;
+  missing?: { confidence?: true; probabilities?: 'all' | readonly K[] };
 }
 
 interface ScoreAnswer<L extends string> {
@@ -163,6 +170,13 @@ interface ScoreAnswer<L extends string> {
   level: L;                // highest-probability level
   confidence: number;
   probabilities: Readonly<Record<L, number>>;
+  missing?: { confidence?: true; probabilities?: 'all' | readonly L[] };
+}
+
+interface BoxAnswer {
+  type: 'box';
+  box: { top: number; bottom: number; left: number; right: number };
+  confidence?: number;
 }
 
 interface Refusal {
@@ -316,10 +330,11 @@ const escalate = routeSwitch({
    route receives (see `03-control-flow`), so the decision gets its own span,
    ledger entry, and `onDecision` notification.
 2. Key form: if the routed answer is a `Refusal`, or `minConfidence` is set and
-   the answer's confidence is below it, takes `uncertain`. Confidence is the
-   provider's `confidence` for choice and score. A boolean has none, so it is the
-   probability of the side `value` picked — `probability` for yes, `1 −
-   probability` for no — which respects the question's `threshold`.
+   the answer's confidence is below it or the native choice or score omitted
+   confidence, takes `uncertain`. Choice and score use provider confidence
+   on the native path and the top probability on the estimated path. Boolean
+   routing uses the probability of the side `value` picked, so it respects
+   the question's `threshold`.
 3. Otherwise takes the case for the answer.
 4. Function form: a `Refusal` in any answer takes `uncertain`, or `default` when
    `uncertain` is unset. Otherwise `on` runs, and a returned key with no case
@@ -356,6 +371,23 @@ type DecideStep<TContext, I, Q extends DecideQuestions> =
 ```
 
 ---
+
+### Fan-out by score cutoff
+
+Use a `conditional` to run a `decide` with one score question per candidate.
+For each answered score, compare its continuous `value` to a strict cutoff on
+the shared rubric. A refusal or value at or below the cutoff leaves that path
+out. Pass the selected steps to `inParallel` in `settle` mode. The merge callback
+receives each executed path's `stepId` and its success or failure. An empty
+selection gives merge an empty list. All selected paths receive the original
+input and can run concurrently.
+
+In a JSON workflow, a sequence can pass the answers into a parallel group of
+conditional guards. Each guard tests the corresponding answer's type and
+value, then dispatches its target only when the check passes. A viewer can
+track those target IDs through framework `step_started` events. Boolean routing
+continues to dispatch exactly one of the true and false cases for an answered
+question.
 
 ## The `decide` Step Kind
 
@@ -436,6 +468,7 @@ interface DecideRequest {
   instructions?: string;
   state: ReadonlyArray<DecideStatePart>;
   questions: DecideQuestions;
+  assets?: Readonly<Record<string, DecideImageAsset>>;
   samples?: number;
   headers?: Readonly<Record<string, string>>;
   signal?: AbortSignal;
@@ -444,16 +477,21 @@ interface DecideRequest {
 type DecideStatePart =
   | { type: 'text'; text: string; name?: string }
   | { type: 'json'; value: unknown; name: string }
-  | { type: 'image'; imageUrl: string };
+  | { type: 'image'; imageUrl: string }
+  | { type: 'audio'; data: string; format: string }
+  | { type: 'video'; videoUrl: string }
+  | { type: 'file'; filename?: string } & ({ fileData: string } | { fileUrl: string });
 
 interface DecideResponse {
-  answers: Readonly<Record<string, BooleanAnswer | ChoiceAnswer<string> | ScoreAnswer<string> | Refusal>>;
+  answers: Readonly<Record<string, DecideAnswer>>;
   source: 'native' | 'estimated';
   modelId: string;             // the model that answered, as the provider reports it
   usage: { inputTokens: number; outputTokens: number };
   cost?: number;
   /** What was actually billed on this call (`0` when replayed from a cassette, `39-cassette-replay`). */
   billedCost?: number;
+  replayed?: true;
+  citations?: readonly DecisionCitation[];
 }
 ```
 
@@ -510,13 +548,27 @@ output modalities. The answer is cached per harness, so each model id costs one
 request. A lookup that fails (other than a 404) is not cached: the call takes
 the estimated path and the next call asks again.
 
-On the native path only an explicit provider refusal becomes a `Refusal`. A
-missing or mistyped answer is left out, so validation raises `model_parse_error`
-rather than passing a provider fault off as the model declining. Every answer's
-`probabilities` has an entry for every outcome (0 when the provider sent none);
-a choice or score sent without a distribution puts all the weight on the chosen
-choice or the level the score rounds to. A one-sided boolean `criteria` cannot
-be sent as criteria, so it joins the instructions (`Yes means: …`).
+On the native path an explicit provider refusal becomes a `Refusal`. Missing,
+mistyped or invalid answers fail with `model_parse_error` and retain any usage
+reported by the provider. Choice keeps the provider's selection. Score keeps the
+provider's continuous score and maps index probabilities to level labels. It
+selects the most probable level, breaking ties in declared order. Without any
+reported probabilities it picks the nearest level.
+
+Choice and score keep the numeric defaults of the original answer contract.
+The `missing` marker identifies omitted confidence, omitted probability keys,
+or an omitted distribution (`'all'`). A route with `minConfidence` uses the
+uncertain branch if choice or score confidence was omitted. A one-sided boolean
+criterion joins the question instructions.
+
+Box requires a model that supports image localization, such as first-party
+TypeSafe Jev 1.14. The question names the image in state. Coordinates are
+fractions of the image dimensions, from the top-left, with top ≤ bottom and
+left ≤ right. The response carries no image identifier. Use a routing function
+to branch on a box. Media parts are sent in a top-level state array, with media
+and question support determined by the selected provider. Some providers
+accept narrower score scales than Noetic's schema. See the
+[OpenRouter adapter table](https://openrouter.ai/docs/guides/community/multimodal-decisions#what-each-endpoint-accepts).
 
 On the estimated path a boolean estimates `{ yes }` and choices and scores
 estimate one probability per outcome. Choice and score probabilities are
@@ -533,9 +585,9 @@ Its `decide.call` span is ended and exported either way.
 |-----------|-------|
 | No model on step or harness | `NoeticConfigError` `MISSING_MODEL` |
 | Invalid question set | `NoeticConfigError` (build time) |
-| Malformed or incomplete response | `model_parse_error` |
+| JSON response with an invalid decision shape or missing answers | `model_parse_error` |
 | Provider rate limit | `model_rate_limit` |
-| Provider rejects the request (e.g. images on a text-only model) | `step_failed` |
+| Provider rejects the request or its HTTP response cannot be read | `step_failed` |
 | Context aborted mid-call | `cancelled` |
 
 A per-question refusal is an answer, not an error.
@@ -570,6 +622,7 @@ interface DecisionRecord {
   modelId: string;
   source: 'native' | 'estimated';
   answers: DecideResponse['answers'];
+  citations?: readonly DecisionCitation[];
 }
 ```
 
@@ -592,6 +645,21 @@ Decisions so far:
 ```
 
 Both `provides` entries are data, not functions, so the layer adds no LLM tools.
+
+### Decision completion event
+
+Interactive harnesses emit `<name>:decision_completed` after validating a
+decision, under the step's `emit` policy. The event has `source: 'framework'`,
+and its data carries `DecisionRecord`, an `invocationId` shared with the decide
+step's lifecycle events, and `replayed: true` on a cassette hit. The record
+includes request-level citations when the provider returned them. A replay
+uses a fresh invocation ID and the recorded answers and provenance. Older
+cassettes cannot recover which numeric values came from framework defaults.
+The API returns a single response, so the event has no partial answer updates.
+An in-turn memo hit reuses answers without a new completion event. In a named
+context, publication waits until the writer is accepted.
+For direct runs, enable `interactive`, create a context with a thread id and
+subscribe via `getFullStream({ threadId })` before calling `run()`.
 
 ### `onDecision` Hook
 
@@ -684,8 +752,9 @@ Each `decide` step opens a `decide.call` span under `ctx.span` (see
 
 - `gen_ai.request.model`, token usage, and cost, as on `callModel` spans
 - `noetic.decision.source` — `native` or `estimated`
-- per question: `noetic.decision.<id>.value` and `noetic.decision.<id>.confidence`
-  (or `.probability`)
+- per question: `noetic.decision.<id>.value` for booleans, choices and scores,
+  `.level` for scores, `.probability` for booleans and `.box` for boxes.
+  `.confidence` appears when available.
 - `noetic.decision.refused` — refused question ids
 
 `routeSwitch` adds a `route_switch` event to `ctx.span` with `stepId` and
@@ -697,9 +766,9 @@ Each `decide` step opens a `decide.call` span under `ctx.span` (see
 
 - **`aiCondition`** (`16-semantic-conditions`) is a one-question boolean decide:
   it calls `ctx.harness.decide` with the serialized input as its only state and
-  returns `value`. A refusal counts as no. A malformed response throws
-  `model_parse_error` and a provider failure `step_failed`, both with step id
-  `aiCondition`; an abort throws `cancelled`. A failed estimate's usage is still
+  returns `value`. A refusal counts as no. An invalid decision shape throws
+  `model_parse_error`. A provider failure or unreadable HTTP response throws
+  `step_failed`. Both name step id `aiCondition`. An abort throws `cancelled`. A failed estimate's usage is still
   counted.
 - **`semanticSwitch`** stays: it routes by embedding similarity, without a model
   call, and suits cheap high-volume routing where labels are enough.
@@ -714,8 +783,6 @@ Each `decide` step opens a `decide.call` span under `ctx.span` (see
 
 ## Future Considerations
 
-- **Box questions.** Jev answers `box` questions (an image bounding box with
-  confidence). Add once a second provider supports it.
 - **Decision fallbacks.** Gateway-style fallback lists (native model first, then
   a chat model) on `DecideRequest`.
 - **Optimizable question text.** Question `instructions`, choice descriptions,

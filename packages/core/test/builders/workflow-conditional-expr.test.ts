@@ -212,6 +212,85 @@ describe('conditional route schema', () => {
 });
 
 describe('conditional expr routing', () => {
+  it('fans out to independently scored JSON workflow targets above the cutoff', async () => {
+    const candidates = [
+      'billing',
+      'support',
+      'sales',
+      'legal',
+    ];
+    const question = {
+      type: 'score',
+      levels: [
+        'weak',
+        'strong',
+      ],
+    } as const;
+    const at = (value: number) => ({
+      type: 'score' as const,
+      value,
+      level: 'strong',
+      confidence: 0.85,
+      probabilities: {
+        weak: 1 - value,
+        strong: value,
+      },
+    });
+    const root: WorkflowNode = {
+      kind: 'sequence',
+      id: 'score-routing',
+      steps: [
+        {
+          kind: 'decide',
+          id: 'score-candidates',
+          model: 'typesafe/jev-1.14',
+          questions: Object.fromEntries(
+            candidates.map((id) => [
+              id,
+              {
+                ...question,
+                levels: [
+                  ...question.levels,
+                ],
+              },
+            ]),
+          ),
+        },
+        {
+          kind: 'inParallel',
+          id: 'route-selected',
+          mode: 'settle',
+          merge: 'concat',
+          paths: candidates.map((id) => ({
+            kind: 'conditional',
+            id: `guard-${id}`,
+            routes: [
+              {
+                expr: `${id}.type = "score" and ${id}.value > 0.6`,
+                target: say(`target-${id}`, id),
+              },
+            ],
+            default: say(`skip-${id}`, ''),
+          })),
+        },
+      ],
+    };
+    const output = await runDoc(root, 'ticket', {
+      decide: () => ({
+        ...triageAnswer('billing'),
+        answers: {
+          billing: at(0.9),
+          support: at(0.8),
+          sales: at(0.6),
+          legal: {
+            type: 'refusal',
+          },
+        },
+      }),
+    });
+    expect(output.trim()).toBe('billing\nsupport');
+  });
+
   it('routes on numeric comparisons against the parsed JSON input', async () => {
     expect(await runDoc(NUMBER_ROUTES, '{"n":0}')).toBe('zero');
     expect(await runDoc(NUMBER_ROUTES, '{"n":7}')).toBe('big');

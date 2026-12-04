@@ -76,7 +76,9 @@ function response(answer: BooleanAnswer | Refusal): DecideResponse {
 
 /** The `input` state entry the decider sent: the loop's last output. */
 function inputOf(request: DecideRequest): unknown {
-  const part = request.state.find((p) => p.type !== 'image' && p.name === 'input');
+  const part = request.state.find(
+    (p) => (p.type === 'text' || p.type === 'json') && p.name === 'input',
+  );
   assert(part, 'decide request carries no input');
   return part.type === 'json' ? part.value : part.type === 'text' ? part.text : undefined;
 }

@@ -1586,6 +1586,24 @@
                       "levels"
                     ],
                     "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "type": {
+                        "type": "string",
+                        "const": "box"
+                      },
+                      "instructions": {
+                        "type": "string",
+                        "minLength": 1
+                      }
+                    },
+                    "required": [
+                      "type",
+                      "instructions"
+                    ],
+                    "additionalProperties": false
                   }
                 ]
               }
@@ -2044,6 +2062,24 @@
                         "required": [
                           "type",
                           "levels"
+                        ],
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "type": {
+                            "type": "string",
+                            "const": "box"
+                          },
+                          "instructions": {
+                            "type": "string",
+                            "minLength": 1
+                          }
+                        },
+                        "required": [
+                          "type",
+                          "instructions"
                         ],
                         "additionalProperties": false
                       }
@@ -5325,6 +5361,24 @@
                     "required": [
                       "type",
                       "levels"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "type": {
+                        "type": "string",
+                        "const": "box"
+                      },
+                      "instructions": {
+                        "type": "string",
+                        "minLength": 1
+                      }
+                    },
+                    "required": [
+                      "type",
+                      "instructions"
                     ],
                     "additionalProperties": false
                   }

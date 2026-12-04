@@ -15,6 +15,10 @@ describe('decide question schemas', () => {
   test('accepts each question type at its limits', () => {
     const ok = [
       {
+        type: 'box',
+        instructions: 'Locate the left ear',
+      },
+      {
         type: 'boolean',
         instructions: 'Urgent?',
       },
@@ -50,7 +54,7 @@ describe('decide question schemas', () => {
         type: 'score',
         levels: Array.from(
           {
-            length: 10,
+            length: 255,
           },
           (_u, i) => ({
             label: `l${i}`,
@@ -75,6 +79,9 @@ describe('decide question schemas', () => {
 
   test('rejects questions past their limits', () => {
     const bad = [
+      {
+        type: 'box',
+      },
       {
         type: 'boolean',
       },
@@ -101,7 +108,7 @@ describe('decide question schemas', () => {
         type: 'score',
         levels: Array.from(
           {
-            length: 11,
+            length: 256,
           },
           (_u, i) => `l${i}`,
         ),

@@ -309,6 +309,7 @@ export class LlmGateway {
         state: request.state,
         questions: request.questions,
         samples: request.samples,
+        assets: request.assets,
         headersHash: request.headers
           ? fingerprintRequest(canonicalizeValue(request.headers))
           : undefined,
@@ -324,6 +325,7 @@ export class LlmGateway {
         const recorded = frameworkCast<DecideResponse>(lookup.entry.output);
         return {
           ...recorded,
+          replayed: true,
           billedCost: 0,
         };
       }

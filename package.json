@@ -46,6 +46,6 @@
   },
   "dependencies": {
     "@openrouter/agent": "^0.11.0",
-    "@openrouter/sdk": "1.4.25"
+    "@openrouter/sdk": "1.5.177"
   }
 }

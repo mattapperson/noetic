@@ -6,7 +6,7 @@
       "name": "noetic",
       "dependencies": {
         "@openrouter/agent": "^0.11.0",
-        "@openrouter/sdk": "1.4.25",
+        "@openrouter/sdk": "1.5.177",
       },
       "devDependencies": {
         "@biomejs/biome": "^2.3.11",
@@ -87,7 +87,7 @@
     },
     "packages/context": {
       "name": "@noetic-tools/context",
-      "version": "2.0.0-next.4",
+      "version": "2.0.0-next.6",
       "dependencies": {
         "@noetic-tools/types": "workspace:*",
         "zod": "^4.0.0",
@@ -101,12 +101,12 @@
     },
     "packages/core": {
       "name": "@noetic-tools/core",
-      "version": "5.22.0-next.23",
+      "version": "5.22.0-next.25",
       "dependencies": {
         "@noetic-tools/context": "workspace:*",
         "@noetic-tools/types": "workspace:*",
         "@openrouter/agent": "^0.11.0",
-        "@openrouter/sdk": "1.4.25",
+        "@openrouter/sdk": "1.5.177",
         "better-result": "^3.0.1",
         "jsonata": "2.2.2",
         "zod": "^4.0.0",
@@ -330,7 +330,7 @@
     },
     "packages/types": {
       "name": "@noetic-tools/types",
-      "version": "3.19.0-next.21",
+      "version": "3.19.0-next.23",
       "dependencies": {
         "@agentclientprotocol/sdk": "1.9.0",
         "@openrouter/agent": "^0.11.0",
@@ -634,7 +634,7 @@
 
     "@openrouter/agent": ["@openrouter/agent@0.11.0", "", { "dependencies": { "@openrouter/sdk": "^0.13.7", "zod": "^4.0.0" }, "peerDependencies": { "@modelcontextprotocol/client": "^2.0.0" }, "optionalPeers": ["@modelcontextprotocol/client"] }, "sha512-8idTYNZ4MjQyNJ2HKMTSmocVgQYajB43xG3rqa7ronK8Xfqx6XnIKvfhtqmAeJTPkhYppVuuQ+DKkMXlVEA+SA=="],
 
-    "@openrouter/sdk": ["@openrouter/sdk@1.4.25", "", { "dependencies": { "zod": "^3.25.0 || ^4.0.0" } }, "sha512-H218lYMy9WhU5cMigUvW/k+e1BimCqTTP+9PqssdDXnQ0gFCeEME0HTsFGPbR6UgJgyYh2hTct43/9pMcBem5A=="],
+    "@openrouter/sdk": ["@openrouter/sdk@1.5.177", "", { "dependencies": { "zod": "^3.25.0 || ^4.0.0" }, "hasInstallScript": true }, "sha512-JahduS0ZEQ8TZhWlS9+1TirkS64zh+f7xqcrIyN1rSjZFISJO9KDqLoFXjkxD2lfl0iF1pNhwD3OPYWiLiGMpQ=="],
 
     "@opentelemetry/api": ["@opentelemetry/api@1.9.1", "", {}, "sha512-gLyJlPHPZYdAk1JENA9LeHejZe1Ti77/pTeFm/nMXmQH/HFZlcS/O2XJB+L8fkbrNSqhdtlvjBVjxwUYanNH5Q=="],
 

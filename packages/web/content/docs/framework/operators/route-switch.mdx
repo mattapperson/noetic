@@ -110,9 +110,9 @@ A missing case, a misspelled extra case, or an `on` that names no question is a 
 The key form takes `uncertain` when:
 
 - the routed answer is a refusal, or
-- `minConfidence` is set and the answer's confidence is below it.
+- `minConfidence` is set and the answer's confidence is below it or a native choice or score omitted confidence.
 
-Confidence is the provider's `confidence` for choice and score answers. A boolean answer has none, so its confidence is the probability of the side `value` picked: `probability` for yes, `1 - probability` for no. That respects the question's `threshold`: with `threshold: 0.7` and `probability: 0.6`, `value` is `false` and its confidence is `0.4`.
+Choice and score use provider confidence on the native path and the top probability on the estimated path. Boolean routing uses the probability of the side `value` picked: `probability` for yes, `1 - probability` for no. That respects the question's `threshold`: with `threshold: 0.7` and `probability: 0.6`, `value` is `false` and its confidence is `0.4`.
 
 Because `uncertain` is required, every outcome runs a typed step. The switch never passes its input through as if it were a case's output.
 
@@ -185,7 +185,74 @@ const escalate = routeSwitch({
 });
 ```
 
-The function never sees a refusal. If any answer is refused, the switch takes `uncertain`, or `default` when `uncertain` is unset, and `on` does not run. So `on` receives answers typed without `Refusal` and can read `value` directly.
+The function never sees a refusal. If any answer is refused, the switch takes `uncertain`, or `default` when `uncertain` is unset, and `on` does not run. So `on` receives answers typed without `Refusal` and can read the fields of each question’s answer. Box questions require this form.
+
+## Run every candidate above a score cutoff
+
+Give each candidate its own score question on the same ordered scale. Compare
+each answer's weighted `value` to the cutoff using `>`. A score equal to the
+cutoff, a lower score, and a refusal leave that candidate out of the fan-out.
+The cutoff uses the rubric's units, from zero to the number of levels minus one.
+
+```ts
+import { conditional, decide, inParallel, type Step } from '@noetic-tools/core';
+
+declare const billing: Step;
+declare const support: Step;
+
+const scores = decide({
+  id: 'score-candidates',
+  questions: {
+    billing: {
+      type: 'score',
+      instructions: 'How well does this ticket fit billing?',
+      levels: ['no fit', 'some fit', 'strong fit'],
+    },
+    support: {
+      type: 'score',
+      instructions: 'How well does this ticket fit technical support?',
+      levels: ['no fit', 'some fit', 'strong fit'],
+    },
+  },
+});
+
+const candidates = [
+  { question: 'billing', step: billing },
+  { question: 'support', step: support },
+] as const;
+
+const routes = conditional({
+  id: 'route-scores',
+  async route(input, ctx, run) {
+    const answers = await run(scores, input, ctx);
+    const selected = candidates.filter(({ question }) => {
+      const answer = answers[question];
+      return answer.type === 'score' && answer.value > 1.2;
+    });
+    return inParallel({
+      id: 'selected-routes',
+      mode: 'settle',
+      paths: () => selected.map(({ step }) => step),
+      merge: (results) => ({
+        selectedRouteIds: results.map(({ stepId }) => stepId),
+        results,
+      }),
+    });
+  },
+});
+```
+
+Set the harness's `decisionModel` or pass `model` on `scores`. With `settle`, each
+selected path receives the original input and can finish even if another path
+fails. An empty selection calls `merge` with an empty list. For a workflow
+viewer, highlight the declared target IDs as their `step_started` events arrive.
+The merge result also lists the path IDs, including paths that reported errors.
+
+In a JSON workflow, put a `decide` node before an `inParallel` node in a sequence.
+Give each path a `conditional` guard with an expression such as
+`billing.type = "score" and billing.value > 1.2` and the candidate step as its
+target. An optional default can return an empty value for a skipped path.
+Track the targets' `step_started` events, excluding the guard step IDs.
 
 ## API Reference
 
