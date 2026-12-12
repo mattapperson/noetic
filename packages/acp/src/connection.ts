@@ -16,7 +16,12 @@
  */
 
 import type * as acp from '@agentclientprotocol/sdk';
-import { ClientSideConnection, ndJsonStream, PROTOCOL_VERSION } from '@agentclientprotocol/sdk';
+import {
+  ClientSideConnection,
+  ndJsonStream,
+  PROTOCOL_VERSION,
+  RequestError,
+} from '@agentclientprotocol/sdk';
 import type {
   AcpAgentConnection,
   AcpChildInfo,
@@ -32,6 +37,8 @@ import type {
   AcpSessionNotification,
   AcpTransport,
   AcpTurnResult,
+  LiveHandles,
+  SubprocessHandle,
 } from '@noetic-tools/types';
 import { AcpCapabilityError, AcpConnectError } from '@noetic-tools/types';
 import { z } from 'zod';
@@ -585,14 +592,51 @@ class AcpSessionImpl implements AcpSession {
 
 //#region Connection
 
+function childStatus(
+  update: AcpSessionNotification['update'],
+): 'running' | 'completed' | 'failed' | 'stopped' | 'stale' | undefined {
+  const fields: Record<string, unknown> = {
+    ...update,
+  };
+  const state = isRecord(fields.state) ? fields.state.state : fields.state;
+  const reason = isRecord(fields.state) ? fields.state.stopReason : state;
+  switch (state) {
+    case 'running':
+    case 'requires_action':
+      return 'running';
+    case 'disconnected':
+      return 'stale';
+    case 'cancelled':
+      return 'stopped';
+    case 'failed':
+      return 'failed';
+    case 'idle':
+    case 'completed':
+      if (reason === 'cancelled') {
+        return 'stopped';
+      }
+      if (reason === 'error' || reason === 'failed' || reason === 'refusal') {
+        return 'failed';
+      }
+      return 'completed';
+    default:
+      return undefined;
+  }
+}
+
 class AcpAgentConnectionImpl implements AcpAgentConnection {
   private readonly sessions = new Map<string, AcpSessionImpl>();
+  private readonly replayConflicts = new Map<AcpSessionImpl, Set<string>>();
   /** Each subagent's child session, to the session that announced it. */
   private readonly children = new Map<string, string>();
   /** What each child's announcements said of it. */
   private readonly childInfo = new Map<string, AcpChildInfo>();
+  private readonly childHandles = new Map<string, string | null>();
   /** Updates for a session not yet known, oldest first. */
-  private early: AcpSessionNotification[] = [];
+  private early: {
+    notification: AcpSessionNotification;
+    replayRoots: readonly string[];
+  }[] = [];
   /** Set by {@link openAcpConnection}. */
   settings: {
     instructionsMeta?: InstructionsMeta;
@@ -625,7 +669,14 @@ class AcpAgentConnectionImpl implements AcpAgentConnection {
     private readonly tools: ToolBridge | undefined,
     readonly reattach: AcpReattachHandle | undefined,
     reattached: boolean,
+    private readonly live?: LiveHandles,
   ) {
+    if (live) {
+      void watch.death.catch(async () => {
+        this.clearSessions();
+        await client.dispose();
+      });
+    }
     if (reattached) {
       this.attachSession = (sessionId) => this.attachTo(sessionId);
     }
@@ -677,12 +728,25 @@ class AcpAgentConnectionImpl implements AcpAgentConnection {
    * session's is dropped, never the step's output; one for a session not known
    * yet is held until it is.
    */
-  route(notification: AcpSessionNotification): void {
+  route(notification: AcpSessionNotification, replayRoots?: readonly string[]): void {
     const owner = notification.sessionId;
+    if (replayRoots?.length && this.isPastReplay(owner, replayRoots)) {
+      return;
+    }
     const child = announcedChild(notification.update);
+    if (this.quarantined(owner, child)) {
+      if (child !== undefined) {
+        this.drainChild(child);
+      }
+      return;
+    }
     if (child !== undefined && child !== owner && this.owns(owner)) {
+      if (!this.admitOrRecordConflict(owner, child)) {
+        return;
+      }
       this.adoptChild(child, owner);
-      this.describe(child, notification.update);
+      this.describe(child, notification.update, this.replaying(owner));
+      this.trackChild(child, notification.update);
       this.settings.toChild?.({
         sessionId: child,
         update: notification.update,
@@ -696,12 +760,7 @@ class AcpAgentConnectionImpl implements AcpAgentConnection {
       // A child still speaking is never the oldest to forget.
       this.adoptChild(owner, parent);
       if (child === undefined || child === owner) {
-        this.settings.toChild?.({
-          sessionId: owner,
-          update: notification.update,
-          announcement: false,
-          lineage: this.lineageOf(owner),
-        });
+        this.deliverChildUpdate(notification);
       }
       return;
     }
@@ -709,9 +768,189 @@ class AcpAgentConnectionImpl implements AcpAgentConnection {
       this.settings.deliver?.(notification);
       return;
     }
-    this.early.push(notification);
+    this.early.push({
+      notification,
+      replayRoots:
+        replayRoots ??
+        [
+          ...this.replayConflicts.keys(),
+        ].map((session) => session.sessionId),
+    });
     if (this.early.length > EARLY_UPDATE_LIMIT) {
       this.early.shift();
+    }
+  }
+
+  private isPastReplay(owner: string, replayRoots: readonly string[]): boolean {
+    const root = this.rootOf(owner);
+    return root !== undefined && replayRoots.includes(root) && !this.replaying(root);
+  }
+
+  private admitOrRecordConflict(owner: string, child: string): boolean {
+    if (
+      !this.sessions.has(child) &&
+      (!this.children.has(child) || this.rootOf(child) === this.rootOf(owner, child))
+    ) {
+      return true;
+    }
+    const root = this.rootOf(owner);
+    const session = root !== undefined ? this.sessions.get(root) : undefined;
+    if (session) {
+      this.replayConflicts.get(session)?.add(child);
+    }
+    return false;
+  }
+
+  private deliverChildUpdate({ sessionId, update }: AcpSessionNotification): void {
+    const id = this.childHandles.get(sessionId);
+    if (
+      id &&
+      !this.replaying(sessionId) &&
+      update.sessionUpdate === 'agent_message_chunk' &&
+      update.content.type === 'text'
+    ) {
+      this.live?.output(id, update.content.text);
+    }
+    this.settings.toChild?.({
+      sessionId,
+      update,
+      announcement: false,
+      lineage: this.lineageOf(sessionId),
+    });
+  }
+
+  private quarantined(owner: string, child?: string): boolean {
+    let blocked = false;
+    for (const conflicts of this.replayConflicts.values()) {
+      if (
+        conflicts.size &&
+        (conflicts.has(owner) ||
+          conflicts.has(this.rootOf(owner) ?? owner) ||
+          this.lineageOf(owner).some((entry) => conflicts.has(entry.sessionId)))
+      ) {
+        blocked = true;
+        if (child !== undefined) {
+          conflicts.add(child);
+        }
+      }
+    }
+    return blocked;
+  }
+
+  terminalLineage(owner: string):
+    | {
+        sessionId: string;
+        parentId?: string;
+      }
+    | undefined {
+    const root = this.rootOf(owner);
+    if (
+      !this.live ||
+      root === undefined ||
+      !this.sessions.has(root) ||
+      this.replaying(owner) ||
+      this.quarantined(owner)
+    ) {
+      return undefined;
+    }
+    return {
+      sessionId: root,
+      parentId: this.childHandles.get(owner) ?? undefined,
+    };
+  }
+
+  private replaying(owner: string): boolean {
+    const root = this.rootOf(owner);
+    const session = root !== undefined ? this.sessions.get(root) : undefined;
+    return session !== undefined && this.replayConflicts.has(session);
+  }
+
+  private trackChild(child: string, update: AcpSessionNotification['update']): void {
+    if (!this.live) {
+      return;
+    }
+    const root = this.rootOf(child);
+    const session = root && this.sessions.get(root);
+    const info = this.childInfo.get(child);
+    if (!session || !info) {
+      return;
+    }
+    if (this.replayConflicts.has(session)) {
+      if (!this.childHandles.has(child)) {
+        this.childHandles.set(child, null);
+      }
+      return;
+    }
+    const status = childStatus(update);
+    if (status && status !== 'running') {
+      this.finishChild(child, status);
+      this.childHandles.set(child, null);
+      return;
+    }
+    const previous = this.childHandles.get(child);
+    if (previous === null && status !== 'running') {
+      return;
+    }
+    const parent = this.children.get(child);
+    const parentId = parent === undefined ? undefined : this.childHandles.get(parent);
+    const activity: SubprocessHandle['activity'] = {
+      kind: 'agent',
+      sessionId: session.sessionId,
+      parentId: parentId ?? undefined,
+      label: info.title ?? child,
+    };
+    const controls = {
+      stop: info.cancellable ? () => session.cancelChild(child) : undefined,
+    };
+    const existing = previous && this.live.get(previous);
+    const now = new Date().toISOString();
+    if (existing) {
+      this.live.update(
+        {
+          ...existing,
+          activity,
+          updatedAt: now,
+        },
+        controls,
+      );
+    } else {
+      const id = `subprocess-${crypto.randomUUID()}`;
+      this.childHandles.set(child, id);
+      this.live.add(
+        {
+          id,
+          status: 'running',
+          startedAt: now,
+          activity,
+        },
+        controls,
+      );
+    }
+  }
+
+  private finishChild(child: string, status: SubprocessHandle['status']): void {
+    const id = this.childHandles.get(child);
+    this.childHandles.delete(child);
+    if (!id) {
+      return;
+    }
+    const handle = this.live?.get(id);
+    if (handle) {
+      this.live?.settle({
+        ...handle,
+        status,
+        updatedAt: new Date().toISOString(),
+      });
+    }
+  }
+
+  private clearSessions(): void {
+    this.sessions.clear();
+    this.children.clear();
+    this.childInfo.clear();
+    this.early = [];
+    for (const child of this.childHandles.keys()) {
+      this.finishChild(child, 'stale');
     }
   }
 
@@ -746,11 +985,16 @@ class AcpAgentConnectionImpl implements AcpAgentConnection {
       }
       this.children.delete(child);
       this.childInfo.delete(child);
+      this.finishChild(child, 'stale');
     }
   }
 
   /** Keep what an announcement says of a child: its title, description, and whether it can be stopped alone. */
-  private describe(child: string, update: AcpSessionNotification['update']): void {
+  private describe(
+    child: string,
+    update: AcpSessionNotification['update'],
+    replaying: boolean,
+  ): void {
     const fields: Record<string, unknown> = {
       ...update,
     };
@@ -767,10 +1011,11 @@ class AcpAgentConnectionImpl implements AcpAgentConnection {
     const title = text('title', 'name') ?? known?.title;
     const description = text('description', 'task') ?? known?.description;
     // The RFD: `cancel` as an object (`{}` too) grants it; omitted or null does not.
-    const capabilities = fields.capabilities;
-    const cancellable = isRecord(capabilities)
-      ? typeof capabilities.cancel === 'object' && capabilities.cancel !== null
-      : known?.cancellable;
+    const capabilities = replaying ? undefined : fields.capabilities;
+    const cancellable =
+      capabilities === undefined
+        ? known?.cancellable
+        : isRecord(capabilities) && isRecord(capabilities.cancel);
     this.childInfo.set(child, {
       sessionId: child,
       ...(cancellable === undefined
@@ -811,10 +1056,13 @@ class AcpAgentConnectionImpl implements AcpAgentConnection {
   }
 
   /** The session a child was announced under, through every subagent above it. */
-  private rootOf(child: string): string | undefined {
+  private rootOf(child: string, excludedAncestor?: string): string | undefined {
     const seen = new Set<string>();
     let at: string | undefined = child;
     while (at !== undefined && this.children.has(at) && !seen.has(at)) {
+      if (at === excludedAncestor) {
+        return undefined;
+      }
       seen.add(at);
       at = this.children.get(at);
     }
@@ -823,13 +1071,13 @@ class AcpAgentConnectionImpl implements AcpAgentConnection {
 
   /** A child's updates held before it was announced, routed now as its own, in order. */
   private drainChild(child: string): void {
-    const held = this.early.filter((notification) => notification.sessionId === child);
+    const held = this.early.filter(({ notification }) => notification.sessionId === child);
     if (held.length === 0) {
       return;
     }
-    this.early = this.early.filter((notification) => notification.sessionId !== child);
-    for (const notification of held) {
-      this.route(notification);
+    this.early = this.early.filter(({ notification }) => notification.sessionId !== child);
+    for (const { notification, replayRoots } of held) {
+      this.route(notification, replayRoots);
     }
   }
 
@@ -893,36 +1141,42 @@ class AcpAgentConnectionImpl implements AcpAgentConnection {
     const fields = this.sessionFields(opts);
     // Register before the call: `session/load` replays the conversation through
     // `session/update` notifications, which must not be dropped on the floor.
-    const session = this.track(
-      new AcpSessionImpl(
-        this.agentId,
-        this.agent,
-        opts.sessionId,
-        undefined,
-        undefined,
-        [],
-        this.watch.death,
-        this.agentCapabilities.promptCapabilities,
-        this.fingerprintFor(opts),
-      ),
-    );
-    const response = await Promise.race([
-      this.agent.loadSession({
-        sessionId: opts.sessionId,
-        cwd: opts.cwd,
-        mcpServers: this.sessionMcpServers(opts.mcpServers),
-        ...fields,
-      }),
+    const session = new AcpSessionImpl(
+      this.agentId,
+      this.agent,
+      opts.sessionId,
+      undefined,
+      undefined,
+      [],
       this.watch.death,
-    ]).catch((error: unknown) => {
+      this.agentCapabilities.promptCapabilities,
+      this.fingerprintFor(opts),
+    );
+    this.replayConflicts.set(session, new Set());
+    try {
+      this.track(session);
+      const response = await Promise.race([
+        this.agent.loadSession({
+          sessionId: opts.sessionId,
+          cwd: opts.cwd,
+          mcpServers: this.sessionMcpServers(opts.mcpServers),
+          ...fields,
+        }),
+        this.watch.death,
+      ]);
+      if (response) {
+        session.applySettings(response);
+      }
+      return session;
+    } catch (error) {
       // A failed load leaves nothing behind: no session, no children of it.
-      this.forget(opts.sessionId);
+      if (this.sessions.get(opts.sessionId) === session) {
+        this.forget(opts.sessionId);
+      }
       throw error;
-    });
-    if (response) {
-      session.applySettings(response);
+    } finally {
+      this.replayConflicts.delete(session);
     }
-    return session;
   }
 
   /** Set when the transport can let go of an agent that outlives this host. */
@@ -930,10 +1184,7 @@ class AcpAgentConnectionImpl implements AcpAgentConnection {
 
   /** Release this host's side, leaving the agent running for a later host. */
   async letGo(): Promise<void> {
-    this.sessions.clear();
-    this.children.clear();
-    this.childInfo.clear();
-    this.early = [];
+    this.clearSessions();
     this.watch.shutdown();
     await this.transport.detach?.().catch(() => undefined);
     await this.client.dispose();
@@ -941,10 +1192,7 @@ class AcpAgentConnectionImpl implements AcpAgentConnection {
   }
 
   async close(): Promise<void> {
-    this.sessions.clear();
-    this.children.clear();
-    this.childInfo.clear();
-    this.early = [];
+    this.clearSessions();
     // Reject anything still in flight first. Once the transport is down
     // nothing can answer it, so a pending request would hang forever.
     this.watch.shutdown();
@@ -958,6 +1206,11 @@ class AcpAgentConnectionImpl implements AcpAgentConnection {
   //#region internals
 
   private track(session: AcpSessionImpl): AcpSessionImpl {
+    if (this.owns(session.sessionId)) {
+      throw RequestError.invalidParams({
+        message: `session is already active: ${session.sessionId}`,
+      });
+    }
     session.usageOf = this.settings.usageOf;
     session.stoppable = (child) =>
       this.children.has(child) &&
@@ -970,8 +1223,8 @@ class AcpAgentConnectionImpl implements AcpAgentConnection {
     // the rest stays held.
     const held = this.early;
     this.early = [];
-    for (const notification of held) {
-      this.route(notification);
+    for (const { notification, replayRoots } of held) {
+      this.route(notification, replayRoots);
     }
     return session;
   }
@@ -992,6 +1245,7 @@ class AcpAgentConnectionImpl implements AcpAgentConnection {
       }
     }
     for (const child of gone) {
+      this.finishChild(child, 'stale');
       this.children.delete(child);
       this.childInfo.delete(child);
     }
@@ -1127,6 +1381,7 @@ export async function openAcpConnection(
   const client = new NoeticAcpClient({
     host,
     permitsBridged: opts.tools?.permits,
+    terminalLineage: (owner) => connection?.terminalLineage(owner),
     onNotify: (notification) => notify(notification),
   });
   // The protocol library never rejects pending responses when the stream ends,
@@ -1161,6 +1416,7 @@ export async function openAcpConnection(
         ? opts.transport.detach.bind(opts.transport)
         : opts.transport.close.bind(opts.transport);
     await release().catch(() => undefined);
+    await client.dispose();
     throw new AcpConnectError({
       agentId: opts.agentId,
       message: `ACP agent '${opts.agentId}' failed the initialize handshake.`,
@@ -1180,6 +1436,7 @@ export async function openAcpConnection(
     opts.tools,
     opts.reattach,
     opts.reattached === true,
+    host.subprocesses,
   );
   sink = connection.sink;
   connection.settings = {

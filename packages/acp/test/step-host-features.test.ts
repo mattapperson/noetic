@@ -10,12 +10,18 @@ import assert from 'node:assert';
 import type * as acp from '@agentclientprotocol/sdk';
 import type { AgentSideConnection } from '@agentclientprotocol/sdk';
 import { RequestError } from '@agentclientprotocol/sdk';
-import { AgentHarness, execute, step } from '@noetic-tools/core';
+import {
+  AgentHarness,
+  createInMemorySubprocessAdapter,
+  createLiveHandles,
+  execute,
+  step,
+} from '@noetic-tools/core';
 import type { AgentScope, ContextData, HeldCall, HeldCallHandler } from '@noetic-tools/types';
 import { isNoeticConfigError, isNoeticError } from '@noetic-tools/types';
 import { claudeCode } from '../src/agents';
 import { defineAcpAgent } from '../src/define';
-import { scripted, scriptedSubprocess } from './_helpers';
+import { RecordingShell, scripted, scriptedSubprocess } from './_helpers';
 
 //#region Agent
 
@@ -132,6 +138,7 @@ interface Captured {
 async function run(
   acpStep: ReturnType<typeof step.acpAgent<ContextData, unknown, string>>,
   onHeld?: HeldCallHandler,
+  activity?: ReturnType<typeof createLiveHandles>,
 ): Promise<{
   output: string;
   events: Captured[];
@@ -140,7 +147,10 @@ async function run(
     name: 'host-features',
     params: {},
     environment: {
-      subprocess: scriptedSubprocess,
+      subprocess: createInMemorySubprocessAdapter({
+        open: scriptedSubprocess.open,
+        activity,
+      }),
     },
     ...(onHeld
       ? {
@@ -165,6 +175,218 @@ async function run(
 //#endregion
 
 describe('an agent step, as a host sees it', () => {
+  for (const outcome of [
+    'success',
+    'failure',
+    'cancellation',
+  ]) {
+    it(`ends tracked work with its job on ${outcome}, even with harness keepAlive`, async () => {
+      const shell = new RecordingShell();
+      shell.script.set('watch', {
+        hold: new Promise<void>(() => {}),
+      });
+      const subprocesses = createLiveHandles();
+      const harness = new AgentHarness({
+        name: 'job',
+        params: {},
+        environment: {
+          subprocess: createInMemorySubprocessAdapter({
+            open: scriptedSubprocess.open,
+            activity: subprocesses,
+          }),
+          shell,
+        },
+      });
+      const ctx = harness.createContext();
+      const independent = subprocesses.add(
+        {
+          id: 'outside',
+          startedAt: new Date().toISOString(),
+          status: 'running',
+        },
+        {
+          terminalId: 'trm_outside',
+        },
+      );
+      let turns = 0;
+      const log = emptyLog();
+      const provider = agent(log, {
+        turn: async (conn, sessionId) => {
+          if (++turns === 1) {
+            await conn.sessionUpdate({
+              sessionId,
+              update: {
+                sessionUpdate: 'subagent_update',
+                sessionId: 'worker',
+              },
+            });
+            await conn.createTerminal({
+              sessionId,
+              command: 'watch',
+            });
+            return;
+          }
+          expect([
+            ...subprocesses.values(),
+          ]).toHaveLength(3);
+          expect(shell.calls[0].options.signal?.aborted).toBe(false);
+          if (outcome === 'failure') {
+            throw new Error('failed job');
+          }
+          if (outcome === 'cancellation') {
+            await harness.cancel(ctx, 'cancelled job');
+          }
+        },
+      });
+      const turn = (id: string) =>
+        step.acpAgent<ContextData, unknown, string>({
+          id,
+          agent: provider,
+          prompt: 'go',
+          tools: [],
+          session: {
+            reuse: 'shared',
+            keepAlive: 'harness',
+          },
+        });
+      try {
+        const job = harness.run(
+          [
+            turn('first'),
+            turn('second'),
+          ],
+          undefined,
+          ctx,
+        );
+        if (outcome === 'success') {
+          expect(await job).toBe('final answer');
+        } else {
+          await expect(job).rejects.toThrow(outcome === 'failure' ? 'failed job' : 'cancelled job');
+        }
+        expect(turns).toBe(2);
+        expect(log.newSession).toHaveLength(1);
+        expect(shell.calls[0].options.signal?.aborted).toBe(true);
+        expect([
+          ...subprocesses.values(),
+        ]).toEqual([
+          independent.handle,
+        ]);
+        expect(subprocesses.attach('outside')).toBe('trm_outside');
+      } finally {
+        await harness.close();
+        subprocesses.settle({
+          ...independent.handle,
+          status: 'completed',
+        });
+      }
+    });
+  }
+
+  it('retains subprocesses only for a kept session and closes just its own handles', async () => {
+    const subprocesses = createLiveHandles();
+    const monitor = subprocesses.add(
+      {
+        id: 'monitor',
+        status: 'running',
+        startedAt: new Date().toISOString(),
+        activity: {
+          kind: 'monitor',
+          label: 'watch',
+          sessionId: 'host',
+        },
+      },
+      {},
+    );
+    const defaultActivity = createLiveHandles();
+    const harness = new AgentHarness({
+      name: 'retention',
+      params: {},
+      environment: {
+        subprocess: {
+          primary: {
+            default: true,
+            adapter: createInMemorySubprocessAdapter({
+              open: scriptedSubprocess.open,
+              activity: defaultActivity,
+            }),
+          },
+          worker: {
+            adapter: createInMemorySubprocessAdapter({
+              open: scriptedSubprocess.open,
+              activity: subprocesses,
+            }),
+          },
+        },
+      },
+    });
+    const log = emptyLog();
+    const provider = agent(log, {
+      turn: async (conn, sessionId) => {
+        await conn.sessionUpdate({
+          sessionId,
+          update: {
+            sessionUpdate: 'subagent_update',
+            sessionId: 'worker',
+            title: 'worker',
+          },
+        });
+      },
+    });
+    const ctx = harness.createContext();
+    const runTurn = (keep: boolean) =>
+      execute(
+        step.acpAgent<ContextData, unknown, string>({
+          id: keep ? 'kept' : 'default',
+          agent: provider,
+          prompt: 'go',
+          tools: [],
+          subprocess: 'worker',
+          session: keep
+            ? {
+                reuse: 'shared',
+                keepAlive: 'harness',
+              }
+            : undefined,
+        }),
+        undefined,
+        ctx,
+      );
+    try {
+      await runTurn(false);
+      expect([
+        ...subprocesses.values(),
+      ]).toEqual([
+        monitor.handle,
+      ]);
+      await runTurn(true);
+      const handles = [
+        ...subprocesses.values(),
+      ];
+      expect(handles).toHaveLength(2);
+      await runTurn(true);
+      expect(
+        [
+          ...subprocesses.values(),
+        ].map((handle) => handle.id),
+      ).toEqual(handles.map((handle) => handle.id));
+      expect(log.newSession).toHaveLength(2);
+      expect([
+        ...defaultActivity.values(),
+      ]).toHaveLength(0);
+    } finally {
+      await harness.close();
+    }
+    expect([
+      ...subprocesses.values(),
+    ]).toEqual([
+      monitor.handle,
+    ]);
+    subprocesses.settle({
+      ...monitor.handle,
+      status: 'completed',
+    });
+  });
+
   it("sends instructions through claudeCode()'s extension and the adapter's sessionMeta", async () => {
     const log = emptyLog();
     await run(
@@ -292,6 +514,11 @@ describe('an agent step, as a host sees it', () => {
 
   it("shows a subagent as a nested agent: its output scoped, never the step's", async () => {
     const log = emptyLog();
+    const subprocesses = createLiveHandles();
+    const activity: string[] = [];
+    subprocesses.subscribe((event) =>
+      activity.push(event.type === 'output' ? event.data : event.type),
+    );
     const { output, events } = await run(
       step.acpAgent<ContextData, unknown, string>({
         id: 'sub',
@@ -335,7 +562,17 @@ describe('an agent step, as a host sees it', () => {
         prompt: 'go',
         tools: [],
       }),
+      undefined,
+      subprocesses,
     );
+    expect(activity).toEqual([
+      'started',
+      'SUBAGENT TEXT',
+      'settled',
+    ]);
+    expect([
+      ...subprocesses.values(),
+    ]).toHaveLength(0);
     expect(log.initialize[0]?.clientCapabilities?.subagents).toEqual({});
     expect(output).toBe('final answer');
     const scoped = events.filter((e) => e.scope !== undefined);

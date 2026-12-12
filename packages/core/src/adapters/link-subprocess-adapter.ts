@@ -22,6 +22,8 @@ import { createLiveHandles } from './live-handles';
 
 /** @public Options for {@link createLinkSubprocessAdapter}. */
 export interface CreateLinkSubprocessAdapterOptions {
+  /** Track agent work through this adapter and limit its connection to the owning run. */
+  activity?: SubprocessAdapter['activity'];
   /** `metadata.runtime` on every handle. Default `'link'`. */
   runtime?: string;
 }
@@ -99,8 +101,13 @@ export function createLinkSubprocessAdapter(
     });
     const stream = await startOn(link, request);
     const now = nowIso();
+    const id = `subprocess-${crypto.randomUUID()}`;
+    release.set(id, async () => {
+      await stream.close().catch(() => undefined);
+      await link.close().catch(() => undefined);
+    });
     const spawned = live.add({
-      id: `subprocess-${crypto.randomUUID()}`,
+      id,
       status: 'running',
       startedAt: now,
       updatedAt: now,
@@ -112,11 +119,13 @@ export function createLinkSubprocessAdapter(
         cwd: request.cwd,
       },
     });
-    release.set(spawned.handle.id, async () => {
-      await stream.close().catch(() => undefined);
-      await link.close().catch(() => undefined);
-    });
-    void settle(spawned.handle.id, runToExit(stream, request.stdin));
+    if (!live.get(id)) {
+      return spawned;
+    }
+    void settle(
+      id,
+      runToExit(stream, request.stdin, (data) => live.output(id, data)),
+    );
     return spawned;
   }
 
@@ -136,6 +145,8 @@ export function createLinkSubprocessAdapter(
 
   return {
     open,
+    activity: options.activity,
+    subscribe: live.subscribe,
     async spawn(request) {
       if (request.kind === 'step') {
         throw new NoeticConfigError({
@@ -215,22 +226,32 @@ async function startOn(
  * Feed the command `stdin` (none is an empty input, as the local adapter
  * gives a command it does not capture) and read its stdout to the end.
  */
-async function runToExit(stream: ByteStream, stdin: string | undefined): Promise<Outcome> {
+async function runToExit(
+  stream: ByteStream,
+  stdin: string | undefined,
+  output: (data: string) => void,
+): Promise<Outcome> {
   // A command that exits without reading its input closes the pipe; that is its business.
   const fed = feed(stream.writable, stdin).catch(() => undefined);
   const decoder = new TextDecoder();
   let stdout = '';
   for await (const chunk of chunksOf(stream.readable)) {
-    stdout += decoder.decode(chunk, {
+    const data = decoder.decode(chunk, {
       stream: true,
     });
+    output(data);
+    if (stdin !== undefined) {
+      stdout += data;
+    }
   }
+  const tail = decoder.decode();
+  output(tail);
   await fed;
   return {
     ...(stdin === undefined
       ? {}
       : {
-          stdout: stdout + decoder.decode(),
+          stdout: stdout + tail,
         }),
     ...(stream.exited
       ? {

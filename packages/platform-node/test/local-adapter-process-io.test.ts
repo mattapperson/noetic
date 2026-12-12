@@ -21,6 +21,26 @@ function run(args: string[], stdin?: string) {
 }
 
 describe('local adapter process I/O', () => {
+  it('emits captured pipe data before settlement without granting terminal access', async () => {
+    const adapter = createLocalSubprocessAdapter();
+    const events: string[] = [];
+    adapter.subscribe?.((event) => events.push(event.type === 'output' ? event.data : event.type));
+    const { settled } = await adapter.spawn({
+      command: 'node',
+      args: [
+        '-e',
+        ECHO_UPPER,
+      ],
+      stdin: 'hello',
+    });
+    expect((await settled).capabilities?.attach).not.toBe(true);
+    expect(events).toEqual([
+      'started',
+      'HELLO',
+      'settled',
+    ]);
+  });
+
   it('writes stdin and settles with stdout as the result', async () => {
     const { settled } = await run(
       [

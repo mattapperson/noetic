@@ -242,6 +242,7 @@ export interface FakeAgentScript {
   loadRejects?: unknown;
   /** Runs before `session/new` answers, with the id it will answer: send early updates. */
   beforeNewSessionAnswer?: (conn: AgentSideConnection, sessionId: string) => Promise<void>;
+  beforeLoadSessionAnswer?: (conn: AgentSideConnection, sessionId: string) => Promise<void>;
   /** The `usage` the `session/prompt` answer reports. */
   usage?: acp.Usage;
   /** The `_meta` the `session/prompt` answer carries. */
@@ -313,6 +314,7 @@ export interface AcpTestRigOptions {
   capabilities?: AcpClientHost['capabilities'];
   fs?: MemoryFs;
   shell?: RecordingShell;
+  subprocesses?: AcpClientHost['subprocesses'];
   cwd?: string;
   signal?: AbortSignal;
   /** Additionally observe the agent's `fs/*` and `terminal/*` calls. */
@@ -363,6 +365,7 @@ export async function createAcpTestRig(opts: AcpTestRigOptions = {}): Promise<Ac
       },
       async loadSession(params) {
         calls.loadSession.push(params);
+        await script.beforeLoadSessionAnswer?.(conn, params.sessionId);
         if (script.loadRejects !== undefined) {
           throw script.loadRejects;
         }
@@ -430,6 +433,7 @@ export async function createAcpTestRig(opts: AcpTestRigOptions = {}): Promise<Ac
     fs,
     shell,
     threadId: 'thread-test',
+    subprocesses: opts.subprocesses,
     signal: opts.signal,
     capabilities: opts.capabilities,
     permissions: opts.policy,

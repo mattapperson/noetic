@@ -136,6 +136,18 @@ export interface SubprocessHandleMetadata extends Record<string, unknown> {
 
 /** @public A durable reference to a child, as `SubprocessAdapter.spawn()` reports it. */
 export interface SubprocessHandle {
+  /** Presentation and lineage, not authority to control the subprocess. */
+  activity?: {
+    kind: 'command' | 'agent' | 'monitor';
+    sessionId: string;
+    parentId?: string;
+    label: string;
+  };
+  /** Live controls advertised by the owner, never inferred from metadata. */
+  capabilities?: {
+    readonly stop: boolean;
+    readonly attach: boolean;
+  };
   id: string;
   status: SubprocessStatus;
   startedAt: string;
@@ -154,6 +166,42 @@ export interface SubprocessHandle {
 export interface SpawnedSubprocess {
   handle: SubprocessHandle;
   settled: Promise<SubprocessHandle>;
+}
+
+/** @public Deltas for live subscribers. Output is not retained on the handle. */
+export type SubprocessEvent =
+  | {
+      type: 'started' | 'updated' | 'settled';
+      handle: SubprocessHandle;
+    }
+  | {
+      type: 'output';
+      handle: SubprocessHandle;
+      data: string;
+    };
+
+/** @public Trusted controls supplied by the owner, separate from serializable data. */
+export interface SubprocessControls {
+  stop?: () => void | Promise<void>;
+  /** Opaque reference to a host PTY allocated at launch, not a grant to write. */
+  terminalId?: string;
+}
+
+/** @public The live subprocess table shared by adapters and their host. */
+export interface LiveHandles {
+  add(handle: SubprocessHandle, controls?: SubprocessControls): SpawnedSubprocess;
+  get(handleId: string): SubprocessHandle | undefined;
+  values(): IterableIterator<SubprocessHandle>;
+  /** Replace a live handle. Supplying controls replaces only its stop callback. */
+  update(handle: SubprocessHandle, controls?: Pick<SubprocessControls, 'stop'>): void;
+  /** Resolve settled and forget the handle. False for duplicate or late settlement. */
+  settle(handle: SubprocessHandle): boolean;
+  output(handleId: string, data: string): void;
+  subscribe(listener: (event: SubprocessEvent) => void): () => void;
+  /** Request cancellation. The producer still reports actual settlement. */
+  stop(handleId: string): Promise<boolean>;
+  /** Look up a host PTY. The host must still authorize attachment. */
+  attach(handleId: string): string | undefined;
 }
 
 //#endregion
@@ -204,6 +252,10 @@ export class SubprocessLaunchError extends Error {
  * it: `get`, `stop`, `pause`, and `resume` then treat the id as unknown.
  */
 export interface SubprocessAdapter {
+  /** Host activity for agents using this adapter, separate from native spawn controls. */
+  readonly activity?: LiveHandles;
+  /** Observe this adapter's live handle transitions, when supported. */
+  subscribe?: LiveHandles['subscribe'];
   /**
    * Dispatch a request and return its handle and settlement promise.
    * Use `SubprocessLaunchError` for a refusal known to precede acceptance.

@@ -8,7 +8,7 @@
  * therefore goes through the same shell adapter as first-party steps.
  */
 
-import type { ShellAdapter } from '@noetic-tools/types';
+import type { LiveHandles, ShellAdapter } from '@noetic-tools/types';
 
 //#region Types
 
@@ -26,6 +26,8 @@ export interface AcpTerminalExitStatus {
 
 /** @public Options for {@link TerminalRegistry.create}. */
 export interface CreateTerminalOptions {
+  sessionId?: string;
+  parentId?: string;
   command: string;
   args?: ReadonlyArray<string>;
   cwd?: string | null;
@@ -158,6 +160,7 @@ export class TerminalRegistry {
   constructor(
     private readonly shell: ShellAdapter,
     private readonly defaultCwd: string,
+    private readonly live?: LiveHandles,
   ) {}
 
   /** Start a command and return its handle id. */
@@ -190,21 +193,59 @@ export class TerminalRegistry {
 
   /** Drive one `exec` to completion, folding its output into the record. */
   private async run(record: TerminalRecord, opts: CreateTerminalOptions): Promise<void> {
+    const handle = opts.sessionId
+      ? this.live?.add(
+          {
+            id: `subprocess-${crypto.randomUUID()}`,
+            status: 'running',
+            startedAt: new Date().toISOString(),
+            activity: {
+              kind: 'command',
+              sessionId: opts.sessionId,
+              ...(opts.parentId
+                ? {
+                    parentId: opts.parentId,
+                  }
+                : {}),
+              label: opts.command,
+            },
+          },
+          {
+            stop: async () => {
+              await this.kill(record.id);
+            },
+          },
+        ).handle
+      : undefined;
+    const decoder = handle && new TextDecoder();
+    let streamed = false;
+    const append = (data: Buffer) => {
+      appendChunk(record, data);
+      if (handle && decoder) {
+        this.live?.output(
+          handle.id,
+          decoder.decode(data, {
+            stream: true,
+          }),
+        );
+      }
+    };
     try {
       const result = await this.shell.exec(buildCommandLine(opts.command, opts.args), {
         cwd: opts.cwd ?? this.defaultCwd,
         env: toEnvRecord(opts.env),
         signal: record.abort.signal,
         onData: (data) => {
-          appendChunk(record, data);
+          streamed ||= data.byteLength > 0;
+          append(data);
         },
       });
       // A shell adapter that buffers rather than streams reports its output
       // only here; append it when `onData` delivered nothing.
-      if (record.output.byteLength === 0) {
+      if (!streamed) {
         const combined = `${result.stdout}${result.stderr}`;
         if (combined.length > 0) {
-          appendChunk(record, Buffer.from(combined, 'utf8'));
+          append(Buffer.from(combined, 'utf8'));
         }
       }
       // `killed` is the authority, not how `exec` settled: the local adapter
@@ -217,6 +258,21 @@ export class TerminalRegistry {
           };
     } catch (error) {
       record.exitStatus = record.killed ? KILLED_STATUS : exitStatusFromError(error);
+    }
+    if (handle && decoder) {
+      this.live?.output(handle.id, decoder.decode());
+      this.live?.settle({
+        ...handle,
+        updatedAt: new Date().toISOString(),
+        status: record.killed
+          ? 'stopped'
+          : record.exitStatus.exitCode === 0
+            ? 'completed'
+            : 'failed',
+        metadata: {
+          ...record.exitStatus,
+        },
+      });
     }
   }
 

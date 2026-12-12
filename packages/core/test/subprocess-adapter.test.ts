@@ -4,6 +4,25 @@ import { createInMemorySubprocessAdapter } from '../src/adapters/in-memory-subpr
 import { AgentHarness } from '../src/harness/agent-harness';
 
 describe('createInMemorySubprocessAdapter', () => {
+  it('does not dispatch work stopped during the started event', async () => {
+    let dispatched = false;
+    const adapter = createInMemorySubprocessAdapter({
+      run: async () => {
+        dispatched = true;
+      },
+    });
+    adapter.subscribe?.((event) => {
+      if (event.type === 'started') {
+        void adapter.stop(event.handle.id);
+      }
+    });
+    const spawned = await adapter.spawn({
+      command: 'planner',
+    });
+    expect((await spawned.settled).status).toBe('stopped');
+    expect(dispatched).toBe(false);
+  });
+
   it('settles a finished handle and then forgets it', async () => {
     const adapter = createInMemorySubprocessAdapter();
     const { handle, settled } = await adapter.spawn({

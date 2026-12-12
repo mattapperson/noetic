@@ -158,6 +158,8 @@ interface SubprocessHandleMetadata extends Record<string, unknown> {
 }
 
 interface SubprocessHandle {
+  activity?: { kind: 'command' | 'agent' | 'monitor'; sessionId: string; parentId?: string; label: string };
+  capabilities?: { readonly stop: boolean; readonly attach: boolean };
   id: string;
   status: SubprocessStatus;
   startedAt: string;
@@ -182,12 +184,35 @@ interface SpawnedSubprocess {
   settled: Promise<SubprocessHandle>;
 }
 
+type SubprocessEvent =
+  | { type: 'started' | 'updated' | 'settled'; handle: SubprocessHandle }
+  | { type: 'output'; handle: SubprocessHandle; data: string };
+
+interface SubprocessControls {
+  stop?: () => void | Promise<void>;
+  terminalId?: string;
+}
+
+interface LiveHandles {
+  add(handle: SubprocessHandle, controls?: SubprocessControls): SpawnedSubprocess;
+  get(id: string): SubprocessHandle | undefined;
+  values(): IterableIterator<SubprocessHandle>;
+  update(handle: SubprocessHandle, controls?: Pick<SubprocessControls, 'stop'>): void;
+  settle(handle: SubprocessHandle): boolean;
+  output(id: string, data: string): void;
+  subscribe(listener: (event: SubprocessEvent) => void): () => void;
+  stop(id: string): Promise<boolean>;
+  attach(id: string): string | undefined;
+}
+
 /**
  * An adapter holds a handle only while its child runs. When the child
  * finishes, the adapter resolves `settled` and forgets the handle: `get`,
  * `stop`, `pause`, and `resume` then treat the id as unknown.
  */
 interface SubprocessAdapter {
+  readonly activity?: LiveHandles;
+  subscribe?(listener: (event: SubprocessEvent) => void): () => void;
   spawn(request: SubprocessRequest): Promise<SpawnedSubprocess>;
   /** A running handle, or null once it has finished or when unknown. */
   get(handleId: string): Promise<SubprocessHandle | null>;
@@ -219,6 +244,29 @@ interface SubprocessAdapter {
 }
 ```
 
+`createLiveHandles()` is the same table adapters use to pair a handle with
+its `settled` promise. `subscribe` observes `started`, `updated`, `output`
+and `settled` events, each with `handle`, plus `data` for output. Subscribe
+before launching to observe short-lived children. There is no replay; use
+`values()` for a live snapshot. Link adapters forward stdout and the local
+adapter forwards captured pipe output. An ignored stream stays ignored.
+
+Configure the harness's `environment.subprocess` adapter with an optional
+`activity` table for work reported by agents using that adapter (spec 27).
+Observe and control those handles through `activity`; the adapter's native
+`subscribe` and process controls remain scoped to its own spawned processes.
+
+For host-owned commands, agents and monitors, pass trusted controls separately
+to `live.add(handle, { stop, terminalId })`. Use a unique subprocess id, not
+the terminal id. A duplicate live id is an error. `live.stop(id)` requests
+cancellation; the producer calls `live.settle(finalHandle)` on actual exit.
+`live.update(handle, {})` revokes stop. Only a PTY allocated at launch can
+supply a terminal id. `live.attach(id)` returns that opaque reference for the
+host to authorize, not a stream or a write grant. Metadata and serialized
+capabilities never restore controls. Settlement forgets both controls and
+the handle. A monitor or provider-owned activity can be observed without
+either control by passing `{}`.
+
 An adapter can reject with `SubprocessLaunchError` when it knows the request
 did not start. A `runCode` step can retry that launch within its attempt
 budget. A generic rejection leaves acceptance uncertain, so the runtime
@@ -242,6 +290,7 @@ A `step` request needs the Noetic runtime and the program's code where it runs. 
 
 `createInMemorySubprocessAdapter(opts?)` is the default test double. It dispatches step requests through the in-process execute pipeline via a closure the interpreter attaches to the request, records the handle in memory, and settles synchronously on the microtask queue. Options:
 
+- `activity?: LiveHandles` — track agent work for the owning run, separately from native spawns.
 - `open?: SubprocessOpen` — the adapter's `open`. Without it the adapter has none, so an ACP agent cannot run through it (`27-acp-agent-steps` § The subprocess adapter). A test gives it `loopbackLink(toAgent)` from `@noetic-tools/acp`.
 - `storage?: StorageAdapter` — when supplied, the adapter persists handle manifests through the store so `listLive()` survives adapter re-creation within the process lifetime. `reattach()` is implemented as an idempotent replay of the persisted step request; "reattach" here is honestly a test-double semantic rather than a process resume, consistent with the adapter's role as the default in-process backend.
 - `metadataInjector?: (request: SubprocessRequest) => Partial<SubprocessHandleMetadata>` — test ergonomics hook. The returned fields are merged onto `handle.metadata` before the caller sees it, so unit tests can stamp `taskRole`, `taskId`, etc. without mutating the request surface.
@@ -249,10 +298,11 @@ A `step` request needs the Noetic runtime and the program's code where it runs. 
 `createLocalSubprocessAdapter(opts?)` is the OS-child-process backend. Internals: `node:child_process.spawn` for process lifecycle, POSIX signals for pause/resume, `ps -p <pid> -o lstart=` for `pidStarttime` identity, and unix-domain sockets with length-prefixed JSON framing for typed IPC. Options:
 
 - `storage?: StorageAdapter` — durable handle manifests. When set, every `spawn()` writes `{handleId, pid, pidStarttime, socketPath, cwd, stepId, serializedInput, executionId, metadata}` through the store; `reattach(handleId)` reads the manifest, verifies `pidStarttime` has not drifted (pid reuse), and returns a rehydrated handle; `listLive()` scans the manifest prefix and filters by liveness. Without storage, `listLive()` returns the empty set and `reattach()` returns null (no durability).
+- `activity?: LiveHandles` — track agent work for the owning run. Tracked agents request stop on host exit and do not reattach.
 - `signaller?: ProcessSignaller` — injection seam for testing signal delivery.
 - `keeper?`, `detachedTimeoutMs?`, `wrap?`, `onStderr?`, `onLaunch?`, `agentId?` — shape the processes its `open` holds (`27-acp-agent-steps` § The subprocess adapter, § A local agent outlives its host). Its links come from `openLocalLink` in `@noetic-tools/acp/stdio`, which is why `@noetic-tools/platform-node` depends on `@noetic-tools/acp`.
 
-`createLinkSubprocessAdapter(open, { runtime? })` builds an adapter from `open` alone, for a place reached only through a link. `createRunnerSubprocessAdapter(dial)` is that adapter over a remote runner: `dial` opens one `FrameLink` per link, and the frames are the contract in `@noetic-tools/types` (`HostFrame`, `RunnerFrame`), so core never imports `@noetic-tools/acp`, which serves the runner's other end.
+`createLinkSubprocessAdapter(open, { runtime?, activity? })` builds an adapter from `open` alone, for a place reached only through a link. Its optional `activity: LiveHandles` tracks agent work for the owning run. `createRunnerSubprocessAdapter(dial)` uses that adapter over a remote runner but does not expose `activity`: `dial` opens one `FrameLink` per link, and the frames are the contract in `@noetic-tools/types` (`HostFrame`, `RunnerFrame`), so core never imports `@noetic-tools/acp`, which serves the runner's other end.
 
 The adapter is threaded through the harness: `AgentHarness.subprocess` → `Context.subprocess`. Each is the default subprocess adapter; the others a harness names are reached through `adapters` (§ Named Adapters).
 

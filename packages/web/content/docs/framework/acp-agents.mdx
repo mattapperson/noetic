@@ -102,9 +102,11 @@ Every preset accepts `command`, `args`, and `env` overrides, `subprocess` — th
 
 ### When your host process dies
 
-An agent on the local adapter does not die with your host. Each one runs through a small *keeper* process that holds its stdio, so if your host crashes, is killed, or gets Ctrl-C mid-turn, the agent keeps working. Its updates, the requests it is waiting on (a permission prompt, a file read), and its tool calls are held until a host reattaches.
+By default, the local adapter runs an agent through a small *keeper* process that holds its stdio. If the host dies mid-turn, the agent can keep working. The keeper holds updates, pending requests, and tool calls until a host reattaches.
 
-On a [durable](/docs/framework/durability) run, resuming the run reattaches. The resumed step reaches the same agent, gets its live session back (modes and config options included), and collects the turn that was running. Every update of that turn streams again as the step's output, from the first, and requests the agent is still waiting on are answered by the new host's policy and handlers. The step's result is that turn's result. The keeper also keeps the answer after delivering it, so a host that dies before saving the step leaves the answer for the next attachment. The step prompts only when the keeper confirms the session is idle. A leased turn whose recoverable link drops returns `cut.reason: 'acp_link_lost'` and wakes to collect the same prompt.
+**Tracked agents are different.** When the selected subprocess adapter has `activity` enabled, the harness requests `whenHostExits: 'stop'` and does not save a reattach handle. An interrupted job cannot recover that agent. See [When the host dies mid-step](#when-the-host-dies-mid-step).
+
+On a [durable](/docs/framework/durability) run with a saved reattach handle, resuming the run reattaches. The resumed step reaches the same agent, gets its live session back (modes and config options included), and collects the turn that was running. Every update of that turn streams again as the step's output, from the first, and requests the agent is still waiting on are answered by the new host's policy and handlers. The step's result is that turn's result. The keeper also keeps the answer after delivering it, so a host that dies before saving the step leaves the answer for the next attachment. The step prompts only when the keeper confirms the session is idle. A leased turn whose recoverable link drops returns `cut.reason: 'acp_link_lost'` and wakes to collect the same prompt.
 
 ```ts
 import { AgentHarness } from '@noetic-tools/core';
@@ -373,6 +375,10 @@ An agent's subagents run in their own child sessions, and each shows up as a [ne
 
 `agent_started` names the call that started the subagent (`callId`) when the agent's first message to it carries one of the turn's call ids, as Claude Code's does, and that message arrives as the nested agent's input: a scoped user message on `item_appended`. When the agent lets a client stop one subagent alone (`cancellable`), `harness.stopAgent(scope.id)` stops it while the turn goes on; it answers false once the subagent has stopped (`agent_status` `idle`), when the session can no longer reach it, or once the agent has answered the turn. It reaches only turns running in this process. The subagent's input is shown once, as it stands when the subagent starts on it.
 
+A connection rejects duplicate session IDs and ignores announcements that would create a cycle, adopt an active root, or move a child between roots. During a history load it also ignores traffic from conflicting IDs and their descendants. Only live announcements can grant cancellation. Omitting `capabilities` preserves a grant; `capabilities: null` revokes it.
+
+With adapter activity enabled, a new child can appear as running even if the provider sends no state. If the provider never reports completion, the handle settles as `stale` when the connection forgets the child or closes. After replay or idle, metadata alone does not restart the handle.
+
 ## Giving the agent your tools
 
 Pass the same `tool()` definitions a `callModel` step takes. The agent calls them over MCP, and each call runs the same path a model's tool call does: the `beforeToolCall` layers, input validation, `needsApproval` and the harness approver, execution, the result item, its `tool_call_started` / `tool_call_completed` events, and its `tool.call` span. The agent gets the exact string a model would.
@@ -455,7 +461,7 @@ A connection owns a live agent process, so **keeping one is never inferred**. `s
 |---|---|
 | `'step'` (default) | closed when the step finishes |
 | `'run'` | kept for the rest of the root run, then closed for you |
-| `'harness'` | kept until you call `harness.close()` — nothing closes it for you |
+| `'harness'` | kept until `harness.close()`, or until the run ends if the selected subprocess adapter has `activity` enabled |
 
 `session.reuse` shares a kept connection under an id, so later steps take their turns against the same agent:
 
@@ -487,7 +493,9 @@ A session lives on one set of adapters. Steps that share a key share a connectio
 
 ### Keeping an agent warm across runs
 
-`keepAlive: 'harness'` opts out of automatic collection entirely, for a long-lived harness that wants one warm coding agent across several turns of a conversation:
+If you configure the harness with `environment: { subprocess: createLocalSubprocessAdapter({ activity }) }`, the connection belongs to the run. Steps can share it within that run, but the harness closes it on success, failure, or cancellation, even with `keepAlive: 'harness'`.
+
+Without `activity` on the selected adapter, you can use `keepAlive: 'harness'` to keep one coding agent warm across runs:
 
 ```ts
 import { AgentHarness, step } from '@noetic-tools/core';
@@ -511,7 +519,7 @@ try {
 }
 ```
 
-Nothing closes a `'harness'` session for you. An undisposed connection keeps its agent process running, which keeps your host process from exiting — so own it deliberately, ideally in a `finally`.
+Close a connection kept across runs with `harness.close()` in a `finally` block. Otherwise its agent process can keep the host from exiting.
 
 Two more things to know about sharing a session:
 
@@ -522,9 +530,19 @@ Two more things to know about sharing a session:
 
 ### When the host dies mid-step
 
-A [durable](/docs/framework/durability) ACP step records the session and
-reattach handle before sending the prompt, then keeps them until the step
-ledger records the result. When an agent or machine is gone and the
+A [durable](/docs/framework/durability) ACP step records the session before
+sending the prompt. If the step supports recovery, it also saves a reattach
+handle until the step ledger records the result. An activity-enabled adapter
+requests stop on host exit and disables reattachment. If its link drops after
+dispatch, the step reports `acp_outcome_unknown` rather than scheduling a retry.
+
+Before enabling `activity` on an existing deployment, finish pending runs
+with the original adapter or use the original host's saved handle to reconnect
+and close the keeper. Changing adapters does not stop an older detached agent.
+A tracked job closes its own agent even after lease loss because it never
+shares a recovery handle with a replacement host.
+
+When an agent or machine is gone and the
 original prompt may have run, the step reports `acp_outcome_unknown`.
 A raw custom transport without keeper support and an interrupted
 `session.reuse` step have the same limit. Check any external state the
@@ -543,7 +561,7 @@ replacement can send it. When it cannot establish the outcome, the step reports
 
 A step reattaches only through the subprocess adapter that started its agent. The step stores that adapter's name with the session, and a resumed step that now resolves to another name fails with `ACP_SESSION_ADAPTER_CONFLICT` without attaching anywhere, since the agent may still be working where it was started. That covers a step or preset that names another adapter, a default that moved to another entry, and an entry you renamed. Resume with the same name to take the turn.
 
-The check compares names, because a name is all the stored record holds. If you keep a name and put a different adapter behind it between runs, the step is not stopped: it reattaches through whatever the name now gives, and that adapter decides what the stored handle means to it. Keep a name on the adapter that started the agents still running under it.
+The check compares names, not adapter instances. Keep the same adapter behind the name between runs. A replacement adapter decides what the stored handle means to it; enabling `activity` on that adapter prevents reattachment even if the name matches.
 
 A tool call that is held, because it needs approval and no approver is set, or because the tool returned `hold()`, waits inside the agent's turn until a decision passed to `harness.execute()` answers it. The turn stays live while it waits, since the agent's process is waiting on the call.
 
@@ -838,7 +856,7 @@ NOETIC_ACP_RUNNER_TOKEN=… npx @noetic-tools/acp serve --host 0.0.0.0 --port 70
 npx @noetic-tools/acp serve --stdio
 ```
 
-A runner keeps its agents too. When your host dies, or its connection to the runner drops (an ssh session ends, the network goes), the agent keeps working beside the runner, and a resumed run reconnects to it over a new connection — to the same WebSocket runner, or through a new `--stdio` runner — and takes the turn over exactly as it does locally. `--detached-timeout <ms>` bounds how long a kept agent may wait for a host (no limit by default); `killAgentsOnExit` stops it with the host instead.
+By default, a runner keeps its agents too. When the host connection drops, a recoverable agent keeps working beside the runner. A resumed run reconnects to the same WebSocket runner or through a new `--stdio` runner. `--detached-timeout <ms>` bounds how long a kept agent may wait for a host (no limit by default). Use `killAgentsOnExit` to request stop on host exit. The runner factories do not accept `activity`.
 
 Over its one channel the runner starts the agent with the preset's launch settings, starts MCP servers beside it, and serves your tools to it on its own loopback port, forwarding each request back to the tool bridge on your host. The agent needs no route back to you, and every WebSocket upgrade must carry the runner's token. `--cwd` sets the working directory for a start that names none. The step's `cwd` must exist where the runner runs.
 

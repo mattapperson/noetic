@@ -109,6 +109,18 @@ const harness = new AgentHarness({
 | `secrets` | `SecretResolver` | `undefined` | Resolves `secret('name')` values immediately before a connection call is sent. See [Connections](/docs/framework/connections#values). |
 | `artifacts` | `ArtifactStore` | in-memory | Where binary content — screenshots, recordings, verification runs — is stored. Pass `createFileArtifactStore({ dir })` from [`@noetic-tools/platform-node`](/docs/framework/platform-packages#file-artifact-store) for disk. |
 
+### Live subprocesses
+
+To track agent work, pass `activity: createLiveHandles()` to the local, in-memory, or link subprocess adapter in `environment.subprocess`. The selected adapter owns the configuration, not the step. Tracked connections can span turns within a run, but cannot outlive it or reattach after interruption.
+
+`activity.subscribe(listener)` returns an unsubscribe function. Events carry a handle and a type (`started`, `updated`, `output`, or `settled`); output also includes `data`. Use `activity.values()` for a current snapshot. Native spawns have a separate stream on `adapter.subscribe?.(listener)`.
+
+Child commands use the root session ID and their issuing agent's handle ID. If a provider announces a child without reporting completion, it stays `running` until a terminal update arrives or the connection forgets it. In the latter case it settles as `stale`, not successful. A prompt ending is not proof that the child exited.
+
+Hosts can register a monitor or command with `activity.add(handle, { stop, terminalId })`. `activity.stop(id)` requests cancellation; the owner reports completion with `settle`. Only a host PTY allocated at launch can supply an opaque ID for `activity.attach(id)`. Authorize access separately.
+
+**Upgrading:** `add` now throws on a duplicate live ID. Use `update` to modify a running handle. Custom `LiveHandles` implementations must now implement `output`, `subscribe`, `stop`, and `attach`, or use `createLiveHandles()` from `@noetic-tools/core`.
+
 ### Named adapters
 
 `fs`, `shell` and `subprocess` each take one adapter, or several by name: a laptop and a build host, a checkout and a scratch directory. Each named adapter may carry a `displayName` and a `description`. With several, mark exactly one `default: true`.

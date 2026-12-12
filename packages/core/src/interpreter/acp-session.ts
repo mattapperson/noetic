@@ -211,7 +211,7 @@ export function assertReuseIsKeptAlive<TContext, I, O>(step: StepAcpAgent<TConte
   throw new NoeticConfigError({
     code: 'ACP_REUSE_WITHOUT_KEEPALIVE',
     message: `step.acpAgent(${JSON.stringify(step.id)}) sets session.reuse '${policy.reuse}' but leaves keepAlive at 'step', so the connection closes before any other step can share it.`,
-    hint: "Add `keepAlive: 'run'` to share the connection for the rest of the run, or `keepAlive: 'harness'` to keep it past the run and close it yourself with `harness.close()`.",
+    hint: "Use `keepAlive: 'run'` to share the connection within a run. Without adapter activity, `keepAlive: 'harness'` keeps it across runs until `harness.close()`. Activity-enabled adapters cap both at the run.",
   });
 }
 
@@ -267,7 +267,8 @@ export async function openSession<TContext, I, O>(opts: {
       ? opts.baseCtx.namespaceBoundaryId
       : undefined;
   const requested = keepAliveOf(opts.step.session);
-  const keepAlive: AcpKeepAlive = boundary && requested === 'harness' ? 'run' : requested;
+  const runOwned = boundary !== undefined || opts.host.subprocesses !== undefined;
+  const keepAlive: AcpKeepAlive = runOwned && requested === 'harness' ? 'run' : requested;
   const reuseKey = opts.step.session?.reuse;
   const parts = {
     keepAlive,
@@ -288,10 +289,10 @@ export async function openSession<TContext, I, O>(opts: {
   const key = store.keyFor(parts);
 
   const { live, fresh } = await store.acquire(key, parts, async () => {
-    const connectOptions = {
+    const connectOptions: AcpConnectOptions = {
       host: opts.host,
       signal: abortSignalOf(opts.baseCtx),
-      whenHostExits: whenHostExitsOf(opts.baseCtx),
+      whenHostExits: opts.host.subprocesses ? 'stop' : whenHostExitsOf(opts.baseCtx),
       subprocess: {
         adapters: opts.baseCtx.adapters.subprocess,
         name: opts.step.subprocess,

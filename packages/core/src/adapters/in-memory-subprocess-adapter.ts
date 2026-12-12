@@ -106,7 +106,14 @@ export function createInMemorySubprocessAdapter(
       updatedAt: now,
       metadata: injectMetadata(request, buildStepMetadata(request)),
     });
+    if (!live.get(spawned.handle.id)) {
+      return spawned;
+    }
     await persistIfDurable(request, spawned.handle);
+    if (!live.get(spawned.handle.id)) {
+      await clearIfDurable(spawned.handle.id);
+      return spawned;
+    }
     void completeStepRun({
       request,
       handle: spawned.handle,
@@ -126,6 +133,9 @@ export function createInMemorySubprocessAdapter(
       updatedAt: now,
       metadata: injectMetadata(request, buildProcessMetadata(request)),
     });
+    if (!live.get(spawned.handle.id)) {
+      return spawned;
+    }
     void completeProcessRun({
       request,
       handle: spawned.handle,
@@ -161,6 +171,8 @@ export function createInMemorySubprocessAdapter(
 
   // Steps run through the caller's local executor, in this process.
   return markInProcess({
+    activity: options.activity,
+    subscribe: live.subscribe,
     ...(options.open
       ? {
           open: options.open,
@@ -249,7 +261,7 @@ export function createInMemorySubprocessAdapter(
       if (!manifest) {
         return null;
       }
-      return live.add(handleFromManifest(manifest)).handle;
+      return live.get(handleId) ?? live.add(handleFromManifest(manifest)).handle;
     },
     async listLive() {
       const found = new Map<string, SubprocessHandle>();

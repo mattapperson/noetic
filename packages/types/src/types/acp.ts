@@ -29,6 +29,7 @@ import type {
   AcpReattachHandle,
   AcpTransport,
   AcpWhenHostExits,
+  LiveHandles,
   Spawn,
   SubprocessChoice,
 } from './subprocess-adapter';
@@ -320,6 +321,8 @@ export interface AcpClientActivity {
  * @public
  */
 export interface AcpClientHost {
+  /** Connection-scoped live handles for client terminals and announced child agents. */
+  readonly subprocesses?: LiveHandles;
   /** Working directory for the session (resolved from `ctx.cwdState.cwd`). */
   readonly cwd: string;
   readonly fs: FsAdapter;
@@ -832,7 +835,7 @@ export const AcpKeepAlive = {
   Step: 'step',
   /** Kept for the rest of the root run, then closed by the harness. */
   Run: 'run',
-  /** Kept until `harness.close()`. Nothing closes it for you. */
+  /** Kept until `harness.close()`, capped at `run` for activity-enabled subprocess adapters. */
   Harness: 'harness',
 } as const;
 
@@ -856,9 +859,10 @@ export interface AcpSessionPolicy {
    * connection is closed as soon as the step finishes, so nothing is
    * maintained unless the step says so.
    *
-   * `'harness'` hands ownership to the caller — the runtime will not close it,
-   * and an undisposed connection keeps the host process from exiting. Call
-   * `harness.close()` when the work is done.
+   * With an activity-enabled subprocess adapter, `'harness'` is capped at
+   * `'run'`: the owning job closes the connection on every outcome. Otherwise
+   * `'harness'` hands ownership to the caller. Call `harness.close()` when
+   * done, since an undisposed connection can keep the host process running.
    */
   keepAlive?: AcpKeepAlive;
   /**

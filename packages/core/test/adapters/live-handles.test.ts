@@ -11,6 +11,90 @@ function running(id: string): SubprocessHandle {
 }
 
 describe('createLiveHandles', () => {
+  it('keeps launch controls separate from metadata and drops them at settlement', async () => {
+    const live = createLiveHandles();
+    const events: string[] = [];
+    const unsubscribe = live.subscribe((event) =>
+      events.push(event.type === 'output' ? event.data : event.type),
+    );
+    const fake = {
+      ...running('fake'),
+      metadata: {
+        terminalId: 'forged',
+      },
+      capabilities: {
+        stop: true,
+        attach: true,
+      },
+    };
+    live.add(fake);
+    expect(live.attach('fake')).toBeUndefined();
+    expect(await live.stop('fake')).toBe(false);
+    expect(live.get('fake')?.capabilities?.attach).toBe(false);
+    let stops = 0;
+    const { handle, settled } = live.add(running('real'), {
+      terminalId: 'trm_1',
+      stop: () => {
+        stops++;
+      },
+    });
+    expect(live.attach(handle.id)).toBe('trm_1');
+    live.output(handle.id, 'hello');
+    await Promise.all([
+      live.stop(handle.id),
+      live.stop(handle.id),
+    ]);
+    expect(stops).toBe(1);
+    live.update(handle, {});
+    expect(await live.stop(handle.id)).toBe(false);
+    expect(live.attach(handle.id)).toBe('trm_1');
+    live.settle({
+      ...handle,
+      status: 'stopped',
+    });
+    expect((await settled).capabilities).toEqual({
+      stop: false,
+      attach: false,
+    });
+    expect(live.attach(handle.id)).toBeUndefined();
+    live.output(handle.id, 'late');
+    unsubscribe();
+    live.settle({
+      ...fake,
+      status: 'stale',
+    });
+    expect(events).toEqual([
+      'started',
+      'started',
+      'hello',
+      'updated',
+      'settled',
+    ]);
+  });
+
+  it('does not orphan settlement or transfer a pending stop to another handle', async () => {
+    const live = createLiveHandles();
+    let calls = 0;
+    const stop = () => {
+      calls++;
+    };
+    const { handle, settled } = live.add(running('one'), {
+      stop,
+    });
+    expect(() => live.add(handle)).toThrow();
+    const pending = live.stop('one');
+    live.settle({
+      ...handle,
+      status: 'completed',
+    });
+    live.add(running('one'), {
+      stop,
+    });
+    expect(await pending).toBe(false);
+    expect((await settled).status).toBe('completed');
+    expect(calls).toBe(0);
+  });
+
   it('holds an added handle until it settles', () => {
     const live = createLiveHandles();
     const { handle } = live.add(running('a'));
