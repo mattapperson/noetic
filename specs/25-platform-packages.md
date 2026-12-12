@@ -96,6 +96,8 @@ Peer dependencies: none. Runtime imports: Node built-ins (`node:fs/promises`, `n
 
 `createLocalSubprocessAdapter(options?)` does all three jobs of a subprocess adapter on this machine: it runs `step` requests, runs `process` requests, and has `open`. Its `keeper`, `detachedTimeoutMs`, `wrap`, `onStderr`, `onLaunch` and `agentId` options shape what `open` holds. It is the adapter a Node harness names to run ACP agents: `environment: { subprocess: createLocalSubprocessAdapter() }`.
 
+The local adapter accepts `activity: createLiveHandles()` for run-owned ACP activity (spec 27). Native `spawn` events use the adapter's `subscribe` independently. The runner factories do not take `activity`.
+
 `createWebSocketSubprocessAdapter({ url, token, ca? })` and `createCommandSubprocessAdapter({ command, args, env? })` are core's `createRunnerSubprocessAdapter` over a link they open: a `ws` socket whose upgrade carries the bearer token (TLS off the loopback interface), or the stdio of a command that starts the runner (`ssh host …`, `docker exec -i …`).
 
 ### `@noetic/platform-browser`

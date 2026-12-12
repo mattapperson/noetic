@@ -29,6 +29,8 @@ import {
   SteeringAction,
 } from '@noetic-tools/types';
 import { z } from 'zod';
+import { createInMemorySubprocessAdapter } from '../../src/adapters/in-memory-subprocess-adapter';
+import { createLiveHandles } from '../../src/adapters/live-handles';
 import { inParallel } from '../../src/builders/control-flow-builders';
 import { spawn } from '../../src/builders/spawn-builder';
 import { runCode, step } from '../../src/builders/step-builders';
@@ -241,12 +243,23 @@ function keptAgent(opts: {
   };
 }
 
-function harnessOn(storage: StorageAdapter, killAgentsOnExit?: boolean): AgentHarness {
+function harnessOn(
+  storage: StorageAdapter,
+  killAgentsOnExit?: boolean,
+  activity?: ReturnType<typeof createLiveHandles>,
+): AgentHarness {
   return new AgentHarness({
     name: 'acp-reattach',
     params: {},
     killAgentsOnExit,
     environment: {
+      ...(activity
+        ? {
+            subprocess: createInMemorySubprocessAdapter({
+              activity,
+            }),
+          }
+        : {}),
       storage: {
         adapter: storage,
       },
@@ -1067,6 +1080,46 @@ it.each([
   await harness.close();
 });
 
+it.each([
+  'rpc-error',
+  'link-lost',
+] as const)('closes a job-owned agent without scheduling recovery after %s', async (first) => {
+  const harness = harnessOn(createInMemoryStorage(), undefined, createLiveHandles());
+  const log = seen();
+  let closes = 0;
+  const agent = keptAgent({
+    seen: log,
+    first,
+    onClose: () => {
+      closes++;
+    },
+  });
+  try {
+    await expect(
+      harness.run(
+        {
+          ...coder(agent),
+          session: {
+            keepAlive: 'harness',
+          },
+        },
+        '',
+        harness.createContext(),
+      ),
+    ).rejects.toMatchObject({
+      noeticError: {
+        kind: 'acp_outcome_unknown',
+      },
+    });
+    expect(log.connects[0]?.whenHostExits).toBe('stop');
+    expect(log.prompts).toHaveLength(1);
+    expect(log.released).toEqual([]);
+    expect(closes).toBe(1);
+  } finally {
+    await harness.close();
+  }
+});
+
 it('does not retry an ACP internal error after dispatch', async () => {
   const harness = new AgentHarness({
     name: 'rpc-failure',
@@ -1181,6 +1234,83 @@ it.each([
     expect(log.released).toEqual([
       'detached',
     ]);
+  } finally {
+    await harness.close();
+  }
+});
+
+it('closes an unrecoverable tracked agent when its lease expires after dispatch', async () => {
+  const log = seen();
+  let now = 100;
+  let closes = 0;
+  const harness = new AgentHarness({
+    name: 'tracked-lease',
+    params: {},
+    agentGraph: coder(
+      keptAgent({
+        seen: log,
+        first: 'answered',
+        async onPrompt() {
+          now += 60000;
+        },
+        onClose() {
+          closes++;
+        },
+      }),
+    ),
+    environment: {
+      subprocess: createInMemorySubprocessAdapter({
+        activity: createLiveHandles(),
+      }),
+      storage: {
+        adapter: createInMemoryStorage({
+          swap: true,
+        }),
+        lease: {
+          now: () => now,
+        },
+      },
+    },
+  });
+  const scope = {
+    threadId: 'thread',
+    messageId: 'first',
+  };
+  try {
+    await harness.execute('begin', scope);
+    expect((await harness.getAgentResponse(scope)).cut?.reason).toBe('lease_lost');
+    expect(log.prompts).toHaveLength(1);
+    expect(log.released).toEqual([]);
+    expect(closes).toBe(1);
+  } finally {
+    await harness.close();
+  }
+});
+
+it('does not claim a previously recoverable agent after enabling activity', async () => {
+  const storage = createInMemoryStorage();
+  const executionId = await cutOff(storage, seen());
+  const harness = harnessOn(storage, undefined, createLiveHandles());
+  const log = seen();
+  try {
+    const ctx = await harness.restore(executionId);
+    assert(ctx);
+    await expect(
+      harness.run(
+        coder(
+          keptAgent({
+            seen: log,
+          }),
+        ),
+        '',
+        ctx,
+      ),
+    ).rejects.toMatchObject({
+      noeticError: {
+        kind: 'acp_outcome_unknown',
+      },
+    });
+    expect(log.connects).toEqual([]);
   } finally {
     await harness.close();
   }

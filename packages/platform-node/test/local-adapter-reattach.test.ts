@@ -14,6 +14,7 @@
 import { afterEach, describe, expect, it } from 'bun:test';
 import type { SubprocessHandle } from '@noetic-tools/core';
 import { createInMemoryStorage } from '@noetic-tools/core';
+import { loadLocalManifest } from '../src/local-subprocess/manifest-persistence';
 import {
   createLocalSubprocessAdapter,
   defaultProcessSignaller,
@@ -57,6 +58,49 @@ async function spawnLongLivedBunChild(
 }
 
 describe('local adapter durability + reattach', () => {
+  it('orders a stop after an in-flight manifest write', async () => {
+    const storage = createInMemoryStorage();
+    const write = Promise.withResolvers<void>();
+    const adapter = createLocalSubprocessAdapter({
+      storage: {
+        ...storage,
+        async set(key, value) {
+          await write.promise;
+          await storage.set(key, value);
+        },
+      },
+    });
+    let stopped: Promise<unknown> | undefined;
+    adapter.subscribe?.((event) => {
+      if (event.type === 'started') {
+        stopped = Promise.resolve().then(() => adapter.stop(event.handle.id));
+      }
+    });
+    const launched = spawnLongLivedBunChild(adapter);
+    await Promise.resolve();
+    write.resolve();
+    const handle = await launched;
+    await stopped;
+    expect(await loadLocalManifest(storage, handle.id)).toBeNull();
+  });
+
+  it('does not persist a child stopped by the started subscriber', async () => {
+    const storage = createInMemoryStorage();
+    const adapter = createLocalSubprocessAdapter({
+      storage,
+    });
+    let stopped: Promise<unknown> | undefined;
+    adapter.subscribe?.((event) => {
+      if (event.type === 'started') {
+        stopped = adapter.stop(event.handle.id);
+      }
+    });
+    const handle = await spawnLongLivedBunChild(adapter);
+    await stopped;
+    expect(await adapter.get(handle.id)).toBeNull();
+    expect(await loadLocalManifest(storage, handle.id)).toBeNull();
+  });
+
   it('without storage: reattach returns null and listLive only sees in-memory handles', async () => {
     const adapter = createLocalSubprocessAdapter();
     expect(await adapter.reattach('nothing')).toBeNull();

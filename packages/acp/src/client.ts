@@ -101,6 +101,12 @@ export interface NoeticAcpClientOptions {
    * having to wrap (and thereby copy) the host.
    */
   onNotify: (notification: acp.SessionNotification) => void;
+  terminalLineage?: (sessionId: string) =>
+    | {
+        sessionId: string;
+        parentId?: string;
+      }
+    | undefined;
   /** Recognizes this agent's permission requests for bridged tools. */
   permitsBridged?: BridgedPermissionCheck;
 }
@@ -115,6 +121,7 @@ export class NoeticAcpClient implements acp.Client {
   private readonly host: AcpClientHost;
   private readonly onNotify: (notification: acp.SessionNotification) => void;
   private readonly terminals: TerminalRegistry;
+  private readonly terminalLineage: NoeticAcpClientOptions['terminalLineage'];
   /** Each `tool_call` the agent announced, by id, to recognize bridged calls. */
   private readonly announced = new Map<string, acp.RequestPermissionRequest['toolCall']>();
   private readonly permitsBridged?: BridgedPermissionCheck;
@@ -123,7 +130,8 @@ export class NoeticAcpClient implements acp.Client {
     this.permitsBridged = opts.permitsBridged;
     this.host = opts.host;
     this.onNotify = opts.onNotify;
-    this.terminals = new TerminalRegistry(opts.host.shell, opts.host.cwd);
+    this.terminalLineage = opts.terminalLineage;
+    this.terminals = new TerminalRegistry(opts.host.shell, opts.host.cwd, opts.host.subprocesses);
   }
 
   /**
@@ -319,6 +327,7 @@ export class NoeticAcpClient implements acp.Client {
         }
         return {
           terminalId: this.terminals.create({
+            ...this.terminalLineage?.(params.sessionId),
             command: params.command,
             args: params.args,
             cwd: params.cwd,

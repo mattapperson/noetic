@@ -429,7 +429,6 @@ async function runAcpStep<TContext, I, O>(params: {
       }),
   });
   const resumeId = recorded?.sessionId;
-  const reattach = recorded?.reattach;
   const fingerprint = recorded?.fingerprint;
   // `session/load` replays the session's conversation as updates. They are the
   // agent's history, not this turn's work: they reach raw-event consumers
@@ -482,7 +481,9 @@ async function runAcpStep<TContext, I, O>(params: {
   const host = buildHost({
     ...bindingFor(bridge),
     cwd,
+    subprocess: adapters.subprocess,
   });
+  const reattach = host.subprocesses ? undefined : recorded?.reattach;
 
   reloading =
     resumeId === undefined &&
@@ -549,7 +550,8 @@ async function runAcpStep<TContext, I, O>(params: {
   turnError.cancel = () => resolution.live.session.cancel();
   const { connection, session } = resolution.live;
   // A shared session's last answer may belong to another step.
-  const handle = step.session?.reuse ? undefined : connection.reattach;
+  const recoveryHandle =
+    step.session?.reuse || resolution.live.host.subprocesses ? undefined : connection.reattach;
   ledger?.noteEffect(position);
   scope.onRecorded(async (stored) => {
     const owns = await ledger?.verifyHeld().then(
@@ -558,7 +560,7 @@ async function runAcpStep<TContext, I, O>(params: {
     );
     if (
       sessions &&
-      handle &&
+      recoveryHandle &&
       connection.detach &&
       (owns === false || (!stored && (!baseCtx.aborted || wasCut(baseCtx))))
     ) {
@@ -584,7 +586,7 @@ async function runAcpStep<TContext, I, O>(params: {
       bridgePath,
       stableCalls: true,
       ...prompt,
-      reattach: handle ?? recorded?.reattach,
+      reattach: recoveryHandle ?? reattach,
       fingerprint: session.fingerprint ?? recorded?.fingerprint,
       subprocess: adapters.subprocess,
     });
@@ -614,8 +616,12 @@ async function runAcpStep<TContext, I, O>(params: {
     prompt,
     bridgePath,
     sessions,
-    keepPromptId: sessions !== undefined && (handle ?? recorded?.reattach) !== undefined,
-    recovery: sessions ? (handle && connection.detach ? 'reattach' : 'unavailable') : undefined,
+    keepPromptId: sessions !== undefined && (recoveryHandle ?? reattach) !== undefined,
+    recovery: sessions
+      ? recoveryHandle && connection.detach
+        ? 'reattach'
+        : 'unavailable'
+      : undefined,
     collectRequired: transcript.collectRequired,
     promptText,
     priorHistory: transcript.history(resolution.loaded),

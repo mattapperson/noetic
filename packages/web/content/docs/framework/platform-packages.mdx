@@ -74,7 +74,8 @@ const harness = new AgentHarness({
 |---|---|---|
 | `storage` | none | A `StorageAdapter` for durable handle manifests, so `reattach()` and `listLive()` survive a restart. |
 | `registryEntry` | none | The module a step child imports to find your steps. Without it a step runs in this process. |
-| `keeper` | `true` | Run each agent `open` launches through a keeper, so it outlives this host and a later host can reattach. `false` makes it a child process that ends with the host. |
+| `activity` | none | A `createLiveHandles()` table for ACP terminal and child-agent events. Tracked connections end with the run and cannot reattach. Use `activity.subscribe(listener)` for these events; `adapter.subscribe?.(listener)` observes native spawns. |
+| `keeper` | `true` | Run each agent `open` launches through a keeper. Recoverable agents can outlive the host. `false` launches a direct child instead. |
 | `detachedTimeoutMs` | `0` (no limit) | How long a kept agent may run with no host attached. |
 | `wrap` | none | Rewrite an agent's command just before it starts: wrap it in a sandbox, swap in a binary you ship. |
 | `onStderr` | this process's stderr | Receives an agent's stderr. |

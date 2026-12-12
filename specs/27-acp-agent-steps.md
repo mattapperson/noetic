@@ -448,9 +448,10 @@ the step. The next prompt replaces that answer. With no prompt to collect,
 it resolves `undefined`. A keeper that is gone, or an agent with no such session,
 rejects with `AcpConnectError`.
 
-**A durable run** stores the handle with the step's session record
-(§ Resuming a step), so a resumed step reattaches before it tries anything
-else.
+**A durable run** stores a recoverable agent's handle with the step's session
+record (§ Resuming a step). With adapter `activity`, the harness requests
+`whenHostExits: 'stop'`, neither stores nor uses a reattach handle, and reports
+`acp_outcome_unknown` on link loss after dispatch instead of scheduling recovery.
 
 **`killAgentsOnExit`** on the harness asks every agent it starts for
 `whenHostExits: 'stop'`: a kept agent stops when its host's connection drops,
@@ -912,9 +913,11 @@ appends a block. A message sent to the child by another session is its
 input, a scoped user message (text and media as content parts, a resource as
 the text that names it), shown once when the child starts on it or the turn
 ends; its `messageId`, when it is one of the turn's calls and the message is
-what opens the child, is `agent_started`'s `callId`. `capabilities.cancel`
-grants a stop only as an object; omitted or null grants none. A child announced with
-`capabilities.cancel` is `cancellable`: `AcpSession.cancelChild(sessionId)`
+what opens the child, is `agent_started`'s `callId`. Only a live announcement
+with an object at `capabilities.cancel` grants cancellation. Omitting the
+`capabilities` field preserves the previous grant; `capabilities: null` or a
+replacement without a cancel object revokes it. Replayed announcements never
+grant cancellation. For a cancellable child, `AcpSession.cancelChild(sessionId)`
 sends `session/cancel` for it alone, which `harness.stopAgent` uses. It
 refuses (`AcpCapabilityError`) any other id — the session itself, another
 session of the connection, a child below another session, one not announced
@@ -928,8 +931,20 @@ it is — the agent's first updates for a session it creates, sent before its
 most 1000) until the session is known, then routed again in order: a child
 announced early is still a child, and its early updates are its own. A
 failed `session/load` forgets the session and every child it announced.
-While a session is loaded, its children's replayed updates are history and
-are not shown.
+These routing rules apply with or without activity tracking. Registering an
+already owned session or child ID through `newSession`, `loadSession` or
+`attachSession` fails with invalid params (`session is already active`),
+leaving the original owner intact. An announcement cannot adopt an active
+root, another root's child, or an ancestor. The connection drops the
+conflicting announcement before changing lineage or cancellation rights.
+
+During `session/load`, replayed child updates are history. If replay names a
+conflicting session, the connection quarantines that ID for the rest of the
+load: it ignores updates from the ID and its descendants, including children
+named by those updates. The quarantine ends on success or failure. Buffered
+updates retain the IDs of roots loading when they arrived. If later resolved
+to one of those roots after its load, they are discarded, not routed as live
+output or control grants. Unrelated sessions continue routing normally.
 
 ### Failures are Noetic errors
 
@@ -969,6 +984,36 @@ Aborting the step's context sends `session/cancel`; per the specification the
 agent still answers the original `session/prompt` with the `cancelled` stop
 reason, which the handler turns into the typed error.
 
+### Live subprocesses
+
+Configure `activity: createLiveHandles()` (spec 08) on the harness's
+`environment.subprocess` adapter. The existing adapter selection rules apply;
+the step never supplies a table. Direct clients can use
+`agent.connect({ host: { subprocesses: activity, ... }, ... })` without a harness.
+A client terminal runs through the selected shell as before; the
+handle observes its output and can request a kill, but pipes are not PTYs.
+Terminal activity uses the connection's registered root session and the
+issuing child's live handle as parent. Unknown and replaying sessions and
+quarantined replay descendants do not publish terminal handles.
+An announced child agent uses the root ACP session id and its parent's
+subprocess id for lineage. Only the existing scoped `cancelChild` path can
+stop a cancellable child. Provider metadata cannot grant terminal access.
+
+An initial live announcement without state starts a handle. After replay or
+idle, metadata alone cannot start one; the child must report active work.
+Prompt completion alone does not settle a live child. An idle or terminal
+announcement ends its handle; losing the connection or forgetting a child
+marks outstanding agent handles `stale`, not successfully stopped. Closing a
+connection releases its client terminals, not unrelated work in the same
+table. Direct callers must await `connection.close()` in the owning job's
+`finally`. The table itself grants no retention. Tracked steps cap `keepAlive`
+at `'run'`: turns may share work within a job, but successful completion,
+failure and cancellation all close the owning run's connections. A tracked
+agent requests stop on host exit and closes even on a lost lease, because it
+never shares a recovery handle. A recoverable agent without activity detaches
+on lease loss instead. Before enabling activity, finish or explicitly close
+any keepers from older durable records; tracked runs never claim those agents.
+
 ### Session reuse and lifetime
 
 A connection owns a live agent — usually a child process whose stdio keeps the
@@ -979,7 +1024,7 @@ names the scope, and it defaults to closing with the step:
 |---|---|
 | `'step'` (default) | closed when the step finishes |
 | `'run'` | kept for the rest of the root run, then closed by the harness |
-| `'harness'` | kept until the caller runs `harness.close()` — nothing closes it for you |
+| `'harness'` | capped at `'run'` when the selected adapter has `activity`; otherwise kept until the caller runs `harness.close()` |
 
 `session.reuse` shares a kept connection under an id, so later steps take their
 turns against the same agent. It requires `keepAlive: 'run'` or `'harness'`: a
@@ -992,7 +1037,7 @@ silently upgrading the scope on the step's behalf.
 session: { reuse: 'bugfix', keepAlive: 'run' }
 
 // Kept past the run — a warm agent across several harness.execute() calls.
-// The caller owns it: `await harness.close()` when done.
+// Without adapter activity, the caller owns it: `await harness.close()` when done.
 session: { reuse: 'assistant', keepAlive: 'harness' }
 ```
 
@@ -1016,14 +1061,15 @@ The host can set `session.transcript` on a TypeScript ACP step. Its binding name
 
 Core consumes the prior cursor before load. A step-owned keeper can use `loadCompletedSession()` to restore an eligible transcript and prompt with the unseen suffix. The method returns undefined only for a safe pre-dispatch cold start. The first implementation reuses plain-text turns with no attached media, bridged tools, or rendered recall. The host owns the provider-approved transcript namespace, its revocation and expiry, and cleanup of job credentials and scratch.
 
-An in-flight prompt keeps the keeper handle, prompt ID, and policy binding. Recovery collects that prompt through reattach. If the keeper or binding can no longer establish its outcome, core reports `acp_outcome_unknown`. Existing adapter reattach and explicit live-session settings retain their behavior.
+A recoverable in-flight prompt keeps the keeper handle, prompt ID, and policy binding. Recovery collects that prompt through reattach. If the keeper or binding can no longer establish its outcome, core reports `acp_outcome_unknown`. Completed transcript reuse does not enable reattachment for tracked agents.
 
 ### Resuming a step
 
 On a durable run, the step saves its intent before sending a prompt. The
 record names the agent and session, the prompt, the settings fingerprint and
-the subprocess adapter. For a session owned by the step, it also keeps the
-reattach handle if there is one. A failed intent write stops dispatch.
+the subprocess adapter. For a session owned by the step without adapter
+`activity`, it also keeps the reattach handle if there is one. A failed
+intent write stops dispatch.
 The record lives at `execution:<root id>:pending:<ledger key>/acp-session`.
 The step removes it after its output is in the completion ledger. Until then,
 a kept agent can hand a replacement host the prompt's updates and result.

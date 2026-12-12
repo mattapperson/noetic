@@ -548,7 +548,7 @@ The interpreter mirrors `executeCallModel`: it appends the prompt as a user item
 
 **Where agents run.** The subprocess adapter is the one place processes run. An agent runs through the harness adapter its step names (`step.acpAgent({ subprocess: 'builder' })`), else the harness adapter its preset names (`claudeCode({ subprocess: 'builder' })`) — a name only: a preset, `customAcpAgent` and `defineAcpAgent` take no adapter object, adapters are given once on `environment.subprocess` — else the harness's default subprocess adapter. Nothing stands in for the adapter it lands on: one with no `open` — the in-memory default of a harness given no `environment.subprocess` — fails with `NoeticConfigError` `SUBPROCESS_CANNOT_OPEN`, so a harness that runs a command agent sets `environment: { subprocess: createLocalSubprocessAdapter() }` (`@noetic-tools/platform-node`) or names another adapter with `open`. The step's `fs` / `shell` names pick the adapters that serve the agent's `fs/*` and `terminal/*` calls (default: `ctx.fs` / `ctx.shell`). A name the harness lacks is `NoeticConfigError` `ADAPTER_UNKNOWN` before the agent starts. Steps sharing a `session.reuse` key share a connection only when they resolve to the same three adapters. A resumed step reattaches only through the adapter that started its agent: the name is stored with the session record, and a step that now resolves to another name (its own, its preset's, a moved default, a renamed entry) fails with `ACP_SESSION_ADAPTER_CONFLICT`. The check compares names only: a host that keeps a name and swaps the adapter behind it between runs is not caught. Named adapters do not reach a step run out of process (`createLocalSubprocessAdapter({ registryEntry })`): the child has in-memory adapters only, and a step naming one there fails with `ADAPTER_NOT_IN_CHILD`. `AcpConnectOptions.subprocess`, `SpawnOptions.subprocess` and `ConnectOptions.subprocess` carry a `SubprocessChoice` `{ adapters: AdapterSet<SubprocessAdapter>, name? }`. `SubprocessAdapter.open?: SubprocessOpen` = `(options: { signal?, whenHostExits? }) => Promise<SubprocessLink>` — a general capability, "start a process and hold its stdio"; a `SubprocessLink` is `{ reach(bridge), launch(command), spawn, attach?(handle), close() }`. Set the adapter once on the harness to place every agent: `environment: { subprocess: createWebSocketSubprocessAdapter({ url, token }) }`, or name several and pick with `subprocess: 'builder'`. A resumed step reattaches through the same adapter, and `agent.spawn(command, { subprocess })` starts an MCP server there; a step's `subprocess` name reaches the stdio `mcp({ command, spawn: agent.spawn })` entries its `tools` list, in TypeScript and JSON alike (a JSON node's `mcp.provider` gets a `spawn` already bound to it); two steps listing one entry under different `subprocess` names is `CONNECTION_NAME_TAKEN`. `@noetic-tools/acp` exports **no** subprocess adapter. They live in: `@noetic-tools/core` — `createInMemorySubprocessAdapter({ open? })` (steps in-process; `open` only when given, e.g. `loopbackLink(toAgent)` from `@noetic-tools/acp` for tests), `createRunnerSubprocessAdapter(dial)` (a remote runner over any `FrameLink`), `createLinkSubprocessAdapter(open)`; `@noetic-tools/platform-node` — `createLocalSubprocessAdapter({ keeper?, detachedTimeoutMs?, wrap?, onStderr?, onLaunch?, agentId?, storage?, … })` (steps, commands and `open`, all on this machine), `createWebSocketSubprocessAdapter({ url, token, ca? })`, `createCommandSubprocessAdapter({ command, args, env? })`; `@noetic-tools/platform-cloudflare-worker` — `createSocketSubprocessAdapter(accepted)`, `createFetchSubprocessAdapter({ url, token, fetch? })`. An adapter that reaches a remote runner holds processes there and runs `process` requests without `stdin`; its `spawn` rejects a `step` request with `SUBPROCESS_RUNS_NO_STEPS` (a runner has no Noetic runtime) and a `process` request with `stdin` (a `runCode` node) with `SUBPROCESS_CANNOT_END_INPUT`.
 
-**Host death and reattach.** `createLocalSubprocessAdapter()` runs each agent through a detached keeper process (private local socket + token) that owns its stdio and the tool-bridge port, so the agent outlives a crashed or Ctrl-C'd host. Its updates, waiting requests, tool calls and turn result are held. A durable run stores `AcpAgentConnection.reattach` in the step's session record. On resume the step calls `agent.connect({ reattach })` → `attachSession(sessionId)` → `session.resumeTurn()`: the whole in-flight turn streams as output, waiting requests are re-asked, then the result arrives. The keeper retains the answer through replacement attachments. It prompts only when the keeper confirms the session is idle. A recoverable link drop cuts a leased turn with `acp_link_lost`. `AgentHarnessOpts.killAgentsOnExit: true` → `whenHostExits: 'stop'` (the keeper stops the agent when the host's connection drops; directly spawned agents are killed on `exit`). `createLocalSubprocessAdapter({ keeper: false, detachedTimeoutMs })` (default `0`, no limit). Remote runners keep agents the same way: the runner adapter sends `keep`, the runner launches through a keeper beside it, and after the channel drops a new channel (`createWebSocketSubprocessAdapter` / a new `createCommandSubprocessAdapter` stdio runner) reattaches via the link's `attach(handle)` (`attach` frame). `noetic-acp serve --detached-timeout <ms>`.
+**Host death and reattach without adapter activity.** `createLocalSubprocessAdapter()` runs each agent through a detached keeper process (private local socket + token) that owns its stdio and the tool-bridge port, so the agent outlives a crashed or Ctrl-C'd host. Its updates, waiting requests, tool calls and turn result are held. A durable run stores `AcpAgentConnection.reattach` in the step's session record. On resume the step calls `agent.connect({ reattach })` → `attachSession(sessionId)` → `session.resumeTurn()`: the whole in-flight turn streams as output, waiting requests are re-asked, then the result arrives. The keeper retains the answer through replacement attachments. It prompts only when the keeper confirms the session is idle. A recoverable link drop cuts a leased turn with `acp_link_lost`. `AgentHarnessOpts.killAgentsOnExit: true` → `whenHostExits: 'stop'` (the keeper stops the agent when the host's connection drops; directly spawned agents are killed on `exit`). `createLocalSubprocessAdapter({ keeper: false, detachedTimeoutMs })` (default `0`, no limit). Remote runners keep agents the same way: the runner adapter sends `keep`, the runner launches through a keeper beside it, and after the channel drops a new channel (`createWebSocketSubprocessAdapter` / a new `createCommandSubprocessAdapter` stdio runner) reattaches via the link's `attach(handle)` (`attach` frame). `noetic-acp serve --detached-timeout <ms>`.
 
 **Loaded sessions.** `session.load` (and resume) keep the `modes` and `configOptions` the `session/load` answer advertised, so a follow-up `mode` works on a loaded session. History the agent replays while loading never reaches the event stream. `model` selects the agent's `model` config option (`session/set_config_option`); `AcpSession.configOptions` lists what the agent advertises. An agent's JSON-RPC rejection fails the step as `step_failed` with its message, `data` detail and code (`Internal error: Authentication required (-32603)`).
 
@@ -589,7 +589,7 @@ interface AcpSessionPolicy {
 }
 ```
 
-A connection owns a live agent process, so **keeping one is always an explicit opt-in**: `keepAlive` defaults to `'step'`. `'run'` keeps it for the rest of the root run and the harness collects it; `'harness'` keeps it until the caller runs `await harness.close()` — nothing closes that one for you, and leaving it open keeps the host process alive.
+A connection owns a live agent process, so **keeping one is always an explicit opt-in**: `keepAlive` defaults to `'step'`. `'run'` keeps it for the rest of the root run and the harness collects it. `'harness'` keeps it until `await harness.close()` unless the selected subprocess adapter has `activity`, which caps it at `'run'`. Tracked agents request stop on host exit, never reattach, and close even on lease loss.
 
 `reuse` requires `keepAlive: 'run'` or `'harness'` (a connection closed with its step has nothing to share); a reuse key without a scope throws `ACP_REUSE_WITHOUT_KEEPALIVE`. Per-turn state (`permissions`, `onPermissionRequest`, steering, the event stream) is rebound before every turn, so each step gets its own. `clientCapabilities` and the agent itself are connection-level: a step joining an existing session with different ones throws `ACP_SESSION_CAPABILITY_CONFLICT` / `ACP_SESSION_AGENT_CONFLICT`.
 
@@ -2023,6 +2023,8 @@ Cancellation reaches inside the work in flight: blocked `recv` / parked `send` r
 
 `DetachedHandle` is a thin wrapper over what the adapter's `spawn()` returns. `.await()` waits on its `settled` promise, then reads the result from `handle.metadata.result` (or rehydrates `handle.metadata.error`). It settles on the microtask after the child finishes — there is no polling — so an in-process step resolves as soon as its body does, however long it ran; out-of-process adapters settle when the OS child exits. Custom adapters track running handles with `createLiveHandles()` from `@noetic-tools/core`, which pairs each handle with its `settled` promise and forgets it once settled.
 
+`live.add(handle, { stop, terminalId })` accepts optional trusted controls. Duplicate live IDs throw; use `update(handle)` instead. `get(id)` and `values()` give live snapshots. `subscribe(listener)` returns an unsubscribe function for `started`, `updated`, `output` and `settled` events. Producers call `output(id, data)` and `settle(finalHandle)`. `stop(id)` requests cancellation, not settlement. `attach(id)` returns only a host PTY reference, not permission to write. Custom `LiveHandles` implementations now require `subscribe`, `output`, `stop` and `attach`.
+
 ## Named Contexts and Durable Channels
 
 - In a host workflow, set `context` on `callModel`, `decide`, or `acp-agent` to select a named message log and layer state. Define the layers once in `AgentHarness.contextLayers`. Use `withContext` to scope layers within a turn. A named step inside ordinary `spawn` uses its child's local history and state. Call `harness.execute()` as usual.
@@ -2051,6 +2053,8 @@ interface SpawnedSubprocess {
 }
 
 interface SubprocessAdapter {
+  readonly activity?: LiveHandles;
+  subscribe?(listener: (event: SubprocessEvent) => void): () => void;
   /** A `process` request runs a command to completion; a `step` request runs a Noetic step in a child. */
   spawn(request: SubprocessRequest): Promise<SpawnedSubprocess>;
   /** A running handle, or null once it has finished (the adapter forgets it then). */
@@ -2081,6 +2085,7 @@ interface SubprocessAdapter {
 ```typescript
 // From `@noetic-tools/core`: in-process dispatcher (default; also the test double).
 function createInMemorySubprocessAdapter(opts?: {
+  activity?: LiveHandles;
   storage?: StorageAdapter;                                   // persist manifests for listLive/reattach
   metadataInjector?: (request: SubprocessRequest) => Partial<SubprocessHandleMetadata>;
   open?: SubprocessOpen;                                      // its `open`; absent, it has none
@@ -2090,7 +2095,7 @@ function createInMemorySubprocessAdapter(opts?: {
 // They run `process` requests over a link and refuse `step` requests
 // (SUBPROCESS_RUNS_NO_STEPS). The runner adapter also refuses a `process`
 // request with `stdin` (SUBPROCESS_CANNOT_END_INPUT).
-function createLinkSubprocessAdapter(open: SubprocessOpen, opts?: { runtime?: string }): SubprocessAdapter & { open: SubprocessOpen };
+function createLinkSubprocessAdapter(open: SubprocessOpen, opts?: { runtime?: string; activity?: LiveHandles }): SubprocessAdapter & { open: SubprocessOpen };
 function createRunnerSubprocessAdapter(dial: (signal?: AbortSignal) => Promise<FrameLink>): SubprocessAdapter & { open: SubprocessOpen };
 
 // From `@noetic-tools/platform-node`: OS-child-process backend. Persists
@@ -2101,9 +2106,10 @@ function createRunnerSubprocessAdapter(dial: (signal?: AbortSignal) => Promise<F
 // Steps, commands and `open` (processes whose stdio the caller holds, such
 // as an ACP agent, run through a keeper), all on this machine.
 function createLocalSubprocessAdapter(opts?: {
+  activity?: LiveHandles;
   storage?: StorageAdapter;
   signaller?: ProcessSignaller;
-  keeper?: boolean;                 // default true: an agent outlives this host
+  keeper?: boolean;                 // default true: recoverable agents can outlive this host
   detachedTimeoutMs?: number;
   wrap?: (command, info) => SpawnCommand | Promise<SpawnCommand>;
   onStderr?: (chunk: string) => void;

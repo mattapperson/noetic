@@ -109,6 +109,8 @@ describe('a process request over a link', () => {
     const { adapter, seen } = adapterOn({
       stdout: (stdin) => stdin.toUpperCase(),
     });
+    const events: string[] = [];
+    adapter.subscribe?.((event) => events.push(event.type === 'output' ? event.data : event.type));
     const spawned = await adapter.spawn({
       kind: 'process',
       command: 'shout',
@@ -127,6 +129,11 @@ describe('a process request over a link', () => {
     expect(spawned.handle.status).toBe('running');
     expect(await adapter.get(spawned.handle.id)).toEqual(spawned.handle);
     const settled = await spawned.settled;
+    expect(events).toEqual([
+      'started',
+      'HELLO',
+      'settled',
+    ]);
     expect(settled.status).toBe('completed');
     expect(settled.metadata).toMatchObject({
       noeticRun: true,
@@ -204,6 +211,25 @@ describe('a process request over a link', () => {
     expect(settled.status).toBe('completed');
     expect(settled.metadata?.result).toBe('out');
     expect(settled.metadata).not.toHaveProperty('exitCode');
+  });
+
+  it('closes a hanging command even when stopped by its started subscriber', async () => {
+    const { adapter, seen } = adapterOn({
+      hangs: true,
+    });
+    let stopped: Promise<unknown> | undefined;
+    adapter.subscribe?.((event) => {
+      if (event.type === 'started') {
+        stopped = adapter.stop(event.handle.id);
+      }
+    });
+    const spawned = await adapter.spawn({
+      command: 'forever',
+    });
+    await stopped;
+    expect((await spawned.settled).status).toBe('stopped');
+    expect(seen.streamsClosed).toBe(1);
+    expect(seen.linksClosed).toBe(1);
   });
 
   it('stop settles the handle as stopped and closes its stream and link', async () => {

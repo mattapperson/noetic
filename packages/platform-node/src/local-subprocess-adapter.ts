@@ -41,6 +41,8 @@ export type { ProcessSignaller, SubprocessSignal } from './local-subprocess/type
  * `onLaunch`, `agentId`) shape the processes `open` holds.
  */
 export interface CreateLocalSubprocessAdapterOptions extends LocalLinkOptions {
+  /** Track agent work through this adapter and limit its connection to the owning run. */
+  activity?: SubprocessAdapter['activity'];
   spawnFn?: LocalSpawnFn;
   signaller?: ProcessSignaller;
   /**
@@ -196,6 +198,21 @@ export function createLocalSubprocessAdapter(
     options.spawnFn ?? ((command, args, opts) => spawn(command, args.slice(), opts));
   const live = createLiveHandles();
   const storage = options.storage;
+  const manifestWrites = new Map<string, Promise<void>>();
+
+  async function finishLaunch(
+    spawned: SpawnedSubprocess,
+    persisted: Promise<void>,
+  ): Promise<SpawnedSubprocess> {
+    const id = spawned.handle.id;
+    manifestWrites.set(id, persisted);
+    try {
+      await persisted;
+      return spawned;
+    } finally {
+      manifestWrites.delete(id);
+    }
+  }
 
   // Bound durable-manifest helpers — the factory captures `storage` once
   // and exposes thin closures. The heavy lifting (schema, typeguards,
@@ -240,7 +257,10 @@ export function createLocalSubprocessAdapter(
     child.on('error', (err) => {
       asyncSpawnError = err;
     });
-    const output = captures ? captureOutput(child, request.stdin ?? '') : undefined;
+    const id = `subprocess-${crypto.randomUUID()}`;
+    const output = captures
+      ? captureOutput(child, request.stdin ?? '', (data) => live.output(id, data))
+      : undefined;
     child.unref();
 
     if (child.pid === undefined || !signaller.isAlive(child.pid)) {
@@ -255,12 +275,15 @@ export function createLocalSubprocessAdapter(
     const pid = child.pid;
     const pidStarttime = signaller.startTime(pid);
     const spawned = live.add({
-      id: `subprocess-${crypto.randomUUID()}`,
+      id,
       status: 'running',
       startedAt: now,
       updatedAt: now,
       metadata: buildProcessMetadata(request, pid, pidStarttime),
     });
+    if (!live.get(id)) {
+      return spawned;
+    }
     const persisted = persistProcessIfDurable({
       storage,
       request,
@@ -283,8 +306,7 @@ export function createLocalSubprocessAdapter(
     } else {
       child.on('exit', settle);
     }
-    await persisted;
-    return spawned;
+    return finishLaunch(spawned, persisted);
   }
 
   /**
@@ -307,24 +329,7 @@ export function createLocalSubprocessAdapter(
     if (!latest) {
       return;
     }
-    const metadata: SubprocessHandleMetadata = {
-      ...(latest.metadata ?? {}),
-      exitCode,
-    };
-    if (exitCode === 0 && output) {
-      metadata.result = output.stdout;
-    }
-    if (exitCode !== 0) {
-      metadata.error = {
-        message: failureMessage(exitCode, output?.stderr),
-      };
-    }
-    live.settle({
-      ...latest,
-      status: exitCode === 0 ? 'completed' : 'failed',
-      updatedAt: nowIso(),
-      metadata,
-    });
+    live.settle(processResult(latest, exitCode, output));
     await persisted;
     await clearIfDurable(handleId);
   }
@@ -347,7 +352,9 @@ export function createLocalSubprocessAdapter(
         executionId: request.executionId,
       },
     });
-    void settleStepHandleInProcess(spawned.handle, executor);
+    if (live.get(spawned.handle.id)) {
+      void settleStepHandleInProcess(spawned.handle, executor);
+    }
     return spawned;
   }
 
@@ -424,6 +431,9 @@ export function createLocalSubprocessAdapter(
       updatedAt: now,
       metadata: buildStepMetadata(request, spawned.pid, spawned.pidStarttime),
     });
+    if (!live.get(started.handle.id)) {
+      return started;
+    }
     const persisted = persistStepIfDurable({
       storage,
       request,
@@ -438,12 +448,13 @@ export function createLocalSubprocessAdapter(
       persisted,
       clearIfDurable,
     });
-    await persisted;
-    return started;
+    return finishLaunch(started, persisted);
   }
 
   return {
     open: (linkOptions) => openLocalLink(options, linkOptions),
+    activity: options.activity,
+    subscribe: live.subscribe,
     async spawn(request) {
       if (isStepRequest(request)) {
         return spawnStepHandle(request);
@@ -479,6 +490,7 @@ export function createLocalSubprocessAdapter(
         },
       };
       live.settle(next);
+      await manifestWrites.get(handleId);
       await clearIfDurable(handleId);
       return {
         kind: 'stopped',
@@ -556,7 +568,7 @@ export function createLocalSubprocessAdapter(
         await clearIfDurable(handleId);
         return null;
       }
-      return live.add(handle).handle;
+      return live.get(handleId) ?? live.add(handle).handle;
     },
     async listLive() {
       // Union the running handles with any persisted manifests that
@@ -590,6 +602,31 @@ export function createLocalSubprocessAdapter(
 
 //#region Captured Output
 
+function processResult(
+  handle: SubprocessHandle,
+  exitCode: number | null,
+  output?: CapturedOutput,
+): SubprocessHandle {
+  const metadata: SubprocessHandleMetadata = {
+    ...handle.metadata,
+    exitCode,
+  };
+  if (exitCode === 0 && output) {
+    metadata.result = output.stdout;
+  }
+  if (exitCode !== 0) {
+    metadata.error = {
+      message: failureMessage(exitCode, output?.stderr),
+    };
+  }
+  return {
+    ...handle,
+    status: exitCode === 0 ? 'completed' : 'failed',
+    updatedAt: nowIso(),
+    metadata,
+  };
+}
+
 /** What a run-to-result child wrote, collected as it streams. */
 interface CapturedOutput {
   stdout: string;
@@ -600,7 +637,11 @@ interface CapturedOutput {
 const STDERR_TAIL_CHARS = 2e3;
 
 /** Writes `stdin` to a piped child and collects its stdout and stderr. */
-function captureOutput(child: ReturnType<LocalSpawnFn>, stdin: string): CapturedOutput {
+function captureOutput(
+  child: ReturnType<LocalSpawnFn>,
+  stdin: string,
+  emit: (data: string) => void,
+): CapturedOutput {
   const output: CapturedOutput = {
     stdout: '',
     stderr: '',
@@ -608,10 +649,12 @@ function captureOutput(child: ReturnType<LocalSpawnFn>, stdin: string): Captured
   child.stdout?.setEncoding('utf8');
   child.stdout?.on('data', (chunk: string) => {
     output.stdout += chunk;
+    emit(chunk);
   });
   child.stderr?.setEncoding('utf8');
   child.stderr?.on('data', (chunk: string) => {
     output.stderr += chunk;
+    emit(chunk);
   });
   // A child that exits without reading its input closes the pipe; that is its business.
   child.stdin?.on('error', () => {});

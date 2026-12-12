@@ -76,10 +76,10 @@ The agent is a process, and it starts through the harness's subprocess adapter. 
 
 ```ts validate=none
 session: { reuse: 'bugfix', keepAlive: 'run' }         // shared for the rest of the run
-session: { reuse: 'assistant', keepAlive: 'harness' }  // survives runs; you call harness.close()
+session: { reuse: 'assistant', keepAlive: 'harness' }  // across runs only without adapter activity
 ```
 
-A `reuse` key without a `keepAlive` scope throws `ACP_REUSE_WITHOUT_KEEPALIVE` rather than silently extending the lifetime.
+If the selected subprocess adapter has `activity` enabled, both scopes end with the owning run. Otherwise, call `harness.close()` to release a connection kept across runs. A `reuse` key without a `keepAlive` scope throws `ACP_REUSE_WITHOUT_KEEPALIVE` rather than silently extending the lifetime.
 
 ### Permissions replace `permissionMode`
 

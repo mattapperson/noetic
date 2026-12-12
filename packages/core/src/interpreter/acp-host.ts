@@ -169,12 +169,14 @@ export function bindHostToStep<TContext, I, O>(
 export function buildHost<TContext, I, O>(
   opts: HostBindingOptions<TContext, I, O> & {
     cwd: string;
+    subprocess: string;
   },
 ): AcpClientHost {
   const host: AcpClientHost = {
     cwd: opts.cwd,
     fs: opts.ctx.adapters.fs.get(opts.step.fs),
     shell: opts.ctx.adapters.shell.get(opts.step.shell),
+    subprocesses: opts.ctx.adapters.subprocess.get(opts.subprocess).activity,
     threadId: opts.ctx.threadId,
     signal: abortSignalOf(opts.ctx),
     // Connection-level: ACP negotiates the capability set once, in `initialize`.

@@ -18,6 +18,8 @@ import type { LiveHandles } from '../live-handles';
  * lifecycle transitions for test-double purposes.
  */
 export interface CreateInMemorySubprocessAdapterOptions {
+  /** Track agent work through this adapter and limit its connection to the owning run. */
+  activity?: LiveHandles;
   /**
    * Invoked for `kind: 'process'` requests (the classic test-double hook).
    * When absent the adapter marks the handle `completed` on the next

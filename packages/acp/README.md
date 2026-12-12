@@ -43,6 +43,34 @@ Every `fs/*` and `terminal/*` call is also emitted as a generic `workspace_acces
 
 Because every ACP agent is a uniform JSON-RPC peer, there is no vendor SDK per agent and no closed list of supported agents.
 
+## Observe live subprocesses
+
+```ts
+import { AgentHarness, createLiveHandles, step } from '@noetic-tools/core';
+import { claudeCode } from '@noetic-tools/acp';
+import { createLocalSubprocessAdapter } from '@noetic-tools/platform-node';
+
+const activity = createLiveHandles();
+const harness = new AgentHarness({
+  name: 'review', params: {},
+  environment: { subprocess: createLocalSubprocessAdapter({ activity }) },
+});
+const unsubscribe = activity.subscribe(({ type, handle }) => {
+  console.log(type, handle.id, handle.status);
+});
+const review = step.acpAgent({
+  id: 'review', agent: claudeCode(), prompt: 'Review the changes.',
+});
+```
+
+The default step closes its connection. To share work between turns of one job, use
+`session: { reuse: 'review', keepAlive: 'run' }` and the same harness adapter. Tracked
+steps cannot extend their connection beyond the run, even with `keepAlive: 'harness'`.
+Call `unsubscribe()` when done. Direct clients passing `host.subprocesses` must
+close the connection in the owning job's `finally`, including on cancellation.
+`await activity.stop(id)` requests a supported stop. ACP shell pipes and
+provider-owned activity never become interactive terminals through observation.
+
 ## Agents
 
 ```ts

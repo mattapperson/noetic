@@ -1398,7 +1398,8 @@ const fix = step.acpAgent({
 ```
 
 - `reuse` keys a connection + session stored on the `AgentHarness`; the same key resolves to the same live session across steps.
-- `keepAlive` is the opt-in that makes sharing possible, and it defaults to `'step'` (closed with the step). `'run'` keeps the connection for the rest of the root run and the harness collects it — so the two steps must be part of ONE run (nested `ctx.harness.run` calls, a `sequence`, a `loop`), not two `harness.execute()` calls. `'harness'` keeps it past the run for a warm agent across turns; nothing closes that one for you, so pair it with `await harness.close()`. A `reuse` key without a `keepAlive` scope throws `ACP_REUSE_WITHOUT_KEEPALIVE`.
+- `keepAlive` defaults to `'step'`. Use `'run'` and a shared `reuse` key for turns in one root run, not two `harness.execute()` calls. Without adapter activity, `'harness'` keeps the agent across runs until `await harness.close()`. A `reuse` key without a `keepAlive` scope throws `ACP_REUSE_WITHOUT_KEEPALIVE`.
+- For tracked work set `const activity = createLiveHandles()` and configure `environment: { subprocess: createLocalSubprocessAdapter({ activity }) }` on the harness. Subscribe with `activity.subscribe(listener)` before running. The step only selects an adapter by name. Even `'harness'` is capped at the run; tracked agents cannot reattach. Use `adapter.subscribe?.(listener)` separately for native spawns.
 - Each step gets its own `permissions`: the host is rebound per turn, so `fix`'s broader policy really does apply even though `investigate` opened the connection.
 - The agent and `clientCapabilities` are fixed per connection; a step joining the session with different ones throws `ACP_SESSION_AGENT_CONFLICT` / `ACP_SESSION_CAPABILITY_CONFLICT`.
 - `session.load` resumes an ACP session id from an earlier run, for agents that advertise `loadSession`.

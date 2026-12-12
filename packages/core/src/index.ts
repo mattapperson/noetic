@@ -995,6 +995,8 @@ export type {
   StepSubprocessRequest,
   SubprocessAdapter,
   SubprocessControlResult,
+  SubprocessControls,
+  SubprocessEvent,
   SubprocessHandle,
   SubprocessHandleMetadata,
   SubprocessLink,
