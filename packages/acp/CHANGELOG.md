@@ -1,3 +1,7 @@
+## @noetic-tools/acp-v2.0.0-next.14 (2026-12-12)
+
+* feat(core): track job-owned activity through harness subprocess adapters (#195) ([6b4e14d](https://github.com/mattapperson/noetic/commit/6b4e14d)), closes [#195](https://github.com/mattapperson/noetic/issues/195) [hi#fan-out](https://github.com/hi/issues/fan-out)
+
 ## @noetic-tools/acp-v2.0.0-next.13 (2026-12-01)
 
 * feat(acp): add initial Antigravity (agy acp) preset (#189) ([5c1255d](https://github.com/mattapperson/noetic/commit/5c1255d)), closes [#189](https://github.com/mattapperson/noetic/issues/189)
