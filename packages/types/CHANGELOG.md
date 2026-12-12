@@ -1,3 +1,7 @@
+## @noetic-tools/types-v3.19.0-next.26 (2026-12-12)
+
+* feat(core): track job-owned activity through harness subprocess adapters (#195) ([6b4e14d](https://github.com/mattapperson/noetic/commit/6b4e14d)), closes [#195](https://github.com/mattapperson/noetic/issues/195) [hi#fan-out](https://github.com/hi/issues/fan-out)
+
 ## @noetic-tools/types-v3.19.0-next.25 (2026-12-04)
 
 * feat(core): add Clairic extraction workflow step (#194) ([57acb03](https://github.com/mattapperson/noetic/commit/57acb03)), closes [#194](https://github.com/mattapperson/noetic/issues/194)
