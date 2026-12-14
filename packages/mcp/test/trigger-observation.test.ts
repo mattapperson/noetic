@@ -7,8 +7,10 @@
  */
 
 import { describe, expect, it } from 'bun:test';
+import assert from 'node:assert';
 import { AgentHarness, createInMemoryStorage, runCode } from '@noetic-tools/core';
 import type { ObservationPlan, ObservationPlanRequest } from '@noetic-tools/types';
+import { CONNECTION_EVENT_ITEM_TYPE } from '@noetic-tools/types';
 import { z } from 'zod';
 import { structured, TestServer, waitFor } from './_helpers';
 
@@ -128,6 +130,11 @@ const TurnEventSchema = z.object({
   }),
 });
 
+const TurnItemSchema = z.object({
+  type: z.literal(CONNECTION_EVENT_ITEM_TYPE),
+  event: TurnEventSchema,
+});
+
 function harnessFor(
   fixture: TestServer,
   plan: (request: ObservationPlanRequest) => Promise<ObservationPlan>,
@@ -146,9 +153,19 @@ function harnessFor(
     params: {},
     agentGraph: runCode({
       id: 'react',
-      execute: async (input: unknown) => {
-        // `input: 'event'` hands the turn the whole event, as JSON.
-        turns.push(TurnEventSchema.parse(JSON.parse(String(input))));
+      execute: async (_input, ctx) => {
+        // The event that started this turn rides on it as an item, after those of earlier turns.
+        const events = ctx.itemLog.items.flatMap((item) => {
+          const parsed = TurnItemSchema.safeParse(item);
+          return parsed.success
+            ? [
+                parsed.data.event,
+              ]
+            : [];
+        });
+        const event = events.at(-1);
+        assert(event);
+        turns.push(event);
         return 'seen';
       },
     }),
