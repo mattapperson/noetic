@@ -3,6 +3,7 @@ import assert from 'node:assert';
 import type { Connection } from '@noetic-tools/types';
 import { isNoeticError } from '@noetic-tools/types';
 import { mcp } from '../src/provider';
+import { EVENTS_EXTENSION } from '../src/wire';
 import { connectOptions, structured, TestServer, textResult, waitFor } from './_helpers';
 
 const PNG_BASE64 = btoa('not really a png');
@@ -410,5 +411,22 @@ describe('a server with no profile declaration that lists events', () => {
         id: 'i1',
       },
     ]);
+  });
+});
+
+describe('a server with no profile declaration whose event list cannot be read', () => {
+  it('still connects, with its tools and no events', async () => {
+    // It says it speaks the Events extension, and answers `events/list` with "method not found".
+    const fixture = new TestServer({
+      tools: server().options.tools ?? [],
+      capabilities: {
+        extensions: {
+          [EVENTS_EXTENSION]: {},
+        },
+      },
+    });
+    const connection = await connect(fixture);
+    expect(Object.keys(connection.manifest.operations)).toContain('echo');
+    expect(connection.manifest.events).toEqual({});
   });
 });

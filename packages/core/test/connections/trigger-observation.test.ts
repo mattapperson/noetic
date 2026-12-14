@@ -16,7 +16,7 @@ import type { ConnectionFrameworkEventRecord } from '../../src/connections/regis
 import { createConnectionRuntime } from '../../src/connections/registry';
 import { defineSource } from '../../src/connections/sources';
 import type { TriggerDelivery, TriggerRunnerOptions } from '../../src/connections/triggers';
-import { TriggerRunner } from '../../src/connections/triggers';
+import { TriggerRunner, validateTriggers } from '../../src/connections/triggers';
 import { AgentHarness } from '../../src/harness/agent-harness';
 import { createInMemoryArtifactStore } from '../../src/runtime/in-memory-artifact-store';
 import { createInMemoryStorage } from '../../src/runtime/in-memory-storage';
@@ -3046,6 +3046,196 @@ describe('what a fifth look found', () => {
     } finally {
       await r.close();
     }
+  });
+});
+
+describe('what a sixth look found', () => {
+  test('a trigger that came to hear the connection natively does not keep the snapshot', async () => {
+    const records = new Map<string, Project>();
+    const provider = createInMemoryConnection({
+      operations: {
+        list_projects: {
+          description: 'List',
+          effects: false,
+          run: () => ({
+            projects: [
+              ...records.values(),
+            ],
+          }),
+        },
+      },
+    });
+    records.set('p1', project('p1'));
+    const r = await rig(
+      {
+        projects: provider,
+      },
+      [
+        observing('a'),
+        {
+          id: 'b',
+          connection: 'projects',
+          event: '*',
+          input: '"x"',
+        },
+      ],
+    );
+    try {
+      await round(r);
+      provider.connection.updateManifest({
+        events: {
+          ping: {
+            name: 'ping',
+            replay: 'none',
+            description: 'ping',
+            payloadSchema: {
+              type: 'object',
+            },
+          },
+        },
+      });
+      await until(() => r.runner.status('b').some((status) => status.source === 'events'));
+      await r.runner.remove('a');
+      records.set('p2', project('p2'));
+      await r.runner.add(observing('a2'));
+      await round(r);
+      expect(r.delivered).toEqual([]);
+    } finally {
+      await r.close();
+    }
+  });
+
+  test('a trigger that cannot be fitted to the observation does not keep the snapshot', async () => {
+    const world = projectsWorld();
+    world.records.set('p1', project('p1'));
+    const r = await rig(
+      {
+        projects: world.provider,
+      },
+      [
+        observing('a'),
+        {
+          id: 'm',
+          connection: '*',
+          event: 'record.*',
+          input: 'event.payload.nope',
+          observation: {
+            intervalMs: INTERVAL,
+          },
+        },
+      ],
+    );
+    try {
+      await round(r);
+      await r.runner.remove('a');
+      world.records.set('p2', project('p2'));
+      await r.runner.add(observing('a2'));
+      await round(r);
+      expect(r.delivered).toEqual([]);
+    } finally {
+      await r.close();
+    }
+  });
+
+  test('a listing that names a next page for ever stops at three empty pages, and says nothing is gone', async () => {
+    const ids = [
+      'a',
+      'b',
+      'c',
+    ];
+    let calls = 0;
+    const provider = createInMemoryConnection({
+      operations: {
+        list: {
+          description: 'list',
+          effects: false,
+          run: (args) => {
+            calls += 1;
+            const at = Number(ArgsSchema.parse(args).cursor ?? '0');
+            return {
+              items: ids.slice(at, at + 2).map((id) => ({
+                id,
+              })),
+              next: String(at + 2),
+            };
+          },
+        },
+      },
+    });
+    const r = await rig(
+      {
+        things: provider,
+      },
+      [
+        {
+          id: 't',
+          connection: 'things',
+          event: 'record.*',
+          input: 'event.type & " " & event.payload.id',
+          observation: {
+            intervalMs: INTERVAL,
+            plans: {
+              things: {
+                version: 1,
+                collections: [
+                  {
+                    name: 'thing',
+                    list: {
+                      op: 'list',
+                    },
+                    items: 'items',
+                    id: 'id',
+                    complete: true,
+                    pagination: {
+                      kind: 'cursor',
+                      argument: 'cursor',
+                      next: 'next',
+                    },
+                  },
+                ],
+              },
+            },
+          },
+        },
+      ],
+    );
+    try {
+      await round(r);
+      // Two pages of records, then three with none.
+      expect(calls).toBe(5);
+      ids.pop();
+      ids.push('d');
+      await round(r);
+      expect(calls).toBe(10);
+      expect(r.delivered.map((d) => d.input)).toEqual([
+        'record.created d',
+      ]);
+    } finally {
+      await r.close();
+    }
+  });
+
+  test('a trigger whose observation is not well formed is refused at construction', () => {
+    let error: unknown;
+    try {
+      // What the harness runs over `triggerTurnOn` when it is built.
+      validateTriggers(
+        [
+          observing('bad', {
+            observation: {
+              intervalMs: 0,
+            },
+          }),
+        ],
+        [
+          'projects',
+        ],
+      );
+    } catch (e) {
+      error = e;
+    }
+    assert(isNoeticConfigError(error));
+    expect(error.code).toBe('CONNECTION_INVALID');
   });
 });
 

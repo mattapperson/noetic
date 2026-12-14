@@ -214,6 +214,9 @@ const DEFAULT_BUDGET_MS = 2e4;
 const DEFAULT_MAX_CALLS = 100;
 /** How long a run waits for a trigger that is about to listen. */
 const LISTEN_WAIT_MS = 2e3;
+/** Pages with no record, each naming a next one, read in a row before a cursor listing is left as it is. */
+const MAX_EMPTY_PAGES = 3;
+
 /** The least time between two passes of the timer. */
 const TIMER_GAP_MS = 5;
 /** How many times a planner is asked for one plan. */
@@ -247,6 +250,8 @@ const ListingSchema = z.object({
   cursor: z.string().optional(),
   number: z.number().optional(),
   pages: z.number(),
+  /** The pages just read, one after another, that had no record and named a next page. */
+  empty: z.number().optional(),
   records: z.record(z.string(), z.string()),
 });
 
@@ -482,8 +487,14 @@ function advance(
       return 'end';
     }
     // A page with nothing on it and a cursor is a page whose records are hidden,
-    // not the end: only the same cursor again, or a page of nothing new, is a circle.
-    if (String(next) === listing.cursor || (page.count > 0 && page.fresh === 0)) {
+    // not the end: the same cursor again, a page of nothing new, or page after
+    // page of nothing is a listing that will not say where it ends.
+    listing.empty = page.count === 0 ? (listing.empty ?? 0) + 1 : 0;
+    if (
+      String(next) === listing.cursor ||
+      (page.count > 0 && page.fresh === 0) ||
+      listing.empty >= MAX_EMPTY_PAGES
+    ) {
       return 'stuck';
     }
     listing.cursor = String(next);
@@ -1475,7 +1486,10 @@ export class Observer {
         owed: owed.data,
       });
     }
-    return entries.sort((a, b) => a.owed.order - b.owed.order);
+    entries.sort((a, b) => a.owed.order - b.owed.order);
+    // What is owed next comes after all of this, whatever the clock says.
+    this.order = Math.max(this.order, entries.at(-1)?.owed.order ?? 0);
+    return entries;
   }
 
   private async store(binding: ObservedBinding, event: OwedEvent): Promise<void> {

@@ -582,7 +582,10 @@ each record with the snapshot kept from the last reading:
 
 A listing that is not `complete`, was cut at `maxPages`, or stopped on an
 error reports no deletions that round. A cursor listing ends at a page that
-names no next page: a page with no records and a next cursor is read past. Of a collection that is not `complete`
+names no next page: a page with no records and a next cursor is read past,
+and three such pages in a row leave the listing there, unended, so a server
+that names a next page for ever is read to its records and reports no
+deletions. Of a collection that is not `complete`
 the snapshot keeps every record just listed and, with them, up to 10 000 in
 all; past that, ones not listed lately are let go, and are new again if they
 come back. Of a `complete` collection nothing known is let go until a listing
@@ -1021,8 +1024,10 @@ against it; a server whose tools contradict its declared profile is marked
 unavailable. A server with no declaration is a connection with no profile: its
 tools pass through as operations, and the events it lists (`events/list`) are
 its events, described as the server describes them (name, description,
-`replay`, payload and argument schemas, thread). It has no reads or
-verification, and its identity is the MCP session.
+`replay`, payload and argument schemas, thread), all but `identity.changed`,
+which is the bridge's own. When such a server's event list cannot be read it
+connects with no events. It has no reads or verification, and its identity is
+the MCP session.
 
 ### Connection registry
 

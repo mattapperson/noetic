@@ -66,7 +66,8 @@ What the bridge does:
   bridge checks the declaration against what the server serves — and against
   the profile definitions it was given — and marks a server that contradicts
   it unavailable. A server with no declaration is a connection with no
-  profile whose identity is the MCP session.
+  profile whose identity is the MCP session: its tools are its operations and
+  the events it lists (`events/list`) are its events.
 - **Reads** are resources named after the read (`ui.summary`);
   `noetic://identity` is the OVP subject; `noetic://coverage` and
   `noetic.detect` feed verification; `noetic.reset`, `noetic.provision` and

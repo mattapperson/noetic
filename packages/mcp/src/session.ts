@@ -285,9 +285,17 @@ export class McpSession {
         declared && this.capabilities.resources !== undefined
           ? await this.listResources(signal)
           : [];
-      // Events are the server's own to list, with or without a profile declaration.
       const events =
-        this.extension(EVENTS_EXTENSION) !== undefined ? await this.listEvents(signal) : [];
+        this.extension(EVENTS_EXTENSION) === undefined
+          ? []
+          : await this.listEvents(signal).catch((error: unknown) => {
+              // A server that declared a profile must list its events. One that
+              // declared none keeps its tools when its event list cannot be read.
+              if (declared || signal.aborted) {
+                throw error;
+              }
+              return [];
+            });
       return {
         tools,
         resources,

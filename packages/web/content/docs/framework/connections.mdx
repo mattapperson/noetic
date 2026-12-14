@@ -491,6 +491,8 @@ triggerTurnOn: [{
 }],
 ```
 
+A change a trigger cannot store (its `filter` throws, say) is owed to it: handed over again, oldest first, at the start of the next readings, and given up on after five. A cursor listing ends at a page that names no next page; an empty page that names one is read past, and after three in a row the listing is left unended and reports no deletions.
+
 A trigger's `observation` is checked when the trigger is given: one that is not well formed, such as a plan with a collection named `Project` or an `intervalMs` of zero, fails with `CONNECTION_INVALID` at construction or from `addTrigger()`.
 
 **When nothing can be heard.** A trigger that matches a connection with no event for it, and that cannot be observed (no read operation, no planner and no plan, a plan that fails its checks), starts nothing there and does not throw. `harness.getTriggerStatus(id?)` lists, per trigger and connection, whether it hears by `events`, by `observation` or by `none`, with the `reason` and the plan's state; the harness also emits `trigger_unobservable`.

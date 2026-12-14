@@ -233,6 +233,8 @@ function wait(ms: number, signal: AbortSignal): Promise<void> {
 
 //#endregion
 
+//#region Checks
+
 /**
  * A trigger's `observation` is data, and is checked as data before it is kept:
  * what would not be read back from storage is not taken in the first place.
@@ -593,12 +595,13 @@ export class TriggerRunner {
       for (const connection of this.options.runtime.names()) {
         const mayObserve = (other: ConnectionTrigger): boolean =>
           matchesPattern(other.connection, connection) && couldBeObserved(other);
-        // A connection that is up is gone by what reads it now: a trigger that
-        // could observe it but hears one of its own events does not keep the snapshot.
+        // A connection that is up is gone by what reads it now (`sync()` has just
+        // said): a trigger that could observe it but hears one of its own events,
+        // or that does not fit what an observation reports, does not keep the snapshot.
         const isUp = this.options.runtime.current(connection) !== undefined;
         const left = isUp
           ? [
-              ...this.bound.values(),
+              ...this.wanted.values(),
             ].some((binding) => binding.observed && binding.connection === connection)
           : [
               ...this.triggers.values(),
