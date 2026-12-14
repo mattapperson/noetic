@@ -1,3 +1,7 @@
+## @noetic-tools/mcp-v1.2.0-next.2 (2026-12-14)
+
+* feat(core): start turns from connections that report no events (#196) ([0ff330b](https://github.com/mattapperson/noetic/commit/0ff330b)), closes [#196](https://github.com/mattapperson/noetic/issues/196)
+
 ## @noetic-tools/mcp-v1.2.0-next.1 (2026-11-27)
 
 * feat: MCP Events extension, trigger outcomes and replay, checked triggers (#187) ([9c6a91c](https://github.com/mattapperson/noetic/commit/9c6a91c)), closes [#187](https://github.com/mattapperson/noetic/issues/187)
