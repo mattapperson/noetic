@@ -285,6 +285,8 @@ const OwedSchema = z.object({
     cursor: z.null(),
   }),
   tries: z.number(),
+  /** When it came to be owed, among the others: what is owed is handed over in this order. */
+  order: z.number().default(0),
 });
 
 const SnapshotSchema = z.object({
@@ -471,7 +473,7 @@ function advance(
   },
 ): 'next' | 'end' | 'stuck' {
   const { pagination } = collection;
-  if (!pagination || page.count === 0) {
+  if (!pagination) {
     return 'end';
   }
   if (pagination.kind === 'cursor') {
@@ -479,11 +481,16 @@ function advance(
     if ((typeof next !== 'string' && typeof next !== 'number') || next === '') {
       return 'end';
     }
-    if (page.fresh === 0) {
+    // A page with nothing on it and a cursor is a page whose records are hidden,
+    // not the end: only the same cursor again, or a page of nothing new, is a circle.
+    if (String(next) === listing.cursor || (page.count > 0 && page.fresh === 0)) {
       return 'stuck';
     }
     listing.cursor = String(next);
     return 'next';
+  }
+  if (page.count === 0) {
+    return 'end';
   }
   if (page.fresh === 0) {
     return 'stuck';
@@ -527,6 +534,8 @@ export class Observer {
   private bindings = new Map<string, ObservedBinding[]>();
   /** Binding key → its live listeners. */
   private readonly listeners = new Map<string, Set<Listener>>();
+  /** The last number `nextOrder()` gave out. */
+  private order = 0;
   private readonly states = new Map<string, Promise<State>>();
   /** What `states` resolved to, for callers that cannot wait. */
   private readonly loaded = new Map<string, State>();
@@ -1418,6 +1427,7 @@ export class Observer {
       await this.options.storage.set<Owed>(owedKey, {
         event,
         tries: 0,
+        order: this.nextOrder(),
       });
       return;
     }
@@ -1431,8 +1441,41 @@ export class Observer {
       await this.options.storage.set<Owed>(owedKey, {
         event,
         tries: 1,
+        order: this.nextOrder(),
       });
     }
+  }
+
+  /** A number greater than any given out before, here or by a process that ran earlier. */
+  private nextOrder(): number {
+    this.order = Math.max(this.options.now() * 1e3, this.order + 1);
+    return this.order;
+  }
+
+  /** What a trigger is owed, oldest first. An entry that cannot be read is dropped. */
+  private async owedTo(binding: ObservedBinding): Promise<
+    ReadonlyArray<{
+      readonly key: string;
+      readonly owed: Owed;
+    }>
+  > {
+    const { storage } = this.options;
+    const entries: {
+      key: string;
+      owed: Owed;
+    }[] = [];
+    for (const key of (await storage.list(`${binding.base}/owed/`)).sort()) {
+      const owed = OwedSchema.safeParse(await storage.get(key));
+      if (!owed.success) {
+        await storage.delete(key);
+        continue;
+      }
+      entries.push({
+        key,
+        owed: owed.data,
+      });
+    }
+    return entries.sort((a, b) => a.owed.order - b.owed.order);
   }
 
   private async store(binding: ObservedBinding, event: OwedEvent): Promise<void> {
@@ -1457,17 +1500,11 @@ export class Observer {
   private async settleOwed(round: Round): Promise<void> {
     const { storage } = this.options;
     for (const binding of round.bindings) {
-      const keys = await storage.list(`${binding.base}/owed/`);
-      for (const key of keys.sort()) {
+      for (const { key, owed } of await this.owedTo(binding)) {
         if (round.down.has(binding.key)) {
           break;
         }
-        const owed = OwedSchema.safeParse(await storage.get(key));
-        if (!owed.success) {
-          await storage.delete(key);
-          continue;
-        }
-        const { event, tries } = owed.data;
+        const { event, tries, order } = owed;
         try {
           await this.store(binding, event);
           await storage.delete(key);
@@ -1480,6 +1517,7 @@ export class Observer {
             await storage.set<Owed>(key, {
               event,
               tries: tries + 1,
+              order,
             });
             continue;
           }
@@ -1592,6 +1630,17 @@ export class Observer {
       record.hints !== hints.hash &&
       this.options.planner !== undefined &&
       bindings.some((binding) => record.plan && unmatchedBy(binding.event, record.plan));
+    // A plan left in use because none better could be written is not asked about again as things stand.
+    const standing =
+      record?.origin === 'supplied' &&
+      record.state === 'ready' &&
+      record.hints === hints.hash &&
+      record.manifest === this.fingerprint(connection, on.live, record.plan) &&
+      !on.feedback;
+    const left = standing ? this.kept(connection, state, on.live) : undefined;
+    if (left && 'plan' in left) {
+      return left;
+    }
     if (current && record.state !== 'failed' && record.plan && !on.feedback && !unmet) {
       return {
         plan: record.plan,

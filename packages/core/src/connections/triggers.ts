@@ -233,13 +233,37 @@ function wait(ms: number, signal: AbortSignal): Promise<void> {
 
 //#endregion
 
+/**
+ * A trigger's `observation` is data, and is checked as data before it is kept:
+ * what would not be read back from storage is not taken in the first place.
+ */
+function checkObservation(trigger: ConnectionTrigger): void {
+  if (trigger.observation === undefined) {
+    return;
+  }
+  const parsed = TriggerObservationSchema.safeParse(trigger.observation);
+  if (parsed.success) {
+    return;
+  }
+  const problems = parsed.error.issues
+    .map((issue) => `${issue.path.join('.') || 'observation'}: ${issue.message}`)
+    .join('; ');
+  throw invalidConnectionError(
+    `Trigger '${trigger.id}' has an observation that is not well formed: ${problems}`,
+    'See TriggerObservation and ObservationPlan for the fields and their limits.',
+  );
+}
+
+//#endregion
+
 //#region Public API
 
 /**
  * Checks triggers against the harness connections at construction.
  *
  * @throws NoeticConfigError `CONNECTION_UNKNOWN` for a trigger naming an unknown connection,
- * `CONNECTION_INVALID` for a missing or repeated trigger id or a missing event.
+ * `CONNECTION_INVALID` for a missing or repeated trigger id, a missing event or an
+ * `observation` that is not well formed.
  */
 export function validateTriggers(
   triggers: ReadonlyArray<ConnectionTrigger>,
@@ -264,6 +288,7 @@ export function validateTriggers(
       );
     }
     compileTrigger(trigger);
+    checkObservation(trigger);
   }
 }
 
@@ -568,9 +593,16 @@ export class TriggerRunner {
       for (const connection of this.options.runtime.names()) {
         const mayObserve = (other: ConnectionTrigger): boolean =>
           matchesPattern(other.connection, connection) && couldBeObserved(other);
-        const left = [
-          ...this.triggers.values(),
-        ].some(mayObserve);
+        // A connection that is up is gone by what reads it now: a trigger that
+        // could observe it but hears one of its own events does not keep the snapshot.
+        const isUp = this.options.runtime.current(connection) !== undefined;
+        const left = isUp
+          ? [
+              ...this.bound.values(),
+            ].some((binding) => binding.observed && binding.connection === connection)
+          : [
+              ...this.triggers.values(),
+            ].some(mayObserve);
         if (mayObserve(trigger) && !left) {
           await this.observer.forget(connection);
         }
@@ -822,7 +854,17 @@ export class TriggerRunner {
     const added = new Set<string>();
     for (const key of await this.options.storage.list(STORED_PREFIX)) {
       const parsed = StoredTriggerSchema.safeParse(await this.options.storage.get(key));
-      if (!parsed.success || this.triggers.has(parsed.data.id)) {
+      if (!parsed.success) {
+        // Kept by an earlier version, or written by other hands: said, and left where it is.
+        this.report(
+          key.slice(STORED_PREFIX.length),
+          new Error(
+            `stored trigger '${key.slice(STORED_PREFIX.length)}' cannot be read and is not running: ${parsed.error.message}`,
+          ),
+        );
+        continue;
+      }
+      if (this.triggers.has(parsed.data.id)) {
         continue;
       }
       try {

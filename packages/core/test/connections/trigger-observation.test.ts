@@ -8,7 +8,7 @@ import type {
   ObservedRecord,
   TriggerUnobservableEventData,
 } from '@noetic-tools/types';
-import { isConnectionUnsatisfiedError } from '@noetic-tools/types';
+import { isConnectionUnsatisfiedError, isNoeticConfigError } from '@noetic-tools/types';
 import { z } from 'zod';
 import { runCode } from '../../src/builders/step-builders';
 import { createInMemoryConnection } from '../../src/connections/in-memory-connection';
@@ -2748,6 +2748,304 @@ describe('a trigger that names its connection and event', () => {
         connection: 'deploys',
       },
     ]);
+  });
+});
+
+describe('what a fifth look found', () => {
+  test('changes a trigger is owed reach it in the order they happened', async () => {
+    const world = projectsWorld();
+    world.records.set('p1', project('p1'));
+    let isFailing = false;
+    const r = await rig(
+      {
+        projects: world.provider,
+      },
+      [
+        observing('t', {
+          filter: () => {
+            if (isFailing) {
+              throw new Error('poison');
+            }
+            return true;
+          },
+        }),
+      ],
+    );
+    try {
+      await round(r);
+      isFailing = true;
+      world.records.set('p1', project('p1', 'Renamed'));
+      await round(r);
+      world.records.delete('p1');
+      await round(r);
+      isFailing = false;
+      await round(r);
+      expect(r.delivered.map((d) => d.event.type)).toEqual([
+        'record.updated',
+        'record.deleted',
+      ]);
+    } finally {
+      await r.close();
+    }
+  });
+
+  test('an empty page that names a next page is not the end of the listing', async () => {
+    const hidden = new Set<string>();
+    const slots = [
+      [
+        'a',
+      ],
+      [
+        'm',
+      ],
+      [
+        'b',
+      ],
+    ];
+    const provider = createInMemoryConnection({
+      operations: {
+        list: {
+          description: 'list',
+          effects: false,
+          run: (args) => {
+            const at = Number(ArgsSchema.parse(args).cursor ?? '0');
+            return {
+              items: (slots[at] ?? [])
+                .filter((id) => !hidden.has(id))
+                .map((id) => ({
+                  id,
+                })),
+              ...(at + 1 < slots.length
+                ? {
+                    next: String(at + 1),
+                  }
+                : {}),
+            };
+          },
+        },
+      },
+    });
+    const plan: ObservationPlan = {
+      version: 1,
+      collections: [
+        {
+          name: 'thing',
+          list: {
+            op: 'list',
+          },
+          items: 'items',
+          id: 'id',
+          complete: true,
+          pagination: {
+            kind: 'cursor',
+            argument: 'cursor',
+            next: 'next',
+          },
+        },
+      ],
+    };
+    const r = await rig(
+      {
+        things: provider,
+      },
+      [
+        {
+          id: 't',
+          connection: 'things',
+          event: 'record.*',
+          input: 'event.type & " " & event.payload.id',
+          observation: {
+            intervalMs: INTERVAL,
+            plans: {
+              things: plan,
+            },
+          },
+        },
+      ],
+    );
+    try {
+      await round(r);
+      hidden.add('m');
+      await round(r);
+      expect(r.delivered.map((d) => d.input)).toEqual([
+        'record.deleted m',
+      ]);
+    } finally {
+      await r.close();
+    }
+  });
+
+  test('a trigger whose observation is not well formed is refused when added', async () => {
+    const world = projectsWorld();
+    const storage = makeStorage();
+    const r = await rig(
+      {
+        projects: world.provider,
+      },
+      [],
+      {
+        storage,
+      },
+    );
+    try {
+      const [collection] = PLAN.collections;
+      assert(collection !== undefined);
+      const adding = r.runner.add(
+        observing('bad', {
+          observation: {
+            intervalMs: INTERVAL,
+            plans: {
+              projects: {
+                version: 1,
+                collections: [
+                  {
+                    ...collection,
+                    name: 'Project',
+                  },
+                ],
+              },
+            },
+          },
+        }),
+      );
+      const error = await adding.then(
+        () => undefined,
+        (e: unknown) => e,
+      );
+      assert(isNoeticConfigError(error));
+      expect(error.code).toBe('CONNECTION_INVALID');
+      expect(error.message).toContain('plans.projects.collections.0.name');
+      expect(r.runner.list()).toEqual([]);
+    } finally {
+      await r.close();
+    }
+  });
+
+  test('a stored trigger that can no longer be read is said to be, not dropped in silence', async () => {
+    const world = projectsWorld();
+    const storage = makeStorage();
+    await storage.set('noetic/connections/triggers-added/old', {
+      id: 'old',
+      connection: 'projects',
+      event: 'record.*',
+      input: '"x"',
+      observation: {
+        intervalMs: -1,
+      },
+    });
+    const r = await rig(
+      {
+        projects: world.provider,
+      },
+      [],
+      {
+        storage,
+      },
+    );
+    try {
+      expect(r.runner.list()).toEqual([]);
+      expect(r.errors.map(String).join('\n')).toContain("'old'");
+    } finally {
+      await r.close();
+    }
+  });
+
+  test('the snapshot goes with the last observing trigger though another hears the connection natively', async () => {
+    const records = new Map<string, Project>();
+    const provider = createInMemoryConnection({
+      operations: {
+        list_projects: {
+          description: 'List',
+          effects: false,
+          run: () => ({
+            projects: [
+              ...records.values(),
+            ],
+          }),
+        },
+      },
+      events: {
+        ping: {
+          description: 'ping',
+          payloadSchema: {
+            type: 'object',
+          },
+        },
+      },
+    });
+    records.set('p1', project('p1'));
+    const r = await rig(
+      {
+        projects: provider,
+      },
+      [
+        observing('a'),
+        {
+          id: 'b',
+          connection: 'projects',
+          event: '*',
+          input: '"x"',
+        },
+      ],
+    );
+    try {
+      await round(r);
+      await r.runner.remove('a');
+      records.set('p2', project('p2'));
+      await r.runner.add(observing('a2'));
+      await round(r);
+      expect(r.delivered).toEqual([]);
+      records.set('p3', project('p3'));
+      await round(r);
+      expect(r.delivered.map((d) => `${d.trigger} ${d.input}`)).toEqual([
+        'a2 record.created p3',
+      ]);
+    } finally {
+      await r.close();
+    }
+  });
+
+  test('a planner that cannot better a plan left in use is asked once, not at every reading', async () => {
+    const world = projectsWorld();
+    world.records.set('p1', project('p1'));
+    const p = fakePlanner(() => 'nope');
+    const r = await rig(
+      {
+        projects: world.provider,
+      },
+      [
+        observing('s'),
+        {
+          id: 'w',
+          connection: '*',
+          event: 'record.*',
+          input: 'event.type & " " & event.payload.id',
+          observation: {
+            intervalMs: INTERVAL,
+          },
+        },
+      ],
+      {
+        observation: {
+          planner: p.planner,
+        },
+      },
+    );
+    try {
+      await round(r);
+      await r.runner.remove('s');
+      await round(r);
+      const asked = p.requests.length;
+      world.records.set('p2', project('p2'));
+      await round(r);
+      await round(r);
+      expect(p.requests.length).toBe(asked);
+      expect(r.delivered.filter((d) => d.trigger === 'w').map((d) => d.input)).toEqual([
+        'record.created p2',
+      ]);
+    } finally {
+      await r.close();
+    }
   });
 });
 
