@@ -2430,6 +2430,242 @@ describe('when a read goes wrong', () => {
     });
     await r.close();
   });
+
+  test('a record whose change one trigger could not take is not reported gone to the others, and a later change back still reaches them', async () => {
+    const world = projectsWorld();
+    world.records.set('p1', project('p1'));
+    const r = await rig(
+      {
+        projects: world.provider,
+      },
+      [
+        observing('good'),
+        observing('bad', {
+          filter: (event) => {
+            if (event.type === 'record.updated') {
+              throw new Error('poison');
+            }
+            return true;
+          },
+        }),
+      ],
+    );
+    await round(r);
+    world.records.set('p1', project('p1', 'Renamed'));
+    await round(r);
+    world.records.set('p1', project('p1'));
+    await round(r);
+    await round(r);
+    expect(
+      r.delivered
+        .filter((delivery) => delivery.trigger === 'good')
+        .map((delivery) => delivery.input),
+    ).toEqual([
+      'record.updated p1',
+      'record.updated p1',
+    ]);
+    await r.close();
+  });
+
+  test('a change a trigger could not take is given up on after a few rounds, across processes', async () => {
+    const world = projectsWorld();
+    world.records.set('p1', project('p1'));
+    const storage = makeStorage();
+    const clock = {
+      now: 1e9,
+    };
+    const triggers = (): ConnectionTrigger[] => [
+      observing('bad', {
+        filter: () => {
+          throw new Error('poison');
+        },
+      }),
+    ];
+    const outcomes: string[] = [];
+    for (let wake = 0; wake < 9; wake++) {
+      const r = await rig(
+        {
+          projects: world.provider,
+        },
+        triggers(),
+        {
+          storage,
+          clock,
+        },
+      );
+      const result = await round(r);
+      outcomes.push(result.ran[0]?.outcome ?? 'none');
+      await r.close();
+      if (wake === 0) {
+        world.records.set('p2', project('p2'));
+      }
+    }
+    // The baseline, then rounds that fail while the change is owed, then clean ones.
+    expect(outcomes[0]).toBe('baseline');
+    expect(outcomes[1]).toBe('failed');
+    expect(outcomes.at(-1)).toBe('checked');
+    expect(await storage.list('noetic/connections/triggers/bad/owed/')).toEqual([]);
+  });
+
+  test('a storage read that fails once does not stop the observation for good', async () => {
+    const world = projectsWorld();
+    world.records.set('p1', project('p1'));
+    const inner = makeStorage();
+    let failures = 1;
+    const storage: ReturnType<typeof makeStorage> = {
+      ...inner,
+      get: async (key) => {
+        if (key.includes('/observations/') && failures > 0) {
+          failures -= 1;
+          throw new Error('the store blinked');
+        }
+        return inner.get(key);
+      },
+    };
+    const runtime = createConnectionRuntime({
+      connections: {
+        projects: world.provider,
+      },
+      storage,
+      artifacts: createInMemoryArtifactStore(),
+    });
+    await runtime.start();
+    const runner = new TriggerRunner({
+      runtime,
+      storage,
+      triggers: [
+        observing('watch'),
+      ],
+      deliver: async () => undefined,
+      onError: () => undefined,
+      observation: {
+        schedule: 'manual',
+      },
+    });
+    let error: unknown;
+    try {
+      await runner.start();
+    } catch (e) {
+      error = e;
+    }
+    expect(error).toBeInstanceOf(Error);
+    await runner.start();
+    expect((await runner.runDue()).ran[0]?.outcome).toBe('baseline');
+    await runner.close();
+    await runtime.close();
+  });
+
+  test('removing the last trigger while its connection is down still drops the snapshot', async () => {
+    const world = projectsWorld();
+    world.records.set('p1', project('p1'));
+    let down = false;
+    const flaky: ConnectionProvider = {
+      connect: async (options) => {
+        if (down) {
+          throw new Error('down');
+        }
+        return world.provider.connect(options);
+      },
+    };
+    const r = await rig(
+      {
+        projects: flaky,
+      },
+      [
+        observing('watch'),
+      ],
+    );
+    await round(r);
+    down = true;
+    world.provider.connection.drop('gone');
+    await until(() => r.runner.status('watch').length === 0);
+    expect(await r.runner.remove('watch')).toBe(true);
+    world.records.set('p2', project('p2'));
+    down = false;
+    await until(() => r.runtime.current('projects') !== undefined, 3e3);
+    await r.runner.add(observing('again'));
+    expect((await round(r)).ran[0]?.outcome).toBe('baseline');
+    expect(r.delivered).toEqual([]);
+    await r.close();
+  });
+
+  test('a collection a plan dropped and took back starts a new era, so its changes are new', async () => {
+    const world = projectsWorld();
+    world.records.set('p1', project('p1'));
+    const [collection] = PLAN.collections;
+    assert(collection);
+    const thing = {
+      name: 'thing',
+      list: {
+        op: 'list_projects',
+      },
+      items: 'projects',
+      id: 'id',
+      watch: [
+        'id',
+      ],
+    };
+    const both: ObservationPlan = {
+      version: 1,
+      collections: [
+        collection,
+        thing,
+      ],
+    };
+    const one: ObservationPlan = {
+      version: 1,
+      collections: [
+        thing,
+      ],
+    };
+    const supplier = (id: string, plan: ObservationPlan): ConnectionTrigger => ({
+      id,
+      connection: 'projects',
+      event: 'thing.deleted',
+      input: '"s"',
+      observation: {
+        intervalMs: INTERVAL,
+        plans: {
+          projects: plan,
+        },
+      },
+    });
+    const r = await rig(
+      {
+        projects: world.provider,
+      },
+      [
+        {
+          id: 'keeper',
+          connection: 'projects',
+          event: 'project.*',
+          input: 'event.type & " " & event.id',
+          observation: {
+            intervalMs: INTERVAL,
+          },
+        },
+        supplier('s1', both),
+      ],
+    );
+    const close = (): Project => ({
+      ...project('p1'),
+      status: 'closed',
+    });
+    await round(r);
+    world.records.set('p1', close());
+    await round(r);
+    await r.runner.remove('s1');
+    await r.runner.add(supplier('s2', one));
+    await round(r);
+    world.records.set('p1', project('p1'));
+    await r.runner.remove('s2');
+    await r.runner.add(supplier('s3', both));
+    await round(r);
+    world.records.set('p1', close());
+    await round(r);
+    expect(r.delivered.filter((delivery) => delivery.trigger === 'keeper')).toHaveLength(2);
+    await r.close();
+  });
 });
 
 describe('a trigger that names its connection and event', () => {

@@ -2367,7 +2367,7 @@ on an interval and the snapshot diff is delivered as `record.created`,
 `record.updated`, `record.deleted` through the normal trigger pipeline; else a
 diagnostic (`getTriggerStatus` `source: 'none'` + `trigger_unobservable`
 framework event), never a throw. Plans are checked before use and before each
-call: `effects: true`/`'once'`, policy-denied and approval-gated operations are
+call: `effects: true` / `once: true`, policy-denied and approval-gated operations are
 always refused; a generated plan may name only `effects: false` /
 `readOnlyHint` operations. No model call per reading. One observation per
 connection is shared by its triggers and stops with the last one.

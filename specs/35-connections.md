@@ -503,8 +503,8 @@ trigger on `task.created` beside a plan with only `project`): that is a
 diagnostic too. Triggers that observe the
 same connection share one observation: one plan, one snapshot, one set of
 reads per interval, at the shortest interval among them. Removing the last of
-them stops the reads and drops the snapshot; the plan is kept for the next
-trigger.
+them stops the reads and drops the snapshot, whether or not the connection is
+up at the time; the plan is kept for the next trigger.
 
 **The plan.** What to read is an `ObservationPlan`: data, checked against
 `ObservationPlanSchema`.
@@ -532,7 +532,13 @@ breaks one is not run at all:
   `policy` denies, and one that needs approval are always refused;
 - a generated plan may name only operations that say they have no effects
   (`effects: false`, or an MCP tool's `readOnlyHint`);
-- a plan the host supplies may also name an operation that does not say.
+- a plan the host supplies may also name an operation that does not say. One
+  that says it writes (`readOnlyHint: false`, `destructiveHint: true`) is
+  refused there too.
+
+A plan's reads are the harness's own, made between turns: they pass these
+rules and the connection's `policy`, not a turn's hooks. A plan's `arguments`
+are plain JSON; a `secret()` or a ref in them is not resolved.
 
 A plan comes from one of two places:
 
@@ -609,11 +615,11 @@ from its first page at the next interval, so a page cursor the server has
 forgotten is not tried twice. What the failed listing did read before it
 failed joins its snapshot, except on a collection's first reading, which
 leaves nothing until it is whole and is made again under the same ids. When a
-trigger cannot store a change (its `filter` throws, say), the record is left
-as it was known and the rest of the collection is still read; the change is
-found again next round under the same id, so the triggers that did store it
-do not hear it twice, and the one that could not tries again until it gives
-up on it. The run's outcome is
+trigger cannot store a change (its `filter` throws, say), the change is
+**owed** to that trigger: kept in storage and handed to it again, before
+anything new, at the start of the next rounds, and given up on after five.
+The snapshot moves on all the same, so the other triggers hear each change
+once and are not held up. The run's outcome is
 `failed`, and the reason stays in the status as `lastError` until a round with
 no failure. A round begun under a plan that has since been replaced is started
 over.

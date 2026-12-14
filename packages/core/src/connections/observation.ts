@@ -21,7 +21,6 @@
 
 import type {
   Connection,
-  ConnectionEventInit,
   ConnectionTrigger,
   EventStream,
   ObservationCollection,
@@ -103,6 +102,8 @@ export interface ObservationView {
 type PlanRecord = z.infer<typeof PlanRecordSchema>;
 type Checkpoint = z.infer<typeof CheckpointSchema>;
 type Snapshot = z.infer<typeof SnapshotSchema>;
+type Owed = z.infer<typeof OwedSchema>;
+type OwedEvent = Owed['event'];
 type Progress = NonNullable<Checkpoint['progress']>;
 type Listing = NonNullable<Progress['current']>;
 
@@ -142,6 +143,8 @@ interface Round {
   readonly budget: Budget;
   /** Changes handed to triggers in this run. */
   events: number;
+  /** Triggers that could not store a change in this run, by binding key. */
+  readonly down: Set<string>;
   /** Why a collection could not be read to its end in this round, when one could not. */
   failure?: string;
 }
@@ -155,8 +158,6 @@ interface Reading {
   readonly known: Readonly<Record<string, string>> | undefined;
   /** Which snapshot of the collection this is: part of every event id. */
   readonly era: number;
-  /** Records whose change some trigger could not store. They stay as they were known, to be found again. */
-  readonly undelivered: Set<string>;
   /**
    * The triggers that hear every record here as new (`baseline: 'emit'`): binding
    * key → where the trigger notes that it has heard the collection once.
@@ -217,6 +218,8 @@ const LISTEN_WAIT_MS = 2e3;
 const TIMER_GAP_MS = 5;
 /** How many times a planner is asked for one plan. */
 const PLAN_ATTEMPTS = 2;
+/** How many rounds a trigger is handed a change it cannot store before the change is given up on. */
+const OWED_ATTEMPTS = 5;
 /** The most records remembered of a collection whose listing is not all there is. */
 const MAX_REMEMBERED = 1e4;
 
@@ -271,6 +274,17 @@ const CheckpointSchema = z.object({
       current: ListingSchema.optional(),
     })
     .optional(),
+});
+
+const OwedSchema = z.object({
+  event: z.object({
+    id: z.string(),
+    type: z.string(),
+    time: z.string(),
+    payload: z.unknown(),
+    cursor: z.null(),
+  }),
+  tries: z.number(),
 });
 
 const SnapshotSchema = z.object({
@@ -373,8 +387,7 @@ function seenAs(
  * The snapshot a reading leaves. Every record listed takes its new revision.
  * One that was known and not listed stays as it was, or, when the listing
  * showed all there is (`gone`), is kept as gone, so that it is new if it
- * comes back. A record whose change could not be delivered stays as it was.
- * Past `MAX_REMEMBERED` of each, records that are gone, and records a listing
+ * comes back. Past `MAX_REMEMBERED` of each, records that are gone, and records a listing
  * that is not all there is has not shown lately, are let go.
  */
 function snapshotAfter(reading: Reading, gone: boolean): Record<string, string> {
@@ -401,10 +414,6 @@ function snapshotAfter(reading: Reading, gone: boolean): Record<string, string> 
     ];
     if (was.digest === '') {
       tombstones.push(kept);
-      continue;
-    }
-    if (reading.undelivered.has(id)) {
-      rest.push(kept);
       continue;
     }
     if (gone) {
@@ -610,6 +619,10 @@ export class Observer {
   async forget(connection: string): Promise<void> {
     await this.settle();
     const { storage } = this.options;
+    // Never observed: there is nothing to drop.
+    if ((await storage.get(`${keyOf(connection)}/checkpoint`)) === null) {
+      return;
+    }
     const { seq } = (await this.state(connection)).checkpoint;
     this.states.delete(connection);
     this.loaded.delete(connection);
@@ -807,6 +820,12 @@ export class Observer {
     }
     const loading = this.load(connection);
     this.states.set(connection, loading);
+    // A read that failed is made again by whoever asks next.
+    loading.catch(() => {
+      if (this.states.get(connection) === loading) {
+        this.states.delete(connection);
+      }
+    });
     return loading;
   }
 
@@ -992,8 +1011,10 @@ export class Observer {
           progress: this.progressFor(state, planned.plan),
           budget,
           events: 0,
+          down: new Set(),
         };
         state.checkpoint.progress = round.progress;
+        await this.settleOwed(round);
         const finished = await this.read(round, planned.plan);
         state.failedAt = undefined;
         if (!finished) {
@@ -1143,6 +1164,11 @@ export class Observer {
         await this.options.storage.delete(key);
       }
     }
+    // A collection that comes back later starts a new era.
+    const { checkpoint } = await this.state(connection);
+    const names = new Set(plan.collections.map((collection) => collection.name));
+    const eras = Object.entries(checkpoint.eras ?? {}).filter(([name]) => names.has(name));
+    checkpoint.eras = eras.length > 0 ? Object.fromEntries(eras) : undefined;
   }
 
   /**
@@ -1225,7 +1251,6 @@ export class Observer {
       snapshotKey,
       known: snapshot?.records,
       era,
-      undelivered: new Set(),
       asNew,
     };
   }
@@ -1274,7 +1299,7 @@ export class Observer {
       if (!was || was.digest === '' || Object.hasOwn(reading.listing.records, id)) {
         continue;
       }
-      await this.deliver(round, reading, {
+      await this.emit(round, reading, {
         change: 'deleted',
         seen: {
           id,
@@ -1282,28 +1307,6 @@ export class Observer {
           rev: was.rev + 1,
         },
       });
-    }
-  }
-
-  /**
-   * Hands a change to its triggers. When one of them cannot store it, the
-   * record is left as it was known, so the change is found again next round
-   * under the same id: the triggers that have it drop it, and the one that
-   * could not tries again. The rest of the collection is still read.
-   * Resolves false then.
-   */
-  private async deliver(round: Round, reading: Reading, found: Found): Promise<boolean> {
-    try {
-      await this.emit(round, reading, found);
-      return true;
-    } catch (e) {
-      if (round.budget.signal.aborted) {
-        throw e;
-      }
-      this.options.report(round.connection, e);
-      round.failure ??= `collection '${reading.collection.name}': ${messageOf(e)}`;
-      reading.undelivered.add(found.seen.id);
-      return false;
     }
   }
 
@@ -1335,9 +1338,7 @@ export class Observer {
       }
       fresh += listed === undefined ? 1 : 0;
       const before = round.events;
-      if (!(await this.deliver(round, reading, seenAs(reading.known, item)))) {
-        continue;
-      }
+      await this.emit(round, reading, seenAs(reading.known, item));
       reported += round.events - before;
       listing.records[item.id] = item.digest;
     }
@@ -1390,23 +1391,108 @@ export class Observer {
     };
     const time = new Date(this.options.now()).toISOString();
     await Promise.all(
-      targets.map(({ binding, type, change }) => {
-        const [listener] = this.listeners.get(binding.key) ?? [];
-        if (!listener) {
-          throw new Error(`trigger '${binding.trigger.id}' stopped listening`);
-        }
-        const event: ConnectionEventInit = {
+      targets.map(({ binding, type, change }) =>
+        this.hand(round, binding, {
           // The same change found again has the same id; the record's next change has another.
           id: `${reading.era}:${collection.name}:${change}:${seen.id}:${seen.rev}:${seen.digest}`,
           type,
           time,
           payload,
           cursor: null,
-        };
-        return handToStore(listener, event);
-      }),
+        }),
+      ),
     );
     round.events += 1;
+  }
+
+  /**
+   * Hands one event to one trigger and waits for it to be stored. An event the
+   * trigger cannot store is owed to it: kept, and handed over again at the
+   * start of the next rounds. So one trigger's trouble with a change neither
+   * holds the snapshot back for the others nor loses the change for itself.
+   */
+  private async hand(round: Round, binding: ObservedBinding, event: OwedEvent): Promise<void> {
+    const owedKey = `${binding.base}/owed/${encodeURIComponent(event.id)}`;
+    // A trigger that failed once in this round is reading its stream again: what follows waits its turn.
+    if (round.down.has(binding.key)) {
+      await this.options.storage.set<Owed>(owedKey, {
+        event,
+        tries: 0,
+      });
+      return;
+    }
+    try {
+      await this.store(binding, event);
+    } catch (e) {
+      if (round.budget.signal.aborted) {
+        throw e;
+      }
+      this.owe(round, binding, e);
+      await this.options.storage.set<Owed>(owedKey, {
+        event,
+        tries: 1,
+      });
+    }
+  }
+
+  private async store(binding: ObservedBinding, event: OwedEvent): Promise<void> {
+    const [listener] = this.listeners.get(binding.key) ?? [];
+    if (!listener) {
+      throw new Error(`trigger '${binding.trigger.id}' stopped listening`);
+    }
+    await handToStore(listener, event);
+  }
+
+  private owe(round: Round, binding: ObservedBinding, error: unknown): void {
+    round.down.add(binding.key);
+    this.options.report(round.connection, error);
+    round.failure ??= `trigger '${binding.trigger.id}' could not store a change: ${messageOf(error)}`;
+  }
+
+  /**
+   * Hands each trigger what it is owed, oldest first, before anything new. A
+   * trigger that fails again keeps the rest for the next round; an event that
+   * has failed `OWED_ATTEMPTS` times is given up on, and said to be.
+   */
+  private async settleOwed(round: Round): Promise<void> {
+    const { storage } = this.options;
+    for (const binding of round.bindings) {
+      const keys = await storage.list(`${binding.base}/owed/`);
+      for (const key of keys.sort()) {
+        if (round.down.has(binding.key)) {
+          break;
+        }
+        const owed = OwedSchema.safeParse(await storage.get(key));
+        if (!owed.success) {
+          await storage.delete(key);
+          continue;
+        }
+        const { event, tries } = owed.data;
+        try {
+          await this.store(binding, event);
+          await storage.delete(key);
+        } catch (e) {
+          if (round.budget.signal.aborted) {
+            throw e;
+          }
+          this.owe(round, binding, e);
+          if (tries + 1 < OWED_ATTEMPTS) {
+            await storage.set<Owed>(key, {
+              event,
+              tries: tries + 1,
+            });
+            continue;
+          }
+          await storage.delete(key);
+          this.options.report(
+            round.connection,
+            new Error(
+              `trigger '${binding.trigger.id}' could not store change '${event.id}' in ${OWED_ATTEMPTS} rounds; it is given up on`,
+            ),
+          );
+        }
+      }
+    }
   }
 
   /** What the plan's `detail` operation says of a record, or undefined when it has none or the read failed. */

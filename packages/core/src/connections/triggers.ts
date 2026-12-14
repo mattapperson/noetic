@@ -546,9 +546,7 @@ export class TriggerRunner {
       const mine = [
         ...this.loops.values(),
       ].filter((loop) => loop.binding.trigger === trigger);
-      const observed = new Set(
-        mine.filter((loop) => loop.binding.observed).map((loop) => loop.binding.connection),
-      );
+
       for (const loop of mine) {
         this.loops.delete(loop.binding.key);
         loop.controller.abort();
@@ -565,11 +563,15 @@ export class TriggerRunner {
         }
       }
       await this.sync();
-      for (const connection of observed) {
+      // Its connections are looked at by name, not by what is listening now: one
+      // that is down has no stream to go by, and its snapshot must go all the same.
+      for (const connection of this.options.runtime.names()) {
+        const mayObserve = (other: ConnectionTrigger): boolean =>
+          matchesPattern(other.connection, connection) && couldBeObserved(other);
         const left = [
-          ...this.wanted.values(),
-        ].some((binding) => binding.observed && binding.connection === connection);
-        if (!left) {
+          ...this.triggers.values(),
+        ].some(mayObserve);
+        if (mayObserve(trigger) && !left) {
           await this.observer.forget(connection);
         }
       }
@@ -1147,13 +1149,12 @@ export class TriggerRunner {
       error: string;
     },
   ): void {
-    const { connection, ...init } = event;
     this.options.runtime.emit({
       type: 'trigger_gave_up',
       data: {
-        connection,
+        connection: event.connection,
         trigger: trigger.id,
-        event: init,
+        event,
         ...why,
       },
     });

@@ -207,6 +207,10 @@ export function refusalOf(op: string, on: ReadCheck): string | undefined {
   if (verdict.needsApproval) {
     return `operation '${op}' needs approval, and nobody is there to give it on a poll`;
   }
+  // A tool that says it writes or destroys is taken at its word, whoever wrote the plan.
+  if (info.annotations?.readOnlyHint === false || info.annotations?.destructiveHint === true) {
+    return `operation '${op}' says it is not read-only; an observation plan only reads`;
+  }
   const declared = info.effects === false || info.annotations?.readOnlyHint === true;
   if (!declared && origin === 'generated') {
     return `operation '${op}' does not say it has no effects (effects: false, or readOnlyHint); only a plan the host supplies may name it`;
