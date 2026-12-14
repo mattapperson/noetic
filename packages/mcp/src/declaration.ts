@@ -13,8 +13,9 @@
  * missing or outside the child's range, a required operation, read or event
  * not served, or a required input field the serving tool does not accept.
  *
- * A server with no declaration has no profile: every tool is an operation,
- * and it has no reads, events or senses.
+ * A server with no declaration has no profile: every tool is an operation and
+ * every event it lists (`events/list`) is an event, as the server describes
+ * them. It has no reads, and no senses but those its events name.
  */
 
 import type {
@@ -901,7 +902,29 @@ function guardAliasTargets(
   }
 }
 
+/** The declaration of a server that made none: what a part's origin is looked up in. */
+const NO_DECLARATION: ServerProfileDeclaration = {
+  profiles: {},
+};
+
+/** The events a server lists, by name. `identity.changed` is the bridge's own, and not one of them. */
+function servedEvents(
+  served: ServedParts,
+  parts: ReadonlyMap<string, CatalogPart<ProfileEventDef>>,
+  declaration: ServerProfileDeclaration,
+): Record<string, ConnectionEventInfo> {
+  const events: Record<string, ConnectionEventInfo> = {};
+  for (const event of served.events) {
+    if (event.name === IDENTITY_CHANGED_EVENT) {
+      continue;
+    }
+    events[event.name] = eventInfo(event, parts.get(event.name), declaration);
+  }
+  return events;
+}
+
 function profileLess(served: ServedParts): Discovery {
+  const events = servedEvents(served, new Map(), NO_DECLARATION);
   const operations: Record<string, ConnectionOperationInfo> = {};
   const routes = new Map<string, OperationRoute>();
   for (const tool of served.tools) {
@@ -931,8 +954,11 @@ function profileLess(served: ServedParts): Discovery {
       extensions: {},
       operations,
       resources: {},
-      events: {},
-      senses: {},
+      events,
+      senses: manifestSenses(
+        {},
+        Object.values(events).map((e) => e.sense),
+      ),
     },
     routes,
     readUris: new Map(),
@@ -1013,13 +1039,7 @@ function declared(
     resources[resource.name] = resourceInfo(resource, index.reads.get(resource.name), declaration);
     readUris.set(resource.name, resource.uri);
   }
-  const events: Record<string, ConnectionEventInfo> = {};
-  for (const event of served.events) {
-    if (event.name === IDENTITY_CHANGED_EVENT) {
-      continue;
-    }
-    events[event.name] = eventInfo(event, index.events.get(event.name), declaration);
-  }
+  const events = servedEvents(served, index.events, declaration);
   const senses = manifestSenses(declaration.senses ?? {}, [
     ...Object.values(operations).map((o) => o.sense),
     ...Object.values(resources).map((r) => r.sense),

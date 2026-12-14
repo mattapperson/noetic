@@ -330,3 +330,176 @@ describe('triggerTurnOn over an MCP server with read tools and no events', () =>
     }
   });
 });
+
+describe('triggerTurnOn over an MCP server with no profile that lists its own events', () => {
+  const NativeItemSchema = z.object({
+    type: z.literal(CONNECTION_EVENT_ITEM_TYPE),
+    event: z.object({
+      type: z.string(),
+      connection: z.string(),
+      payload: z.unknown(),
+    }),
+  });
+
+  /** The tracker again, now saying itself when a project is created: `project.created`, by poll. */
+  function announcing(): ReturnType<typeof tracker> {
+    const { fixture: plain, projects } = tracker();
+    return {
+      projects,
+      fixture: new TestServer({
+        tools: plain.options.tools ?? [],
+        delivery: [
+          'poll',
+        ],
+        events: [
+          {
+            name: 'project.created',
+            payloadSchema: {
+              type: 'object',
+            },
+          },
+        ],
+      }),
+    };
+  }
+
+  function listening(
+    fixture: TestServer,
+    trigger: {
+      connection: string;
+      event: string;
+    },
+  ): {
+    readonly harness: AgentHarness;
+    readonly turns: z.infer<typeof NativeItemSchema>['event'][];
+    readonly requests: ObservationPlanRequest[];
+  } {
+    const turns: z.infer<typeof NativeItemSchema>['event'][] = [];
+    const { requests, plan } = planner();
+    const harness = new AgentHarness({
+      name: 'proactive',
+      params: {},
+      agentGraph: runCode({
+        id: 'react',
+        execute: async (_input, ctx) => {
+          const events = ctx.itemLog.items.flatMap((item) => {
+            const parsed = NativeItemSchema.safeParse(item);
+            return parsed.success
+              ? [
+                  parsed.data.event,
+                ]
+              : [];
+          });
+          const event = events.at(-1);
+          assert(event);
+          turns.push(event);
+          return 'seen';
+        },
+      }),
+      environment: {
+        storage: {
+          adapter: createInMemoryStorage(),
+        },
+      },
+      connections: {
+        tracker: fixture.provider(),
+      },
+      triggerTurnOn: [
+        {
+          id: 'proactive',
+          ...trigger,
+          input: 'event',
+        },
+      ],
+      triggerObservation: {
+        schedule: 'manual',
+        planner: plan,
+      },
+    });
+    return {
+      harness,
+      turns,
+      requests,
+    };
+  }
+
+  const created = {
+    eventId: 'e1',
+    name: 'project.created',
+    data: {
+      id: 'p9',
+    },
+    cursor: 'c1',
+  };
+
+  it('hears the event the server reports, and does not observe its records', async () => {
+    const { fixture, projects } = announcing();
+    const { harness, turns, requests } = listening(fixture, {
+      connection: '*',
+      event: '*',
+    });
+    try {
+      await harness.start();
+      expect(harness.getTriggerStatus('proactive')).toMatchObject([
+        {
+          connection: 'tracker',
+          events: [
+            'project.created',
+          ],
+          source: 'events',
+        },
+      ]);
+      projects.set('p9', {
+        id: 'p9',
+        name: 'Launch',
+        status: 'open',
+      });
+      await fixture.emit(created);
+      await waitFor(() => turns.length === 1);
+      const ran = await harness.runDueObservations();
+      await harness.waitForIdle();
+      expect(ran.ran).toEqual([]);
+      expect(turns).toEqual([
+        {
+          type: 'project.created',
+          connection: 'tracker',
+          payload: {
+            id: 'p9',
+          },
+        },
+      ]);
+      expect(requests).toEqual([]);
+      expect(fixture.calls.map((call) => call.name)).toEqual([]);
+    } finally {
+      await harness.close();
+    }
+  });
+
+  it('starts a turn for a trigger that names the event exactly', async () => {
+    const { fixture } = announcing();
+    const { harness, turns } = listening(fixture, {
+      connection: 'tracker',
+      event: 'project.created',
+    });
+    try {
+      await harness.start();
+      await fixture.emit(created);
+      await waitFor(() => turns.length === 1);
+      await harness.waitForIdle();
+      expect(turns[0]).toMatchObject({
+        type: 'project.created',
+        payload: {
+          id: 'p9',
+        },
+      });
+      expect(await harness.getTriggerOutcomes('proactive')).toMatchObject([
+        {
+          eventId: 'e1',
+          status: 'delivered',
+        },
+      ]);
+    } finally {
+      await harness.close();
+    }
+  });
+});

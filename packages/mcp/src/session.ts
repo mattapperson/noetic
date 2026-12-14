@@ -285,10 +285,9 @@ export class McpSession {
         declared && this.capabilities.resources !== undefined
           ? await this.listResources(signal)
           : [];
+      // Events are the server's own to list, with or without a profile declaration.
       const events =
-        declared && this.extension(EVENTS_EXTENSION) !== undefined
-          ? await this.listEvents(signal)
-          : [];
+        this.extension(EVENTS_EXTENSION) !== undefined ? await this.listEvents(signal) : [];
       return {
         tools,
         resources,

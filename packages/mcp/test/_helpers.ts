@@ -54,6 +54,7 @@ export interface TestResource {
 
 export interface TestEventType {
   name: string;
+  description?: string;
   inputSchema?: Record<string, unknown>;
   payloadSchema?: Record<string, unknown>;
   replay?: 'durable' | 'live' | 'none';

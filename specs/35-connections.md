@@ -543,6 +543,9 @@ are plain JSON; a `secret()` or a ref in them is not resolved.
 A plan comes from one of two places:
 
 - **The host supplies it** on the trigger: `observation.plans[connection]`.
+  A trigger's `observation` is checked as data when the trigger is given: one
+  that is not well formed (a collection name with a capital, an interval of
+  zero) is `CONNECTION_INVALID`, at construction or from `addTrigger()`.
 - **A planner writes it**, once. The planner is the harness's
   `triggerObservation.planner`: a function, or `{ model, params? }`, which
   the harness asks through its own provider. It is given the connection's read
@@ -555,7 +558,8 @@ A plan comes from one of two places:
   same way, and a second misfit is recorded like any other failure. When a
   plan is in use and a new one cannot be had (a trigger added later asks for
   more, or an operation changed), the plan in use stays in use for as long as
-  it passes the rules.
+  it passes the rules, and the planner is not asked again until the manifest
+  or the triggers change.
 
 No model is called to read a connection. A plan is kept in the harness's
 storage with a fingerprint of the operations it names: their schemas and what
@@ -577,7 +581,8 @@ each record with the snapshot kept from the last reading:
 | deleted | a known identity missing from a listing that is `complete` and was read to its end | `record.deleted` |
 
 A listing that is not `complete`, was cut at `maxPages`, or stopped on an
-error reports no deletions that round. Of a collection that is not `complete`
+error reports no deletions that round. A cursor listing ends at a page that
+names no next page: a page with no records and a next cursor is read past. Of a collection that is not `complete`
 the snapshot keeps every record just listed and, with them, up to 10 000 in
 all; past that, ones not listed lately are let go, and are new again if they
 come back. Of a `complete` collection nothing known is let go until a listing
@@ -616,8 +621,9 @@ forgotten is not tried twice. What the failed listing did read before it
 failed joins its snapshot, except on a collection's first reading, which
 leaves nothing until it is whole and is made again under the same ids. When a
 trigger cannot store a change (its `filter` throws, say), the change is
-**owed** to that trigger: kept in storage and handed to it again, before
-anything new, at the start of the next rounds, and given up on after five.
+**owed** to that trigger: kept in storage and handed to it again, oldest
+first and before anything new, at the start of the next rounds, and given up
+on after five.
 The snapshot moves on all the same, so the other triggers hear each change
 once and are not held up. The run's outcome is
 `failed`, and the reason stays in the status as `lastError` until a round with
@@ -1013,8 +1019,10 @@ functions, events and tasks for tests; given `provision`, it also backs pools.
 Declaring a server) during capability discovery and checks the server's tools
 against it; a server whose tools contradict its declared profile is marked
 unavailable. A server with no declaration is a connection with no profile: its
-tools pass through, it has no reads, events or verification, and its identity
-is the MCP session.
+tools pass through as operations, and the events it lists (`events/list`) are
+its events, described as the server describes them (name, description,
+`replay`, payload and argument schemas, thread). It has no reads or
+verification, and its identity is the MCP session.
 
 ### Connection registry
 

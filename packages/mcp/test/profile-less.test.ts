@@ -315,3 +315,100 @@ describe('connect failures', () => {
     }
   });
 });
+
+describe('a server with no profile declaration that lists events', () => {
+  const PAYLOAD = {
+    type: 'object',
+    properties: {
+      id: {
+        type: 'string',
+      },
+    },
+    required: [
+      'id',
+    ],
+  };
+  const ARGUMENTS = {
+    type: 'object',
+    properties: {
+      project: {
+        type: 'string',
+      },
+    },
+  };
+
+  function eventful(): TestServer {
+    return new TestServer({
+      tools: server().options.tools ?? [],
+      delivery: [
+        'poll',
+      ],
+      events: [
+        {
+          name: 'issue.opened',
+          description: 'An issue was opened.',
+          replay: 'durable',
+          payloadSchema: PAYLOAD,
+          inputSchema: ARGUMENTS,
+          thread: 'id',
+        },
+        {
+          name: 'build.finished',
+        },
+        {
+          name: 'identity.changed',
+        },
+      ],
+    });
+  }
+
+  it('has them in its manifest, as the server describes them', async () => {
+    const connection = await connect(eventful());
+    expect(connection.manifest.profiles).toEqual({});
+    expect(connection.manifest.events).toEqual({
+      'issue.opened': {
+        name: 'issue.opened',
+        description: 'An issue was opened.',
+        replay: 'durable',
+        payloadSchema: PAYLOAD,
+        argumentsSchema: ARGUMENTS,
+        thread: 'id',
+      },
+      'build.finished': {
+        name: 'build.finished',
+        replay: 'none',
+      },
+    });
+  });
+
+  it('delivers one of them to a listener', async () => {
+    const fixture = eventful();
+    const connection = await connect(fixture);
+    const controller = new AbortController();
+    const stream = connection.listen({
+      event: 'issue.opened',
+      signal: controller.signal,
+    });
+    await fixture.emit({
+      eventId: 'e1',
+      name: 'issue.opened',
+      data: {
+        id: 'i1',
+      },
+      cursor: 'c1',
+    });
+    const seen: unknown[] = [];
+    for await (const message of stream) {
+      if (message.type !== 'event') {
+        continue;
+      }
+      seen.push(message.event.payload);
+      controller.abort();
+    }
+    expect(seen).toEqual([
+      {
+        id: 'i1',
+      },
+    ]);
+  });
+});
