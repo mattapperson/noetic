@@ -6,6 +6,7 @@ import type {
   ConnectionTrigger,
   ScopedStorage,
   SecretResolver,
+  TriggerObservationConfig,
 } from '@noetic-tools/types';
 import { adapterSets, frameworkCast } from '@noetic-tools/types';
 import type { Verifier } from '@noetic-tools/types/verify';
@@ -357,6 +358,13 @@ export interface AgentHarnessOpts<
    * (spec 35 § Triggers). Without an entry here a connection's events start nothing.
    */
   triggerTurnOn?: ReadonlyArray<ConnectionTrigger>;
+  /**
+   * How a trigger is served on a connection that has no event for it: who
+   * writes the observation plan, and whether the harness reads on its own
+   * timers or when the host calls `runDueObservations()` (spec 35 § Observed
+   * connections). Plans and checkpoints are kept in `environment.storage`.
+   */
+  triggerObservation?: TriggerObservationConfig;
   /** The verifier `step.verify` uses (spec 37). */
   verification?: Verifier;
   /** @internal Test-only escape hatch to inject a mock callModel implementation. */

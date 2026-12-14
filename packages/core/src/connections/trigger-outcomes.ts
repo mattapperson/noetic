@@ -14,6 +14,8 @@ export type TriggerOutcome = {
   readonly eventId: string;
   readonly messageId?: string;
   readonly threadId?: string;
+  /** The connection the event came from, for a trigger that names its connection or event by pattern. */
+  readonly connection?: string;
 } & (
   | {
       readonly status: 'pending' | 'delivered';

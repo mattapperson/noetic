@@ -420,7 +420,7 @@ A trigger written with expressions only is plain data, so it can be added while
 the harness runs:
 
 - `harness.addTrigger(trigger)` validates it, starts it, and keeps it in
-  storage, so it is there again after a restart. One with a function or a zod
+  storage, with its `observation`, so it is there again after a restart. One with a function or a zod
   `payload` in it is accepted too and lasts for the process.
 - `harness.removeTrigger(id)` stops it and forgets it.
 - `harness.listTriggers()` gives every trigger: the harness's own and the added.
@@ -441,6 +441,233 @@ two preparation failures reject acceptance and leave the cursor in place. The
 third records a failure marker and lets the cursor move on. A payload that does
 not fit the trigger's `payload` records the marker the first time. An event
 with only a failure marker shows as `failed` and cannot be replayed.
+
+### Wildcards
+
+A trigger's `connection` and `event` may each hold `*`, which stands for any
+run of characters; the rest is literal. `'*'` is everything, `'message.*'` is
+every event whose name starts with `message.`, `'crm-*'` is every connection
+whose name starts with `crm-`.
+
+```ts
+{ id: 'proactive', connection: '*', event: '*', input: 'event' }
+```
+
+A pattern is matched against the harness's own connections (its
+`connections` option) and the events each declares, when the harness starts
+and again each time one of them becomes ready, changes its manifest or goes
+away. A wildcard trigger therefore covers a connection that connects after the
+trigger was registered, and one a later start of the harness adds to
+`connections`, and stops listening to one that is gone. A connection attached
+for one turn or step is not matched: it does not outlive the turn. `'*'` means
+every connection, so it takes in-process sources too: with a `cron()` among
+the connections, `{ connection: '*', event: '*' }` starts a turn on each tick. It is one trigger with one id; each connection
+and event it matches is read with its own cursor, receipts and retries, and
+`getTriggerOutcomes` says which `connection` each outcome came from.
+
+A trigger with a pattern is checked against each event it matches as that
+event is matched. Where it does not fit (an `arguments` the event does not
+take, a `payload` it does not give), that event is left out and reported, and
+the trigger goes on reading the others. A trigger that names its connection
+and event exactly keeps the stricter rule above: a disagreement is
+`CONNECTION_INVALID`.
+
+### Observed connections
+
+A connection that declares no event for a trigger can still start its turns.
+For each connection a trigger matches, the harness takes the first of these
+that applies:
+
+1. **The connection's own events.** Every event in its manifest that the
+   trigger's `event` matches is listened to as above.
+2. **Observation.** With no such event, and a trigger whose `event` is a
+   pattern or a change of a collection (`<collection>.created`, `.updated` or
+   `.deleted`, where the collection is `record` or a name a plan could give
+   one), the harness reads the connection's records on an interval and
+   reports what changed. A
+   trigger that names both its connection and its event exactly is observed
+   only when it asks to be: its event is `record.<change>`, or it has an
+   `observation`. Without that, an event the connection lacks is the
+   `CONNECTION_UNSATISFIED` it always was, so a misspelt name is refused
+   and not watched for.
+3. **A diagnostic.** A trigger that would be observed and cannot be starts
+   nothing on that connection, and the harness says why (below). Nothing
+   throws, and the trigger's other connections are unaffected. A trigger with
+   a pattern for its connection and the name of an event that is not a change
+   (`{ connection: '*', event: 'tick' }`) simply skips the connections that
+   lack that event.
+
+Nothing is observed without a trigger that needs it, and a connection is
+not read when no trigger on it could hear a change of what its plan reads (a
+trigger on `task.created` beside a plan with only `project`): that is a
+diagnostic too. Triggers that observe the
+same connection share one observation: one plan, one snapshot, one set of
+reads per interval, at the shortest interval among them. Removing the last of
+them stops the reads and drops the snapshot, whether or not the connection is
+up at the time; the plan is kept for the next trigger.
+
+**The plan.** What to read is an `ObservationPlan`: data, checked against
+`ObservationPlanSchema`.
+
+```ts
+{ version: 1,
+  intervalMs: 300_000,
+  collections: [{
+    name: 'project',                                  // events: project.created, …
+    list: { op: 'list_projects', arguments: { limit: 100 } },
+    items: 'projects',                                // where the records are in the output
+    id: 'id',                                         // what identifies one for good
+    pagination: { kind: 'cursor', argument: 'cursor', next: 'nextCursor', maxPages: 20 },
+    ignore: ['viewCount'],                            // or watch: [...]: the fields that count
+    complete: true,                                   // a record missing from the listing is gone
+    detail: { op: 'get_project', idArgument: 'id' },  // more about one record, for the event
+  }] }
+```
+
+A plan names read operations only. Before a plan is used, and again before
+each call, every operation it names is held to these rules, and a plan that
+breaks one is not run at all:
+
+- an operation with `effects: true` or `once: true`, one the connection's
+  `policy` denies, and one that needs approval are always refused;
+- a generated plan may name only operations that say they have no effects
+  (`effects: false`, or an MCP tool's `readOnlyHint`);
+- a plan the host supplies may also name an operation that does not say. One
+  that says it writes (`readOnlyHint: false`, `destructiveHint: true`) is
+  refused there too.
+
+A plan's reads are the harness's own, made between turns: they pass these
+rules and the connection's `policy`, not a turn's hooks. A plan's `arguments`
+are plain JSON; a `secret()` or a ref in them is not resolved.
+
+A plan comes from one of two places:
+
+- **The host supplies it** on the trigger: `observation.plans[connection]`.
+  A trigger's `observation` is checked as data when the trigger is given: one
+  that is not well formed (a collection name with a capital, an interval of
+  zero) is `CONNECTION_INVALID`, at construction or from `addTrigger()`.
+- **A planner writes it**, once. The planner is the harness's
+  `triggerObservation.planner`: a function, or `{ model, params? }`, which
+  the harness asks through its own provider. It is given the connection's read
+  operations, the events the triggers ask for and their
+  `observation.instructions`, and answers with a plan. An answer that does not
+  parse or breaks a rule is sent back once with what was wrong; a second
+  failure is recorded and not retried until the manifest or the triggers
+  change. If the first reading shows the plan does not fit what the operations
+  return (no array at `items`, no identity at `id`), it is sent back once the
+  same way, and a second misfit is recorded like any other failure. When a
+  plan is in use and a new one cannot be had (a trigger added later asks for
+  more, or an operation changed), the plan in use stays in use for as long as
+  it passes the rules, and the planner is not asked again until the manifest
+  or the triggers change.
+
+No model is called to read a connection. A plan is kept in the harness's
+storage with a fingerprint of the operations it names: their schemas and what
+they say of their effects. When one of those changes, a generated plan is
+marked `stale` and written again before the next reading; with no planner,
+the kept plan goes on being used for as long as it still passes the rules
+against the new manifest. An operation the plan does not name can change
+without the plan being written again. A supplied plan is checked against the
+manifest each time. A collection whose way of being read changed (another
+listing, another identity, other watched fields) starts from a new baseline.
+
+**Reading.** Each reading lists every collection, page by page, and compares
+each record with the snapshot kept from the last reading:
+
+| Change | When | Event |
+|---|---|---|
+| created | an identity the snapshot does not have | `record.created` |
+| updated | a known identity whose watched fields differ | `record.updated` |
+| deleted | a known identity missing from a listing that is `complete` and was read to its end | `record.deleted` |
+
+A listing that is not `complete`, was cut at `maxPages`, or stopped on an
+error reports no deletions that round. A cursor listing ends at a page that
+names no next page: a page with no records and a next cursor is read past.
+A server that names a next page for ever is read to `maxPages` at each
+reading, and reports no deletions. Of a collection that is not `complete`
+the snapshot keeps every record just listed and, with them, up to 10 000 in
+all; past that, ones not listed lately are let go, and are new again if they
+come back. Of a `complete` collection nothing known is let go until a listing
+shows it gone. The first reading is the **baseline**:
+it fills the snapshot and reports nothing, unless the trigger says
+`observation.baseline: 'emit'`, which reports each record there as created,
+once per collection.
+
+Each change is an ordinary event of the connection and goes through the
+trigger like any other: `filter`, `input`, `thread`, `payload`, receipts,
+retries, outcomes and replay all apply. Its payload is an `ObservedRecord`:
+`{ collection, id, record?, detail? }`, where `record` is the record as listed
+(absent when deleted) and `detail` is what the plan's `detail` operation
+returned. Its type is `record.<change>` for a trigger whose `event` matches
+that, and `<collection>.<change>` otherwise, so `event: 'project.created'`
+hears only new projects. Its id is made of the snapshot's era, the
+collection, the change, the record's identity, the record's revision and a
+digest of its content. The snapshot keeps each record's revision, a count of
+its changes, so a change found again after an interruption has the id it had
+and is delivered once, and a record that goes back to an earlier state is a
+new change with a new id. A record that was deleted keeps its revision in the
+snapshot (the last 10 000 deletions of a collection do), so it is new if it
+comes back. A snapshot that starts over, because the collection is read
+another way or its last trigger was removed, is a new era.
+
+The snapshot moves on only after every listening trigger has stored the
+change, and progress through a long listing is kept page by page. A process
+that dies part-way reads on from where it stopped and reports nothing twice.
+Each reading starts from what is in storage, so a second process on the same
+storage does not report what the first already did.
+
+Each collection of a plan stands alone. One whose read fails does not hold
+up the others: they are read, the round ends, and the failed one is read again
+from its first page at the next interval, so a page cursor the server has
+forgotten is not tried twice. What the failed listing did read before it
+failed joins its snapshot, except on a collection's first reading, which
+leaves nothing until it is whole and is made again under the same ids. When a
+trigger cannot store a change (its `filter` throws, say), the change is
+**owed** to that trigger: kept in storage and handed to it again, oldest
+first and before anything new, at the start of the next rounds, and given up
+on after five.
+The snapshot moves on all the same, so the other triggers hear each change
+once and are not held up. The run's outcome is
+`failed`, and the reason stays in the status as `lastError` until a round with
+no failure. A round begun under a plan that has since been replaced is started
+over.
+
+**Hosts that wake.** Observation does not need a long-lived process.
+`triggerObservation.schedule` chooses who starts a reading:
+
+- `'timer'` (default): the harness reads on its own timers. A reading that
+  fell due while nothing ran is made when the harness starts, and
+  `waitForIdle()` waits for it. `getNextWakeTime()` includes the next reading,
+  so a host that sets an alarm from it wakes in time.
+- `'manual'`: the harness reads only when the host calls
+  `harness.runDueObservations({ budgetMs?, maxCalls?, signal? })`. The call
+  reads every observation that is due, stops starting reads when the budget is
+  spent (default 20 s and 100 calls, listings and `detail` reads alike), and
+  resolves with `{ ran, more, nextDueAt }`. What it did not finish is kept,
+  down to the record it stopped at, and the next call goes on from there. Each
+  call moves a listing on by at least one record, so a small budget still
+  finishes.
+
+```ts
+// On each tick of a host that wakes every five minutes:
+await harness.start();
+await harness.runDueObservations({ budgetMs: 20_000 });
+await harness.wake();
+await harness.waitForIdle();
+```
+
+**Diagnostics.** `harness.getTriggerStatus(id?)` gives one entry per trigger
+and connection: `source` is `'events'`, `'observation'` or `'none'`, with the
+`reason` when it is `'none'` and the observation's state (`plan`: `missing`,
+`ready`, `stale` or `failed`; `baselined`; `lastRunAt`; `nextDueAt`;
+`problems`; `lastError`). A trigger that can hear nothing from a connection
+it matches emits the framework event `trigger_unobservable`
+(`{ connection, trigger, event, reason }`) once per reason, and logs it. The
+reasons: the connection has no read operation; none of its operations says it
+has no effects and no plan was supplied; there is no planner and no plan; no
+plan passed its checks, or the one that did does not fit what the operations
+return. A read that fails is not one of them: the connection is still
+observed, and the failure is in `lastError` and the log.
 
 ### Events from an installed connector
 
@@ -707,7 +934,9 @@ Run time (`NoeticError` kinds):
 
 Framework events on `getFullStream()`: `connection_changed` (state, identity,
 lease), `connection_event` (an event received), `connection_task` (progress of
-a long operation), and `stream_changed` (a gap or an ended event stream).
+a long operation), `stream_changed` (a gap or an ended event stream), and
+`trigger_unobservable` (a trigger that can hear nothing from a connection it
+matches, § Observed connections).
 
 ---
 
@@ -792,8 +1021,12 @@ functions, events and tasks for tests; given `provision`, it also backs pools.
 Declaring a server) during capability discovery and checks the server's tools
 against it; a server whose tools contradict its declared profile is marked
 unavailable. A server with no declaration is a connection with no profile: its
-tools pass through, it has no reads, events or verification, and its identity
-is the MCP session.
+tools pass through as operations, and the events it lists (`events/list`) are
+its events, described as the server describes them (name, description,
+`replay`, payload and argument schemas, thread), all but `identity.changed`,
+which is the bridge's own. When such a server's event list cannot be read it
+connects with no events, and one that listed its events before keeps those. It has no reads or verification, and its identity is
+the MCP session.
 
 ### Connection registry
 

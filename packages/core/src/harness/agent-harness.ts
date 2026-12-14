@@ -3,9 +3,15 @@ import type {
   ContextObservation,
   ContextStreamEvent,
   ContextWindow,
+  RunDueObservationsOptions,
+  RunDueObservationsResult,
+  TriggerObservationConfig,
+  TriggerStatus,
 } from '@noetic-tools/types';
 import { isNoeticError } from '@noetic-tools/types';
+import { modelPlanner } from '../connections/observation-planner';
 import type { TriggerOutcome } from '../connections/trigger-outcomes';
+import type { TriggerRunnerOptions } from '../connections/triggers';
 import type { HeldAnswerRequest } from '../runtime/held-calls';
 import { heldCallsOf, toHeldCall } from '../runtime/held-calls';
 import { realHarnessOf, setHarnessInternals } from '../util/harness-internals';
@@ -609,6 +615,7 @@ export class AgentHarness<
       connections: opts.connections,
       triggerTurnOn: opts.triggerTurnOn,
       onSchedule: () => this.announceWakeTimeQuietly(),
+      observation: this.observationOptions(opts.triggerObservation),
       storage: this.config.storage ?? createInMemoryStorage(),
       artifacts: this.artifacts,
       secrets: environment?.secrets,
@@ -2186,6 +2193,32 @@ export class AgentHarness<
   }
 
   /**
+   * How each trigger hears from each connection it matches: by the connection's
+   * own events, by observing it, or not at all, with the reason (spec 35 §
+   * Observed connections). One entry per trigger and connection; empty until
+   * the harness has started.
+   * @public
+   */
+  getTriggerStatus(id?: string): TriggerStatus[] {
+    return this.#connections.triggers.status(id);
+  }
+
+  /**
+   * Read every observed connection that is due, within a budget, and hand what
+   * changed to the triggers (spec 35 § Observed connections). It is what a host
+   * that wakes on a schedule calls on each wake, and the only thing that reads
+   * when `triggerObservation.schedule` is `'manual'`. Work the budget cut short
+   * is kept, and the next call goes on from there.
+   * @public
+   */
+  async runDueObservations(options?: RunDueObservationsOptions): Promise<RunDueObservationsResult> {
+    await this.start();
+    const result = await this.#connections.triggers.runDue(options);
+    await this.announceWakeTimeQuietly();
+    return result;
+  }
+
+  /**
    * Deliver again an event whose turn failed, under the same event and message
    * ids. Resolves false when the trigger holds no such event: it was delivered,
    * is being delivered now, or never became a turn.
@@ -2357,6 +2390,22 @@ export class AgentHarness<
   /** The harness clock. */
   private now(): number {
     return this.config.now?.() ?? Date.now();
+  }
+
+  /** `triggerObservation` as the trigger runner takes it: a planner named by model becomes one that asks it. */
+  private observationOptions(
+    config: TriggerObservationConfig | undefined,
+  ): TriggerRunnerOptions['observation'] {
+    const planner = config?.planner;
+    return {
+      schedule: config?.schedule,
+      intervalMs: config?.intervalMs,
+      now: () => this.now(),
+      planner:
+        planner === undefined || typeof planner === 'function'
+          ? planner
+          : modelPlanner((request) => this.callModel(request), planner),
+    };
   }
 
   private requireSession(scope: SessionScope | undefined): Session {

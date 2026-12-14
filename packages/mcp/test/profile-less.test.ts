@@ -3,6 +3,7 @@ import assert from 'node:assert';
 import type { Connection } from '@noetic-tools/types';
 import { isNoeticError } from '@noetic-tools/types';
 import { mcp } from '../src/provider';
+import { EVENTS_EXTENSION } from '../src/wire';
 import { connectOptions, structured, TestServer, textResult, waitFor } from './_helpers';
 
 const PNG_BASE64 = btoa('not really a png');
@@ -313,5 +314,154 @@ describe('connect failures', () => {
       assert(isNoeticError(error));
       expect(error.noeticError.kind).toBe('connection_unavailable');
     }
+  });
+});
+
+describe('a server with no profile declaration that lists events', () => {
+  const PAYLOAD = {
+    type: 'object',
+    properties: {
+      id: {
+        type: 'string',
+      },
+    },
+    required: [
+      'id',
+    ],
+  };
+  const ARGUMENTS = {
+    type: 'object',
+    properties: {
+      project: {
+        type: 'string',
+      },
+    },
+  };
+
+  function eventful(): TestServer {
+    return new TestServer({
+      tools: server().options.tools ?? [],
+      delivery: [
+        'poll',
+      ],
+      events: [
+        {
+          name: 'issue.opened',
+          description: 'An issue was opened.',
+          replay: 'durable',
+          payloadSchema: PAYLOAD,
+          inputSchema: ARGUMENTS,
+          thread: 'id',
+        },
+        {
+          name: 'build.finished',
+        },
+        {
+          name: 'identity.changed',
+        },
+      ],
+    });
+  }
+
+  it('has them in its manifest, as the server describes them', async () => {
+    const connection = await connect(eventful());
+    expect(connection.manifest.profiles).toEqual({});
+    expect(connection.manifest.events).toEqual({
+      'issue.opened': {
+        name: 'issue.opened',
+        description: 'An issue was opened.',
+        replay: 'durable',
+        payloadSchema: PAYLOAD,
+        argumentsSchema: ARGUMENTS,
+        thread: 'id',
+      },
+      'build.finished': {
+        name: 'build.finished',
+        replay: 'none',
+      },
+    });
+  });
+
+  it('delivers one of them to a listener', async () => {
+    const fixture = eventful();
+    const connection = await connect(fixture);
+    const controller = new AbortController();
+    const stream = connection.listen({
+      event: 'issue.opened',
+      signal: controller.signal,
+    });
+    await fixture.emit({
+      eventId: 'e1',
+      name: 'issue.opened',
+      data: {
+        id: 'i1',
+      },
+      cursor: 'c1',
+    });
+    const seen: unknown[] = [];
+    for await (const message of stream) {
+      if (message.type !== 'event') {
+        continue;
+      }
+      seen.push(message.event.payload);
+      controller.abort();
+    }
+    expect(seen).toEqual([
+      {
+        id: 'i1',
+      },
+    ]);
+  });
+});
+
+describe('a server with no profile declaration whose event list cannot be read', () => {
+  it('still connects, with its tools and no events', async () => {
+    // It says it speaks the Events extension, and answers `events/list` with "method not found".
+    const fixture = new TestServer({
+      tools: server().options.tools ?? [],
+      capabilities: {
+        extensions: {
+          [EVENTS_EXTENSION]: {},
+        },
+      },
+    });
+    const connection = await connect(fixture);
+    expect(Object.keys(connection.manifest.operations)).toContain('echo');
+    expect(connection.manifest.events).toEqual({});
+  });
+
+  it('keeps the events it had when a later listing fails', async () => {
+    let isFailing = false;
+    const fixture = new TestServer({
+      tools: [],
+      delivery: [
+        'poll',
+      ],
+      events: [
+        {
+          get name(): string {
+            if (isFailing) {
+              throw new Error('transient');
+            }
+            return 'issue.opened';
+          },
+        },
+      ],
+    });
+    const connection = await connect(fixture);
+    expect(Object.keys(connection.manifest.events)).toEqual([
+      'issue.opened',
+    ]);
+    let changes = 0;
+    connection.onChange(() => {
+      changes += 1;
+    });
+    isFailing = true;
+    await fixture.notifyAll('notifications/tools/list_changed');
+    await waitFor(() => changes > 0);
+    isFailing = false;
+    expect(Object.keys(connection.manifest.events)).toEqual([
+      'issue.opened',
+    ]);
   });
 });

@@ -44,6 +44,7 @@ export * from './types/harness-platform';
 export * from './types/harness-result';
 export * from './types/items';
 export * from './types/observability';
+export * from './types/observation';
 export * from './types/output-codec';
 export * from './types/profile';
 export * from './types/runtime';

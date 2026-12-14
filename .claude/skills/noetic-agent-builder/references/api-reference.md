@@ -2333,6 +2333,51 @@ arriving event that does not fit the trigger's `payload` starts no turn and is
 a `failed` outcome that cannot be replayed. An event the filter turns away
 leaves no outcome.
 
+### Wildcard triggers and observed connections
+
+```typescript
+// connection / event may hold `*` (any run of characters): '*', 'message.*', 'crm-*'
+{ id: 'proactive', connection: '*', event: '*', input: 'event',
+  observation?: {                       // TriggerObservation, all optional
+    intervalMs?: number,                // default: plan's, else 300 000
+    baseline?: 'skip' | 'emit',         // first reading: nothing (default) or record.created for each
+    instructions?: string,              // for whoever writes the plan
+    plans?: Record<string, ObservationPlan>,   // host-supplied plan per connection: no model needed
+  } }
+
+new AgentHarness({ ..., triggerObservation?: {          // TriggerObservationConfig
+  planner?: ObservationPlanner | { model: string; params?: ModelParams },   // writes a plan once per connection
+  schedule?: 'timer' | 'manual',        // 'manual': read only in runDueObservations()
+  intervalMs?: number } });
+
+harness.runDueObservations({ budgetMs?, maxCalls?, signal? }): Promise<RunDueObservationsResult>; // { ran, more, nextDueAt? }
+harness.getTriggerStatus(id?): TriggerStatus[];   // { trigger, connection, source: 'events' | 'observation' | 'none', events, reason?, observation? }
+// ObservationPlan: { version: 1, intervalMs?, collections: [{ name, list: { op, arguments? }, items?, id,
+//   pagination?: { kind: 'cursor', argument, next, maxPages? } | { kind: 'page', argument, start?, maxPages? },
+//   watch?, ignore?, complete?, detail?: { op, arguments?, idArgument } }] }   — ObservationPlanSchema
+// Event payload: ObservedRecord { collection, id, record?, detail? }; type record.<change> or <collection>.<change>
+```
+
+Per matching connection the harness uses, in order: the connection's own
+events the trigger matches; else observation (trigger `event` is a pattern or
+ends `.created`/`.updated`/`.deleted`; a trigger naming connection and event
+exactly must use `record.<change>` or carry `observation`, else a missing
+event is still `CONNECTION_UNSATISFIED`): a plan of read-only operations is run
+on an interval and the snapshot diff is delivered as `record.created`,
+`record.updated`, `record.deleted` through the normal trigger pipeline; else a
+diagnostic (`getTriggerStatus` `source: 'none'` + `trigger_unobservable`
+framework event), never a throw. Plans are checked before use and before each
+call: `effects: true` / `once: true`, policy-denied and approval-gated operations are
+always refused; a generated plan may name only `effects: false` /
+`readOnlyHint` operations. No model call per reading. One observation per
+connection is shared by its triggers and stops with the last one.
+`record.deleted` only when the collection is `complete` and the listing was
+read to its end. Plans, snapshots and checkpoints live in harness storage; a
+change to an operation the plan names marks a generated plan stale and it is
+written again. A failed read is retried next interval; status `lastError`.
+Serverless wake: `start()` → `runDueObservations({ budgetMs })` → `wake()` →
+`waitForIdle()`.
+
 A connector that reports events is an MCP server offering the Events extension
 (SEP-3415): attach it with `mcp(...)` and name its events in `triggerTurnOn`. The
 server owns identity and grants, and ends the subscription on revocation. The
@@ -3295,7 +3340,7 @@ Values: `{ "$expr" }` (with `$steps.<id>`, `$refId(x)`, `$item`), `{ "$literal" 
 
 ### Errors
 
-Config (`NoeticConfigError`): `CONNECTION_UNKNOWN`, `CONNECTION_UNSATISFIED` (`missing`: profile/extension/operation/event/sense), `CONNECTION_NOT_ALLOWED`, `CONNECTION_INVALID`, `CONNECTION_TOOL_COLLISION`, `VERIFY_NOT_CONFIGURED`, `VERIFY_INVALID`. Run time (`NoeticError` kinds): `connection_unavailable`, `connection_failed`, `connection_ref_invalid`, `connection_secret_refused`, `connection_input_required`, `connection_resume_refused`, `verify_act_failed`. Framework events: `connection_changed`, `connection_event`, `connection_task`, `stream_changed`.
+Config (`NoeticConfigError`): `CONNECTION_UNKNOWN`, `CONNECTION_UNSATISFIED` (`missing`: profile/extension/operation/event/sense), `CONNECTION_NOT_ALLOWED`, `CONNECTION_INVALID`, `CONNECTION_TOOL_COLLISION`, `VERIFY_NOT_CONFIGURED`, `VERIFY_INVALID`. Run time (`NoeticError` kinds): `connection_unavailable`, `connection_failed`, `connection_ref_invalid`, `connection_secret_refused`, `connection_input_required`, `connection_resume_refused`, `verify_act_failed`. Framework events: `connection_changed`, `connection_event`, `connection_task`, `stream_changed`, `trigger_unobservable`.
 
 ### Testing
 

@@ -118,7 +118,7 @@ function sleep(ms: number, signal: AbortSignal): Promise<boolean> {
  * Give `event` to a listener that stores what it receives, and resolve once it says
  * the event is stored. Rejects with its error, or if the listener ends first.
  */
-function handToStore(listener: Listener, event: ConnectionEventInit): Promise<void> {
+export function handToStore(listener: Listener, event: ConnectionEventInit): Promise<void> {
   return new Promise((resolve, reject) => {
     const ended = (): void => {
       reject(new Error(`The listener for '${event.type}' ended before it stored the event.`));

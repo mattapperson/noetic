@@ -477,6 +477,7 @@ export default {
 - A scan that succeeds covers every earlier tick, so a tick at or before the last one covered is dropped. A tick that arrives while another Worker's scan holds the lease is dropped too.
 - A scan that throws leaves the tick uncovered, and the throw reaches the runtime; the next tick scans again. A Worker that died keeps its lease for 16 minutes, one more than a Cron Trigger invocation may live, and a tick after that takes over.
 - `run` may be called again after a partial pass, so the work keeps its own cursor and uses stable keys for its effects.
+- A harness whose triggers observe connections (`35-connections` § Observed connections) is driven from `run`: built with `triggerObservation: { schedule: 'manual' }`, it is given `harness.start()`, `harness.runDueObservations({ budgetMs })`, `harness.wake()` and `harness.waitForIdle()`. The plan, the snapshot and the place in a long listing are in the harness's storage, so each tick does a bounded part and the next goes on from it.
 
 A `cron()` trigger (`35-connections` § Triggers) needs neither: on the alarm preset it runs as it does on Node, with the schedule written once, and its first alarm is set when the harness starts.
 

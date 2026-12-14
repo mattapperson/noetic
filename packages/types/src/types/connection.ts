@@ -12,6 +12,7 @@
 import { z } from 'zod';
 import type { Expression } from '../schemas/expression';
 import type { ArtifactStore } from './artifact-store';
+import type { TriggerObservation } from './observation';
 import type {
   AnyExtension,
   AnyProfile,
@@ -608,12 +609,22 @@ export interface SecretResolver {
  * (spec 33): JSONata over `{ event }`. A trigger written with expressions only is
  * plain data, so it can be added while the harness runs and is kept in storage
  * (spec 35 § Triggers).
+ *
+ * `connection` and `event` may hold `*`, which matches any run of characters:
+ * `connection: '*'` is every harness connection, including one that becomes
+ * ready later, and `event: '*'` or `'message.*'` every event that matches. On
+ * a connection that has no event the trigger matches, the harness reads its
+ * records instead and reports each change as `record.created`,
+ * `record.updated` or `record.deleted` (spec 35 § Observed connections).
  */
 export interface ConnectionTrigger<P = unknown> {
   readonly id: string;
-  /** A harness connection name. */
+  /** A harness connection name, or a pattern with `*`. */
   readonly connection: string;
+  /** An event name, or a pattern with `*`. */
   readonly event: string;
+  /** How the trigger watches a connection that has no event for it. */
+  readonly observation?: TriggerObservation;
   /** Filter on the server. */
   readonly arguments?: Readonly<Record<string, unknown>>;
   /**
@@ -920,6 +931,7 @@ export const ConnectionFrameworkEvent = {
   ConnectionTask: 'connection_task',
   StreamChanged: 'stream_changed',
   TriggerGaveUp: 'trigger_gave_up',
+  TriggerUnobservable: 'trigger_unobservable',
 } as const;
 
 /** @public One of `ConnectionFrameworkEvent`. */
@@ -940,6 +952,21 @@ export interface TriggerGaveUpEventData {
   readonly attempts: number;
   /** Why the last try failed. */
   readonly error: string;
+}
+
+/**
+ * @public
+ * `trigger_unobservable` data: a trigger cannot hear from a connection it
+ * names. The connection has no event the trigger matches, and its records
+ * cannot be read instead; `reason` says why. Sent once each time the reason
+ * changes. The trigger's other connections are not affected.
+ */
+export interface TriggerUnobservableEventData {
+  readonly connection: string;
+  readonly trigger: string;
+  /** The trigger's `event`, as written. */
+  readonly event: string;
+  readonly reason: string;
 }
 
 /** @public `connection_changed` data: state, identity or lease changed. */

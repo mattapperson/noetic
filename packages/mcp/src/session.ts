@@ -89,6 +89,8 @@ export class McpSession {
     reason: string;
   }>;
   private readonly handlers = new Map<string, Set<NotificationHandler>>();
+  /** What `events/list` last answered: what a server with no declaration keeps when it cannot be asked again. */
+  private listedEvents: EventInfo[] = [];
   private closeReason: string | undefined;
   private settleClosed: (value: { reason: string }) => void = () => {};
 
@@ -286,9 +288,23 @@ export class McpSession {
           ? await this.listResources(signal)
           : [];
       const events =
-        declared && this.extension(EVENTS_EXTENSION) !== undefined
-          ? await this.listEvents(signal)
-          : [];
+        this.extension(EVENTS_EXTENSION) === undefined
+          ? []
+          : await this.listEvents(signal).then(
+              (listed) => {
+                this.listedEvents = listed;
+                return listed;
+              },
+              (error: unknown) => {
+                // A server that declared a profile must list its events. One that
+                // declared none keeps its tools, and the events it last listed,
+                // when its event list cannot be read.
+                if (declared || signal.aborted) {
+                  throw error;
+                }
+                return this.listedEvents;
+              },
+            );
       return {
         tools,
         resources,
