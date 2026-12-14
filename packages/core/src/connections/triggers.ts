@@ -2,19 +2,39 @@
  * Triggers route connection events to workflow turns (spec 35 § Triggers).
  * The inbox holds work before a cursor moves or delivery begins. Receipts
  * suppress duplicate events, and any pending entry is delivered on startup.
+ *
+ * A trigger reads one stream per connection and event it matches: a **binding**.
+ * A plain trigger has one. A trigger with `*` in its connection or event has one
+ * for each match, worked out again whenever a connection changes. Where a
+ * connection has no event the trigger matches, the binding reads the
+ * connection's observation instead (`./observation`), which yields the same
+ * kind of stream.
  */
 
 import type {
   ConnectionEvent,
   ConnectionEventInit,
   ConnectionTrigger,
+  EventStream,
+  ObservationPlanner,
+  RunDueObservationsOptions,
+  RunDueObservationsResult,
   StorageAdapter,
+  TriggerStatus,
 } from '@noetic-tools/types';
-import { ConnectionUnsatisfiedError } from '@noetic-tools/types';
+import { ConnectionUnsatisfiedError, TriggerObservationSchema } from '@noetic-tools/types';
 import { z } from 'zod';
 import type { CompiledExpression } from '../expression/jsonata';
 import { compileExpression, compute, computeMaybe, passes } from '../expression/jsonata';
 import { invalidConnectionError, unknownConnectionError } from './errors';
+import { Observer } from './observation';
+import {
+  couldBeObserved,
+  isPattern,
+  matchesPattern,
+  OBSERVED_EVENT_INFO,
+  unmatchedBy,
+} from './observation-plan';
 import type { ConnectionRuntime } from './registry';
 import type { InboxEntry, TriggerOutcome } from './trigger-outcomes';
 import { InboxEntrySchema, inboxOutcome, seenOutcome } from './trigger-outcomes';
@@ -56,7 +76,34 @@ export interface TriggerRunnerOptions {
   readonly now?: () => number;
   /** A trigger on a scheduled connection moved on, so its next event is a new one. */
   readonly onSchedule?: () => Promise<void>;
+  /** How connections with no event for a trigger are watched (spec 35 § Observed connections). */
+  readonly observation?: {
+    /** Writes a plan for a connection no trigger supplies one for. */
+    readonly planner?: ObservationPlanner;
+    /** Default `'timer'`. */
+    readonly schedule?: 'timer' | 'manual';
+    readonly intervalMs?: number;
+    /** The clock readings are timed by. Default: the runner's `now`. */
+    readonly now?: () => number;
+  };
 }
+
+/** One stream a trigger reads: one connection, and one of its events or its observed changes. */
+interface Binding {
+  /** The trigger's id for a plain trigger; one per connection and event for a pattern. */
+  readonly key: string;
+  readonly trigger: ConnectionTrigger;
+  readonly connection: string;
+  /** The connection's event name; for an observed connection, the trigger's `event` as written. */
+  readonly event: string;
+  /** Where its cursor, inbox and receipts are kept. */
+  readonly base: string;
+  /** It reads the connection's observation, not an event the connection declares. */
+  readonly observed: boolean;
+}
+
+/** What a delivery needs of a binding: an entry held in storage outlives the binding that took it. */
+type Slot = Pick<Binding, 'trigger' | 'base'>;
 
 /** An event whose payload is not the shape its trigger takes. It is wrong every time it is read. */
 class Misfit extends Error {}
@@ -89,7 +136,11 @@ const StoredTriggerSchema = z.object({
   filter: z.string().optional(),
   input: z.string(),
   thread: z.string().optional(),
+  observation: TriggerObservationSchema.optional(),
 });
+
+/** The part of a binding's storage path that stands for "the connection's observation". No encoded name is this. */
+const OBSERVED_PART = '%observed';
 
 /** Where triggers added while the harness runs are kept. */
 const STORED_PREFIX = 'noetic/connections/triggers-added/';
@@ -142,6 +193,11 @@ function isData(trigger: ConnectionTrigger): boolean {
     (trigger.filter === undefined || typeof trigger.filter === 'string') &&
     (trigger.thread === undefined || typeof trigger.thread === 'string')
   );
+}
+
+/** Whether a trigger names its connection or its event by pattern. */
+function isWild(trigger: ConnectionTrigger): boolean {
+  return isPattern(trigger.connection) || isPattern(trigger.event);
 }
 
 function defaultDelay(attempt: number): number {
@@ -198,7 +254,7 @@ export function validateTriggers(
       );
     }
     ids.add(trigger.id);
-    if (!names.includes(trigger.connection)) {
+    if (!isPattern(trigger.connection) && !names.includes(trigger.connection)) {
       throw unknownConnectionError(trigger.connection, names);
     }
     if (!trigger.event) {
@@ -217,19 +273,36 @@ export class TriggerRunner {
   private readonly triggers = new Map<string, ConnectionTrigger>();
   private readonly compiled = new Map<string, CompiledTrigger>();
   /**
-   * Each trigger's payload check, once its connection has said what the event
-   * carries. Kept by the trigger itself, not its id, so one added under a
+   * Each binding's payload check, once its connection has said what the event
+   * carries. Kept by the binding itself, not an id, so a trigger added under a
    * removed trigger's id never takes that trigger's check.
    */
-  private readonly shapes = new WeakMap<ConnectionTrigger, PayloadCheck>();
-  /** Each trigger's listen loop, and what stops it. */
+  private readonly shapes = new WeakMap<Binding, PayloadCheck>();
+  /** Each binding's listen loop, and what stops it. */
   private readonly loops = new Map<
     string,
     {
+      binding: Binding;
       controller: AbortController;
       done: Promise<void>;
     }
   >();
+  /** Every binding made, by key, so the same stream is the same object from one look to the next. */
+  private readonly bound = new Map<string, Binding>();
+  /** The bindings the triggers have now, as of the last look at the connections. */
+  private wanted = new Map<string, Binding>();
+  /** Bindings of pattern triggers that do not fit the event they matched, and why. */
+  private misfits = new Map<
+    string,
+    {
+      binding: Binding;
+      reason: string;
+    }
+  >();
+  /** The reason last reported for each binding that cannot hear from its connection. */
+  private readonly diagnosed = new Map<string, string>();
+  private syncing: Promise<void> = Promise.resolve();
+  private readonly observer: Observer;
   private started = false;
   private readonly removing = new Set<string>();
   private readonly adding = new Map<string, ConnectionTrigger>();
@@ -255,13 +328,29 @@ export class TriggerRunner {
       this.triggers.set(trigger.id, trigger);
       this.compiled.set(trigger.id, compileTrigger(trigger));
     }
+    const observation = options.observation ?? {};
+    this.observer = new Observer({
+      runtime: options.runtime,
+      storage: options.storage,
+      planner: observation.planner,
+      schedule: observation.schedule ?? 'timer',
+      intervalMs: observation.intervalMs,
+      now: observation.now ?? options.now ?? Date.now,
+      report: (connection, error) => this.report(`observation:${connection}`, error),
+      onChange: () => {
+        this.diagnose();
+        void this.options.onSchedule?.().catch((e: unknown) => this.report('*', e));
+      },
+    });
   }
 
   /**
    * Loads the triggers added on an earlier run, redelivers undelivered inbox
    * entries, and starts listening.
    *
-   * @throws ConnectionUnsatisfiedError when a trigger's connection does not offer its event.
+   * @throws ConnectionUnsatisfiedError when a trigger that names its connection and
+   *   event exactly asks for an event the connection does not offer, and has not asked
+   *   to observe it (`record.<change>`, or an `observation`).
    */
   async start(): Promise<void> {
     const added = await this.loadAdded();
@@ -269,13 +358,13 @@ export class TriggerRunner {
       ...this.triggers.values(),
     ]) {
       if (!added.has(trigger.id)) {
-        this.requireEvent(trigger);
+        this.check(trigger);
         continue;
       }
       // A trigger kept from an earlier run may name an event its connection no
       // longer offers. That stops this trigger, not every other one.
       try {
-        this.requireEvent(trigger);
+        this.check(trigger);
       } catch (e) {
         this.report(trigger.id, e);
         this.triggers.delete(trigger.id);
@@ -283,19 +372,112 @@ export class TriggerRunner {
       }
     }
     this.started = true;
-    for (const trigger of this.triggers.values()) {
-      await this.begin(trigger);
-    }
+    this.observer.start();
+    await this.sync();
   }
 
   async close(): Promise<void> {
     this.controller.abort();
+    await this.syncing.catch(() => undefined);
     await Promise.allSettled(
       [
         ...this.loops.values(),
       ].map((loop) => loop.done),
     );
+    await this.observer.close();
     await Promise.allSettled(this.accepting.values());
+  }
+
+  /**
+   * A connection became ready, went away or changed what it offers. Pattern
+   * triggers are matched against the connections again, and a plan written
+   * against the old manifest is marked stale.
+   */
+  connectionChanged(): void {
+    if (!this.started || this.controller.signal.aborted) {
+      return;
+    }
+    const look = async (): Promise<void> => {
+      await this.sync();
+      await this.observer.connectionChanged();
+      this.diagnose();
+    };
+    void look().catch((e: unknown) => this.report('*', e));
+  }
+
+  /**
+   * Does the observation work that is due, within a budget (spec 35
+   * § Observed connections). A host with no process between events calls it on
+   * each wake; with the `'timer'` schedule the runner calls it itself.
+   */
+  async runDue(options?: RunDueObservationsOptions): Promise<RunDueObservationsResult> {
+    if (!this.started || this.controller.signal.aborted) {
+      return {
+        ran: [],
+        more: false,
+      };
+    }
+    await this.syncing.catch(() => undefined);
+    return this.observer.runDue(options);
+  }
+
+  /** How each trigger hears from each connection it matches: one entry per trigger and connection. */
+  status(id?: string): TriggerStatus[] {
+    const byPair = new Map<string, TriggerStatus>();
+    for (const binding of this.wanted.values()) {
+      if (id !== undefined && binding.trigger.id !== id) {
+        continue;
+      }
+      const pair = `${binding.trigger.id}\n${binding.connection}`;
+      if (!binding.observed) {
+        const known = byPair.get(pair);
+        byPair.set(pair, {
+          trigger: binding.trigger.id,
+          connection: binding.connection,
+          source: 'events',
+          events: [
+            ...(known?.events ?? []),
+            binding.event,
+          ].sort(),
+        });
+        continue;
+      }
+      const reason = this.unobservable(binding);
+      byPair.set(pair, {
+        trigger: binding.trigger.id,
+        connection: binding.connection,
+        source: reason === undefined ? 'observation' : 'none',
+        events: [
+          binding.event,
+        ],
+        ...(reason === undefined
+          ? {}
+          : {
+              reason,
+            }),
+        observation: this.observer.view(binding.connection)?.status ?? {
+          plan: 'missing',
+          baselined: false,
+        },
+      });
+    }
+    for (const { binding, reason } of this.misfits.values()) {
+      const pair = `${binding.trigger.id}\n${binding.connection}`;
+      if ((id === undefined || binding.trigger.id === id) && !byPair.has(pair)) {
+        byPair.set(pair, {
+          trigger: binding.trigger.id,
+          connection: binding.connection,
+          source: 'none',
+          events: [
+            binding.event,
+          ],
+          reason,
+        });
+      }
+    }
+    return [
+      ...byPair.values(),
+    ];
   }
 
   /** Every trigger the runner has: the harness's own, and those added while it ran. */
@@ -313,7 +495,8 @@ export class TriggerRunner {
    * @throws NoeticConfigError `CONNECTION_INVALID` for an id already in use, a
    *   missing event or an expression that does not parse; `CONNECTION_UNKNOWN` for
    *   an unknown connection.
-   * @throws ConnectionUnsatisfiedError when the connection does not offer the event.
+   * @throws ConnectionUnsatisfiedError when the connection does not offer the event
+   *   and the trigger has not asked to observe it.
    */
   async add(trigger: ConnectionTrigger): Promise<void> {
     if (this.removing.has(trigger.id)) {
@@ -330,7 +513,7 @@ export class TriggerRunner {
       ],
       this.options.runtime.names(),
     );
-    this.requireEvent(trigger);
+    this.check(trigger);
     this.adding.set(trigger.id, trigger);
     try {
       if (isData(trigger)) {
@@ -342,24 +525,54 @@ export class TriggerRunner {
       this.adding.delete(trigger.id);
     }
     if (this.started) {
-      await this.begin(trigger);
+      await this.sync();
     }
   }
 
-  /** Stop and forget a trigger. Resolves false when there is none with that id. */
+  /**
+   * Stop and forget a trigger. Resolves false when there is none with that id.
+   * An observation its removal leaves with no trigger stops, and forgets what it had seen.
+   */
   async remove(id: string): Promise<boolean> {
-    if (!this.triggers.has(id)) {
+    const trigger = this.triggers.get(id);
+    if (!trigger) {
       return false;
     }
     this.removing.add(id);
     try {
+      await this.syncing.catch(() => undefined);
       this.triggers.delete(id);
       this.compiled.delete(id);
-      const loop = this.loops.get(id);
-      this.loops.delete(id);
-      loop?.controller.abort();
-      await loop?.done;
+      const mine = [
+        ...this.loops.values(),
+      ].filter((loop) => loop.binding.trigger === trigger);
+      const observed = new Set(
+        mine.filter((loop) => loop.binding.observed).map((loop) => loop.binding.connection),
+      );
+      for (const loop of mine) {
+        this.loops.delete(loop.binding.key);
+        loop.controller.abort();
+      }
+      await Promise.all(mine.map((loop) => loop.done));
       await this.accepting.get(id)?.catch(() => {});
+      await this.observer.settle();
+      for (const [key, binding] of [
+        ...this.bound,
+      ]) {
+        if (binding.trigger === trigger) {
+          this.bound.delete(key);
+          this.diagnosed.delete(key);
+        }
+      }
+      await this.sync();
+      for (const connection of observed) {
+        const left = [
+          ...this.wanted.values(),
+        ].some((binding) => binding.observed && binding.connection === connection);
+        if (!left) {
+          await this.observer.forget(connection);
+        }
+      }
       await this.options.storage.delete(`${STORED_PREFIX}${id}`);
       // What it had in hand goes with it: a trigger added later under this id starts
       // clean, not from this one's cursor and its list of events already seen.
@@ -377,8 +590,10 @@ export class TriggerRunner {
     if (!this.started || this.controller.signal.aborted) {
       return;
     }
-    for (const trigger of this.triggers.values()) {
-      await this.redeliver(trigger);
+    for (const loop of [
+      ...this.loops.values(),
+    ]) {
+      await this.redeliver(loop.binding);
     }
   }
 
@@ -388,24 +603,37 @@ export class TriggerRunner {
     if (!trigger) {
       return [];
     }
-    const base = prefix(trigger.id);
+    // A plain trigger keeps its events under its own prefix; a pattern, under
+    // one more level for each connection and event it matched.
+    const root = `${prefix(trigger.id)}/`;
     const outcomes = new Map<string, TriggerOutcome>();
-    for (const [path, parse] of [
-      [
-        `${base}/inbox/`,
-        inboxOutcome,
-      ],
-      [
-        `${base}/seen/`,
-        seenOutcome,
-      ],
-    ] as const) {
-      for (const key of await this.options.storage.list(path)) {
-        const eventId = decodeURIComponent(key.slice(path.length));
-        const outcome = parse(eventId, await this.options.storage.get(key));
-        if (outcome) {
-          outcomes.set(eventId, outcome);
+    const kept = /^(?:on\/([^/]+)\/[^/]+\/)?(inbox|seen)\/([^/]+)$/;
+    const keys = await this.options.storage.list(root);
+    // Receipts after inbox entries: an event with both has been delivered.
+    for (const part of [
+      'inbox',
+      'seen',
+    ]) {
+      for (const key of keys) {
+        const [, connection, kind, encoded] = kept.exec(key.slice(root.length)) ?? [];
+        if (kind !== part || encoded === undefined) {
+          continue;
         }
+        const eventId = decodeURIComponent(encoded);
+        const parse = kind === 'inbox' ? inboxOutcome : seenOutcome;
+        const outcome = parse(eventId, await this.options.storage.get(key));
+        if (!outcome) {
+          continue;
+        }
+        outcomes.set(
+          `${connection ?? ''}/${encoded}`,
+          connection === undefined
+            ? outcome
+            : {
+                ...outcome,
+                connection: decodeURIComponent(connection),
+              },
+        );
       }
     }
     return [
@@ -424,8 +652,17 @@ export class TriggerRunner {
       return false;
     }
     const { storage } = this.options;
-    const key = `${prefix(trigger.id)}/inbox/${encodeURIComponent(eventId)}`;
-    const seen = `${prefix(trigger.id)}/seen/${encodeURIComponent(eventId)}`;
+    const tail = `/inbox/${encodeURIComponent(eventId)}`;
+    // A pattern trigger holds the event under the connection it came from.
+    const held = isWild(trigger)
+      ? (await storage.list(`${prefix(trigger.id)}/on/`)).filter((path) => path.endsWith(tail))
+      : [];
+    const key = held[0] ?? `${prefix(trigger.id)}${tail}`;
+    const slot: Slot = {
+      trigger,
+      base: key.slice(0, -tail.length),
+    };
+    const seen = `${slot.base}/seen/${encodeURIComponent(eventId)}`;
     const ran = await this.withTrigger(trigger, async () => {
       const parsed = InboxEntrySchema.safeParse(await storage.get(key));
       if (
@@ -437,7 +674,7 @@ export class TriggerRunner {
       }
       const { failure: _failure, ...entry } = parsed.data;
       await storage.set(key, entry);
-      this.deliver(trigger, entry, key);
+      this.deliver(slot, entry, key);
       return true;
     });
     return ran?.value ?? false;
@@ -486,19 +723,49 @@ export class TriggerRunner {
    * or before the runner has started.
    */
   async nextDue(): Promise<number | undefined> {
+    const scheduled = await this.scheduledDue();
+    const observed = await this.observer.nextDue();
+    if (scheduled === undefined || observed === undefined) {
+      return scheduled ?? observed;
+    }
+    return Math.min(scheduled, observed);
+  }
+
+  /** The earliest event due on a scheduled connection. */
+  private async scheduledDue(): Promise<number | undefined> {
     const now = (this.options.now ?? Date.now)();
     let earliest: number | undefined;
-    for (const trigger of this.triggers.values()) {
-      const schedule = this.options.runtime.current(trigger.connection)?.schedule;
+    // Every binding the triggers want, not only those already listening: one
+    // still starting has its place to count from as soon as it is anchored.
+    for (const binding of [
+      ...this.wanted.values(),
+    ]) {
+      const schedule = binding.observed
+        ? undefined
+        : this.options.runtime.current(binding.connection)?.schedule;
       if (!schedule) {
         continue;
       }
-      const due = schedule.next(await this.cursorOf(trigger), now);
+      const due = schedule.next(await this.cursorOf(binding), now);
       if (due !== undefined) {
         earliest = earliest === undefined ? due : Math.min(earliest, due);
       }
     }
     return earliest;
+  }
+
+  /**
+   * The earliest thing `idle` waits to see done: a scheduled event, or a
+   * reading the runner's own timer will make. A reading left to the host
+   * (`schedule: 'manual'`) is not waited for; nothing here would make it.
+   */
+  private async awaitedDue(): Promise<number | undefined> {
+    const scheduled = await this.scheduledDue();
+    const observed = this.observer.manual ? undefined : await this.observer.nextDue();
+    if (scheduled === undefined || observed === undefined) {
+      return scheduled ?? observed;
+    }
+    return Math.min(scheduled, observed);
   }
 
   /**
@@ -514,7 +781,9 @@ export class TriggerRunner {
       await Promise.allSettled([
         ...this.threads.values(),
       ]);
-      const due = await this.nextDue();
+      await this.syncing.catch(() => undefined);
+      await this.observer.settle();
+      const due = await this.awaitedDue();
       const overdue = due !== undefined && due <= now() && Date.now() < giveUpAt;
       if (!overdue && this.threads.size === 0 && this.handling === 0 && this.accepting.size === 0) {
         return;
@@ -526,8 +795,8 @@ export class TriggerRunner {
     }
   }
 
-  private async cursorOf(trigger: ConnectionTrigger): Promise<string | null> {
-    const cursor = await this.options.storage.get<string>(`${prefix(trigger.id)}/cursor`);
+  private async cursorOf(binding: Binding): Promise<string | null> {
+    const cursor = await this.options.storage.get<string>(`${binding.base}/cursor`);
     return typeof cursor === 'string' ? cursor : null;
   }
 
@@ -536,12 +805,14 @@ export class TriggerRunner {
    * place to count from, a host that is not running when the first event falls due
    * would come back, count from "now" again, and never see it.
    */
-  private async anchor(trigger: ConnectionTrigger): Promise<void> {
-    const schedule = this.options.runtime.current(trigger.connection)?.schedule;
-    if (!schedule || (await this.cursorOf(trigger)) !== null) {
+  private async anchor(binding: Binding): Promise<void> {
+    const schedule = binding.observed
+      ? undefined
+      : this.options.runtime.current(binding.connection)?.schedule;
+    if (!schedule || (await this.cursorOf(binding)) !== null) {
       return;
     }
-    await this.advance(trigger, schedule.begin((this.options.now ?? Date.now)()));
+    await this.advance(binding, schedule.begin((this.options.now ?? Date.now)()));
   }
 
   /** Triggers added on an earlier run, read back from storage. */
@@ -564,36 +835,287 @@ export class TriggerRunner {
   }
 
   /**
-   * Checks the trigger against its connection, once the connection has said
-   * what it offers.
+   * Checks a plain trigger against its connection, once the connection has said
+   * what it offers. A pattern trigger is checked as its bindings are made.
+   *
+   * @throws ConnectionUnsatisfiedError when the connection does not offer the
+   *   event, and the event is not one an observation could report.
+   * @throws NoeticConfigError `CONNECTION_INVALID` when the trigger and the
+   *   event disagree on arguments or payload.
+   */
+  private check(trigger: ConnectionTrigger): void {
+    if (isWild(trigger)) {
+      return;
+    }
+    for (const binding of this.bindingsOf(trigger)) {
+      this.fit(binding);
+    }
+  }
+
+  /**
+   * Checks a binding's trigger against the event it reads, and keeps the check
+   * each arriving payload must pass.
    *
    * @throws ConnectionUnsatisfiedError when the connection does not offer the event.
    * @throws NoeticConfigError `CONNECTION_INVALID` when the trigger and the
    *   event disagree on arguments or payload.
    */
-  private requireEvent(trigger: ConnectionTrigger): void {
-    const manifest = this.options.runtime.current(trigger.connection)?.manifest;
+  private fit(binding: Binding): void {
+    const { trigger } = binding;
+    // A pattern trigger is checked as the plain trigger it stands for here.
+    const subject = isWild(trigger)
+      ? {
+          ...trigger,
+          connection: binding.connection,
+          event: binding.event,
+        }
+      : trigger;
+    if (binding.observed) {
+      this.shapes.set(binding, checkTrigger(subject, OBSERVED_EVENT_INFO));
+      return;
+    }
+    const manifest = this.options.runtime.current(binding.connection)?.manifest;
     if (!manifest) {
       return;
     }
-    const info = manifest.events[trigger.event];
+    const info = manifest.events[binding.event];
     if (!info) {
       throw new ConnectionUnsatisfiedError({
-        connection: trigger.connection,
+        connection: binding.connection,
         missing: {
           kind: 'event',
-          event: trigger.event,
+          event: binding.event,
         },
       });
     }
-    this.shapes.set(trigger, checkTrigger(trigger, info));
+    this.shapes.set(binding, checkTrigger(subject, info));
   }
 
-  /** Redeliver what the trigger left in its inbox, then listen. */
-  private async begin(trigger: ConnectionTrigger): Promise<void> {
+  /** The binding for one stream of a trigger: the same object each time it is asked for. */
+  private bind(
+    trigger: ConnectionTrigger,
+    stream: Pick<Binding, 'connection' | 'event' | 'observed'>,
+  ): Binding {
+    const wild = isWild(trigger);
+    const { connection, event, observed } = stream;
+    const part = observed ? OBSERVED_PART : encodeURIComponent(event);
+    const key = wild ? `${trigger.id}\n${connection}\n${part}` : trigger.id;
+    const known = this.bound.get(key);
+    if (
+      known &&
+      known.trigger === trigger &&
+      known.connection === connection &&
+      known.event === event &&
+      known.observed === observed
+    ) {
+      return known;
+    }
+    const binding: Binding = {
+      key,
+      trigger,
+      connection,
+      event,
+      observed,
+      // A plain trigger keeps what it holds where it always has.
+      base: wild
+        ? `${prefix(trigger.id)}/on/${encodeURIComponent(connection)}/${part}`
+        : prefix(trigger.id),
+    };
+    this.bound.set(key, binding);
+    return binding;
+  }
+
+  /**
+   * The streams a trigger reads, as its connections stand now. On each
+   * connection it names: the events of the connection that it matches; with
+   * none, the connection's observation, when its event could be an observed
+   * change. A plain trigger whose connection has not connected yet listens
+   * anyway and is checked when it does; a pattern has nothing to match yet.
+   */
+  private bindingsOf(trigger: ConnectionTrigger): Binding[] {
+    const { runtime } = this.options;
+    const wild = isWild(trigger);
+    const connections = isPattern(trigger.connection)
+      ? runtime.names().filter((name) => matchesPattern(trigger.connection, name))
+      : [
+          trigger.connection,
+        ];
+    const bindings: Binding[] = [];
+    for (const connection of connections) {
+      const manifest = runtime.current(connection)?.manifest;
+      const events = manifest
+        ? Object.keys(manifest.events).filter((name) => matchesPattern(trigger.event, name))
+        : [];
+      for (const event of events) {
+        bindings.push(
+          this.bind(trigger, {
+            connection,
+            event,
+            observed: false,
+          }),
+        );
+      }
+      if (events.length > 0) {
+        continue;
+      }
+      const observed = manifest !== undefined && couldBeObserved(trigger);
+      // A pattern that names an event by name skips the connections that lack it.
+      if (observed || !wild) {
+        bindings.push(
+          this.bind(trigger, {
+            connection,
+            event: trigger.event,
+            observed,
+          }),
+        );
+      }
+    }
+    return bindings;
+  }
+
+  /** Looks at the connections again, and makes the listen loops match the bindings the triggers have. */
+  private sync(): Promise<void> {
+    const run = this.syncing.catch(() => undefined).then(() => this.syncNow());
+    this.syncing = run.catch(() => undefined);
+    return run;
+  }
+
+  private async syncNow(): Promise<void> {
+    if (!this.started || this.controller.signal.aborted) {
+      return;
+    }
+    const wanted = new Map<string, Binding>();
+    const misfits = new Map<
+      string,
+      {
+        binding: Binding;
+        reason: string;
+      }
+    >();
+    for (const trigger of this.triggers.values()) {
+      for (const binding of this.bindingsOf(trigger)) {
+        // A pattern's streams, and any observed one, are fitted here: one that does
+        // not fit is left out and reported, and must not keep an observation waiting
+        // for a listener that will never come.
+        const reason = isWild(trigger) || binding.observed ? this.misfitOf(binding) : undefined;
+        if (reason === undefined) {
+          wanted.set(binding.key, binding);
+          continue;
+        }
+        misfits.set(binding.key, {
+          binding,
+          reason,
+        });
+      }
+    }
+    const gone = [
+      ...this.loops.values(),
+    ].filter((loop) => wanted.get(loop.binding.key) !== loop.binding);
+    for (const loop of gone) {
+      this.loops.delete(loop.binding.key);
+      loop.controller.abort();
+    }
+    await Promise.all(gone.map((loop) => loop.done));
+    this.wanted = wanted;
+    this.misfits = misfits;
+    await this.observer.setBindings(
+      [
+        ...wanted.values(),
+      ].filter((binding) => binding.observed),
+    );
+    for (const binding of wanted.values()) {
+      if (!this.loops.has(binding.key)) {
+        await this.begin(binding);
+      }
+    }
+    this.diagnose();
+  }
+
+  /**
+   * Why a trigger does not fit one of the events it matched, or nothing when
+   * it does. That stream is left out and reported; the trigger's others run.
+   */
+  private misfitOf(binding: Binding): string | undefined {
+    if (this.shapes.has(binding)) {
+      return undefined;
+    }
+    try {
+      this.fit(binding);
+      return undefined;
+    } catch (e) {
+      return e instanceof Error ? e.message : String(e);
+    }
+  }
+
+  /** Why a trigger hears nothing from a connection it observes, or nothing when it can. */
+  private unobservable(binding: Binding): string | undefined {
+    const view = this.observer.view(binding.connection);
+    if (view?.reason !== undefined) {
+      return view.reason;
+    }
+    const unmatched = view?.plan && unmatchedBy(binding.event, view.plan);
+    return unmatched
+      ? `trigger '${binding.trigger.id}' hears nothing from connection '${binding.connection}': ${unmatched}`
+      : undefined;
+  }
+
+  /**
+   * Reports each trigger that cannot hear from a connection it names, once per
+   * reason: on the stream as `trigger_unobservable`, and to `onError`.
+   */
+  private diagnose(): void {
+    const now = new Map<
+      string,
+      Binding & {
+        reason: string;
+      }
+    >();
+    for (const binding of this.wanted.values()) {
+      const reason = binding.observed ? this.unobservable(binding) : undefined;
+      if (reason !== undefined) {
+        now.set(binding.key, {
+          ...binding,
+          reason,
+        });
+      }
+    }
+    for (const { binding, reason } of this.misfits.values()) {
+      now.set(binding.key, {
+        ...binding,
+        reason,
+      });
+    }
+    for (const key of [
+      ...this.diagnosed.keys(),
+    ]) {
+      if (!now.has(key)) {
+        this.diagnosed.delete(key);
+      }
+    }
+    for (const [key, found] of now) {
+      if (this.diagnosed.get(key) === found.reason) {
+        continue;
+      }
+      this.diagnosed.set(key, found.reason);
+      this.options.runtime.emit({
+        type: 'trigger_unobservable',
+        data: {
+          connection: found.connection,
+          trigger: found.trigger.id,
+          event: found.trigger.event,
+          reason: found.reason,
+        },
+      });
+      this.report(found.trigger.id, new Error(found.reason));
+    }
+  }
+
+  /** Redeliver what the binding left in its inbox, then listen. */
+  private async begin(binding: Binding): Promise<void> {
+    const { trigger } = binding;
     await this.withTrigger(trigger, async () => {
-      await this.redeliver(trigger);
-      await this.anchor(trigger);
+      await this.redeliver(binding);
+      await this.anchor(binding);
     });
     // Removed while it was starting: `remove` found no loop to stop, so none starts.
     if (this.triggers.get(trigger.id) !== trigger) {
@@ -607,27 +1129,31 @@ export class TriggerRunner {
     if (this.controller.signal.aborted) {
       stop();
     }
-    this.loops.set(trigger.id, {
+    this.loops.set(binding.key, {
+      binding,
       controller,
-      done: this.listenLoop(trigger, controller.signal),
+      done: this.listenLoop(binding, controller.signal),
     });
   }
 
   /** Say on the stream that this event will not be tried again, and which one it was. */
   private gaveUp(
     trigger: ConnectionTrigger,
-    event: ConnectionEventInit,
+    event: ConnectionEventInit & {
+      readonly connection: string;
+    },
     why: {
       attempts: number;
       error: string;
     },
   ): void {
+    const { connection, ...init } = event;
     this.options.runtime.emit({
       type: 'trigger_gave_up',
       data: {
-        connection: trigger.connection,
+        connection,
         trigger: trigger.id,
-        event,
+        event: init,
         ...why,
       },
     });
@@ -641,8 +1167,9 @@ export class TriggerRunner {
     console.warn(`[noetic] trigger '${trigger}':`, error);
   }
 
-  private async redeliver(trigger: ConnectionTrigger): Promise<void> {
-    const keys = await this.options.storage.list(`${prefix(trigger.id)}/inbox/`);
+  private async redeliver(binding: Binding): Promise<void> {
+    const { trigger } = binding;
+    const keys = await this.options.storage.list(`${binding.base}/inbox/`);
     for (const key of keys) {
       const parsed = InboxEntrySchema.safeParse(await this.options.storage.get(key));
       if (!parsed.success && this.triggers.get(trigger.id) === trigger) {
@@ -650,21 +1177,21 @@ export class TriggerRunner {
         continue;
       }
       if (parsed.success && this.triggers.get(trigger.id) === trigger) {
-        this.deliver(trigger, parsed.data, key);
+        this.deliver(binding, parsed.data, key);
       }
     }
   }
 
-  private async listenLoop(trigger: ConnectionTrigger, signal: AbortSignal): Promise<void> {
+  private async listenLoop(binding: Binding, signal: AbortSignal): Promise<void> {
     let attempt = 0;
     while (!signal.aborted) {
       try {
-        const ended = await this.listenOnce(trigger, signal);
+        const ended = await this.listenOnce(binding, signal);
         if (ended) {
           attempt = 0;
         }
       } catch (e) {
-        this.report(trigger.id, e);
+        this.report(binding.trigger.id, e);
       }
       if (signal.aborted) {
         return;
@@ -674,28 +1201,39 @@ export class TriggerRunner {
     }
   }
 
-  /** Listens until the stream ends. Returns whether it got as far as listening. */
-  private async listenOnce(trigger: ConnectionTrigger, signal: AbortSignal): Promise<boolean> {
-    const stream = await this.options.runtime.listenRaw(trigger.connection, {
-      event: trigger.event,
+  /** The stream a binding reads: its connection's event, or its connection's observation. */
+  private async open(binding: Binding, signal: AbortSignal): Promise<EventStream> {
+    const { trigger } = binding;
+    if (binding.observed) {
+      return this.observer.listen(binding, {
+        signal,
+      });
+    }
+    return this.options.runtime.listenRaw(binding.connection, {
+      event: binding.event,
       arguments: trigger.arguments,
-      cursor: await this.cursorOf(trigger),
+      cursor: await this.cursorOf(binding),
       signal,
       // A source's `emit` waits to hear the event is in the inbox.
       stores: true,
       checkpoint: async (cursor) => {
-        const moved = await this.withTrigger(trigger, () => this.advance(trigger, cursor));
+        const moved = await this.withTrigger(trigger, () => this.advance(binding, cursor));
         if (!moved) {
           throw new Error(`Trigger '${trigger.id}' is stopped.`);
         }
       },
     });
+  }
+
+  /** Listens until the stream ends. Returns whether it got as far as listening. */
+  private async listenOnce(binding: Binding, signal: AbortSignal): Promise<boolean> {
+    const stream = await this.open(binding, signal);
     try {
       // A connection that was not connected when the trigger was first checked
       // is by now. A trigger that does not fit it reads no event: the fault is
       // the trigger's, and no event should be marked failed for it.
-      if (!this.shapes.has(trigger)) {
-        this.requireEvent(trigger);
+      if (!this.shapes.has(binding)) {
+        this.fit(binding);
       }
       await stream.ready;
       for await (const message of stream) {
@@ -707,7 +1245,7 @@ export class TriggerRunner {
           // before its turn exists, and `idle()` must not take that gap for rest.
           this.handling += 1;
           try {
-            await this.handle(trigger, message.event);
+            await this.handle(binding, message.event);
           } catch (e) {
             message.stored?.(e);
             throw e;
@@ -720,8 +1258,8 @@ export class TriggerRunner {
         this.options.runtime.emit({
           type: 'stream_changed',
           data: {
-            connection: trigger.connection,
-            event: trigger.event,
+            connection: binding.connection,
+            event: binding.event,
             change: message.type === 'gap' ? 'gap' : 'ended',
             reason: message.reason,
           },
@@ -736,24 +1274,24 @@ export class TriggerRunner {
     return true;
   }
 
-  private async handle(trigger: ConnectionTrigger, init: ConnectionEventInit): Promise<void> {
+  private async handle(binding: Binding, init: ConnectionEventInit): Promise<void> {
+    const { trigger, base } = binding;
     const storage = this.options.storage;
-    const base = prefix(trigger.id);
     const inboxKey = `${base}/inbox/${encodeURIComponent(init.id)}`;
     const seenKey = `${base}/seen/${encodeURIComponent(init.id)}`;
     if ((await storage.get(seenKey)) !== null) {
-      await this.advance(trigger, init.cursor);
+      await this.advance(binding, init.cursor);
       return;
     }
     const held = InboxEntrySchema.safeParse(await storage.get(inboxKey));
     if (held.success) {
-      this.deliver(trigger, held.data, inboxKey);
-      await this.advance(trigger, init.cursor);
+      this.deliver(binding, held.data, inboxKey);
+      await this.advance(binding, init.cursor);
       return;
     }
     let entry: InboxEntry | undefined;
     try {
-      entry = await this.entryFor(trigger, init);
+      entry = await this.entryFor(binding, init);
     } catch (e) {
       // It may be the event (a filter that throws on it) or the moment (a blob
       // that could not be stored just now). So it is tried again: the cursor is not
@@ -769,28 +1307,35 @@ export class TriggerRunner {
       this.entryTries.delete(inboxKey);
       this.report(trigger.id, e);
       const error = e instanceof Error ? e.message : String(e);
-      this.gaveUp(trigger, init, {
-        attempts: tries,
-        error,
-      });
+      this.gaveUp(
+        trigger,
+        {
+          ...init,
+          connection: binding.connection,
+        },
+        {
+          attempts: tries,
+          error,
+        },
+      );
       await storage.set(seenKey, {
         failed: error,
       });
-      await this.advance(trigger, init.cursor);
+      await this.advance(binding, init.cursor);
       return;
     }
     this.entryTries.delete(inboxKey);
     if (!entry) {
-      await this.advance(trigger, init.cursor);
+      await this.advance(binding, init.cursor);
       return;
     }
     await storage.set<InboxEntry>(inboxKey, entry);
-    this.deliver(trigger, entry, inboxKey);
-    await this.advance(trigger, init.cursor);
+    this.deliver(binding, entry, inboxKey);
+    await this.advance(binding, init.cursor);
     this.options.runtime.emit({
       type: 'connection_event',
       data: {
-        connection: trigger.connection,
+        connection: binding.connection,
         trigger: trigger.id,
         event: entry.event,
       },
@@ -799,23 +1344,26 @@ export class TriggerRunner {
 
   /** The inbox entry for an event, or `undefined` when the trigger's filter rejects it. */
   private async entryFor(
-    trigger: ConnectionTrigger,
+    binding: Binding,
     init: ConnectionEventInit,
   ): Promise<InboxEntry | undefined> {
+    const { trigger, connection } = binding;
     const runtime = this.options.runtime;
     const compiled = this.compiled.get(trigger.id) ?? {};
-    const misfit = this.shapes.get(trigger)?.(init.payload);
+    const misfit = this.shapes.get(binding)?.(init.payload);
     if (misfit) {
       throw new Misfit(`Event '${init.id}' is not what trigger '${trigger.id}' takes: ${misfit}`);
     }
     const stamped: ConnectionEvent = {
       ...init,
-      connection: trigger.connection,
+      connection,
     };
-    const field = runtime.current(trigger.connection)?.manifest.events[trigger.event]?.thread;
+    const field = binding.observed
+      ? undefined
+      : runtime.current(connection)?.manifest.events[binding.event]?.thread;
     const threadId =
       (await threadOf(trigger, compiled, stamped)) ?? naturalThread(stamped, field) ?? trigger.id;
-    const payload = await runtime.admit(trigger.connection, init.payload, {
+    const payload = await runtime.admit(connection, init.payload, {
       threadId,
       executionId: `trigger:${trigger.id}`,
     });
@@ -830,21 +1378,22 @@ export class TriggerRunner {
       event,
       threadId,
       input: await inputOf(trigger, compiled, event),
-      messageId: `${trigger.connection}:${trigger.id}:${init.id}`,
+      messageId: `${connection}:${trigger.id}:${init.id}`,
     };
   }
 
-  private async advance(trigger: ConnectionTrigger, cursor: string | null): Promise<void> {
+  private async advance(binding: Binding, cursor: string | null): Promise<void> {
     if (cursor === null) {
       return;
     }
-    await this.options.storage.set(`${prefix(trigger.id)}/cursor`, cursor);
-    if (this.options.runtime.current(trigger.connection)?.schedule) {
+    await this.options.storage.set(`${binding.base}/cursor`, cursor);
+    if (this.options.runtime.current(binding.connection)?.schedule) {
       await this.options.onSchedule?.();
     }
   }
 
-  private deliver(trigger: ConnectionTrigger, entry: InboxEntry, inboxKey: string): void {
+  private deliver(slot: Slot, entry: InboxEntry, inboxKey: string): void {
+    const { trigger } = slot;
     if (entry.failure || this.active.get(inboxKey) === trigger) {
       return;
     }
@@ -852,7 +1401,7 @@ export class TriggerRunner {
     const previous = this.threads.get(entry.threadId) ?? Promise.resolve();
     const next = previous.then(async () => {
       try {
-        await this.deliverWithRetry(trigger, entry, inboxKey);
+        await this.deliverWithRetry(slot, entry, inboxKey);
       } catch (e) {
         this.report(trigger.id, e);
       } finally {
@@ -868,13 +1417,10 @@ export class TriggerRunner {
   }
 
   /** Keep the inbox entry until a receipt lands, or mark it failed for replay. */
-  private async deliverWithRetry(
-    trigger: ConnectionTrigger,
-    entry: InboxEntry,
-    inboxKey: string,
-  ): Promise<void> {
+  private async deliverWithRetry(slot: Slot, entry: InboxEntry, inboxKey: string): Promise<void> {
+    const { trigger } = slot;
     const { storage } = this.options;
-    const seenKey = `${prefix(trigger.id)}/seen/${encodeURIComponent(entry.event.id)}`;
+    const seenKey = `${slot.base}/seen/${encodeURIComponent(entry.event.id)}`;
     if ((await storage.get(seenKey)) !== null) {
       await this.keepOutcome(trigger, () => storage.delete(inboxKey));
       return;
@@ -937,7 +1483,7 @@ export class TriggerRunner {
     try {
       await this.options.deliver({
         trigger: trigger.id,
-        connection: trigger.connection,
+        connection: entry.event.connection,
         threadId: entry.threadId,
         messageId: entry.messageId,
         input: entry.input,

@@ -61,12 +61,18 @@ function projectsWorld(options?: { pageSize?: number }): {
 } {
   const records = new Map<string, Project>();
   const pageSize = options?.pageSize;
+  // Counted here, not on the connection: each harness that connects gets a connection of its own.
+  const counts = new Map<string, number>();
+  const count = (op: string): void => {
+    counts.set(op, (counts.get(op) ?? 0) + 1);
+  };
   const provider = createInMemoryConnection({
     operations: {
       list_projects: {
         description: 'List every project.',
         effects: false,
         run: (args) => {
+          count('list_projects');
           const all = [
             ...records.values(),
           ];
@@ -90,30 +96,39 @@ function projectsWorld(options?: { pageSize?: number }): {
       get_project: {
         description: 'One project by id.',
         effects: false,
-        run: (args) => ({
-          ...records.get(ArgsSchema.parse(args).id ?? ''),
-          owner: 'ada',
-        }),
+        run: (args) => {
+          count('get_project');
+          return {
+            ...records.get(ArgsSchema.parse(args).id ?? ''),
+            owner: 'ada',
+          };
+        },
       },
       delete_project: {
         description: 'Delete a project.',
         effects: true,
-        run: () => ({}),
+        run: () => {
+          count('delete_project');
+          return {};
+        },
       },
       touch: {
         description: 'Says nothing about whether it changes anything.',
-        run: () => ({
-          projects: [
-            ...records.values(),
-          ],
-        }),
+        run: () => {
+          count('touch');
+          return {
+            projects: [
+              ...records.values(),
+            ],
+          };
+        },
       },
     },
   });
   return {
     records,
     provider,
-    calls: (op) => provider.connection.calls.filter((call) => call.op === op).length,
+    calls: (op) => counts.get(op) ?? 0,
   };
 }
 
@@ -174,6 +189,7 @@ async function rig(
     storage,
     triggers,
     now: () => clock.now,
+    relistenDelayMs: () => 1,
     deliver: async (delivery) => {
       delivered.push(delivery);
     },
@@ -843,6 +859,9 @@ describe('observation plans', () => {
     const world = projectsWorld();
     const { requests, planner } = fakePlanner(() => PLAN);
     const storage = makeStorage();
+    const clock = {
+      now: 1e9,
+    };
     const r = await rig(
       {
         projects: world.provider,
@@ -856,6 +875,7 @@ describe('observation plans', () => {
       ],
       {
         storage,
+        clock,
         observation: {
           planner,
         },
@@ -892,6 +912,7 @@ describe('observation plans', () => {
       ],
       {
         storage,
+        clock,
       },
     );
     world.records.set('p2', project('p2'));
@@ -1380,6 +1401,1117 @@ describe('wildcards', () => {
     expect(isConnectionUnsatisfiedError(error)).toBe(true);
     await runner.close();
     await runtime.close();
+  });
+});
+
+describe('when a read goes wrong', () => {
+  test('a page cursor that died between two runs does not stop the observation', async () => {
+    const records = new Map<string, Project>();
+    for (let i = 0; i < 6; i++) {
+      records.set(`p${i}`, project(`p${i}`));
+    }
+    let generation = 0;
+    const provider = createInMemoryConnection({
+      operations: {
+        list_projects: {
+          description: 'List projects, two at a time.',
+          effects: false,
+          run: (args) => {
+            const { cursor } = ArgsSchema.parse(args);
+            const all = [
+              ...records.values(),
+            ];
+            const [gen, at] = (cursor ?? `${generation}:0`).split(':');
+            if (Number(gen) !== generation) {
+              throw new Error('cursor expired');
+            }
+            const start = Number(at);
+            return {
+              projects: all.slice(start, start + 2),
+              ...(start + 2 < all.length
+                ? {
+                    next: `${generation}:${start + 2}`,
+                  }
+                : {}),
+            };
+          },
+        },
+      },
+    });
+    const [collection] = PLAN.collections;
+    assert(collection);
+    const r = await rig(
+      {
+        projects: provider,
+      },
+      [
+        observing('watch', {
+          observation: {
+            intervalMs: INTERVAL,
+            plans: {
+              projects: {
+                version: 1,
+                collections: [
+                  {
+                    ...collection,
+                    pagination: {
+                      kind: 'cursor',
+                      argument: 'cursor',
+                      next: 'next',
+                    },
+                  },
+                ],
+              },
+            },
+          },
+        }),
+      ],
+    );
+    await r.runner.runDue();
+    r.clock.now += INTERVAL;
+    const cut = await r.runner.runDue({
+      maxCalls: 1,
+    });
+    expect(cut.ran[0]?.outcome).toBe('partial');
+    // The server forgets its cursors, as one that restarted does.
+    generation = 1;
+    records.set('new', project('new'));
+    const failed = await round(r);
+    expect(failed.ran[0]?.outcome).toBe('failed');
+    const recovered = await round(r);
+    expect(recovered.ran[0]?.outcome).toBe('checked');
+    expect(r.delivered.map((delivery) => delivery.input)).toEqual([
+      'record.created new',
+    ]);
+    await r.close();
+  });
+
+  test('a collection that fails does not keep the others from being read, and the status says so', async () => {
+    const records = new Map<string, Project>();
+    let failing = false;
+    const provider = createInMemoryConnection({
+      operations: {
+        list_a: {
+          description: 'List a.',
+          effects: false,
+          run: () => ({
+            items: [
+              ...records.values(),
+            ],
+          }),
+        },
+        list_b: {
+          description: 'List b.',
+          effects: false,
+          run: () => {
+            if (failing) {
+              throw new Error('b is down');
+            }
+            return {
+              items: [],
+            };
+          },
+        },
+      },
+    });
+    const r = await rig(
+      {
+        projects: provider,
+      },
+      [
+        observing('watch', {
+          observation: {
+            intervalMs: INTERVAL,
+            plans: {
+              projects: {
+                version: 1,
+                collections: [
+                  {
+                    name: 'a',
+                    list: {
+                      op: 'list_a',
+                    },
+                    items: 'items',
+                    id: 'id',
+                    complete: true,
+                  },
+                  {
+                    name: 'b',
+                    list: {
+                      op: 'list_b',
+                    },
+                    items: 'items',
+                    id: 'id',
+                  },
+                ],
+              },
+            },
+          },
+        }),
+      ],
+    );
+    await round(r);
+    failing = true;
+    for (let i = 0; i < 3; i++) {
+      records.set(`n${i}`, project(`n${i}`));
+      const result = await round(r);
+      expect(result.ran[0]).toMatchObject({
+        outcome: 'failed',
+        events: 1,
+      });
+    }
+    expect(r.delivered.map((delivery) => delivery.input)).toEqual([
+      'record.created n0',
+      'record.created n1',
+      'record.created n2',
+    ]);
+    expect(r.runner.status('watch')[0]?.observation?.lastError).toContain('b is down');
+    failing = false;
+    expect((await round(r)).ran[0]?.outcome).toBe('checked');
+    expect(r.runner.status('watch')[0]?.observation?.lastError).toBeUndefined();
+    expect(r.delivered).toHaveLength(3);
+    await r.close();
+  });
+
+  test('a generated plan that does not fit what the connection returns is recorded, and the planner is not asked on every wake', async () => {
+    const provider = createInMemoryConnection({
+      operations: {
+        list_a: {
+          description: 'List a.',
+          effects: false,
+          run: () => ({
+            somethingElse: 1,
+          }),
+        },
+      },
+    });
+    const storage = makeStorage();
+    const clock = {
+      now: 1e9,
+    };
+    const { requests, planner } = fakePlanner(() => ({
+      version: 1,
+      collections: [
+        {
+          name: 'a',
+          list: {
+            op: 'list_a',
+          },
+          items: 'items',
+          id: 'id',
+        },
+      ],
+    }));
+    for (let wake = 0; wake < 3; wake++) {
+      const r = await rig(
+        {
+          projects: provider,
+        },
+        [
+          observing('watch', {
+            observation: {
+              intervalMs: INTERVAL,
+            },
+          }),
+        ],
+        {
+          storage,
+          clock,
+          observation: {
+            planner,
+          },
+        },
+      );
+      const result = await round(r);
+      expect(result.ran[0]?.outcome).toBe('unobservable');
+      expect(r.runner.status('watch')[0]).toMatchObject({
+        source: 'none',
+        observation: {
+          plan: 'failed',
+        },
+      });
+      await r.close();
+    }
+    // Asked once, sent back once, and never again.
+    expect(requests).toHaveLength(2);
+  });
+
+  test('a budget also bounds the detail reads, and the runs that follow finish the page without repeating them', async () => {
+    const world = projectsWorld();
+    for (let i = 0; i < 8; i++) {
+      world.records.set(`p${i}`, project(`p${i}`));
+    }
+    const [collection] = PLAN.collections;
+    assert(collection);
+    const r = await rig(
+      {
+        projects: world.provider,
+      },
+      [
+        observing('watch', {
+          observation: {
+            intervalMs: INTERVAL,
+            baseline: 'emit',
+            plans: {
+              projects: {
+                version: 1,
+                collections: [
+                  {
+                    ...collection,
+                    detail: {
+                      op: 'get_project',
+                      idArgument: 'id',
+                    },
+                  },
+                ],
+              },
+            },
+          },
+        }),
+      ],
+    );
+    const first = await r.runner.runDue({
+      maxCalls: 3,
+    });
+    expect(first.more).toBe(true);
+    expect(first.ran[0]).toMatchObject({
+      outcome: 'partial',
+      calls: 3,
+    });
+    for (
+      let run = 0;
+      run < 10 &&
+      (
+        await r.runner.runDue({
+          maxCalls: 3,
+        })
+      ).more;
+      run++
+    ) {
+      // Each run does a little more.
+    }
+    await r.runner.idle();
+    expect(r.delivered.map((delivery) => delivery.input).sort()).toEqual(
+      [
+        ...world.records.keys(),
+      ].map((id) => `record.created ${id}`),
+    );
+    // One detail read per record, however many runs it took.
+    expect(world.calls('get_project')).toBe(8);
+    await r.close();
+  });
+
+  test('a second process on the same storage does not deliver a change the first already did', async () => {
+    const world = projectsWorld();
+    world.records.set('p1', project('p1'));
+    const storage = makeStorage();
+    const clock = {
+      now: 1e9,
+    };
+    const connections = {
+      projects: world.provider,
+    };
+    const options = {
+      storage,
+      clock,
+    };
+    const a = await rig(
+      connections,
+      [
+        observing('watch'),
+      ],
+      options,
+    );
+    // Started before the first has read anything, so what it loaded is out of date.
+    const b = await rig(
+      connections,
+      [
+        observing('watch'),
+      ],
+      options,
+    );
+    await a.runner.runDue();
+    world.records.set('p2', project('p2'));
+    clock.now += INTERVAL;
+    await a.runner.runDue();
+    await a.runner.idle();
+    await b.runner.runDue();
+    await b.runner.idle();
+    expect(
+      [
+        ...a.delivered,
+        ...b.delivered,
+      ].map((delivery) => delivery.input),
+    ).toEqual([
+      'record.created p2',
+    ]);
+    await a.close();
+    await b.close();
+  });
+
+  test('a removal cut short leaves no snapshot for the next trigger to report against', async () => {
+    const world = projectsWorld();
+    world.records.set('p1', project('p1'));
+    const inner = makeStorage();
+    let failing = false;
+    const storage: ReturnType<typeof makeStorage> = {
+      ...inner,
+      delete: async (key) => {
+        if (failing && key.includes('/checkpoint')) {
+          throw new Error('the store is down');
+        }
+        return inner.delete(key);
+      },
+      set: async (key, value) => {
+        if (failing && key.includes('/checkpoint')) {
+          throw new Error('the store is down');
+        }
+        return inner.set(key, value);
+      },
+    };
+    const clock = {
+      now: 1e9,
+    };
+    const connections = {
+      projects: world.provider,
+    };
+    const a = await rig(connections, [], {
+      storage,
+      clock,
+    });
+    await a.runner.add(observing('watch'));
+    await round(a);
+    failing = true;
+    await a.runner.remove('watch').catch(() => undefined);
+    await a.close();
+    failing = false;
+    for (const key of await inner.list('noetic/connections/triggers')) {
+      await inner.delete(key);
+    }
+    world.records.set('p2', project('p2'));
+    const b = await rig(
+      connections,
+      [
+        observing('watch'),
+      ],
+      {
+        storage,
+        clock,
+      },
+    );
+    expect((await round(b)).ran[0]).toMatchObject({
+      events: 0,
+    });
+    expect(b.delivered).toHaveLength(0);
+    await b.close();
+  });
+
+  test('a listing that is not complete is remembered up to a limit, and a collection the plan dropped is forgotten', async () => {
+    const records = new Map<string, Project>();
+    for (let i = 0; i < 1e4; i++) {
+      records.set(`r${i}`, project(`r${i}`));
+    }
+    const provider = createInMemoryConnection({
+      operations: {
+        list_projects: {
+          description: 'List the newest projects.',
+          effects: false,
+          run: () => ({
+            projects: [
+              ...records.values(),
+            ],
+          }),
+        },
+      },
+    });
+    const [collection] = PLAN.collections;
+    assert(collection);
+    const storage = makeStorage();
+    const planFor = (name: string): ObservationPlan => ({
+      version: 1,
+      collections: [
+        {
+          ...collection,
+          name,
+          complete: false,
+        },
+      ],
+    });
+    const SnapshotSchema = z.object({
+      records: z.record(z.string(), z.string()),
+    });
+    const a = await rig(
+      {
+        projects: provider,
+      },
+      [
+        observing('watch', {
+          observation: {
+            intervalMs: INTERVAL,
+            plans: {
+              projects: planFor('project'),
+            },
+          },
+        }),
+      ],
+      {
+        storage,
+      },
+    );
+    await round(a);
+    records.clear();
+    for (let i = 0; i < 10; i++) {
+      records.set(`new${i}`, project(`new${i}`));
+    }
+    await round(a);
+    const kept = SnapshotSchema.parse(
+      await storage.get('noetic/connections/observations/projects/snapshot/project'),
+    );
+    expect(Object.keys(kept.records)).toHaveLength(1e4);
+    expect(kept.records).toHaveProperty('new9');
+    await a.close();
+
+    const b = await rig(
+      {
+        projects: provider,
+      },
+      [
+        observing('watch', {
+          observation: {
+            intervalMs: INTERVAL,
+            plans: {
+              projects: planFor('task'),
+            },
+          },
+        }),
+      ],
+      {
+        storage,
+        clock: a.clock,
+      },
+    );
+    await round(b);
+    expect(await storage.list('noetic/connections/observations/projects/snapshot/')).toEqual([
+      'noetic/connections/observations/projects/snapshot/task',
+    ]);
+    await b.close();
+  });
+
+  test('a trigger that cannot take a change does not make the others hear it twice, nor hold up what follows for good', async () => {
+    const world = projectsWorld();
+    world.records.set('p1', project('p1'));
+    const r = await rig(
+      {
+        projects: world.provider,
+      },
+      [
+        observing('good'),
+        observing('bad', {
+          filter: (event) => {
+            const { id } = z
+              .object({
+                id: z.string(),
+              })
+              .parse(event.payload);
+            if (id === 'p2') {
+              throw new Error('poison');
+            }
+            return true;
+          },
+        }),
+      ],
+    );
+    await round(r);
+    world.records.set('p2', project('p2'));
+    world.records.set('p3', project('p3'));
+    const heardBy = (trigger: string): string[] =>
+      r.delivered
+        .filter((delivery) => delivery.trigger === trigger)
+        .map((delivery) => delivery.input)
+        .sort();
+    for (let i = 0; i < 8 && heardBy('bad').length === 0; i++) {
+      await round(r);
+      await sleep(20);
+    }
+    await round(r);
+    expect(heardBy('good')).toEqual([
+      'record.created p2',
+      'record.created p3',
+    ]);
+    // The change it could not take is given up on, and the one after it arrives.
+    expect(heardBy('bad')).toEqual([
+      'record.created p3',
+    ]);
+    await r.close();
+  });
+
+  test('every change is reported while another collection of the plan keeps failing, from the first reading on', async () => {
+    const records = new Map<string, Project>([
+      [
+        'p1',
+        project('p1'),
+      ],
+    ]);
+    const world = {
+      records,
+      provider: createInMemoryConnection({
+        operations: {
+          list_projects: {
+            description: 'List every project.',
+            effects: false,
+            run: () => ({
+              projects: [
+                ...records.values(),
+              ],
+            }),
+          },
+          list_tasks: {
+            description: 'List every task.',
+            effects: false,
+            run: () => {
+              throw new Error('tasks are down');
+            },
+          },
+        },
+      }),
+    };
+    const [collection] = PLAN.collections;
+    assert(collection);
+    const r = await rig(
+      {
+        projects: world.provider,
+      },
+      [
+        observing('watch', {
+          observation: {
+            intervalMs: INTERVAL,
+            plans: {
+              projects: {
+                version: 1,
+                collections: [
+                  collection,
+                  {
+                    name: 'task',
+                    list: {
+                      op: 'list_tasks',
+                    },
+                    items: 'tasks',
+                    id: 'id',
+                  },
+                ],
+              },
+            },
+          },
+        }),
+      ],
+    );
+    expect((await round(r)).ran[0]?.outcome).toBe('failed');
+    for (const status of [
+      'closed',
+      'open',
+      'closed',
+      'open',
+    ]) {
+      world.records.set('p1', {
+        ...project('p1'),
+        status,
+      });
+      await round(r);
+    }
+    expect(r.delivered.map((delivery) => delivery.input)).toEqual([
+      'record.updated p1',
+      'record.updated p1',
+      'record.updated p1',
+      'record.updated p1',
+    ]);
+    await r.close();
+  });
+
+  test('a plan that cannot be written again for a later trigger leaves the working one in use', async () => {
+    const world = projectsWorld();
+    world.records.set('p1', project('p1'));
+    const { requests, planner } = fakePlanner((_request, call) =>
+      call === 1 ? PLAN : 'not a plan',
+    );
+    const first = observing('first', {
+      observation: {
+        intervalMs: INTERVAL,
+      },
+    });
+    const r = await rig(
+      {
+        projects: world.provider,
+      },
+      [
+        first,
+      ],
+      {
+        observation: {
+          planner,
+        },
+      },
+    );
+    await round(r);
+    await r.runner.add({
+      ...first,
+      id: 'second',
+      event: 'message.created',
+    });
+    world.records.set('p2', project('p2'));
+    await round(r);
+    world.records.set('p3', project('p3'));
+    await round(r);
+    expect(r.delivered.map((delivery) => delivery.input)).toEqual([
+      'record.created p2',
+      'record.created p3',
+    ]);
+    expect(r.runner.status('first')[0]).toMatchObject({
+      source: 'observation',
+      observation: {
+        plan: 'ready',
+      },
+    });
+    // Asked for the first trigger, then twice for the second, and not again.
+    expect(requests).toHaveLength(3);
+    await r.close();
+  });
+
+  test('a complete listing that fails part way keeps every record it knew, however many', async () => {
+    const records = new Map<string, Project>();
+    for (let i = 0; i < 1e4 + 2; i++) {
+      records.set(`p${i}`, project(`p${i}`));
+    }
+    let failing = false;
+    const provider = createInMemoryConnection({
+      operations: {
+        list_projects: {
+          description: 'List projects: two, then the rest.',
+          effects: false,
+          run: (args) => {
+            const all = [
+              ...records.values(),
+            ];
+            if (ArgsSchema.parse(args).cursor === undefined) {
+              return {
+                projects: all.slice(0, 2),
+                next: 'rest',
+              };
+            }
+            if (failing) {
+              throw new Error('the rest is unavailable');
+            }
+            return {
+              projects: all.slice(2),
+            };
+          },
+        },
+      },
+    });
+    const [collection] = PLAN.collections;
+    assert(collection);
+    const r = await rig(
+      {
+        projects: provider,
+      },
+      [
+        observing('watch', {
+          observation: {
+            intervalMs: INTERVAL,
+            plans: {
+              projects: {
+                version: 1,
+                collections: [
+                  {
+                    ...collection,
+                    pagination: {
+                      kind: 'cursor',
+                      argument: 'cursor',
+                      next: 'next',
+                    },
+                  },
+                ],
+              },
+            },
+          },
+        }),
+      ],
+    );
+    await round(r);
+    failing = true;
+    expect((await round(r)).ran[0]?.outcome).toBe('failed');
+    failing = false;
+    expect((await round(r)).ran[0]).toMatchObject({
+      outcome: 'checked',
+      events: 0,
+    });
+    expect(r.delivered).toHaveLength(0);
+    await r.close();
+  });
+
+  test('a round in hand is started over when the plan it was reading by is replaced', async () => {
+    const world = projectsWorld();
+    world.records.set('p1', project('p1'));
+    const [collection] = PLAN.collections;
+    assert(collection);
+    const storage = makeStorage();
+    const clock = {
+      now: 1e9,
+    };
+    const planWith = (ignore: string[]): ObservationPlan => ({
+      version: 1,
+      collections: [
+        {
+          ...collection,
+          ignore,
+        },
+        {
+          ...collection,
+          name: 'again',
+        },
+      ],
+    });
+    const watching = (plan: ObservationPlan): ConnectionTrigger =>
+      observing('watch', {
+        observation: {
+          intervalMs: INTERVAL,
+          plans: {
+            projects: plan,
+          },
+        },
+      });
+    const a = await rig(
+      {
+        projects: world.provider,
+      },
+      [
+        watching(planWith([])),
+      ],
+      {
+        storage,
+        clock,
+      },
+    );
+    // One call: the first collection is read, the second is left for the next run.
+    expect(
+      (
+        await a.runner.runDue({
+          maxCalls: 1,
+        })
+      ).ran[0]?.outcome,
+    ).toBe('partial');
+    await a.close();
+    const before = world.calls('list_projects');
+    const b = await rig(
+      {
+        projects: world.provider,
+      },
+      [
+        watching(
+          planWith([
+            'viewedAt',
+          ]),
+        ),
+      ],
+      {
+        storage,
+        clock,
+      },
+    );
+    expect((await b.runner.runDue()).ran[0]?.outcome).toBe('baseline');
+    // Both collections, not only the one the old round had left.
+    expect(world.calls('list_projects') - before).toBe(2);
+    await b.close();
+  });
+
+  test('a first reading that fails part way reports nothing twice to a trigger that hears the baseline', async () => {
+    const records = new Map<string, Project>([
+      [
+        'p1',
+        project('p1'),
+      ],
+      [
+        'p2',
+        project('p2'),
+      ],
+    ]);
+    let failing = true;
+    const provider = createInMemoryConnection({
+      operations: {
+        list_projects: {
+          description: 'List projects, one at a time.',
+          effects: false,
+          run: (args) => {
+            const at = Number(ArgsSchema.parse(args).cursor ?? 0);
+            if (at > 0 && failing) {
+              throw new Error('the next page is unavailable');
+            }
+            const all = [
+              ...records.values(),
+            ];
+            return {
+              projects: all.slice(at, at + 1),
+              ...(at + 1 < all.length
+                ? {
+                    next: String(at + 1),
+                  }
+                : {}),
+            };
+          },
+        },
+      },
+    });
+    const [collection] = PLAN.collections;
+    assert(collection);
+    const r = await rig(
+      {
+        projects: provider,
+      },
+      [
+        observing('watch', {
+          observation: {
+            intervalMs: INTERVAL,
+            baseline: 'emit',
+            plans: {
+              projects: {
+                version: 1,
+                collections: [
+                  {
+                    ...collection,
+                    pagination: {
+                      kind: 'cursor',
+                      argument: 'cursor',
+                      next: 'next',
+                    },
+                  },
+                ],
+              },
+            },
+          },
+        }),
+      ],
+    );
+    await round(r);
+    failing = false;
+    await round(r);
+    expect(r.delivered.map((delivery) => delivery.input).sort()).toEqual([
+      'record.created p1',
+      'record.created p2',
+    ]);
+    await r.close();
+  });
+
+  test('a record deleted from a large collection and made again is new each time', async () => {
+    const world = projectsWorld();
+    for (let i = 0; i < 1e4; i++) {
+      world.records.set(`r${i}`, project(`r${i}`));
+    }
+    const r = await rig(
+      {
+        projects: world.provider,
+      },
+      [
+        observing('watch'),
+      ],
+    );
+    await round(r);
+    for (let i = 0; i < 3; i++) {
+      world.records.set('x', project('x'));
+      await round(r);
+      world.records.delete('x');
+      await round(r);
+    }
+    expect(r.delivered.map((delivery) => delivery.input)).toEqual([
+      'record.created x',
+      'record.deleted x',
+      'record.created x',
+      'record.deleted x',
+      'record.created x',
+      'record.deleted x',
+    ]);
+    await r.close();
+  });
+
+  test('a trigger that cannot take a change does not hold the others up, in a host that is a new process on every wake', async () => {
+    const world = projectsWorld();
+    world.records.set('p1', project('p1'));
+    const storage = makeStorage();
+    const clock = {
+      now: 1e9,
+    };
+    const triggers = (): ConnectionTrigger[] => [
+      observing('good'),
+      observing('bad', {
+        filter: (event) => {
+          const { id } = z
+            .object({
+              id: z.string(),
+            })
+            .parse(event.payload);
+          if (id === 'p2') {
+            throw new Error('poison');
+          }
+          return true;
+        },
+      }),
+    ];
+    const heard: TriggerDelivery[] = [];
+    for (let wake = 0; wake < 3; wake++) {
+      const r = await rig(
+        {
+          projects: world.provider,
+        },
+        triggers(),
+        {
+          storage,
+          clock,
+        },
+      );
+      await round(r);
+      heard.push(...r.delivered);
+      await r.close();
+      if (wake === 0) {
+        world.records.set('p2', project('p2'));
+        world.records.set('p3', project('p3'));
+      }
+    }
+    const heardBy = (trigger: string): string[] =>
+      heard
+        .filter((delivery) => delivery.trigger === trigger)
+        .map((delivery) => delivery.input)
+        .sort();
+    // Each change once, however often the other trigger makes the round find them again.
+    expect(heardBy('good')).toEqual([
+      'record.created p2',
+      'record.created p3',
+    ]);
+  });
+
+  test('a connection is not read for triggers no plan of it could ever answer', async () => {
+    const world = projectsWorld();
+    world.records.set('p1', project('p1'));
+    const { requests, planner } = fakePlanner(() => PLAN);
+    const r = await rig(
+      {
+        projects: world.provider,
+      },
+      [
+        {
+          id: 'chat',
+          connection: '*',
+          event: 'chat.message.created',
+          input: 'event.type',
+        },
+        {
+          id: 'tasks',
+          connection: '*',
+          event: 'task.created',
+          input: 'event.type',
+        },
+      ],
+      {
+        observation: {
+          planner,
+          intervalMs: INTERVAL,
+        },
+      },
+    );
+    await round(r);
+    await round(r);
+    await round(r);
+    // Asked once, for the trigger a collection could be named after; nothing is listed for either.
+    expect(requests).toHaveLength(1);
+    expect(requests[0]?.events).toEqual([
+      'task.created',
+    ]);
+    expect(world.calls('list_projects')).toBe(0);
+    expect(r.runner.status('chat')).toEqual([]);
+    expect(r.runner.status('tasks')[0]).toMatchObject({
+      source: 'none',
+    });
+    await r.close();
+  });
+});
+
+describe('a trigger that names its connection and event', () => {
+  const deploys = (): ConnectionProvider =>
+    defineSource({
+      events: {
+        'deploy.failed': z.object({
+          service: z.string(),
+        }),
+      },
+    });
+
+  async function startWith(trigger: ConnectionTrigger): Promise<unknown> {
+    const storage = makeStorage();
+    const runtime = createConnectionRuntime({
+      connections: {
+        deploys: deploys(),
+      },
+      storage,
+      artifacts: createInMemoryArtifactStore(),
+    });
+    await runtime.start();
+    const runner = new TriggerRunner({
+      runtime,
+      storage,
+      triggers: [
+        trigger,
+      ],
+      deliver: async () => undefined,
+      onError: () => undefined,
+      observation: {
+        schedule: 'manual',
+      },
+    });
+    let error: unknown;
+    try {
+      await runner.start();
+    } catch (e) {
+      error = e;
+    }
+    const status = runner.status();
+    await runner.close();
+    await runtime.close();
+    return error ?? status;
+  }
+
+  test('still fails at start for an event the connection lacks, even one that reads like a change', async () => {
+    const outcome = await startWith({
+      id: 'x',
+      connection: 'deploys',
+      event: 'deploy.created',
+      input: () => '',
+    });
+    expect(isConnectionUnsatisfiedError(outcome)).toBe(true);
+  });
+
+  test('is observed when it asks for record changes, or says how to observe', async () => {
+    expect(
+      await startWith({
+        id: 'x',
+        connection: 'deploys',
+        event: 'record.created',
+        input: () => '',
+      }),
+    ).toMatchObject([
+      {
+        connection: 'deploys',
+      },
+    ]);
+    expect(
+      await startWith({
+        id: 'x',
+        connection: 'deploys',
+        event: 'deploy.created',
+        input: () => '',
+        observation: {},
+      }),
+    ).toMatchObject([
+      {
+        connection: 'deploys',
+      },
+    ]);
   });
 });
 

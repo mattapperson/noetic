@@ -44,6 +44,7 @@ import type {
   StreamChangedEventData,
   SubprocessChoice,
   TriggerGaveUpEventData,
+  TriggerUnobservableEventData,
 } from '@noetic-tools/types';
 import type { AttachedEntry, AttachedScope } from '../types/connection-entry';
 import { rootOf } from '../util/root-context';
@@ -87,7 +88,8 @@ export interface ConnectionFrameworkEventRecord {
     | ConnectionEventEventData
     | ConnectionTaskEventData
     | StreamChangedEventData
-    | TriggerGaveUpEventData;
+    | TriggerGaveUpEventData
+    | TriggerUnobservableEventData;
   /** The context it concerns, when there is one. */
   readonly ctx?: Context;
 }

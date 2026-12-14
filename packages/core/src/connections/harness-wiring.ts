@@ -41,7 +41,7 @@ import { buildConnectionTools } from './model-tools';
 import type { ConnectionFrameworkEventRecord, ConnectionRuntime } from './registry';
 import { createConnectionRuntime } from './registry';
 import { runEvery } from './settle';
-import type { TriggerDelivery } from './triggers';
+import type { TriggerDelivery, TriggerRunnerOptions } from './triggers';
 import { TriggerRunner, validateTriggers } from './triggers';
 import { connectionViewLayers } from './views';
 
@@ -71,6 +71,8 @@ export interface HarnessConnectionsOptions {
   readonly triggerTurnOn?: ReadonlyArray<ConnectionTrigger>;
   /** A scheduled trigger moved on (`TriggerRunnerOptions.onSchedule`). */
   readonly onSchedule?: () => Promise<void>;
+  /** How connections with no event for a trigger are watched (`TriggerRunnerOptions.observation`). */
+  readonly observation?: TriggerRunnerOptions['observation'];
   readonly storage: StorageAdapter;
   readonly artifacts: ArtifactStore;
   readonly secrets?: SecretResolver;
@@ -274,6 +276,8 @@ async function deliverTurn(harness: WiredHarness, delivery: TriggerDelivery): Pr
  * `CONNECTION_UNKNOWN` for a trigger naming an unknown connection.
  */
 export function createHarnessConnections(options: HarnessConnectionsOptions): HarnessConnections {
+  // Set once the runner exists: the registry reports changes from the moment it connects.
+  let changed: (() => void) | undefined;
   const registry = createConnectionRuntime({
     connections: options.connections,
     storage: options.storage,
@@ -281,7 +285,14 @@ export function createHarnessConnections(options: HarnessConnectionsOptions): Ha
     secrets: options.secrets,
     subprocess: options.subprocess,
     hooks: gateHooks(options.harness),
-    onFrameworkEvent: (event) => broadcast(options, event),
+    onFrameworkEvent: (event) => {
+      broadcast(options, event);
+      // A connection became ready, went away or changed its manifest: pattern
+      // triggers are matched again. A lease moving says nothing of the kind.
+      if (event.type === 'connection_changed' && !('lease' in event.data && event.data.lease)) {
+        changed?.();
+      }
+    },
   });
   const triggers = options.triggerTurnOn ?? [];
   validateTriggers(triggers, registry.names());
@@ -292,8 +303,10 @@ export function createHarnessConnections(options: HarnessConnectionsOptions): Ha
     triggers,
     storage: options.storage,
     onSchedule: options.onSchedule,
+    observation: options.observation,
     deliver: (delivery) => deliverTurn(options.harness, delivery),
   });
+  changed = () => runner.connectionChanged();
   const views = connectionViewLayers(registry);
   let starting: Promise<void> | undefined;
   return {

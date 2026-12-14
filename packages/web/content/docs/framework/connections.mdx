@@ -428,6 +428,80 @@ A trigger whose connection is not connected when the harness starts is checked w
 
 Each event is also held to the trigger's `payload` as it arrives. One that does not fit starts no turn and shows in `getTriggerOutcomes` as `failed`, with the reason; it cannot be replayed. A server schema the check cannot read is left unchecked.
 
+**Wildcards.** `connection` and `event` may each hold `*`, which stands for any run of characters: `'*'` is everything, `'message.*'` is every event starting with `message.`, `'crm-*'` is every connection starting with `crm-`. A wildcard trigger is matched against the harness's own `connections`, again each time one connects or changes, so it covers a connection that connects later. `'*'` takes in-process sources too: with a `cron()` among the connections, `connection: '*', event: '*'` starts a turn on each tick. It stays one trigger with one id, and `getTriggerOutcomes` says which `connection` each outcome came from.
+
+```ts validate=none
+triggerTurnOn: [{ id: 'proactive', connection: '*', event: '*', input: 'event' }],
+```
+
+**Connections with no events.** A trigger can start turns from a connection that reports no events at all, such as an MCP server with only `list_*` and `get_*` tools. For each connection a trigger matches, the harness uses the connection's own events when it declares one the trigger matches. Otherwise, when the trigger's `event` is a pattern or a change of a collection (`record.created`, `project.updated`, `task.deleted`), it **observes** the connection (a trigger that names both its connection and its event exactly is observed only when its event is `record.<change>` or it has an `observation`, so a misspelt event name is still refused): it reads the records on an interval, compares them with what it saw last, and delivers each difference as a `record.created`, `record.updated` or `record.deleted` event.
+
+```ts validate=none
+const harness = new AgentHarness({
+  name: 'proactive',
+  params: {},
+  agentGraph: workflow,
+  connections: { tracker: mcp({ type: 'http', url: TRACKER_MCP }) },
+  environment: { storage: { adapter: storage } },
+  triggerTurnOn: [{
+    id: 'proactive',
+    connection: '*',
+    event: '*',
+    input: '"A " & event.payload.collection & " changed: " & $string(event.payload.record)',
+    observation: { intervalMs: 300_000, instructions: 'Watch projects; ignore view counts.' },
+  }],
+  triggerObservation: { planner: { model: 'anthropic/claude-sonnet-4.5' } },
+});
+```
+
+The event's payload is `{ collection, id, record?, detail? }`: the record as listed (absent when deleted), and whatever the plan's `detail` operation returned for it. A trigger that names a collection hears only that one: `event: 'project.created'`. Observed changes go through the trigger like any other event, so `filter`, `input`, `thread`, retries, `getTriggerOutcomes` and `replayTriggerEvent` all apply.
+
+- **Nothing is observed without a trigger.** Triggers on the same connection share one observation, read at the shortest interval among them. Removing the last one stops it.
+- **The first reading is a baseline.** It reports nothing, unless the trigger says `observation.baseline: 'emit'`.
+- **Deletions are reported only when the listing is authoritative**: the plan marks the collection `complete`, and the listing was read to its end.
+- **A read that fails is tried again at the next interval.** The plan's other collections are still read, and `getTriggerStatus` shows the reason as `lastError` until a reading succeeds.
+
+What to read is an **observation plan**: data that names the read operations, where the records and their identity are, how the listing pages, and which fields count as a change. A model writes the plan once per connection; after that the harness runs it with no model call. The plan is checked before it is used and before every call: it may name only operations that have no effects (`effects: false`, or an MCP tool's `readOnlyHint`), and one naming an operation with effects is not run at all. The plan lives in the harness's storage with the snapshot, and is written again when an operation it names changes.
+
+`triggerObservation.planner` is who writes plans: `{ model, params? }` to ask a model through the harness's own provider, or a function `(request) => plan`. Without a planner, supply the plan yourself on the trigger; a supplied plan may also name an operation that does not say whether it has effects:
+
+```ts validate=none
+triggerTurnOn: [{
+  id: 'projects',
+  connection: 'tracker',
+  event: 'project.*',
+  input: 'event',
+  observation: {
+    plans: {
+      tracker: {
+        version: 1,
+        collections: [{
+          name: 'project',
+          list: { op: 'list_projects' },
+          items: 'projects',
+          id: 'id',
+          pagination: { kind: 'cursor', argument: 'cursor', next: 'nextCursor' },
+          ignore: ['viewCount'],
+          complete: true,
+          detail: { op: 'get_project', idArgument: 'id' },
+        }],
+      },
+    },
+  },
+}],
+```
+
+**When nothing can be heard.** A trigger that matches a connection with no event for it, and that cannot be observed (no read operation, no planner and no plan, a plan that fails its checks), starts nothing there and does not throw. `harness.getTriggerStatus(id?)` lists, per trigger and connection, whether it hears by `events`, by `observation` or by `none`, with the `reason` and the plan's state; the harness also emits `trigger_unobservable`.
+
+**Hosts that wake on a schedule.** By default the harness reads on its own timers, and `getNextWakeTime()` includes the next reading. A host that runs for a bounded time on each wake sets `triggerObservation: { schedule: 'manual' }` and calls `runDueObservations()`, which reads what is due within a budget (`budgetMs`, default 20 s; `maxCalls`, default 100) and keeps its place for the next call:
+
+```ts validate=none
+await harness.start();
+const { more, nextDueAt } = await harness.runDueObservations({ budgetMs: 20_000 });
+await harness.wake();
+await harness.waitForIdle();
+```
+
 **Events from an installed connector.** A connector that reports events is an
 MCP server offering the [Events extension](https://modelcontextprotocol.io/extensions/events/overview):
 attach it with `mcp(...)` and name its events in triggers. The server knows who
@@ -598,6 +672,7 @@ Connections emit framework events on `getFullStream()`:
 | `connection_event` | An event was received. |
 | `connection_task` | Progress of a long operation. |
 | `stream_changed` | An event stream had a gap or ended. |
+| `trigger_unobservable` | A trigger can hear nothing from a connection it matches; `reason` says why. |
 
 ## Durability
 

@@ -388,6 +388,8 @@ export default {
 } satisfies ExportedHandler<Env>;
 ```
 
+A trigger that [observes a connection with no events](/docs/framework/connections#triggers) is read the same way. Build the harness with `triggerObservation: { schedule: 'manual' }` and, in `run`, call `harness.start()`, `harness.runDueObservations({ budgetMs })`, `harness.wake()` and `harness.waitForIdle()`. Each tick reads what is due within the budget and goes on from where the last one stopped.
+
 A scan that succeeds covers every earlier tick. A duplicate tick, or one that arrives while another Worker scans, starts nothing. A scan that throws is tried again by the next tick, and a Worker that died gives up its lease after 16 minutes. `run` may see the same work twice, so give its effects stable keys.
 
 ### Processes on another machine
