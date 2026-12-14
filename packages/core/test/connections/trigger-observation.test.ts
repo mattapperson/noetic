@@ -161,6 +161,8 @@ async function rig(
     clock?: {
       now: number;
     };
+    /** Leave the runner unstarted, for what a host does before `start()`. */
+    isIdle?: boolean;
   },
 ): Promise<Rig> {
   const storage = options?.storage ?? makeStorage();
@@ -201,7 +203,9 @@ async function rig(
       ...options?.observation,
     },
   });
-  await runner.start();
+  if (!options?.isIdle) {
+    await runner.start();
+  }
   const started = runner;
   return {
     runner: started,
@@ -3303,6 +3307,50 @@ describe('what a sixth look found', () => {
       expect(r.delivered.map((d) => d.input).sort()).toEqual([
         'record.created y',
         'record.deleted z',
+      ]);
+    } finally {
+      await r.close();
+    }
+  });
+
+  test('a trigger removed before the runner starts leaves the snapshot to the one that still observes', async () => {
+    const world = projectsWorld();
+    world.records.set('p1', project('p1'));
+    const storage = makeStorage();
+    const both = [
+      observing('a'),
+      observing('b'),
+    ];
+    const first = await rig(
+      {
+        projects: world.provider,
+      },
+      both,
+      {
+        storage,
+      },
+    );
+    await round(first);
+    await first.close();
+    world.records.set('p2', project('p2'));
+    // Nothing has been bound yet: what still observes is found by looking, not from the last sync.
+    const r = await rig(
+      {
+        projects: world.provider,
+      },
+      both,
+      {
+        storage,
+        isIdle: true,
+        clock: first.clock,
+      },
+    );
+    try {
+      expect(await r.runner.remove('a')).toBe(true);
+      await r.runner.start();
+      await round(r);
+      expect(r.delivered.map((d) => `${d.trigger} ${d.input}`)).toEqual([
+        'b record.created p2',
       ]);
     } finally {
       await r.close();

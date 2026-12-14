@@ -1624,39 +1624,16 @@ export class Observer {
       };
     }
     const hints = hintsOf(bindings);
+    const settled = this.settled(connection, state, {
+      live: on.live,
+      feedback: on.feedback,
+      hints: hints.hash,
+    });
+    if (settled.planned) {
+      return settled.planned;
+    }
     const { record } = state;
-    const current =
-      record?.origin === 'generated' &&
-      record.manifest === this.fingerprint(connection, on.live, record.plan);
-    // A trigger that came later and asks for something the plan does not report gets it written again, once.
-    const unmet =
-      record?.plan !== undefined &&
-      record.hints !== hints.hash &&
-      this.options.planner !== undefined &&
-      bindings.some((binding) => record.plan && unmatchedBy(binding.event, record.plan));
-    // A plan left in use because none better could be written is not asked about again as things stand.
-    const standing =
-      record?.origin === 'supplied' &&
-      record.state === 'ready' &&
-      record.hints === hints.hash &&
-      record.manifest === this.fingerprint(connection, on.live, record.plan) &&
-      !on.feedback;
-    const left = standing ? this.kept(connection, state, on.live) : undefined;
-    if (left && 'plan' in left) {
-      return left;
-    }
-    if (current && record.state !== 'failed' && record.plan && !on.feedback && !unmet) {
-      return {
-        plan: record.plan,
-        origin: 'generated',
-      };
-    }
-    if (current && record.state === 'failed' && record.hints === hints.hash && !on.feedback) {
-      return {
-        reason: this.failed(connection, record.problems ?? []),
-      };
-    }
-    if (record && !current && record.state === 'ready') {
+    if (record && !settled.current && record.state === 'ready') {
       await this.saveRecord(connection, state, {
         ...record,
         state: 'stale',
@@ -1671,6 +1648,92 @@ export class Observer {
       planner,
       hints,
     });
+  }
+
+  /**
+   * What the plan on record settles without a planner being asked: the plan to
+   * run, the failure already recorded, or nothing (`planned` absent), when the
+   * record is out of date or does not answer what the triggers now ask.
+   */
+  private settled(
+    connection: string,
+    state: State,
+    on: {
+      readonly live: Connection;
+      readonly feedback: ReadonlyArray<string> | undefined;
+      /** `hintsOf(bindings).hash`: what the triggers ask for now. */
+      readonly hints: string;
+    },
+  ): {
+    readonly planned?: Planned;
+    /** The record is a generated plan written for the operations as they are. */
+    readonly current: boolean;
+  } {
+    const { record } = state;
+    if (!record) {
+      return {
+        current: false,
+      };
+    }
+    const isFresh = record.manifest === this.fingerprint(connection, on.live, record.plan);
+    const current = record.origin === 'generated' && isFresh;
+    if (on.feedback) {
+      return {
+        current,
+      };
+    }
+    const sameHints = record.hints === on.hints;
+    // A plan left in use because none better could be written is not asked about again as things stand.
+    if (record.origin === 'supplied' && record.state === 'ready' && sameHints && isFresh) {
+      const left = this.kept(connection, state, on.live);
+      return 'plan' in left
+        ? {
+            planned: left,
+            current,
+          }
+        : {
+            current,
+          };
+    }
+    if (!current) {
+      return {
+        current,
+      };
+    }
+    if (record.state === 'failed') {
+      return sameHints
+        ? {
+            planned: {
+              reason: this.failed(connection, record.problems ?? []),
+            },
+            current,
+          }
+        : {
+            current,
+          };
+    }
+    if (!record.plan || this.unmet(connection, record.plan, sameHints)) {
+      return {
+        current,
+      };
+    }
+    return {
+      planned: {
+        plan: record.plan,
+        origin: 'generated',
+      },
+      current,
+    };
+  }
+
+  /** A trigger that came later asks for something the plan does not report: it is written again, once. */
+  private unmet(connection: string, plan: ObservationPlan, sameHints: boolean): boolean {
+    if (sameHints || this.options.planner === undefined) {
+      return false;
+    }
+    return (this.bindings.get(connection) ?? []).some((binding) =>
+      unmatchedBy(binding.event, plan),
+    );
   }
 
   /** Asks the planner for a plan, sends a wrong one back once, and records what came of it. */
