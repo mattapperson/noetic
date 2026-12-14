@@ -429,4 +429,39 @@ describe('a server with no profile declaration whose event list cannot be read',
     expect(Object.keys(connection.manifest.operations)).toContain('echo');
     expect(connection.manifest.events).toEqual({});
   });
+
+  it('keeps the events it had when a later listing fails', async () => {
+    let isFailing = false;
+    const fixture = new TestServer({
+      tools: [],
+      delivery: [
+        'poll',
+      ],
+      events: [
+        {
+          get name(): string {
+            if (isFailing) {
+              throw new Error('transient');
+            }
+            return 'issue.opened';
+          },
+        },
+      ],
+    });
+    const connection = await connect(fixture);
+    expect(Object.keys(connection.manifest.events)).toEqual([
+      'issue.opened',
+    ]);
+    let changes = 0;
+    connection.onChange(() => {
+      changes += 1;
+    });
+    isFailing = true;
+    await fixture.notifyAll('notifications/tools/list_changed');
+    await waitFor(() => changes > 0);
+    isFailing = false;
+    expect(Object.keys(connection.manifest.events)).toEqual([
+      'issue.opened',
+    ]);
+  });
 });

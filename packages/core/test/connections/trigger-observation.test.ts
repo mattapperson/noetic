@@ -3137,7 +3137,7 @@ describe('what a sixth look found', () => {
     }
   });
 
-  test('a listing that names a next page for ever stops at three empty pages, and says nothing is gone', async () => {
+  test('a listing that names a next page for ever is read to its last page allowed, and says nothing is gone', async () => {
     const ids = [
       'a',
       'b',
@@ -3190,6 +3190,7 @@ describe('what a sixth look found', () => {
                       kind: 'cursor',
                       argument: 'cursor',
                       next: 'next',
+                      maxPages: 4,
                     },
                   },
                 ],
@@ -3201,14 +3202,107 @@ describe('what a sixth look found', () => {
     );
     try {
       await round(r);
-      // Two pages of records, then three with none.
-      expect(calls).toBe(5);
+      // Two pages of records, then empty ones up to `maxPages`.
+      expect(calls).toBe(4);
       ids.pop();
       ids.push('d');
       await round(r);
-      expect(calls).toBe(10);
+      expect(calls).toBe(8);
       expect(r.delivered.map((d) => d.input)).toEqual([
         'record.created d',
+      ]);
+    } finally {
+      await r.close();
+    }
+  });
+
+  test('records that follow a run of empty pages are read', async () => {
+    let pages: string[][] = [
+      [
+        'a',
+      ],
+      [],
+      [],
+      [],
+      [
+        'z',
+      ],
+    ];
+    const provider = createInMemoryConnection({
+      operations: {
+        list: {
+          description: 'list',
+          effects: false,
+          run: (args) => {
+            const at = Number(ArgsSchema.parse(args).cursor ?? '0');
+            return {
+              items: (pages[at] ?? []).map((id) => ({
+                id,
+              })),
+              ...(at + 1 < pages.length
+                ? {
+                    next: String(at + 1),
+                  }
+                : {}),
+            };
+          },
+        },
+      },
+    });
+    const r = await rig(
+      {
+        things: provider,
+      },
+      [
+        {
+          id: 't',
+          connection: 'things',
+          event: 'record.*',
+          input: 'event.type & " " & event.payload.id',
+          observation: {
+            intervalMs: INTERVAL,
+            plans: {
+              things: {
+                version: 1,
+                collections: [
+                  {
+                    name: 'thing',
+                    list: {
+                      op: 'list',
+                    },
+                    items: 'items',
+                    id: 'id',
+                    complete: true,
+                    pagination: {
+                      kind: 'cursor',
+                      argument: 'cursor',
+                      next: 'next',
+                    },
+                  },
+                ],
+              },
+            },
+          },
+        },
+      ],
+    );
+    try {
+      await round(r);
+      pages = [
+        [
+          'a',
+        ],
+        [],
+        [],
+        [],
+        [
+          'y',
+        ],
+      ];
+      await round(r);
+      expect(r.delivered.map((d) => d.input).sort()).toEqual([
+        'record.created y',
+        'record.deleted z',
       ]);
     } finally {
       await r.close();

@@ -595,14 +595,21 @@ export class TriggerRunner {
       for (const connection of this.options.runtime.names()) {
         const mayObserve = (other: ConnectionTrigger): boolean =>
           matchesPattern(other.connection, connection) && couldBeObserved(other);
-        // A connection that is up is gone by what reads it now (`sync()` has just
-        // said): a trigger that could observe it but hears one of its own events,
+        // A connection that is up is gone by what would read it now, looked at
+        // afresh: a trigger that could observe it but hears one of its own events,
         // or that does not fit what an observation reports, does not keep the snapshot.
         const isUp = this.options.runtime.current(connection) !== undefined;
+        const observes = (other: ConnectionTrigger): boolean =>
+          this.bindingsOf(other).some(
+            (binding) =>
+              binding.observed &&
+              binding.connection === connection &&
+              this.misfitOf(binding) === undefined,
+          );
         const left = isUp
           ? [
-              ...this.wanted.values(),
-            ].some((binding) => binding.observed && binding.connection === connection)
+              ...this.triggers.values(),
+            ].some(observes)
           : [
               ...this.triggers.values(),
             ].some(mayObserve);

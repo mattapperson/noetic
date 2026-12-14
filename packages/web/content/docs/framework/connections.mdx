@@ -491,7 +491,7 @@ triggerTurnOn: [{
 }],
 ```
 
-A change a trigger cannot store (its `filter` throws, say) is owed to it: handed over again, oldest first, at the start of the next readings, and given up on after five. A cursor listing ends at a page that names no next page; an empty page that names one is read past, and after three in a row the listing is left unended and reports no deletions.
+A change a trigger cannot store (its `filter` throws, say) is owed to it: handed over again, oldest first, at the start of the next readings, and given up on after five. A cursor listing ends at a page that names no next page; an empty page that names one is read past. A server that names a next page for ever is read to `maxPages` at each reading and reports no deletions, so set `maxPages` to what the listing needs.
 
 A trigger's `observation` is checked when the trigger is given: one that is not well formed, such as a plan with a collection named `Project` or an `intervalMs` of zero, fails with `CONNECTION_INVALID` at construction or from `addTrigger()`.
 
@@ -770,7 +770,7 @@ await harness.run(step.call({ id: 'pay', connection: 'app', op: 'ui.tap' }), und
 console.log(shop.connection.calls); // [{ op: 'ui.tap', … }]
 ```
 
-`mcp()` implements the contract over MCP: tools for operations, resources for reads, the [Tasks extension](https://modelcontextprotocol.io/seps/2663-tasks-extension) (SEP-2663) for long operations, and the [Events extension](https://github.com/modelcontextprotocol/modelcontextprotocol/pull/3415) (SEP-3415) for events. It reads a server's [profile declaration](/docs/framework/connection-profiles#declaring-a-server) during capability discovery and checks the server's tools against it; a server whose tools contradict its declared profile is marked unavailable. A server with no declaration is a connection with no profile: its tools pass through as operations and the events it lists (`events/list`) are its events, so a trigger can name one or match it with a pattern. It has no reads or verification.
+`mcp()` implements the contract over MCP: tools for operations, resources for reads, the [Tasks extension](https://modelcontextprotocol.io/seps/2663-tasks-extension) (SEP-2663) for long operations, and the [Events extension](https://github.com/modelcontextprotocol/modelcontextprotocol/pull/3415) (SEP-3415) for events. It reads a server's [profile declaration](/docs/framework/connection-profiles#declaring-a-server) during capability discovery and checks the server's tools against it; a server whose tools contradict its declared profile is marked unavailable. A server with no declaration is a connection with no profile: its tools pass through as operations and the events it lists (`events/list`) are its events, so a trigger can name one or match it with a pattern. If its event list cannot be read, it connects with its tools and no events. It has no reads or verification.
 
 `mcp()` receives events by webhook, push, or poll, preferring them in that order among those the event type offers; callers never see the difference. Webhook delivery is used only when you pass a receiver — `createWebhookReceiver()` from [`@noetic-tools/platform-node`](/docs/framework/platform-packages#webhook-receiver) — as `mcp(server, { webhooks: { receiver } })`. Deliveries are verified (Standard Webhooks signature, five-minute timestamp window). A trigger drops an event it has already taken by its id; for any other listener the bridge drops duplicate delivery ids.
 
