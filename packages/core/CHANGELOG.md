@@ -1,3 +1,7 @@
+## @noetic-tools/core-v5.22.0-next.29 (2026-12-14)
+
+* feat(core): start turns from connections that report no events (#196) ([0ff330b](https://github.com/mattapperson/noetic/commit/0ff330b)), closes [#196](https://github.com/mattapperson/noetic/issues/196)
+
 ## @noetic-tools/core-v5.22.0-next.28 (2026-12-12)
 
 * feat(core): track job-owned activity through harness subprocess adapters (#195) ([6b4e14d](https://github.com/mattapperson/noetic/commit/6b4e14d)), closes [#195](https://github.com/mattapperson/noetic/issues/195) [hi#fan-out](https://github.com/hi/issues/fan-out)
