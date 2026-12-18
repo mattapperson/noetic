@@ -1,0 +1,11 @@
+{
+  "tla-check": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "bash \"$(git rev-parse --show-toplevel)/.claude/hooks/tla-check.sh\" --agy",
+        "timeout": 60
+      }
+    ]
+  }
+}

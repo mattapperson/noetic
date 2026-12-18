@@ -1,0 +1,168 @@
+/**
+ * TLA-ts model of `TurnLease` in `packages/core/src/runtime/durable/turn-lease.ts`.
+ *
+ * Verifies monotonic lease terms, mutual exclusion of live unexpired leases across
+ * two competing holders, and cancellation durability across renewals and releases.
+ */
+
+type Holder = 'none' | 'h1' | 'h2';
+
+let stTerm = 0;
+let stHolder: Holder = 'none';
+let stHeldUntil = 0;
+let stCancelled = false;
+
+let now = 1;
+
+let h1Active = false;
+let h1Term = 0;
+let h1HeldUntil = 0;
+let h1Cancelled = false;
+let h1Lost = false;
+let h1RenewPc: 0 | 1 | 2 = 0;
+let h1RenewNextUntil = 0;
+
+let h2Active = false;
+let h2Term = 0;
+let h2HeldUntil = 0;
+let h2Lost = false;
+
+let ghostCancelledSet = false;
+let ghostMaxTerm = 0;
+
+export const tick = () => {
+  if (now >= 4) {
+    return;
+  }
+  now += 1;
+};
+
+export const h1Take = () => {
+  if (h1Active || stTerm >= 3) {
+    return;
+  }
+  if (stHolder !== 'none' && stHolder !== 'h1' && stHeldUntil > now) {
+    return;
+  }
+  const nextTerm = stTerm + 1;
+  const nextUntil = now + 2;
+  stTerm = nextTerm;
+  stHolder = 'h1';
+  stHeldUntil = nextUntil;
+  h1Active = true;
+  h1Term = nextTerm;
+  h1HeldUntil = nextUntil;
+  h1Cancelled = stCancelled;
+  h1Lost = false;
+  if (nextTerm > ghostMaxTerm) {
+    ghostMaxTerm = nextTerm;
+  }
+};
+
+export const h2Take = () => {
+  if (h2Active || stTerm >= 3) {
+    return;
+  }
+  if (stHolder !== 'none' && stHolder !== 'h2' && stHeldUntil > now) {
+    return;
+  }
+  const nextTerm = stTerm + 1;
+  const nextUntil = now + 2;
+  stTerm = nextTerm;
+  stHolder = 'h2';
+  stHeldUntil = nextUntil;
+  h2Active = true;
+  h2Term = nextTerm;
+  h2HeldUntil = nextUntil;
+  h2Lost = false;
+  if (nextTerm > ghostMaxTerm) {
+    ghostMaxTerm = nextTerm;
+  }
+};
+
+export const cancelSpawnWrite = () => {
+  if (stHolder === 'none' || stCancelled) {
+    return;
+  }
+  stCancelled = true;
+  ghostCancelledSet = true;
+};
+
+export const h1RenewStart = () => {
+  if (!h1Active || h1Lost || h1RenewPc !== 0) {
+    return;
+  }
+  h1RenewNextUntil = now + 2;
+  h1RenewPc = 1;
+};
+
+export const h1RenewSwap = () => {
+  if (h1RenewPc !== 1) {
+    return;
+  }
+  const matches =
+    stTerm === h1Term &&
+    stHolder === 'h1' &&
+    stHeldUntil === h1HeldUntil &&
+    stCancelled === h1Cancelled;
+  if (matches) {
+    stHeldUntil = h1RenewNextUntil;
+    h1HeldUntil = h1RenewNextUntil;
+    h1RenewPc = 0;
+  } else {
+    h1RenewPc = 2;
+  }
+};
+
+export const h1RenewFallback = () => {
+  if (h1RenewPc !== 2) {
+    return;
+  }
+  if (stTerm === h1Term && stHolder === 'h1') {
+    h1HeldUntil = stHeldUntil;
+    h1Cancelled = stCancelled;
+    h1RenewPc = 0;
+  } else {
+    h1Lost = true;
+    h1RenewPc = 0;
+  }
+};
+
+export const h1Release = () => {
+  if (!h1Active || h1Lost || h1RenewPc !== 0) {
+    return;
+  }
+  if (stTerm === h1Term && stHolder === 'h1') {
+    stHeldUntil = 0;
+  }
+  h1Lost = true;
+  h1Active = false;
+};
+
+export const h2Release = () => {
+  if (!h2Active || h2Lost) {
+    return;
+  }
+  if (stTerm === h2Term && stHolder === 'h2') {
+    stHeldUntil = 0;
+  }
+  h2Lost = true;
+  h2Active = false;
+};
+
+export const invMonotonicTerm = () => stTerm >= ghostMaxTerm;
+
+export const invNoSplitBrain = () => {
+  const h1ThinksValid = h1Active && !h1Lost && h1HeldUntil > now;
+  const h2ThinksValid = h2Active && !h2Lost && h2HeldUntil > now;
+  return !(h1ThinksValid && h2ThinksValid);
+};
+
+export const invCancellationNotLost = () => !ghostCancelledSet || stCancelled;
+
+export const invReleasedLeaseIsLost = () => {
+  if (!h1Active || h1Lost) {
+    return true;
+  }
+  return h1HeldUntil > 0;
+};

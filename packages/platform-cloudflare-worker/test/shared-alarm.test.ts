@@ -187,6 +187,70 @@ describe('sharedAlarm', () => {
     ).rejects.toThrow('write failed');
     expect(alarm.at).toBe(60);
   });
+
+  it('does not delete the alarm when the handler throws before re-scheduling', async () => {
+    const alarm = objectAlarm();
+    let now = 0;
+    const shared = sharedAlarm(alarm, {
+      now: () => now,
+    });
+    await shared.schedule('retries')(10);
+    expect(alarm.at).toBe(10);
+    now = 10;
+    await expect(
+      shared.alarm(async () => {
+        throw new Error('transient failure before re-scheduling');
+      }),
+    ).rejects.toThrow('transient failure before re-scheduling');
+    expect(alarm.at).toBe(30_010);
+  });
+
+  it('keeps a retry scheduled for a due part that threw even when another part wants a later time', async () => {
+    const alarm = objectAlarm();
+    let now = 0;
+    const shared = sharedAlarm(alarm, {
+      now: () => now,
+    });
+    await shared.schedule('noetic')(10);
+    await shared.schedule('sweep')(600_000);
+    expect(alarm.at).toBe(10);
+    now = 10;
+    await expect(
+      shared.alarm(async () => {
+        throw new Error('wake failed');
+      }),
+    ).rejects.toThrow('wake failed');
+    // Must retry `noetic` at now + RETRY_MS (30_010), not push the alarm out to 600_000.
+    expect(alarm.at).toBe(30_010);
+  });
+
+  it('skips deleteAlarm on throw after isolate restart (preserving runtime retry), and deletes it on success', async () => {
+    const alarm = objectAlarm();
+    let deleteCalls = 0;
+    const tracked = {
+      getAlarm: () => alarm.getAlarm(),
+      setAlarm: (at: number) => alarm.setAlarm(at),
+      deleteAlarm: () => {
+        deleteCalls += 1;
+        return alarm.deleteAlarm();
+      },
+    };
+    const shared = sharedAlarm(tracked, {
+      now: () => 10,
+    });
+    // Cloudflare consumes the fired alarm on entry (`getAlarm()` is null while running).
+    alarm.at = null;
+    await expect(
+      shared.alarm(async () => {
+        throw new Error('boom on cold isolate');
+      }),
+    ).rejects.toThrow('boom on cold isolate');
+    expect(deleteCalls).toBe(0);
+
+    await shared.alarm(async () => {});
+    expect(deleteCalls).toBe(1);
+    expect(alarm.at).toBeNull();
+  });
 });
 
 describe('sharedAlarm under concurrency and failure', () => {
@@ -229,6 +293,7 @@ describe('sharedAlarm under concurrency and failure', () => {
     });
     await expect(
       shared.alarm(async () => {
+        await shared.schedule('retries')(60);
         throw new Error('write failed');
       }),
     ).rejects.toThrow('write failed');
@@ -419,5 +484,134 @@ describe('runTurn after the turn was taken by another harness', () => {
       'm-1',
       'm-1',
     ]);
+  });
+});
+
+describe('alarmWake concurrency with onWakeTimeChange', () => {
+  it('does not overwrite a newer wake time announced while alarm() is scanning', async () => {
+    const alarm = objectAlarm();
+    alarm.at = 200;
+    let listener: ((at: number | undefined) => Promise<void> | void) | undefined;
+    let releaseScan: (() => void) | undefined;
+    const scanStarted = new Promise<void>((resolve) => {
+      releaseScan = resolve;
+    });
+    let finishFirstScan: ((value: number | undefined) => void) | undefined;
+    let currentWakeTime: number | undefined;
+    let scans = 0;
+
+    const wake = alarmWake({
+      alarms: alarm,
+      now: () => 200,
+      harness: {
+        start: async () => {},
+        wake: async () => [],
+        waitForIdle: async () => {},
+        getNextWakeTime: () => {
+          scans += 1;
+          if (scans === 1) {
+            return new Promise<number | undefined>((resolve) => {
+              finishFirstScan = resolve;
+              releaseScan?.();
+            });
+          }
+          return Promise.resolve(currentWakeTime);
+        },
+        onWakeTimeChange: (cb) => {
+          listener = cb;
+          return () => {
+            listener = undefined;
+          };
+        },
+      },
+    });
+
+    const alarmRun = wake.alarm();
+    await scanStarted;
+    // A new turn parks at t=300 while alarm() is suspended in getNextWakeTime().
+    currentWakeTime = 300;
+    await listener?.(300);
+    expect(alarm.at).toBe(300);
+    // The stale scan finishes with `undefined`; alarm() must re-scan and keep t=300.
+    finishFirstScan?.(undefined);
+    await alarmRun;
+    expect(scans).toBe(2);
+    expect(alarm.at).toBe(300);
+    expect(wake.wantedAt()).toBe(300);
+    wake.stop();
+  });
+
+  it('re-scans when a wake time change arrives while alarm() is queued behind a slow write', async () => {
+    const alarm = objectAlarm();
+    alarm.at = 200;
+    let releaseFirstWrite: (() => void) | undefined;
+    let writeStarted: (() => void) | undefined;
+    const firstWriteStarted = new Promise<void>((resolve) => {
+      writeStarted = resolve;
+    });
+    let gatedOnce = false;
+    const gatedAlarms = {
+      setAlarm: async (at: number) => {
+        if (!gatedOnce) {
+          gatedOnce = true;
+          writeStarted?.();
+          await new Promise<void>((resolve) => {
+            releaseFirstWrite = resolve;
+          });
+        }
+        alarm.at = at;
+      },
+      deleteAlarm: () => {
+        alarm.at = null;
+      },
+    };
+
+    let listener: ((at: number | undefined) => Promise<void> | void) | undefined;
+    let currentWakeTime: number | undefined = 300;
+    let scans = 0;
+
+    const wake = alarmWake({
+      alarms: gatedAlarms,
+      now: () => 200,
+      harness: {
+        start: async () => {},
+        wake: async () => [],
+        waitForIdle: async () => {},
+        getNextWakeTime: async () => {
+          scans += 1;
+          return currentWakeTime;
+        },
+        onWakeTimeChange: (cb) => {
+          listener = cb;
+          return () => {
+            listener = undefined;
+          };
+        },
+      },
+    });
+
+    // First listener write blocks inside setAlarm(300).
+    const firstChange = listener?.(300);
+    await firstWriteStarted;
+
+    // alarm() scans (gets 300) and queues its write behind the blocked setAlarm(300).
+    const alarmRun = wake.alarm();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(scans).toBe(1);
+
+    // A second wake time change (400) arrives while alarm()'s write is still queued.
+    currentWakeTime = 400;
+    const secondChange = listener?.(400);
+    releaseFirstWrite?.();
+
+    await Promise.all([
+      firstChange,
+      secondChange,
+      alarmRun,
+    ]);
+    expect(scans).toBe(2);
+    expect(alarm.at).toBe(400);
+    expect(wake.wantedAt()).toBe(400);
+    wake.stop();
   });
 });

@@ -3,6 +3,7 @@ export {
   afterModelCallLayers,
   allocateBudgets,
   assembleView,
+  assertLayerBudgets,
   beforeToolCallLayers,
   completeLayers,
   contextToExecCtx,

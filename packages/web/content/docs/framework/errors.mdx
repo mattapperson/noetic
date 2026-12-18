@@ -611,9 +611,9 @@ The invocation is pinned to another compiled entry revision. Select the matching
 
 #### INVALID_BUDGET_INPUT
 
-**Cause:** `allocateBudgets()` got `NaN` for a budget input (a layer budget, the total budget, or a reserve).
+**Cause:** A layer budget or allocator input is invalid: `NaN` (including `Infinity - Infinity` for available budget), a negative or `NaN` layer budget, a non-finite or negative `min`, or a range with `min > max`. Layer budgets are validated when constructing `AgentHarness`, when supplying per-call layers to `execute()` or `createContext()`, and again by `allocateBudgets()`.
 
-**Fix:** Pass a real number. `Infinity` is allowed and means uncapped.
+**Fix:** Pass valid non-negative numbers with finite `min <= max`. `Infinity` is allowed for `totalBudget` and layer `max` (meaning uncapped) when reserves are finite.
 
 ### JSON Workflows
 

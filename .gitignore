@@ -18,7 +18,13 @@ examples/skippy/.env
 # Worktrees and agent artifacts
 .worktrees/
 .agents/
-.claude/
+.claude/*
+!.claude/AGENTS.md
+!.claude/hooks/
+!.claude/hooks.json
+!.claude/rules/
+!.claude/settings.json
+!.claude/skills/
 
 # Local agent hook logs
 .abide/

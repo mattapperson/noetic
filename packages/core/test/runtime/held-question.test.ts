@@ -469,28 +469,37 @@ describe('a hold asked again by another host', () => {
 });
 
 describe('naming who asks, racing an answer', () => {
-  /** Storage that runs `between` once, just before the first compare-and-set. */
-  function racing(between: () => Promise<void>): ReturnType<typeof createInMemoryStorage> {
-    const storage = createInMemoryStorage({
+  /** Storage that runs `between` once, just before the first compare-and-set once armed. */
+  function racing(between: () => Promise<void>): {
+    storage: ReturnType<typeof createInMemoryStorage>;
+    arm: () => void;
+  } {
+    const inner = createInMemoryStorage({
       swap: true,
     });
-    const swap = storage.swap?.bind(storage);
+    const swap = inner.swap?.bind(inner);
+    let armed = false;
     let raced = false;
     return {
-      ...storage,
-      async swap<T>(key: string, prev: T | null, next: T): Promise<boolean> {
-        if (!raced) {
-          raced = true;
-          await between();
-        }
-        return (await swap?.(key, prev, next)) ?? false;
+      arm: () => {
+        armed = true;
+      },
+      storage: {
+        ...inner,
+        async swap<T>(key: string, prev: T | null, next: T): Promise<boolean> {
+          if (armed && !raced) {
+            raced = true;
+            await between();
+          }
+          return (await swap?.(key, prev, next)) ?? false;
+        },
       },
     };
   }
 
   it('a rescope that loses to an answer never writes over it', async () => {
     let other: HeldCalls | undefined;
-    const storage = racing(async () => {
+    const { storage, arm } = racing(async () => {
       await other?.resolve('exec', {
         callId: 'q3',
         resolution: {
@@ -501,6 +510,7 @@ describe('naming who asks, racing an answer', () => {
     const holds = new HeldCalls(storage, () => 0);
     other = new HeldCalls(storage, () => 0);
     await holds.open('exec', question('q3'));
+    arm();
     const after = await holds.rescope('exec', 'q3', {
       id: 'new-scope',
     });
@@ -510,7 +520,7 @@ describe('naming who asks, racing an answer', () => {
 
   it('an answer that loses to a rescope is answered again, not refused', async () => {
     let other: HeldCalls | undefined;
-    const storage = racing(async () => {
+    const { storage, arm } = racing(async () => {
       await other?.rescope('exec', 'q4', {
         id: 'another-host',
       });
@@ -518,6 +528,7 @@ describe('naming who asks, racing an answer', () => {
     const holds = new HeldCalls(storage, () => 0);
     other = new HeldCalls(storage, () => 0);
     await holds.open('exec', question('q4'));
+    arm();
     await holds.resolve('exec', {
       callId: 'q4',
       resolution: {
@@ -577,36 +588,40 @@ describe('naming who asks on storage without compare-and-set', () => {
       swap: true,
     });
     const swap = storage.swap?.bind(storage);
+    let armed = false;
     let swaps = 0;
     const holds = new HeldCalls(
       {
         ...storage,
         async swap<T>(key: string, prev: T | null, next: T): Promise<boolean> {
-          swaps += 1;
-          // First another host renames the hold; then, as the answer is given
-          // again, another replaces the question.
-          await storage.set(
-            key,
-            swaps === 1
-              ? {
-                  ...question('q7'),
-                  scope: {
-                    id: 'other-host',
+          if (armed) {
+            swaps += 1;
+            // First another host renames the hold; then, as the answer is given
+            // again, another replaces the question.
+            await storage.set(
+              key,
+              swaps === 1
+                ? {
+                    ...question('q7'),
+                    scope: {
+                      id: 'other-host',
+                    },
+                  }
+                : {
+                    ...question('q7'),
+                    args: {
+                      message: 'something else',
+                    },
                   },
-                }
-              : {
-                  ...question('q7'),
-                  args: {
-                    message: 'something else',
-                  },
-                },
-          );
+            );
+          }
           return (await swap?.(key, prev, next)) ?? false;
         },
       },
       () => 0,
     );
     await holds.open('exec', question('q7'));
+    armed = true;
     const error = await holds
       .resolve('exec', {
         callId: 'q7',
@@ -627,12 +642,13 @@ describe('naming who asks on storage without compare-and-set', () => {
       swap: true,
     });
     const swap = storage.swap?.bind(storage);
+    let armed = false;
     let raced = false;
     const holds = new HeldCalls(
       {
         ...storage,
         async swap<T>(key: string, prev: T | null, next: T): Promise<boolean> {
-          if (!raced) {
+          if (armed && !raced) {
             raced = true;
             // Another process moves the call on to a question of another kind.
             await storage.set(key, {
@@ -646,6 +662,7 @@ describe('naming who asks on storage without compare-and-set', () => {
       () => 0,
     );
     await holds.open('exec', question('q9'));
+    armed = true;
     const now = await holds.rescope('exec', 'q9', {
       id: 'late-scope',
     });
@@ -740,12 +757,13 @@ describe('naming who asks on storage without compare-and-set', () => {
       swap: true,
     });
     const swap = storage.swap?.bind(storage);
+    let armed = false;
     let raced = false;
     const holds = new HeldCalls(
       {
         ...storage,
         async swap<T>(key: string, prev: T | null, next: T): Promise<boolean> {
-          if (!raced) {
+          if (armed && !raced) {
             raced = true;
             // Another host replaces the hold with one for other arguments.
             await storage.set(key, {
@@ -761,6 +779,7 @@ describe('naming who asks on storage without compare-and-set', () => {
       () => 0,
     );
     await holds.open('exec', question('q6'));
+    armed = true;
     const error = await holds
       .resolve('exec', {
         callId: 'q6',

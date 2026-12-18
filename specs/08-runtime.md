@@ -951,9 +951,11 @@ show one.
   renamed once it is. When another host asks a still-unanswered hold again,
   the hold keeps its id and its answer and takes that host's `scope`. Opening,
   renaming, answering and dropping one call take turns in a process, so a
-  renaming never writes back a hold already dropped; across processes
-  renaming is a compare-and-set, so it never writes over an answer, and a
-  renaming never touches a question that replaced the one it read. An answer
+  renaming never writes back a hold already dropped; across processes opening
+  and renaming are each a compare-and-set, so neither writes over an answer: an
+  open that loses reads the call again and keeps the hold, and its answer, that
+  it finds, and a renaming never touches a question that replaced the one it
+  read. An answer
   that loses to a renaming is given again — to the question it was given for
   only: one whose call was replaced meanwhile by a new question (other
   arguments, another reason) is refused. A nested agent's place in the turn is

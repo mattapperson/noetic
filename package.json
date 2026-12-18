@@ -23,6 +23,7 @@
     "@noetic-tools/platform-node": "workspace:*",
     "@noetic-tools/verify": "workspace:*",
     "bun-types": "latest",
+    "tla": "0.0.22",
     "typescript": "5.9.3",
     "yaml": "^2.9.0",
     "zod": "^4.0.0"
@@ -37,6 +38,7 @@
     "format": "bunx biome format --write .",
     "format:check": "bunx biome format .",
     "check:exports": "bun scripts/check-export-tags.ts",
+    "check:tla": "tla \"models/*.tla.ts\" -noGenerateSpecTE",
     "typecheck:examples": "bunx tsc --noEmit -p examples",
     "example:acp": "bun examples/acp-e2e.ts",
     "example:verify": "bun examples/verify-e2e.ts",

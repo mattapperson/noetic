@@ -753,7 +753,7 @@ Invariants:
 
 - `headSeq` is the highest seq ever assigned. Appends start at `headSeq + 1`. Monotonic across the queue's lifetime; never reused even after full compaction.
 - `lastAckedSeq <= headSeq`. No frame with `seq <= lastAckedSeq` is persisted.
-- `ackUpTo(seq)` advances `lastAckedSeq` and deletes every frame in `(previousAck, seq]`.
+- `ackUpTo(throughSeq)` deletes every frame whose seq is at most `min(throughSeq, headSeq)`, then advances `lastAckedSeq` to that value; a delete that fails leaves `lastAckedSeq` where it was, so the same ack can be given again. Mutating calls (`append`, `ackUpTo`, `clear`) run one at a time.
 
 Recovery: on load, the queue walks the `frame:` prefix and merges with the cached `meta` doc. A crash between frame write and meta flush leaves a frame whose seq is above the cached `headSeq`; the scan detects it and bumps `headSeq = max(cachedHead, scannedSeq)`.
 

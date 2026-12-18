@@ -935,7 +935,7 @@ interface StepCallModel {
 }
 ```
 
-- A single allocator (`allocateBudgets`) splits the recall budget: each layer's `budget.min` is satisfied first, then ~60% of the remainder funds a proportional pool across layers (by headroom `max − min`; `'auto'` and **omitted** budgets have infinite headroom and split the pool after finite layers take their share — the pool is fully conserved) and ~40% is reserved for conversation history. A layer never exceeds its `max`. NaN inputs throw `NoeticConfigError` (`INVALID_BUDGET_INPUT`); `Infinity` = uncapped.
+- A single allocator (`allocateBudgets`) splits the recall budget: each layer's `budget.min` is satisfied first, then ~60% of the remainder funds a proportional pool across layers (by headroom `max − min`; `'auto'` and **omitted** budgets have infinite headroom and split the pool after finite layers take their share — the pool is fully conserved) and ~40% is reserved for conversation history. A layer never exceeds its `max`. Invalid budget inputs (`NaN`, `Infinity − Infinity` for available budget, negative layer budgets, non-finite or negative `min`, or `min > max`) throw `NoeticConfigError` (`INVALID_BUDGET_INPUT`); `Infinity` = uncapped for `totalBudget` and layer `max`.
 - `assembleView` then holds the final view to a hard cap (`tokenBudget − responseReserve`) and lays it out in bands:
 
   ```

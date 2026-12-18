@@ -65,7 +65,7 @@ function computeFiniteShares(headrooms: number[], layerPool: number): number[] {
   const finiteTotal = headrooms.reduce((sum, h) => (Number.isFinite(h) ? sum + h : sum), 0);
   const finitePool = infiniteCount === 0 ? layerPool : layerPool * 0.5;
   return headrooms.map((h) => {
-    if (!Number.isFinite(h) || finiteTotal === 0) {
+    if (!Number.isFinite(h) || h === 0 || finiteTotal === 0) {
       return 0;
     }
     const proportional = (h / finiteTotal) * finitePool;
@@ -79,12 +79,59 @@ const BUDGET_INPUT_FIELDS = [
   'responseReserve',
 ] as const;
 
+/** Reject NaN, negative, non-finite `min`, or inverted `{ min, max }` layer budgets. */
+function assertLayerBudget(layer: ContextLayer): void {
+  const { budget } = layer;
+  if (budget === undefined || budget === 'auto') {
+    return;
+  }
+  if (typeof budget === 'number') {
+    if (Number.isNaN(budget) || budget < 0) {
+      throw new NoeticConfigError({
+        code: 'INVALID_BUDGET_INPUT',
+        message: `Context layer "${layer.id}" has invalid budget (${budget}).`,
+        hint: 'Pass a non-negative number (Infinity is allowed for an uncapped layer).',
+      });
+    }
+    return;
+  }
+  const { min, max } = budget;
+  if (!Number.isFinite(min) || min < 0) {
+    throw new NoeticConfigError({
+      code: 'INVALID_BUDGET_INPUT',
+      message: `Context layer "${layer.id}" has invalid budget.min (${min}).`,
+      hint: 'Pass a finite, non-negative number for budget.min.',
+    });
+  }
+  if (Number.isNaN(max) || min > max) {
+    throw new NoeticConfigError({
+      code: 'INVALID_BUDGET_INPUT',
+      message: `Context layer "${layer.id}" has invalid budget range (min=${min}, max=${max}).`,
+      hint: 'Ensure budget.max is a valid number with budget.min <= budget.max.',
+    });
+  }
+}
+
+/** @internal Validate budgets for every layer across one or more optional layer lists. */
+export function assertLayerBudgets(
+  ...lists: ReadonlyArray<ReadonlyArray<ContextLayer> | undefined>
+): void {
+  for (const list of lists) {
+    if (!list) {
+      continue;
+    }
+    for (const layer of list) {
+      assertLayerBudget(layer);
+    }
+  }
+}
+
 /**
- * NaN in any budget input silently poisons every allocation downstream
- * (NaN fails the `available <= 0` guard, then every arithmetic op yields
- * NaN). Reject it loudly at the boundary. `Infinity` stays allowed — it is a
- * coherent "uncapped" budget — and fractional values are fine (allocations
- * floor where it matters).
+ * NaN in any budget input (including `Infinity - Infinity` for `available`)
+ * silently poisons every allocation downstream (NaN fails the `available <= 0`
+ * guard, then every arithmetic op yields NaN). Reject invalid inputs loudly at
+ * the boundary. `Infinity` stays allowed for `totalBudget` and layer `max` —
+ * it is a coherent "uncapped" budget — and fractional values are fine.
  */
 function assertBudgetInputs(opts: AllocateBudgetsOpts): void {
   for (const field of BUDGET_INPUT_FIELDS) {
@@ -96,6 +143,15 @@ function assertBudgetInputs(opts: AllocateBudgetsOpts): void {
       });
     }
   }
+  const available = opts.totalBudget - opts.responseReserve - opts.systemPromptTokens;
+  if (Number.isNaN(available)) {
+    throw new NoeticConfigError({
+      code: 'INVALID_BUDGET_INPUT',
+      message: `allocateBudgets: available budget is NaN (totalBudget=${opts.totalBudget}, responseReserve=${opts.responseReserve}, systemPromptTokens=${opts.systemPromptTokens}).`,
+      hint: 'Pass finite values for responseReserve and systemPromptTokens when totalBudget is Infinity.',
+    });
+  }
+  assertLayerBudgets(opts.layers);
 }
 
 interface AllocateBudgetsOpts {
@@ -112,9 +168,12 @@ interface AllocateBudgetsOpts {
  * layers take their share), 40% reserved for history. The pool is conserved —
  * finite shares plus the infinite layers' split always sum to the pool.
  *
- * Input contract: `totalBudget` / `systemPromptTokens` / `responseReserve`
- * MUST NOT be NaN (throws `NoeticConfigError` code `INVALID_BUDGET_INPUT`).
- * `Infinity` is allowed (= uncapped) and fractional values are accepted.
+ * Input contract: `totalBudget` / `systemPromptTokens` / `responseReserve` MUST
+ * NOT be NaN or produce NaN for `available` (`Infinity - Infinity`), and layer
+ * budgets MUST NOT be NaN, negative, have a non-finite/negative `min`, or have
+ * `min > max` (throws `NoeticConfigError` code `INVALID_BUDGET_INPUT`).
+ * `Infinity` is allowed (= uncapped) for `totalBudget` and layer `max`, and
+ * fractional values are accepted.
  */
 export function allocateBudgets({
   layers,

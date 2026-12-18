@@ -44,6 +44,12 @@
             "command": "bash \"$CLAUDE_PROJECT_DIR/.claude/hooks/sentrux-gate-check.sh\"",
             "timeout": 30,
             "statusMessage": "Checking sentrux quality gate..."
+          },
+          {
+            "type": "command",
+            "command": "bash \"$CLAUDE_PROJECT_DIR/.claude/hooks/tla-check.sh\"",
+            "timeout": 60,
+            "statusMessage": "Running TLA-ts model checks..."
           }
         ]
       }

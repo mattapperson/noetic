@@ -455,9 +455,10 @@ function allocateBudgets(opts: {
   systemPromptTokens: number;
   responseReserve: number;   // policy.responseReserve
 }): { allocations: { layerId: string; allocated: number }[]; historyBudget: number } {
-  // Input validation: NaN in totalBudget/systemPromptTokens/responseReserve
-  // throws NoeticConfigError (code INVALID_BUDGET_INPUT). Infinity is allowed
-  // (= uncapped budget); fractional values are accepted.
+  // Input validation: NaN inputs, `Infinity - Infinity` for `available`,
+  // negative or NaN layer budgets, non-finite/negative `min`, or `min > max`
+  // throw NoeticConfigError (code INVALID_BUDGET_INPUT). Infinity is allowed
+  // (= uncapped budget) for totalBudget and layer max; fractional values are accepted.
   const available = opts.totalBudget - opts.responseReserve - opts.systemPromptTokens;
   if (available <= 0) {
     // Every layer gets 0; history gets 0.
@@ -484,7 +485,7 @@ function allocateBudgets(opts: {
 - The remaining budget is split: **60% into a proportional pool** distributed across layers by headroom (`max − min`; `'auto'`/`undefined` budgets have infinite headroom and split the pool among themselves after finite layers take their share), and **40% reserved for conversation history** (`historyBudget`).
 - **The pool is conserved.** Finite shares are single-priced: each finite layer's share (in a mixed finite/infinite population, `min(headroom, half-pool proportional)`) is computed once, and the infinite-headroom layers split exactly `layerPool − Σ finiteShare`. No part of the pool is silently lost.
 - A layer's final allocation never exceeds its `max`.
-- **Input contract.** `totalBudget`, `systemPromptTokens`, and `responseReserve` MUST NOT be NaN — the allocator throws `NoeticConfigError` (code `INVALID_BUDGET_INPUT`). `Infinity` is a coherent "uncapped" budget and is accepted; fractional values are accepted.
+- **Input contract.** `totalBudget`, `systemPromptTokens`, and `responseReserve` MUST NOT be NaN or produce NaN for `available` (`Infinity - Infinity`), and layer budgets MUST NOT be NaN, negative, have a non-finite/negative `min`, or have `min > max` — invalid budgets throw `NoeticConfigError` (code `INVALID_BUDGET_INPUT`). Layer budgets are validated when the harness is constructed, when per-call `contextLayers`/`extraContextLayers` are supplied to `execute()` or `createContext()`, and again by the allocator. `Infinity` is a coherent "uncapped" budget for `totalBudget` and layer `max`, and fractional values are accepted.
 
 ### Budget Yielding
 

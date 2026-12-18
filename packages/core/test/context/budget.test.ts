@@ -3,6 +3,7 @@ import assert from 'node:assert';
 import type { BudgetConfig, ContextLayer } from '@noetic-tools/context';
 import { allocateBudgets, checkBudget, Slot } from '@noetic-tools/context';
 import { isNoeticConfigError, isNoeticError } from '@noetic-tools/types';
+import { AgentHarness } from '../../src/harness/agent-harness';
 import { ContextImpl } from '../../src/runtime/context-impl';
 import { makeMockHarness } from '../_helpers';
 
@@ -278,6 +279,27 @@ describe('allocateBudgets', () => {
     expect(historyBudget).toBe(Number.POSITIVE_INFINITY);
   });
 
+  it('Infinity totalBudget with zero-headroom finite layer produces no NaN', () => {
+    const layers = [
+      makeLayer('fixed', {
+        min: 100,
+        max: 100,
+      }),
+      makeLayer('capped', 1_000),
+      makeLayer('auto', 'auto'),
+    ];
+    const { allocations, historyBudget } = allocateBudgets({
+      layers,
+      totalBudget: Number.POSITIVE_INFINITY,
+      systemPromptTokens: 0,
+      responseReserve: 0,
+    });
+    expect(allocations[0].allocated).toBe(100);
+    expect(allocations[1].allocated).toBe(1_000);
+    expect(allocations[2].allocated).toBe(Number.POSITIVE_INFINITY);
+    expect(historyBudget).toBe(Number.POSITIVE_INFINITY);
+  });
+
   it('fractional budgets are accepted (pinned)', () => {
     const layers = [
       makeLayer('auto', 'auto'),
@@ -290,6 +312,178 @@ describe('allocateBudgets', () => {
     });
     expect(allocations[0].allocated).toBeCloseTo(0.3, 9);
     expect(historyBudget).toBeCloseTo(0.2, 9);
+  });
+
+  it('accepts zero numeric layer budget boundary', () => {
+    const { allocations, historyBudget } = allocateBudgets({
+      layers: [
+        makeLayer('zero', 0),
+        makeLayer('auto', 'auto'),
+      ],
+      totalBudget: 100,
+      systemPromptTokens: 0,
+      responseReserve: 0,
+    });
+    expect(allocations[0].allocated).toBe(0);
+    expect(allocations[1].allocated).toBe(60);
+    expect(historyBudget).toBe(40);
+  });
+
+  it('rejects invalid layer budgets, inverted ranges, and Infinity - Infinity', () => {
+    const invalidCases = [
+      {
+        layers: [
+          makeLayer('neg-min', {
+            min: -2,
+            max: 10,
+          }),
+        ],
+        totalBudget: 100,
+        systemPromptTokens: 0,
+        responseReserve: 0,
+      },
+      {
+        layers: [
+          makeLayer('inf-min', {
+            min: Number.POSITIVE_INFINITY,
+            max: Number.POSITIVE_INFINITY,
+          }),
+        ],
+        totalBudget: Number.POSITIVE_INFINITY,
+        systemPromptTokens: 0,
+        responseReserve: 0,
+      },
+      {
+        layers: [
+          makeLayer('nan-max', {
+            min: 0,
+            max: Number.NaN,
+          }),
+        ],
+        totalBudget: 100,
+        systemPromptTokens: 0,
+        responseReserve: 0,
+      },
+      {
+        layers: [
+          makeLayer('min-exceeds-max-by-1', {
+            min: 11,
+            max: 10,
+          }),
+        ],
+        totalBudget: 100,
+        systemPromptTokens: 0,
+        responseReserve: 0,
+      },
+      {
+        layers: [
+          makeLayer('neg-num', -10),
+        ],
+        totalBudget: 100,
+        systemPromptTokens: 0,
+        responseReserve: 0,
+      },
+      {
+        layers: [
+          makeLayer('nan-num', Number.NaN),
+        ],
+        totalBudget: 100,
+        systemPromptTokens: 0,
+        responseReserve: 0,
+      },
+      {
+        layers: [
+          makeLayer('a', 'auto'),
+        ],
+        totalBudget: Number.POSITIVE_INFINITY,
+        systemPromptTokens: 0,
+        responseReserve: Number.POSITIVE_INFINITY,
+      },
+    ];
+
+    for (const opts of invalidCases) {
+      try {
+        allocateBudgets(opts);
+        expect.unreachable('should have thrown');
+      } catch (e) {
+        assert(isNoeticConfigError(e));
+        expect(e.code).toBe('INVALID_BUDGET_INPUT');
+      }
+    }
+  });
+
+  it('AgentHarness constructor rejects invalid layer budgets at construction time', () => {
+    try {
+      new AgentHarness({
+        name: 'invalid-budget',
+        params: {},
+        contextLayers: [
+          makeLayer('inverted', {
+            min: 200,
+            max: 100,
+          }),
+        ],
+      });
+      expect.unreachable('should have thrown');
+    } catch (e) {
+      assert(isNoeticConfigError(e));
+      expect(e.code).toBe('INVALID_BUDGET_INPUT');
+    }
+  });
+
+  it('AgentHarness.execute() and createContext() reject invalid per-call layer budgets before any model call', async () => {
+    let modelCalls = 0;
+    const harness = new AgentHarness({
+      name: 'per-call-invalid-budget',
+      params: {},
+      _testCallModel: async () => {
+        modelCalls += 1;
+        return {
+          items: [],
+          usage: {
+            inputTokens: 0,
+            outputTokens: 0,
+          },
+          text: '',
+        };
+      },
+    });
+    const inverted = makeLayer('inverted', {
+      min: 200,
+      max: 100,
+    });
+
+    for (const options of [
+      {
+        contextLayers: [
+          inverted,
+        ],
+      },
+      {
+        extraContextLayers: [
+          inverted,
+        ],
+      },
+    ]) {
+      try {
+        await harness.execute('hello', options);
+        expect.unreachable('execute() should have thrown');
+      } catch (e) {
+        assert(isNoeticConfigError(e));
+        expect(e.code).toBe('INVALID_BUDGET_INPUT');
+      }
+
+      try {
+        harness.createContext(options);
+        expect.unreachable('createContext() should have thrown');
+      } catch (e) {
+        assert(isNoeticConfigError(e));
+        expect(e.code).toBe('INVALID_BUDGET_INPUT');
+      }
+    }
+
+    expect(modelCalls).toBe(0);
+    await harness.close();
   });
 });
 

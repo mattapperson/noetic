@@ -284,7 +284,7 @@ export class Session extends DurableObject {
 }
 ```
 
-Outside `alarm()`, a part's time only brings the alarm forward: after the isolate restarts, the other parts' times are not in memory, and an alarm that fires early is harmless. Inside it, the times that came are forgotten, each part says its next one, and the alarm is set to the earliest, or deleted when no part wants one. `wantedAt()` on either returns the time asked for.
+Outside `alarm()`, a part's time only brings the alarm forward: after the isolate restarts, the other parts' times are not in memory, and an alarm that fires early is harmless. Inside it, the times that came are forgotten, each part says its next one, and the alarm is set to the earliest, or deleted when no part wants one. If the handler throws, any due part that did not say a time again is kept at `now + 30s`, and the stored alarm is not deleted when no part wants a time. `wantedAt()` on either returns the time asked for.
 
 A [`cron()`](/docs/framework/connections) trigger runs on this preset unchanged. The alarm is set to the next tick as well as to parked deadlines, and `alarm()` delivers the ticks that fell due while nothing ran. The first tick's alarm is set when the harness starts, so an object that only runs on a schedule needs one call to `harness.start()` when it is created.
 

@@ -145,8 +145,21 @@ export interface DurableObjectStateLike {
 export function alarmWake(options: AlarmWakeOptions): AlarmWake {
   const { harness } = options;
   let wanted: number | undefined;
+  /** Bumped on every `onWakeTimeChange` so a stale `alarm()` scan never overwrites it. */
+  let changeVersion = 0;
+  /** Serialize alarm writes so concurrent updates cannot land out of order. */
+  let writing: Promise<void> = Promise.resolve();
 
-  async function set(at: number | undefined): Promise<void> {
+  function enqueueWrite<T>(write: () => Promise<T>): Promise<T> {
+    const next = writing.then(write);
+    writing = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
+  async function writeAlarm(at: number | undefined): Promise<void> {
     wanted = at;
     if (options.schedule) {
       await options.schedule(at);
@@ -159,7 +172,30 @@ export function alarmWake(options: AlarmWakeOptions): AlarmWake {
     await options.alarms.setAlarm(at);
   }
 
-  const stop = harness.onWakeTimeChange(set);
+  /** One scan-and-write pass; returns false when a wake time change overtook it. */
+  async function resetAlarmOnce(): Promise<boolean> {
+    const seenVersion = changeVersion;
+    const next = await harness.getNextWakeTime();
+    if (changeVersion !== seenVersion) {
+      return false;
+    }
+    const now = (options.now ?? Date.now)();
+    // Still due after a pass that did all it could: an alarm set in the past
+    // fires at once, and the object would spin. Try again in a while.
+    const target = next !== undefined && next <= now ? now + RETRY_MS : next;
+    return enqueueWrite(async () => {
+      if (changeVersion !== seenVersion) {
+        return false;
+      }
+      await writeAlarm(target);
+      return true;
+    });
+  }
+
+  const stop = harness.onWakeTimeChange((at) => {
+    changeVersion += 1;
+    return enqueueWrite(() => writeAlarm(at));
+  });
 
   return {
     stop,
@@ -171,12 +207,10 @@ export function alarmWake(options: AlarmWakeOptions): AlarmWake {
       // finished or parked again.
       await harness.waitForIdle();
       // The alarm that fired is spent. Set it again even when the time did not
-      // change, as when it fired early and nothing was due.
-      const next = await harness.getNextWakeTime();
-      const now = (options.now ?? Date.now)();
-      // Still due after a pass that did all it could: an alarm set in the past
-      // fires at once, and the object would spin. Try again in a while.
-      await set(next !== undefined && next <= now ? now + RETRY_MS : next);
+      // change, as when it fired early and nothing was due. Re-scan if a wake
+      // time change arrived mid-scan so a stale read never overwrites it and
+      // any already-due time is still clamped to `now + RETRY_MS`.
+      while (!(await resetAlarmOnce())) {}
       return woken;
     },
   };
@@ -191,7 +225,9 @@ export function alarmWake(options: AlarmWakeOptions): AlarmWake {
  * Outside `alarm()` a part's time only moves the stored alarm earlier: after the
  * isolate restarts, the other parts' times are no longer in memory, and an alarm
  * that fires early does no harm. Inside it, every part says its time again, and the
- * alarm is set to the earliest of them.
+ * alarm is set to the earliest of them (or deleted when none wants one). If the
+ * handler throws, any due part that did not say a time again is kept at
+ * `now + 30s`, and the stored alarm is not deleted when no part wants a time.
  *
  * @example
  * ```ts
@@ -216,7 +252,8 @@ export function sharedAlarm(
   },
 ): SharedAlarm {
   const wants = new Map<string, number>();
-  let firing = false;
+  /** Non-undefined while `alarm()`'s handler is running; records parts that spoke. */
+  let spokeDuringHandler: Set<string> | undefined;
   const now = options?.now ?? Date.now;
   /** Storage updates, one at a time: each reads the alarm and then sets it. */
   let updating: Promise<void> = Promise.resolve();
@@ -249,10 +286,14 @@ export function sharedAlarm(
   }
 
   /** After the handler: every part has said its time, so the earliest is the alarm. */
-  async function settle(): Promise<void> {
+  async function settle(preserveOnEmpty: boolean): Promise<void> {
     const first = earliest();
     if (first === undefined) {
-      await storage.deleteAlarm();
+      // After an isolate restart `wants` starts empty; if the handler threw
+      // before any part spoke, leave the stored alarm alone for runtime retry.
+      if (!preserveOnEmpty) {
+        await storage.deleteAlarm();
+      }
       return;
     }
     await storage.setAlarm(first);
@@ -266,7 +307,8 @@ export function sharedAlarm(
         wants.set(name, at);
       }
       // Inside the handler the alarm is set once, when it has run.
-      if (firing) {
+      if (spokeDuringHandler !== undefined) {
+        spokeDuringHandler.add(name);
         return;
       }
       await inTurn(bringForward);
@@ -274,12 +316,15 @@ export function sharedAlarm(
     wantedAt: earliest,
     async alarm(handler): Promise<void> {
       const at = now();
+      const dropped: string[] = [];
       for (const [name, wanted] of wants) {
         if (wanted <= at) {
+          dropped.push(name);
           wants.delete(name);
         }
       }
-      firing = true;
+      const spoke = new Set<string>();
+      spokeDuringHandler = spoke;
       let failure:
         | {
             error: unknown;
@@ -292,9 +337,17 @@ export function sharedAlarm(
           error,
         };
       }
-      firing = false;
+      spokeDuringHandler = undefined;
+      if (failure) {
+        const retryAt = now() + RETRY_MS;
+        for (const name of dropped) {
+          if (!spoke.has(name)) {
+            wants.set(name, retryAt);
+          }
+        }
+      }
       try {
-        await inTurn(settle);
+        await inTurn(() => settle(failure !== undefined));
       } catch (error) {
         // The handler's own failure is the one the runtime should hear.
         if (!failure) {

@@ -223,4 +223,139 @@ describe('DurableOutboundQueue + IPC resume semantics (zero-dup-zero-loss)', () 
       'frame-5',
     ]);
   });
+
+  it('serializes concurrent append and ackUpTo so acknowledged frames never remain persisted', async () => {
+    const inner = createInMemoryStorage();
+    let releaseFirstSet: (() => void) | undefined;
+    let setStarted: (() => void) | undefined;
+    const firstSetStarted = new Promise<void>((resolve) => {
+      setStarted = resolve;
+    });
+    let pausedOnce = false;
+
+    const delayed: typeof inner = {
+      get: (key) => inner.get(key),
+      set: async (key, value) => {
+        if (!pausedOnce && key.includes(':frame:')) {
+          pausedOnce = true;
+          setStarted?.();
+          await new Promise<void>((resolve) => {
+            releaseFirstSet = resolve;
+          });
+        }
+        await inner.set(key, value);
+      },
+      delete: (key) => inner.delete(key),
+      list: (prefix) => inner.list(prefix),
+    };
+
+    const queue = await createDurableOutboundQueue({
+      storage: delayed,
+      socketPath: '/tmp/concurrent-ack',
+    });
+
+    const appending = queue.append('frame-1');
+    await firstSetStarted;
+    // Peer over-acks seq=1 while frame-1 is still being written to storage.
+    const acking = queue.ackUpTo(1);
+    releaseFirstSet?.();
+    await Promise.all([
+      appending,
+      acking,
+    ]);
+
+    expect(queue.getHeadSeq()).toBe(1);
+    expect(queue.getLastAckedSeq()).toBe(1);
+    expect(await queue.frameRange(1)).toEqual([]);
+  });
+
+  it('leaves lastAckedSeq unadvanced when a delete fails so a repeated ackUpTo retries', async () => {
+    const inner = createInMemoryStorage();
+    let failedOnce = false;
+    const flaky: typeof inner = {
+      get: (key) => inner.get(key),
+      set: (key, value) => inner.set(key, value),
+      list: (prefix) => inner.list(prefix),
+      delete: async (key) => {
+        if (!failedOnce) {
+          failedOnce = true;
+          throw new Error('transient delete failure');
+        }
+        await inner.delete(key);
+      },
+    };
+
+    const queue = await createDurableOutboundQueue({
+      storage: flaky,
+      socketPath: '/tmp/flaky-delete',
+    });
+    await queue.append('frame-1');
+    await queue.append('frame-2');
+
+    await expect(queue.ackUpTo(2)).rejects.toThrow('transient delete failure');
+    expect(queue.getLastAckedSeq()).toBe(0);
+
+    await queue.ackUpTo(2);
+    expect(queue.getLastAckedSeq()).toBe(2);
+    expect(await queue.frameRange(1)).toEqual([]);
+  });
+
+  it('preserves monotonic headSeq across a frame-only crash followed by a mid-ack crash', async () => {
+    const inner = createInMemoryStorage();
+    let failOnMetaWrite = false;
+    const crashable: typeof inner = {
+      get: (key) => inner.get(key),
+      list: (prefix) => inner.list(prefix),
+      delete: (key) => inner.delete(key),
+      set: async (key, value) => {
+        if (failOnMetaWrite && key.endsWith(':meta')) {
+          throw new Error('simulated crash before meta flush');
+        }
+        await inner.set(key, value);
+      },
+    };
+
+    // Crash 1: frame 1 is written, meta flush crashes before persisting headSeq=1.
+    const q1 = await createDurableOutboundQueue({
+      storage: crashable,
+      socketPath: '/tmp/two-crash',
+    });
+    failOnMetaWrite = true;
+    await expect(q1.append('frame-1')).rejects.toThrow('simulated crash before meta flush');
+
+    // Restart 1: recovers headSeq=1 from the frame scan.
+    failOnMetaWrite = false;
+    let metaWrites = 0;
+    const crashSecondMeta: typeof inner = {
+      get: (key) => inner.get(key),
+      list: (prefix) => inner.list(prefix),
+      delete: (key) => inner.delete(key),
+      set: async (key, value) => {
+        if (key.endsWith(':meta')) {
+          metaWrites += 1;
+          if (metaWrites === 2) {
+            throw new Error('simulated crash before final ack meta flush');
+          }
+        }
+        await inner.set(key, value);
+      },
+    };
+    const q2 = await createDurableOutboundQueue({
+      storage: crashSecondMeta,
+      socketPath: '/tmp/two-crash',
+    });
+    expect(q2.getHeadSeq()).toBe(1);
+
+    // Crash 2: ackUpTo(1) pre-flushes headSeq=1, deletes frame 1, then crashes before final meta flush.
+    await expect(q2.ackUpTo(1)).rejects.toThrow('simulated crash before final ack meta flush');
+
+    // Restart 2: headSeq must still be 1 so seq 1 is never reused.
+    const q3 = await createDurableOutboundQueue({
+      storage: inner,
+      socketPath: '/tmp/two-crash',
+    });
+    expect(q3.getHeadSeq()).toBe(1);
+    const next = await q3.append('frame-2');
+    expect(next.seq).toBe(2);
+  });
 });

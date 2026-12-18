@@ -85,7 +85,7 @@ type BudgetConfig =
   | 'auto';                   // let the runtime decide
 ```
 
-When using a `{ min, max }` range, the budget allocator guarantees at least `min` tokens and distributes remaining capacity up to `max`. An omitted `budget` behaves like `'auto'` — the layer splits the proportional pool with the other auto layers after finite layers take their share. The pool is conserved: finite shares plus the auto layers' split always account for the full layer pool. NaN budget inputs throw a `NoeticConfigError` (`INVALID_BUDGET_INPUT`); `Infinity` means uncapped.
+When using a `{ min, max }` range, the budget allocator guarantees at least `min` tokens and distributes remaining capacity up to `max`. An omitted `budget` behaves like `'auto'` — the layer splits the proportional pool with the other auto layers after finite layers take their share. The pool is conserved: finite shares plus the auto layers' split always account for the full layer pool. Invalid budget inputs (`NaN`, `Infinity - Infinity` for available budget, negative layer budgets, non-finite or negative `min`, or `min > max`) throw a `NoeticConfigError` (`INVALID_BUDGET_INPUT`) — layer budgets are validated when constructing `AgentHarness`, when passing per-call layers to `execute()` or `createContext()`, and again by `allocateBudgets()`; `Infinity` means uncapped for `totalBudget` and layer `max`.
 
 ## ProjectionPolicy
 

@@ -23,8 +23,9 @@
  *      reused even if the whole queue is compacted). Appends start at
  *      `headSeq + 1`.
  *   2. `lastAckedSeq <= headSeq` and no frame at seq <= lastAckedSeq
- *      is persisted. `ackUpTo(seq)` advances `lastAckedSeq` and
- *      deletes every frame with seq in `(previousAck, seq]`.
+ *      is persisted. `ackUpTo(throughSeq)` deletes every frame with
+ *      seq <= min(throughSeq, headSeq) and then advances `lastAckedSeq`;
+ *      mutating calls (`append`, `ackUpTo`, `clear`) run one at a time.
  *
  * Load-time recovery walks the `:frame:` prefix and merges with the
  * cached `:meta` doc; a crash between append and meta-flush leaves a
@@ -175,6 +176,7 @@ export async function createDurableOutboundQueue(
   // Hydrate meta.
   const metaRaw = await storage.get<unknown>(metaKey(socketId));
   let headSeq = isQueueMeta(metaRaw) ? metaRaw.headSeq : 0;
+  let persistedHeadSeq = headSeq;
   let lastAckedSeq = isQueueMeta(metaRaw) ? metaRaw.lastAckedSeq : 0;
 
   // Recover any frame that was persisted before a meta-flush crash.
@@ -186,23 +188,38 @@ export async function createDurableOutboundQueue(
     }
   }
 
+  /** Serialize mutating ops so `append`, `ackUpTo`, and `clear` never interleave. */
+  let pending: Promise<void> = Promise.resolve();
+
+  function serialized<T>(op: () => Promise<T>): Promise<T> {
+    const next = pending.then(op);
+    pending = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
   async function flushMeta(): Promise<void> {
     const meta: QueueMeta = {
       headSeq,
       lastAckedSeq,
     };
     await storage.set(metaKey(socketId), meta);
+    persistedHeadSeq = headSeq;
   }
 
-  async function append(frame: string): Promise<DurableFrameEntry> {
-    headSeq += 1;
-    const seq = headSeq;
-    await storage.set(frameKey(socketId, seq), frame);
-    await flushMeta();
-    return {
-      seq,
-      frame,
-    };
+  function append(frame: string): Promise<DurableFrameEntry> {
+    return serialized(async () => {
+      const seq = headSeq + 1;
+      await storage.set(frameKey(socketId, seq), frame);
+      headSeq = seq;
+      await flushMeta();
+      return {
+        seq,
+        frame,
+      };
+    });
   }
 
   async function frameRange(startSeq: number): Promise<ReadonlyArray<DurableFrameEntry>> {
@@ -235,35 +252,46 @@ export async function createDurableOutboundQueue(
     return out;
   }
 
-  async function ackUpTo(throughSeq: number): Promise<void> {
-    if (throughSeq <= lastAckedSeq) {
-      return;
-    }
-    const effective = Math.min(throughSeq, headSeq);
-    const previous = lastAckedSeq;
-    lastAckedSeq = effective;
-    // Delete frames in `(previous, effective]`.
-    const keys = await storage.list(framePrefix);
-    for (const key of keys) {
-      const seq = parseSeqFromFrameKey(key, socketId);
-      if (seq === null) {
-        continue;
+  function ackUpTo(throughSeq: number): Promise<void> {
+    return serialized(async () => {
+      if (throughSeq <= lastAckedSeq) {
+        return;
       }
-      if (seq > previous && seq <= effective) {
-        await storage.delete(key);
+      const effective = Math.min(throughSeq, headSeq);
+      // Persist `headSeq` before deleting frames so a crash after delete cannot
+      // lose a frame-recovered `headSeq` and reuse an already-acknowledged seq.
+      if (persistedHeadSeq < headSeq) {
+        await flushMeta();
       }
-    }
-    await flushMeta();
+      // Delete every frame with `seq <= effective` BEFORE advancing `lastAckedSeq`
+      // so a failed delete or crash leaves `lastAckedSeq` unadvanced and a
+      // repeated `ackUpTo` retries instead of returning early.
+      const keys = await storage.list(framePrefix);
+      for (const key of keys) {
+        const seq = parseSeqFromFrameKey(key, socketId);
+        if (seq === null) {
+          continue;
+        }
+        if (seq <= effective) {
+          await storage.delete(key);
+        }
+      }
+      lastAckedSeq = effective;
+      await flushMeta();
+    });
   }
 
-  async function clear(): Promise<void> {
-    const keys = await storage.list(framePrefix);
-    for (const key of keys) {
-      await storage.delete(key);
-    }
-    await storage.delete(metaKey(socketId));
-    headSeq = 0;
-    lastAckedSeq = 0;
+  function clear(): Promise<void> {
+    return serialized(async () => {
+      const keys = await storage.list(framePrefix);
+      for (const key of keys) {
+        await storage.delete(key);
+      }
+      await storage.delete(metaKey(socketId));
+      headSeq = 0;
+      persistedHeadSeq = 0;
+      lastAckedSeq = 0;
+    });
   }
 
   async function queueSize(): Promise<number> {

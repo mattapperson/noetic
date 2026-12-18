@@ -22,6 +22,7 @@ import type { LayerStateStore, RecallCache } from './deps/context';
 import {
   afterModelCallLayers,
   allocateBudgets,
+  assertLayerBudgets,
   beforeToolCallLayers,
   completeLayers,
   contextToExecCtx,
@@ -562,6 +563,7 @@ export class AgentHarness<
       version,
     );
     this.harnessTools = opts.tools ?? [];
+    assertLayerBudgets(opts.contextLayers);
     this._contextLayers = opts.contextLayers;
     this.llm = new LlmGateway({
       agentName: opts.name,
@@ -997,6 +999,7 @@ export class AgentHarness<
    * @public
    */
   async execute(input: ExecuteArgument, options?: ExecuteOptions): Promise<void> {
+    assertLayerBudgets(options?.contextLayers, options?.extraContextLayers);
     const message = await this.takeDecisions(input, options);
     if (message === undefined) {
       return;
@@ -3030,6 +3033,7 @@ export class AgentHarness<
         hint: 'Pass { threadId } to harness.createContext() or use harness.execute().',
       });
     }
+    assertLayerBudgets(contextLayers, extraContextLayers);
     const configuredLayers = contextLayers ?? this._contextLayers;
     const views = [
       ...this.#connections.views,

@@ -450,7 +450,9 @@ export class HeldCalls {
         }
         continue;
       }
-      if (!this.storage.swap || record.private !== true) {
+      // Compare-and-set when available so a stale writer cannot overwrite a
+      // concurrent hold or an accepted answer.
+      if (!this.storage.swap) {
         await this.storage.set(key, record);
         return record;
       }
