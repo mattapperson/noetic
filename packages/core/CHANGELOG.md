@@ -1,3 +1,13 @@
+## @noetic-tools/core-v5.22.0-next.30 (2026-12-18)
+
+* fix: resolve TLA-ts verified concurrency and budget bugs and add TLA-ts CI gate ([92da4a1](https://github.com/mattapperson/noetic/commit/92da4a1))
+
+### BREAKING CHANGE
+
+* Layer budgets with negative values, NaN, non-finite min, or min > max, and projection configs where totalBudget - responseReserve - systemPromptTokens evaluates to NaN (Infinity - Infinity), now throw NoeticConfigError (INVALID_BUDGET_INPUT) instead of being clamped or producing NaN.
+
+Signed-off-by: Matt Apperson <mattapperson@Matts-iMac.local>
+
 ## @noetic-tools/core-v5.22.0-next.29 (2026-12-14)
 
 * feat(core): start turns from connections that report no events (#196) ([0ff330b](https://github.com/mattapperson/noetic/commit/0ff330b)), closes [#196](https://github.com/mattapperson/noetic/issues/196)
