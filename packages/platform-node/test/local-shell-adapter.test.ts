@@ -71,35 +71,37 @@ describe('createLocalShellAdapter', () => {
     expect(result.stdout.trim()).toBe('adapter-works');
   });
 
-  it('throws timeout:N when the timeout fires', async () => {
-    const start = Date.now();
-    try {
-      await shell.exec('sleep 5', {
+  // `sleep 5` alone may replace the shell; the second form always leaves the
+  // shell with a child, which holds the output pipes open unless it is killed too.
+  for (const command of [
+    'sleep 5',
+    'sleep 5; true',
+  ]) {
+    it(`throws timeout:N when the timeout fires (${command})`, async () => {
+      const start = Date.now();
+      const run = shell.exec(command, {
         cwd: process.cwd(),
         timeout: 0.1,
       });
-      throw new Error('expected timeout to throw');
-    } catch (err) {
-      if (!(err instanceof Error)) {
-        throw err;
-      }
-      expect(err.message).toBe('timeout:0.1');
-    }
-    // Should abort well under the 5s sleep.
-    expect(Date.now() - start).toBeLessThan(2e3);
-  });
-
-  it('resolves normally (does not throw) on signal abort', async () => {
-    const controller = new AbortController();
-    setTimeout(() => controller.abort(), 5e1);
-    // Should not throw — callers track aborts via their own state.
-    const result = await shell.exec('sleep 5', {
-      cwd: process.cwd(),
-      signal: controller.signal,
+      await expect(run).rejects.toThrow(/^timeout:0\.1$/);
+      // Should abort well under the 5s sleep.
+      expect(Date.now() - start).toBeLessThan(2e3);
     });
-    // Killed process; exit code is null or non-zero.
-    expect(result.exitCode === null || result.exitCode !== 0).toBe(true);
-  });
+
+    it(`resolves normally (does not throw) on signal abort (${command})`, async () => {
+      const start = Date.now();
+      const controller = new AbortController();
+      setTimeout(() => controller.abort(), 5e1);
+      // Should not throw — callers track aborts via their own state.
+      const result = await shell.exec(command, {
+        cwd: process.cwd(),
+        signal: controller.signal,
+      });
+      // Killed process; exit code is null or non-zero.
+      expect(result.exitCode).not.toBe(0);
+      expect(Date.now() - start).toBeLessThan(2e3);
+    });
+  }
 });
 
 /**
