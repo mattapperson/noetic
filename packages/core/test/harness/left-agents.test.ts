@@ -43,6 +43,10 @@ interface Machine {
   answer?: () => Promise<void>;
   /** What the hosts did with the connections they reattached. */
   readonly ended: Array<'closed' | 'detached'>;
+  /** What the hosts did with the connections they opened afresh. */
+  readonly launched: Array<'closed' | 'detached'>;
+  /** Holds the agent's answer to a cancel until it resolves. */
+  cancelling?: Promise<void>;
   /** Holds a host that reattaches until it resolves. */
   reattaching?: Promise<void>;
   /** Set while no host can reach the machine. */
@@ -85,6 +89,7 @@ function agentOn(machine: Machine, prompted?: () => void): AcpAgent {
         first = false;
         prompted?.();
         await new Promise((resolve) => signal?.addEventListener('abort', resolve));
+        await machine.cancelling;
         return {
           stopReason: 'cancelled',
           items: [],
@@ -130,9 +135,7 @@ function agentOn(machine: Machine, prompted?: () => void): AcpAgent {
         await machine.reattaching;
       }
       const end = (how: 'closed' | 'detached') => async (): Promise<void> => {
-        if (reattach) {
-          machine.ended.push(how);
-        }
+        (reattach ? machine.ended : machine.launched).push(how);
       };
       return {
         agentCapabilities: {},
@@ -218,6 +221,7 @@ function newMachine(answer?: () => Promise<void>): Machine {
     stopped: [],
     reattached: [],
     ended: [],
+    launched: [],
     answer,
   };
 }
@@ -648,6 +652,39 @@ describe('the agent a crashed turn left running', () => {
     await other.close();
     expect(silent.stopped).toEqual([
       HANDLE,
+    ]);
+  });
+
+  it('is stopped by close() when it lost a race and answered after the turn was over', async () => {
+    const machine = newMachine();
+    const cancelled = Promise.withResolvers<void>();
+    machine.cancelling = cancelled.promise;
+    const prompted = Promise.withResolvers<void>();
+    const host = hostOn(
+      createInMemoryStorage({
+        swap: true,
+      }),
+      machine,
+      {
+        prompted: prompted.resolve,
+        session: {
+          keepAlive: 'harness',
+        },
+        rival: async () => {
+          await prompted.promise;
+          return 'won';
+        },
+      },
+    );
+    await send(host, 'go');
+    expect((await host.getAgentResponse(scope)).text).toBe('won');
+    await host.waitForIdle();
+    cancelled.resolve();
+    await sleep(50);
+    expect(machine.launched).toEqual([]);
+    await host.close();
+    expect(machine.launched).toEqual([
+      'closed',
     ]);
   });
 

@@ -2,7 +2,8 @@
  * TLA-ts model of `TurnLease` in `packages/core/src/runtime/durable/turn-lease.ts`.
  *
  * Verifies monotonic lease terms, mutual exclusion of live unexpired leases across
- * two competing holders, and cancellation durability across renewals and releases.
+ * two competing holders, cancellation durability across renewals and releases, and that a
+ * holder counts its lease as handed back only when nobody else had taken it.
  */
 
 type Holder = 'none' | 'h1' | 'h2';
@@ -26,6 +27,11 @@ let h2Active = false;
 let h2Term = 0;
 let h2HeldUntil = 0;
 let h2Lost = false;
+
+/** `wasReleased()` of the holder's last lease. */
+let h1Released = false;
+/** Another holder took the thread while h1 still counted on its lease. */
+let ghostH1Taken = false;
 
 let ghostCancelledSet = false;
 let ghostMaxTerm = 0;
@@ -54,6 +60,8 @@ export const h1Take = () => {
   h1HeldUntil = nextUntil;
   h1Cancelled = stCancelled;
   h1Lost = false;
+  h1Released = false;
+  ghostH1Taken = false;
   if (nextTerm > ghostMaxTerm) {
     ghostMaxTerm = nextTerm;
   }
@@ -75,6 +83,9 @@ export const h2Take = () => {
   h2Term = nextTerm;
   h2HeldUntil = nextUntil;
   h2Lost = false;
+  if (h1Active) {
+    ghostH1Taken = true;
+  }
   if (nextTerm > ghostMaxTerm) {
     ghostMaxTerm = nextTerm;
   }
@@ -134,6 +145,7 @@ export const h1Release = () => {
   }
   if (stTerm === h1Term && stHolder === 'h1') {
     stHeldUntil = 0;
+    h1Released = true;
   }
   h1Lost = true;
   h1Active = false;
@@ -166,3 +178,5 @@ export const invReleasedLeaseIsLost = () => {
   }
   return h1HeldUntil > 0;
 };
+
+export const invTakenLeaseIsNotReleased = () => !(h1Released && ghostH1Taken);

@@ -331,9 +331,9 @@ on elsewhere: a lost lease (`lease_lost: …`), a turn cut to be resumed
 from `@noetic-tools/types` tells the two apart. On those a link leaves the
 agents that can be reattached to alone and stops everything else; the
 step then decides. Only an `attach` that still waits lets go of its agent and
-closes the link by itself, since the far end may never answer. It detaches from an agent the next host can reattach to:
-the step's session is on record with a handle, and the session is not shared
-(`reuse`) or tracked (`activity`). Any other agent the step started is closed,
+closes the link by itself, since the far end may never answer. The step detaches
+from an agent the next host can reattach to: the step's session is on record
+with a handle, and the session is not shared (`reuse`) or tracked (`activity`). Any other agent the step started is closed,
 whatever its `keepAlive`, since no host could find it again. On a shared
 session the turn's prompt is cancelled first, as by an abort, and an agent an
 earlier step started stays for the steps that still share it.
@@ -1141,6 +1141,13 @@ prompt was sent neither cancels that turn nor closes the connection, also when
 the agent has not answered the aborted turn's mode or model selection. A
 `'step'` or `'run'` connection still closes at once when the turn that opened
 it is aborted.
+
+**A path that lost a race may wind down after its turn.** The race returns once it has a
+winner, so the turn can end and hand its lease back before the loser's agent answers the
+cancel. A `'harness'` session stays with the harness all the same, for a later turn to
+reuse and for `close()` to stop. The host lets go of the agent only when it lost the lease,
+or another harness took it before the turn could hand it back: the agent may then be
+another host's.
 
 **No turn is given a session it cannot use.** A kept connection is replaced
 when its agent's stream ended, when the agent answered neither a cancelled

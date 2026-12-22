@@ -114,11 +114,9 @@ async function releaseSession(
   },
   stored: boolean,
 ): Promise<void> {
-  const owns = await ledger?.verifyHeld().then(
-    () => true,
-    () => false,
-  );
-  if (sessions && recoverable && (owns === false || (!stored && (!ctx.aborted || wasCut(ctx))))) {
+  // A path that lost a race may end after its turn, which has handed its lease back by then.
+  const isLost = await ledger?.isLeaseLost();
+  if (sessions && recoverable && (isLost || (!stored && (!ctx.aborted || wasCut(ctx))))) {
     await detachSession(resolution, ctx);
     return;
   }

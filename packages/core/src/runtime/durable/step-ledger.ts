@@ -61,6 +61,8 @@ export interface LedgerFence {
    * term settles it. Costs one read, so it guards what must not be repeated.
    */
   verify(): Promise<void>;
+  /** Whether the turn handed the lease back itself when it ended, rather than lost it. */
+  wasReleased?(): Promise<boolean>;
   /** Test the current stored lease inside the storage owner. */
   owns?(
     stored: unknown,
@@ -859,6 +861,19 @@ export class StepLedger {
 
   async verifyHeld(): Promise<void> {
     await this.held?.verify();
+  }
+
+  /**
+   * Whether another harness may have the turn. False once the turn is over and handed its
+   * lease back: what is still winding down then has had no other owner.
+   */
+  async isLeaseLost(): Promise<boolean> {
+    try {
+      await this.verifyHeld();
+      return false;
+    } catch {
+      return !(await this.held?.wasReleased?.());
+    }
   }
 
   /** `storage` for the turn's own records: under a lease, a failure of it cuts the turn. */
