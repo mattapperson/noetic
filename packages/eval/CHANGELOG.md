@@ -1,3 +1,8 @@
+## @noetic-tools/eval-v1.4.0-next.3 (2026-12-22)
+
+* refactor: clean up the code the structural gate flags (#198) ([40b2b4c](https://github.com/mattapperson/noetic/commit/40b2b4c)), closes [#198](https://github.com/mattapperson/noetic/issues/198) [#197](https://github.com/mattapperson/noetic/issues/197)
+* feat: let inParallel paths depend on each other (#197) ([8f364d9](https://github.com/mattapperson/noetic/commit/8f364d9)), closes [#197](https://github.com/mattapperson/noetic/issues/197)
+
 ## @noetic-tools/eval-v1.4.0-next.2 (2026-12-04)
 
 * feat(core): add Clairic extraction workflow step (#194) ([57acb03](https://github.com/mattapperson/noetic/commit/57acb03)), closes [#194](https://github.com/mattapperson/noetic/issues/194)
