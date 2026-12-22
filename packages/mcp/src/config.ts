@@ -118,6 +118,12 @@ export interface McpOptions {
    * shortest wait between `events/poll` requests. Default 1e3 ms.
    */
   readonly pollIntervalMs?: number;
+  /**
+   * Tells the server this host renders MCP Apps (`io.modelcontextprotocol/ui`),
+   * and lists the `ui://` resources of a server that has them
+   * (`McpConnection.uiResources`). Default false.
+   */
+  readonly enableUiExtension?: boolean;
   /** Sent in `initialize`. */
   readonly clientInfo?: {
     readonly name: string;
@@ -164,6 +170,7 @@ const OptionsShape = {
   timeoutMs: z.number().positive().optional(),
   requestTimeoutMs: z.number().positive().optional(),
   pollIntervalMs: z.number().positive().optional(),
+  enableUiExtension: z.boolean().optional(),
   clientInfo: z
     .object({
       name: z.string().min(1),
@@ -322,6 +329,7 @@ function split<
     timeoutMs,
     requestTimeoutMs,
     pollIntervalMs,
+    enableUiExtension,
     clientInfo,
     _meta,
     ...target
@@ -334,6 +342,7 @@ function split<
     timeoutMs,
     requestTimeoutMs,
     pollIntervalMs,
+    enableUiExtension,
     clientInfo,
   };
   return {

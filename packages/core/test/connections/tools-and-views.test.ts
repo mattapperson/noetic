@@ -1,5 +1,11 @@
 import { describe, expect, test } from 'bun:test';
-import type { ConnectionsConfig, Tool, ToolExecutionContext } from '@noetic-tools/types';
+import assert from 'node:assert';
+import type {
+  ConnectionProvider,
+  ConnectionsConfig,
+  Tool,
+  ToolExecutionContext,
+} from '@noetic-tools/types';
 import { frameworkCast, isNoeticConfigError, isNoeticError } from '@noetic-tools/types';
 import { z } from 'zod';
 import type { InMemoryConnectionOptions } from '../../src/connections/in-memory-connection';
@@ -9,6 +15,7 @@ import {
   connectionToolName,
   runtimeOf,
 } from '../../src/connections/model-tools';
+import { refusalOf } from '../../src/connections/observation-plan';
 import type { ConnectionRuntime } from '../../src/connections/registry';
 import { createConnectionRuntime } from '../../src/connections/registry';
 import type { ConnectionViewState } from '../../src/connections/views';
@@ -137,6 +144,197 @@ async function rejected(promise: Promise<unknown>): Promise<unknown> {
 }
 
 //#endregion
+
+describe("an operation kept for the server's own UI", () => {
+  const board = () => {
+    const calls: Array<string | undefined> = [];
+    const connection = createInMemoryConnection({
+      operations: {
+        add_card: {
+          inputSchema: OBJECT_SCHEMA,
+          run: () => 'added',
+        },
+        move_card: {
+          inputSchema: OBJECT_SCHEMA,
+          ui: {
+            visibility: [
+              'app',
+            ],
+          },
+          run: () => 'moved',
+        },
+        show_board: {
+          inputSchema: OBJECT_SCHEMA,
+          ui: {
+            resourceUri: 'ui://board/main',
+          },
+          run: () => 'shown',
+        },
+      },
+    });
+    const provider: ConnectionProvider = {
+      async connect(opts) {
+        const [inner] = await connection.connect(opts);
+        assert(inner);
+        return [
+          {
+            ...inner,
+            call: (op, args, callOpts) => {
+              calls.push(callOpts.toolCallId);
+              return inner.call(op, args, callOpts);
+            },
+          },
+        ];
+      },
+    };
+    return {
+      provider,
+      calls,
+    };
+  };
+
+  test('is no model tool, is not listed, and refuses a model call', async () => {
+    for (const expose of [
+      'eager',
+      'all',
+      'call',
+    ] as const) {
+      const runtime = await runtimeWith({
+        board: {
+          provider: board().provider,
+          expose,
+        },
+      });
+      const tools = buildConnectionTools(runtime);
+      const ctx = toolCtxFor(runtime);
+      if (expose !== 'call') {
+        expect(tools.map((t) => t.name).sort()).toEqual([
+          'board_add_card',
+          'board_show_board',
+        ]);
+        continue;
+      }
+      expect(JSON.stringify(await run(named(tools, 'board_ops'), {}, ctx))).not.toContain(
+        'move_card',
+      );
+      const refused = await rejected(
+        run(
+          named(tools, 'board_call'),
+          {
+            op: 'move_card',
+          },
+          ctx,
+        ),
+      );
+      expect(isNoeticError(refused) && refused.noeticError.kind).toBe('steering_denied');
+    }
+  });
+
+  test('is refused to a model at the gate, and open to a step', async () => {
+    const runtime = await runtimeWith({
+      board: board().provider,
+    });
+    const scope = {
+      executionId: 'run',
+      threadId: 'thread',
+      scopeKey: 'run',
+      signal: new AbortController().signal,
+    };
+    const resolved = await runtime.resolve({
+      name: 'board',
+      scope,
+      caller: 'step',
+    });
+    const call = (caller: 'model' | 'step') =>
+      resolved.call(
+        'move_card',
+        {},
+        {
+          signal: scope.signal,
+          caller,
+          idempotencyKey: caller,
+        },
+      );
+    const refused = await rejected(call('model'));
+    expect(isNoeticError(refused) && refused.noeticError.kind).toBe('steering_denied');
+    expect(await call('step')).toBe('moved');
+  });
+
+  test('is not one a model-written observation plan may name', () => {
+    const info = (visibility?: ReadonlyArray<'model' | 'app'>) => ({
+      name: 'poll',
+      inputSchema: OBJECT_SCHEMA,
+      effects: false,
+      ...(visibility && {
+        ui: {
+          visibility,
+        },
+      }),
+    });
+    const refusal = (
+      visibility: ReadonlyArray<'model' | 'app'>,
+      origin: 'generated' | 'supplied',
+    ) =>
+      refusalOf('poll', {
+        manifest: {
+          profiles: {},
+          extensions: {},
+          operations: {
+            poll: info(visibility),
+          },
+          resources: {},
+          events: {},
+          senses: {},
+        },
+        policy: undefined,
+        origin,
+      });
+    expect(
+      refusal(
+        [
+          'app',
+        ],
+        'generated',
+      ),
+    ).toContain("'poll'");
+    expect(
+      refusal(
+        [
+          'app',
+        ],
+        'supplied',
+      ),
+    ).toBeUndefined();
+    expect(
+      refusal(
+        [
+          'model',
+          'app',
+        ],
+        'generated',
+      ),
+    ).toBeUndefined();
+  });
+
+  test('a provider learns which tool call it serves', async () => {
+    const { provider, calls } = board();
+    const runtime = await runtimeWith({
+      board: provider,
+    });
+    const ctx = toolCtxFor(runtime);
+    await run(
+      named(buildConnectionTools(runtime), 'board_show_board'),
+      {},
+      {
+        ...ctx,
+        callId: 'call_7',
+      },
+    );
+    expect(calls).toEqual([
+      'call_7',
+    ]);
+  });
+});
 
 describe('buildConnectionTools', () => {
   test("eager exposes the profile's eager operations plus <name>_ops and <name>_call", async () => {

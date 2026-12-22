@@ -77,7 +77,8 @@ accepted too), with each header and environment variable as `{ name, value }`;
 or `{ transport }` for a caller-built transport. The bridge options sit beside
 those fields: `auth`, `fetch`, `cwd`, `spawn`, `webhooks` (when the server
 delivers events by webhook), `profiles`, `extensions`, `timeoutMs`,
-`requestTimeoutMs`, `pollIntervalMs` and `clientInfo`. A header or environment
+`requestTimeoutMs`, `pollIntervalMs`, `enableUiExtension` (§ MCP Apps) and
+`clientInfo`. A header or environment
 variable given twice is `CONNECTION_INVALID`. The options of an entry —
 `policy`, `expose`, `look`, `pool` — live on the entry, never on `mcp()`. A stdio server that must run
 somewhere else (where an ACP agent runs, a container) takes
@@ -1010,6 +1011,17 @@ are claims, not guarantees: a host may use them to choose a default `policy`
 (a read-only operation allowed, a destructive one approved), but the gates
 never trust them in place of a `policy` or a profile's `guarded`.
 
+An operation may also carry `ui`: the server's own interface for it.
+`resourceUri` names the page that shows its result, and `visibility` who may
+call it — `'model'`, the page (`'app'`), or both; absent means both. An
+operation a model may not call is in no model tool and no `<name>_ops`
+listing, a model-written observation plan may not name it, and gate 1 refuses a
+model's call to it. A step or a document may still call it: the host wrote or
+allowlisted that call.
+
+`CallOptions.toolCallId` is the id of the model's tool call, when a model made
+the call, so a provider can tie what it keeps to that call.
+
 `createInMemoryConnection()` implements the whole contract as scripted
 functions, events and tasks for tests; given `provision`, it also backs pools.
 
@@ -1027,6 +1039,31 @@ its events, described as the server describes them (name, description,
 which is the bridge's own. When such a server's event list cannot be read it
 connects with no events, and one that listed its events before keeps those. It has no reads or verification, and its identity is
 the MCP session.
+
+#### MCP Apps
+
+`mcp()` reads the [MCP Apps extension](https://github.com/modelcontextprotocol/ext-apps)
+(`io.modelcontextprotocol/ui`). A tool's `_meta.ui` becomes its operation's
+`ui` (the older `_meta["ui/resourceUri"]` key is read too); a malformed part is
+dropped, not the tool. `ui://` resources are never reads. The rest is opt-in and
+stays on the `McpConnection`, for a host that renders apps:
+
+- `enableUiExtension: true` advertises the extension with the MIME type
+  `text/html;profile=mcp-app`. For a server that has a UI but no declaration it
+  also lists that server's resources, at most five pages under a deadline of
+  their own; a list that cannot be read leaves the pages last listed and never
+  fails the connection.
+- `uiResources` is the listed `ui://` resources by URI, with their checked
+  `_meta.ui` (`csp`, `permissions`, `domain`, `prefersBorder`).
+- `readUiResource(uri, { signal })` reads one that a tool names or the server
+  listed, and refuses any other URI as `undeclared`.
+- `includeRaw: true` on `call()` and `tasks.result()` returns the MCP result as
+  `raw` beside the output.
+
+Pages and raw results are as the server sent them: the harness neither admits
+nor scrubs them. Rendering an app, its frame's sandbox, and calls its page makes
+back are the host's; the host checks `ui.visibility` includes `'app'` before it
+makes one.
 
 ### Connection registry
 

@@ -19,7 +19,8 @@
  *
  * The tools are built once per turn, from the harness's connections and the
  * ones the turn attached, so a connection gives the same tools wherever it is
- * attached. `connectionTools(handle, { ops })` picks part of them for a step,
+ * attached. An operation the server keeps for its own page (`ui.visibility`) is
+ * in none of them. `connectionTools(handle, { ops })` picks part of them for a step,
  * and each tool cuts itself to what the step picked (`cutForStep`).
  */
 
@@ -46,6 +47,7 @@ import { deniedError, invalidConnectionError, toolCollisionError } from './error
 import { matchesAnyGlob } from './glob';
 import { CONNECTION_NAME_PATTERN, handleTarget } from './handle';
 import { requirementFor } from './negotiation';
+import { isForModel } from './policy';
 import { refConnections } from './refs';
 import type { ConnectionRuntime, RuntimeResolveRequest } from './registry';
 import { isPlainRecord } from './values';
@@ -618,6 +620,9 @@ function exposuresFor(
   const direct: DirectExposure[] = [];
   const hidden: string[] = [];
   for (const [op, info] of Object.entries(manifest.operations)) {
+    if (!isForModel(info)) {
+      continue;
+    }
     const own = expose !== 'call' && (expose === 'all' || !hasProfile || info.eager === true);
     if (own) {
       direct.push({

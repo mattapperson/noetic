@@ -18,7 +18,7 @@ import type {
   ObservedChange,
 } from '@noetic-tools/types';
 import { hashString, OBSERVED_RECORD, ObservationPlanSchema } from '@noetic-tools/types';
-import { evaluatePolicy } from './policy';
+import { evaluatePolicy, isForModel } from './policy';
 import { isPlainRecord } from './values';
 
 //#region Types
@@ -196,6 +196,9 @@ export function refusalOf(op: string, on: ReadCheck): string | undefined {
   const info = on.manifest.operations[op];
   if (!info) {
     return `the connection has no operation '${op}'`;
+  }
+  if (origin === 'generated' && !isForModel(info)) {
+    return `operation '${op}' is for the server's own page, not the model`;
   }
   if (info.effects === true || info.once === true) {
     return `operation '${op}' has effects; an observation plan only reads`;

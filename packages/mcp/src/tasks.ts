@@ -7,6 +7,7 @@
 import type {
   ArtifactStore,
   CallOutcome,
+  CallResult,
   ConnectionInputRequest,
   ConnectionTaskStatus,
   ConnectionTasks,
@@ -16,7 +17,7 @@ import { toolResultOutput } from './content';
 import { connectionError, toolErrorPayload } from './errors';
 import type { McpSession } from './session';
 import { pause, Waker } from './timing';
-import type { WireTaskStatus } from './wire';
+import type { ToolResult, WireTaskStatus } from './wire';
 import { EmptyResultSchema, McpMethod, McpNotification, TaskStatusSchema } from './wire';
 
 //#region Types
@@ -28,6 +29,31 @@ export interface TaskContext {
   /** `_meta` sent with every task request (the instance, when one server serves several). */
   readonly meta: Readonly<Record<string, unknown>>;
   readonly pollIntervalMs: number;
+}
+
+/** @public A connection's result that may carry the MCP result it was read from. */
+export type McpResult<T extends CallResult> =
+  | Exclude<
+      T,
+      {
+        readonly status: 'ok';
+      }
+    >
+  | {
+      readonly status: 'ok';
+      readonly output: unknown;
+      /** The tool result as the server sent it, not scrubbed of secrets. Present when `includeRaw` asked for it. */
+      readonly raw?: ToolResult;
+    };
+
+/** @public `ConnectionTasks` whose results can carry the raw MCP result. */
+export interface McpTasks extends ConnectionTasks {
+  result(
+    taskId: string,
+    opts: Parameters<ConnectionTasks['result']>[1] & {
+      readonly includeRaw?: boolean;
+    },
+  ): Promise<McpResult<CallOutcome>>;
 }
 
 //#endregion
@@ -75,7 +101,28 @@ export function toTaskStatus(status: WireTaskStatus): ConnectionTaskStatus {
   };
 }
 
-async function outcomeOf(status: WireTaskStatus, artifacts: ArtifactStore): Promise<CallOutcome> {
+/** A successful tool result as an `ok` result, with the MCP result beside it when `includeRaw`. */
+export async function okResult(
+  result: ToolResult,
+  artifacts: ArtifactStore,
+  includeRaw = false,
+): Promise<McpResult<never>> {
+  return {
+    status: 'ok',
+    output: await toolResultOutput(result, artifacts),
+    ...(includeRaw
+      ? {
+          raw: result,
+        }
+      : {}),
+  };
+}
+
+async function outcomeOf(
+  status: WireTaskStatus,
+  artifacts: ArtifactStore,
+  includeRaw: boolean | undefined,
+): Promise<McpResult<CallOutcome>> {
   if (status.status === 'completed') {
     if (status.result?.isError === true) {
       return {
@@ -83,10 +130,13 @@ async function outcomeOf(status: WireTaskStatus, artifacts: ArtifactStore): Prom
         error: toolErrorPayload(status.result),
       };
     }
-    return {
-      status: 'ok',
-      output: status.result === undefined ? null : await toolResultOutput(status.result, artifacts),
-    };
+    if (status.result === undefined) {
+      return {
+        status: 'ok',
+        output: null,
+      };
+    }
+    return okResult(status.result, artifacts, includeRaw);
   }
   if (status.status === 'failed') {
     const parsed = ConnectionErrorPayloadSchema.safeParse(status.error);
@@ -121,7 +171,7 @@ function progressKey(status: ConnectionTaskStatus): string {
 //#region Public API
 
 /** @public `ConnectionTasks` over one MCP session. */
-export function createTasks(ctx: TaskContext): ConnectionTasks {
+export function createTasks(ctx: TaskContext): McpTasks {
   const fetchStatus = async (taskId: string, signal: AbortSignal): Promise<WireTaskStatus> =>
     ctx.session.request(
       McpMethod.TasksGet,
@@ -139,7 +189,7 @@ export function createTasks(ctx: TaskContext): ConnectionTasks {
     async get(taskId, opts): Promise<ConnectionTaskStatus> {
       return toTaskStatus(await fetchStatus(taskId, opts.signal));
     },
-    async result(taskId, opts): Promise<CallOutcome> {
+    async result(taskId, opts): Promise<McpResult<CallOutcome>> {
       const waker = new Waker();
       const off = ctx.session.on(McpNotification.TaskStatus, (params) => {
         if (params.taskId === taskId) {
@@ -157,7 +207,7 @@ export function createTasks(ctx: TaskContext): ConnectionTasks {
             opts.onProgress?.(reported);
           }
           if (isTerminal(status)) {
-            return outcomeOf(status, ctx.artifacts);
+            return outcomeOf(status, ctx.artifacts, opts.includeRaw);
           }
           await pause(status.pollInterval ?? ctx.pollIntervalMs, opts.signal, waker.next);
         }

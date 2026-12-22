@@ -1075,6 +1075,7 @@ export type {
   ConnectionMissing,
   ConnectionOperationAnnotations,
   ConnectionOperationInfo,
+  ConnectionOperationUi,
   ConnectionPick,
   ConnectionPolicy,
   ConnectionPoolConfig,

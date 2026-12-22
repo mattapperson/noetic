@@ -6,7 +6,7 @@
  * them explicitly.
  */
 
-import type { ConnectionPolicy } from '@noetic-tools/types';
+import type { ConnectionOperationInfo, ConnectionPolicy } from '@noetic-tools/types';
 import { matchesAnyGlob } from './glob';
 
 //#region Types
@@ -28,6 +28,11 @@ export type PolicyVerdict =
 //#endregion
 
 //#region Public API
+
+/** Whether a model may call the operation: not one the server keeps for its own page. */
+export function isForModel(info: ConnectionOperationInfo): boolean {
+  return info.ui?.visibility?.includes('model') ?? true;
+}
 
 /** Applies `policy` to operation `op` (`guarded` from the operation's info). */
 export function evaluatePolicy(
