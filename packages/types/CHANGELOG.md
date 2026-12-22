@@ -1,3 +1,8 @@
+## @noetic-tools/types-v3.19.0-next.35 (2026-12-22)
+
+* feat: send a message into a running ACP step (#213) ([ec2e2d6](https://github.com/mattapperson/noetic/commit/ec2e2d6)), closes [#213](https://github.com/mattapperson/noetic/issues/213) [#211](https://github.com/mattapperson/noetic/issues/211)
+* feat: steer a running ACP turn (#211) ([31db9d7](https://github.com/mattapperson/noetic/commit/31db9d7)), closes [#211](https://github.com/mattapperson/noetic/issues/211)
+
 ## @noetic-tools/types-v3.19.0-next.34 (2026-12-22)
 
 * fix: keep kept ACP sessions, redelivered messages and left-behind agents right after an abort or cra ([ab907f7](https://github.com/mattapperson/noetic/commit/ab907f7)), closes [#215](https://github.com/mattapperson/noetic/issues/215) [#211](https://github.com/mattapperson/noetic/issues/211) [#213](https://github.com/mattapperson/noetic/issues/213) [#211](https://github.com/mattapperson/noetic/issues/211) [#213](https://github.com/mattapperson/noetic/issues/213)
