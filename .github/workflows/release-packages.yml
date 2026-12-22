@@ -9,6 +9,12 @@ name: Release packages
 # job `needs` the job before it. A job runs when the packages it depends on
 # were released, whatever happened to the job before it, so one package's
 # failed release does not stop the packages that do not depend on it.
+#
+# npm accepts a publish through its trusted publisher (OIDC, `id-token: write`)
+# and nothing else: no job sets an npm token or `registry-url`, because npm
+# falls back to a token without saying why the trusted publisher was refused.
+# npm knows a trusted publisher only for a package that exists, so a new
+# package's first version is published by hand.
 
 on:
   push:
@@ -518,8 +524,6 @@ jobs:
           NPM_CONFIG_PROVENANCE: 'true'
         run: npx --yes -p semantic-release@25 -p semantic-release-monorepo@8 -p @semantic-release/changelog@6 -p @semantic-release/git@10 -p conventional-changelog-conventionalcommits@7 semantic-release --extends semantic-release-monorepo
 
-  # npm requires a first token-based publish before these packages can add a
-  # trusted publisher. OIDC takes priority once the trust settings exist.
   chat-sdk:
     name: Release @noetic-tools/chat-sdk
     runs-on: ubuntu-latest
@@ -542,7 +546,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-          registry-url: 'https://registry.npmjs.org'
 
       - name: Install npm with trusted publishing support
         run: npm install --global npm@11
@@ -571,15 +574,11 @@ jobs:
 
       - name: Finish any pending npm publish
         run: bash scripts/publish-missing.sh packages/chat-sdk
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
       - name: Release
         working-directory: packages/chat-sdk
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           NPM_CONFIG_PROVENANCE: 'true'
         run: npx --yes -p semantic-release@25 -p semantic-release-monorepo@8 -p @semantic-release/changelog@6 -p @semantic-release/git@10 -p conventional-changelog-conventionalcommits@7 semantic-release --extends semantic-release-monorepo
 
@@ -605,7 +604,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-          registry-url: 'https://registry.npmjs.org'
 
       - name: Install npm with trusted publishing support
         run: npm install --global npm@11
@@ -637,15 +635,11 @@ jobs:
 
       - name: Finish any pending npm publish
         run: bash scripts/publish-missing.sh packages/platform-node
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
       - name: Release
         working-directory: packages/platform-node
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           NPM_CONFIG_PROVENANCE: 'true'
         run: npx --yes -p semantic-release@25 -p semantic-release-monorepo@8 -p @semantic-release/changelog@6 -p @semantic-release/git@10 -p conventional-changelog-conventionalcommits@7 semantic-release --extends semantic-release-monorepo
 
@@ -671,7 +665,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-          registry-url: 'https://registry.npmjs.org'
 
       - name: Install npm with trusted publishing support
         run: npm install --global npm@11
@@ -699,15 +692,11 @@ jobs:
 
       - name: Finish any pending npm publish
         run: bash scripts/publish-missing.sh packages/platform-browser
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
       - name: Release
         working-directory: packages/platform-browser
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           NPM_CONFIG_PROVENANCE: 'true'
         run: npx --yes -p semantic-release@25 -p semantic-release-monorepo@8 -p @semantic-release/changelog@6 -p @semantic-release/git@10 -p conventional-changelog-conventionalcommits@7 semantic-release --extends semantic-release-monorepo
 
@@ -733,7 +722,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-          registry-url: 'https://registry.npmjs.org'
 
       - name: Install npm with trusted publishing support
         run: npm install --global npm@11
@@ -761,15 +749,11 @@ jobs:
 
       - name: Finish any pending npm publish
         run: bash scripts/publish-missing.sh packages/platform-cloudflare-worker
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
       - name: Release
         working-directory: packages/platform-cloudflare-worker
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           NPM_CONFIG_PROVENANCE: 'true'
         run: npx --yes -p semantic-release@25 -p semantic-release-monorepo@8 -p @semantic-release/changelog@6 -p @semantic-release/git@10 -p conventional-changelog-conventionalcommits@7 semantic-release --extends semantic-release-monorepo
 

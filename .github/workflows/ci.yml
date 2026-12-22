@@ -85,6 +85,10 @@ jobs:
       - name: Test core
         run: bun run --cwd packages/core test:ci
 
+      # Not in the root `bun test` chain; its release job runs these on Linux.
+      - name: Test platform-node
+        run: bun run --cwd packages/platform-node test
+
       - name: Test eval
         run: bun run --cwd packages/eval test:ci
 
