@@ -1,3 +1,8 @@
+## @noetic-tools/core-v5.22.0-next.33 (2026-12-22)
+
+* feat(core): name the completed ACP session before the agent starts (#208) ([7f2afbe](https://github.com/mattapperson/noetic/commit/7f2afbe)), closes [#208](https://github.com/mattapperson/noetic/issues/208)
+* feat(core): report reasoning tokens in usage (#206) ([e98c663](https://github.com/mattapperson/noetic/commit/e98c663)), closes [#206](https://github.com/mattapperson/noetic/issues/206)
+
 ## @noetic-tools/core-v5.22.0-next.32 (2026-12-22)
 
 * feat: audio input parts (#205) ([b08b89c](https://github.com/mattapperson/noetic/commit/b08b89c)), closes [#205](https://github.com/mattapperson/noetic/issues/205)
