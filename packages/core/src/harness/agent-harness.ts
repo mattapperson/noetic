@@ -143,6 +143,7 @@ import {
   createSession,
   harnessItemSchemas,
   isContextThread,
+  isTurnOf,
   keepForLater,
   LEASE_WAIT_MARGIN_MS,
   markClosing,
@@ -1976,7 +1977,7 @@ export class AgentHarness<
 
   /**
    * A message delivered again while this harness already has it in hand: its turn is
-   * running, it is queued to run, or its turn finished a moment ago and the runner
+   * running or about to resume, it is queued to run, or its turn finished a moment ago and the runner
    * has not gone idle yet (spec 23a § Sessions). Queuing it would run the same
    * message as a second turn once the first ends. It is dropped; the caller reads
    * the answer of the turn that has it. Resolves true when it was.
@@ -2000,7 +2001,10 @@ export class AgentHarness<
     if (!record) {
       return false;
     }
-    if ((await record.turn())?.messageIds.includes(message.id)) {
+    const turn = await record.turn();
+    // The turn on record may be one an earlier host left cut off, while this runner
+    // starts another message that abandons it: then nothing here has this message.
+    if (turn?.messageIds.includes(message.id) && isTurnOf(runner, turn)) {
       return true;
     }
     if ((await record.answerFor(message.id)) === undefined) {

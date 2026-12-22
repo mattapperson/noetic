@@ -1239,7 +1239,10 @@ function withQueued(record: SessionRecord, messages: readonly QueuedMessage[]): 
  * True when `delivered` is the turn's own messages coming round again. Some of them
  * is enough: a queue redelivers one at a time, and a wake hands them back together.
  */
-function isSameDelivery(turn: ReadonlyArray<string>, delivered: ReadonlyArray<string>): boolean {
+export function isSameDelivery(
+  turn: ReadonlyArray<string>,
+  delivered: ReadonlyArray<string>,
+): boolean {
   return delivered.length > 0 && delivered.every((id) => turn.includes(id));
 }
 
