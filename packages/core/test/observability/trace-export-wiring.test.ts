@@ -71,6 +71,9 @@ class ToolCallThenDoneClient {
             usage: {
               inputTokens: 5,
               outputTokens: 2,
+              outputTokensDetails: {
+                reasoningTokens: 1,
+              },
               cost: 0.001,
             },
           });
@@ -156,6 +159,8 @@ describe('traceExporter wiring (issue #50)', () => {
     const firstModelSpan = modelSpans[0];
     expect(firstModelSpan?.attributes.get(GenAI.USAGE_INPUT_TOKENS)).toBe(5);
     expect(firstModelSpan?.attributes.get(GenAI.USAGE_OUTPUT_TOKENS)).toBe(2);
+    expect(firstModelSpan?.attributes.get(GenAI.USAGE_REASONING_TOKENS)).toBe(1);
+    expect(modelSpans[1]?.attributes.has(GenAI.USAGE_REASONING_TOKENS)).toBe(false);
     expect(firstModelSpan?.attributes.get(GenAI.COST)).toBe(0.001);
     // Request span attributes land on the first round's span only.
     expect(firstModelSpan?.attributes.get('noetic.context.epoch.age')).toBe(3);

@@ -1,4 +1,5 @@
 import { LAYER_HOOK_EVENT, LayerHookAttr, SPAWN_SUMMARY_FAILED_EVENT } from '@noetic-tools/context';
+import type { RoundUsage, Span } from '@noetic-tools/types';
 
 // GenAI Semantic Convention attributes
 export const GenAI = {
@@ -14,6 +15,42 @@ export const GenAI = {
   USAGE_REASONING_TOKENS: 'gen_ai.usage.reasoning.output_tokens',
   COST: 'gen_ai.cost',
 } as const;
+
+/** @internal Record a model call's usage on its span, leaving out what the provider did not report. */
+export function setUsageAttributes(span: Span, usage: RoundUsage): void {
+  const figures: Array<
+    [
+      string,
+      number | undefined,
+    ]
+  > = [
+    [
+      GenAI.USAGE_INPUT_TOKENS,
+      usage.inputTokens,
+    ],
+    [
+      GenAI.USAGE_OUTPUT_TOKENS,
+      usage.outputTokens,
+    ],
+    [
+      GenAI.USAGE_CACHED_INPUT_TOKENS,
+      usage.cachedTokens,
+    ],
+    [
+      GenAI.USAGE_CACHE_WRITE_TOKENS,
+      usage.cacheWriteTokens,
+    ],
+    [
+      GenAI.USAGE_REASONING_TOKENS,
+      usage.reasoningTokens,
+    ],
+  ];
+  for (const [name, value] of figures) {
+    if (value !== undefined) {
+      span.setAttribute(name, value);
+    }
+  }
+}
 
 export const ToolAttr = {
   NAME: 'tool.name',

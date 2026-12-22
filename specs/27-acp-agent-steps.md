@@ -1230,7 +1230,8 @@ none; every attempt's spend is charged all the same:
   and `codex()` do, with `turnUsage`: claude-agent-acp 0.93 and codex-acp
   2.2.2 each tally the turn alone, and both leave cache reads and writes out
   of `inputTokens`, so the turn's input is all three, with `cachedTokens` and
-  `cacheWriteTokens` as the bridge reports them. A preset's `usageOf` option
+  `cacheWriteTokens` as the bridge reports them. `thoughtTokens` become
+  `reasoningTokens`, which the turn's output already counts. A preset's `usageOf` option
   replaces its reader, or with `false` charges no turn — for a bridge that
   reports the session's running total.
 - `model` — the model the turn ran with: the current value of the session's

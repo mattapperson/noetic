@@ -101,6 +101,9 @@ function fakeClient(opts: { modality: string; answers: Record<string, unknown> }
             model: 'typesafe/jev-1.14-20261014',
             usage: {
               inputTokens: 397,
+              inputTokensDetails: {
+                cachedTokens: 256,
+              },
               outputTokens: 63,
               cost: 0.000016674,
             },
@@ -327,6 +330,22 @@ describe('callDecide — native request options', () => {
 });
 
 describe('callDecide — native path', () => {
+  it('reports the input the provider served from its cache', async () => {
+    const response = await callDecide(REQUEST, {
+      client: fakeClient({
+        modality: 'decisions',
+        answers: NATIVE_ANSWERS,
+      }).client,
+      callModel: noChatModel(),
+      nativeModels: new Map(),
+    });
+    expect(response.usage).toEqual({
+      inputTokens: 397,
+      outputTokens: 63,
+      cachedTokens: 256,
+    });
+  });
+
   it('translates questions and state into the TypeSafe wire format', async () => {
     const fake = fakeClient({
       modality: 'decisions',
@@ -841,6 +860,41 @@ describe('callDecide — estimated path', () => {
     expect(response.usage).toEqual({
       inputTokens: 20,
       outputTokens: 10,
+    });
+  });
+
+  it('sums the reasoning tokens of the samples that reported them', async () => {
+    const reported = [
+      4,
+      undefined,
+    ];
+    const response = await callDecide(
+      {
+        model: 'openai/gpt-4o-mini',
+        state: [],
+        samples: 2,
+        questions: {
+          q: {
+            type: 'boolean',
+            instructions: 'Yes?',
+          },
+        },
+      },
+      {
+        callModel: async () => ({
+          ...makeLLMResponse('{"q":{"yes":0.5}}'),
+          usage: {
+            inputTokens: 10,
+            outputTokens: 5,
+            reasoningTokens: reported.shift(),
+          },
+        }),
+        nativeModels: new Map(),
+      },
+    );
+    expect(response.usage).toMatchObject({
+      outputTokens: 10,
+      reasoningTokens: 4,
     });
   });
 

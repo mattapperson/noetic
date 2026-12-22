@@ -402,7 +402,7 @@ interface DecideResponse {
 | `answers` | `Readonly<Record<string, DecideAnswer>>` | One answer or `Refusal` per question id |
 | `source` | `'native' \| 'estimated'` | `'native'`: a decision model's own distribution. `'estimated'`: a chat model's self-reported probabilities, which are not calibrated |
 | `modelId` | `string` | Model that answered, as the provider reports it |
-| `usage` | `{ inputTokens, outputTokens }` | Token usage, summed across samples |
+| `usage` | `{ inputTokens, outputTokens, cachedTokens?, cacheWriteTokens?, reasoningTokens? }` | Token usage, summed across samples |
 | `cost` | `number` | Cost in USD (optional) |
 | `billedCost` | `number` | Cost actually billed now in USD (`0` when replayed from a cassette; optional) |
 

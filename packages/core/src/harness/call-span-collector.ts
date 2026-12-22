@@ -1,5 +1,5 @@
 import type { AgentHarnessContract, RoundUsage, Span, TraceExporter } from '@noetic-tools/types';
-import { GenAI, NoeticAttr, ToolAttr } from '../observability/genai-attributes';
+import { GenAI, NoeticAttr, setUsageAttributes, ToolAttr } from '../observability/genai-attributes';
 import type { ApprovalOutcome } from '../runtime/tool-call-result';
 import { exportSpans } from './deps/context';
 
@@ -46,17 +46,7 @@ export class CallSpanCollector {
 
   /** Record usage + cost on a model-call span. */
   finishModelSpan(span: Span, usage: RoundUsage, cost: number | undefined): void {
-    span.setAttribute(GenAI.USAGE_INPUT_TOKENS, usage.inputTokens);
-    span.setAttribute(GenAI.USAGE_OUTPUT_TOKENS, usage.outputTokens);
-    if (usage.cachedTokens !== undefined) {
-      span.setAttribute(GenAI.USAGE_CACHED_INPUT_TOKENS, usage.cachedTokens);
-    }
-    if (usage.cacheWriteTokens !== undefined) {
-      span.setAttribute(GenAI.USAGE_CACHE_WRITE_TOKENS, usage.cacheWriteTokens);
-    }
-    if (usage.reasoningTokens !== undefined) {
-      span.setAttribute(GenAI.USAGE_REASONING_TOKENS, usage.reasoningTokens);
-    }
+    setUsageAttributes(span, usage);
     if (cost !== undefined) {
       span.setAttribute(GenAI.COST, cost);
     }

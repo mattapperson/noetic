@@ -12,7 +12,7 @@ import {
   NoeticConfigError,
   NoeticErrorImpl,
 } from '@noetic-tools/types';
-import { GenAI, NoeticAttr } from '../observability/genai-attributes';
+import { GenAI, NoeticAttr, setUsageAttributes } from '../observability/genai-attributes';
 import { emitOn } from '../runtime/broadcaster-utils';
 import type { DrainBill } from '../runtime/drain';
 import { drainsOf } from '../runtime/drain';
@@ -539,8 +539,7 @@ function stampSpan({
   answers: Record<string, DecideAnswer>;
 }): void {
   span.setAttribute(GenAI.REQUEST_MODEL, response.modelId);
-  span.setAttribute(GenAI.USAGE_INPUT_TOKENS, response.usage.inputTokens);
-  span.setAttribute(GenAI.USAGE_OUTPUT_TOKENS, response.usage.outputTokens);
+  setUsageAttributes(span, response.usage);
   if (response.cost !== undefined) {
     span.setAttribute(GenAI.COST, response.cost);
   }
