@@ -31,7 +31,7 @@ import { z } from 'zod';
 import { isFunctionCall } from '../interpreter/typeguards';
 import type { StepLedger } from '../runtime/durable/step-ledger';
 import { hashStepInput } from '../runtime/durable/step-ledger';
-import type { ToolCallResult } from '../runtime/tool-call';
+import type { ToolCallResult } from '../runtime/tool-call-result';
 import type { Bill } from './call-spend';
 import { noBill } from './call-spend';
 import { ContextImpl } from './deps/runtime';

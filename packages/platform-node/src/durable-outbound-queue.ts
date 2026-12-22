@@ -151,6 +151,27 @@ function parseSeqFromFrameKey(key: string, socketId: string): number | null {
   return seq;
 }
 
+/** One persisted frame's place: its seq, and the key it is stored under. */
+interface StoredFrame {
+  readonly seq: number;
+  readonly key: string;
+}
+
+/** The frames among a `storage.list` of the queue's frame prefix. */
+function framesIn(keys: ReadonlyArray<string>, socketId: string): StoredFrame[] {
+  const frames: StoredFrame[] = [];
+  for (const key of keys) {
+    const seq = parseSeqFromFrameKey(key, socketId);
+    if (seq !== null) {
+      frames.push({
+        seq,
+        key,
+      });
+    }
+  }
+  return frames;
+}
+
 function isString(value: unknown): value is string {
   return typeof value === 'string';
 }
@@ -181,11 +202,8 @@ export async function createDurableOutboundQueue(
 
   // Recover any frame that was persisted before a meta-flush crash.
   const existingKeys = await storage.list(framePrefix);
-  for (const key of existingKeys) {
-    const seq = parseSeqFromFrameKey(key, socketId);
-    if (seq !== null && seq > headSeq) {
-      headSeq = seq;
-    }
+  for (const { seq } of framesIn(existingKeys, socketId)) {
+    headSeq = Math.max(headSeq, seq);
   }
 
   /** Serialize mutating ops so `append`, `ackUpTo`, and `clear` never interleave. */
@@ -224,27 +242,16 @@ export async function createDurableOutboundQueue(
 
   async function frameRange(startSeq: number): Promise<ReadonlyArray<DurableFrameEntry>> {
     const keys = await storage.list(framePrefix);
-    const pairs: Array<{
-      seq: number;
-      key: string;
-    }> = [];
-    for (const key of keys) {
-      const seq = parseSeqFromFrameKey(key, socketId);
-      if (seq === null || seq < startSeq) {
+    const frames = framesIn(keys, socketId).sort((a, b) => a.seq - b.seq);
+    const out: DurableFrameEntry[] = [];
+    for (const { seq, key } of frames) {
+      if (seq < startSeq) {
         continue;
       }
-      pairs.push({
-        seq,
-        key,
-      });
-    }
-    pairs.sort((a, b) => a.seq - b.seq);
-    const out: DurableFrameEntry[] = [];
-    for (const pair of pairs) {
-      const raw = await storage.get<unknown>(pair.key);
+      const raw = await storage.get<unknown>(key);
       if (isString(raw)) {
         out.push({
-          seq: pair.seq,
+          seq,
           frame: raw,
         });
       }
@@ -267,11 +274,7 @@ export async function createDurableOutboundQueue(
       // so a failed delete or crash leaves `lastAckedSeq` unadvanced and a
       // repeated `ackUpTo` retries instead of returning early.
       const keys = await storage.list(framePrefix);
-      for (const key of keys) {
-        const seq = parseSeqFromFrameKey(key, socketId);
-        if (seq === null) {
-          continue;
-        }
+      for (const { seq, key } of framesIn(keys, socketId)) {
         if (seq <= effective) {
           await storage.delete(key);
         }
@@ -296,14 +299,7 @@ export async function createDurableOutboundQueue(
 
   async function queueSize(): Promise<number> {
     const keys = await storage.list(framePrefix);
-    let count = 0;
-    for (const key of keys) {
-      const seq = parseSeqFromFrameKey(key, socketId);
-      if (seq !== null && seq > lastAckedSeq) {
-        count += 1;
-      }
-    }
-    return count;
+    return framesIn(keys, socketId).filter((stored) => stored.seq > lastAckedSeq).length;
   }
 
   return {

@@ -24,7 +24,7 @@
 import type { Context } from '@noetic-tools/core';
 import type { UiDocument } from '@noetic-tools/openui';
 import { serializeAssignment } from '@noetic-tools/openui';
-import { createStaysHarness, stays } from './agent';
+import { createStaysHarness, stays } from './listing-agent';
 
 const PORT = Number(process.env.PORT ?? 8787);
 

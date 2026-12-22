@@ -11,8 +11,8 @@ import type { StorageAdapter } from '@noetic-tools/context';
 import type { ArtifactStore, Item, NoeticError, StepMeta } from '@noetic-tools/types';
 import { frameworkCast, NoeticConfigError, NoeticErrorImpl } from '@noetic-tools/types';
 import { z } from 'zod';
+import { hashText } from '../../util/hash-text';
 import { isBeneath } from './parking';
-import { hashText } from './step-ledger';
 
 //#region Public Types
 
@@ -271,66 +271,82 @@ export function fingerprintRequest(canonical: unknown): string {
   return hashText(json);
 }
 
-/** Structural deep equality covering `Map`, `Set`, `Date`, typed arrays, arrays, and plain objects. */
-export function deepEqualStructural(a: unknown, b: unknown): boolean {
-  if (Object.is(a, b)) {
-    return true;
+/**
+ * Compares two objects when either is of the kind it covers, or returns undefined
+ * when neither is. Two objects of different kinds are never equal.
+ */
+type KindEquality = (a: object, b: object) => boolean | undefined;
+
+function equalDates(a: object, b: object): boolean | undefined {
+  if (!(a instanceof Date && b instanceof Date)) {
+    return a instanceof Date || b instanceof Date ? false : undefined;
   }
-  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') {
+  return Object.is(a.getTime(), b.getTime());
+}
+
+function equalMaps(a: object, b: object): boolean | undefined {
+  if (!(a instanceof Map && b instanceof Map)) {
+    return a instanceof Map || b instanceof Map ? false : undefined;
+  }
+  if (a.size !== b.size) {
     return false;
   }
-  if (a instanceof Date || b instanceof Date) {
-    return a instanceof Date && b instanceof Date && Object.is(a.getTime(), b.getTime());
-  }
-  if (a instanceof Map || b instanceof Map) {
-    if (!(a instanceof Map && b instanceof Map) || a.size !== b.size) {
+  for (const [k, v] of a) {
+    if (!b.has(k) || !deepEqualStructural(v, b.get(k))) {
       return false;
     }
-    for (const [k, v] of a) {
-      if (!b.has(k) || !deepEqualStructural(v, b.get(k))) {
-        return false;
-      }
-    }
-    return true;
   }
-  if (a instanceof Set || b instanceof Set) {
-    if (!(a instanceof Set && b instanceof Set) || a.size !== b.size) {
+  return true;
+}
+
+function equalSets(a: object, b: object): boolean | undefined {
+  if (!(a instanceof Set && b instanceof Set)) {
+    return a instanceof Set || b instanceof Set ? false : undefined;
+  }
+  if (a.size !== b.size) {
+    return false;
+  }
+  for (const v of a) {
+    if (!b.has(v)) {
       return false;
     }
-    for (const v of a) {
-      if (!b.has(v)) {
-        return false;
-      }
-    }
-    return true;
   }
-  if (ArrayBuffer.isView(a) || ArrayBuffer.isView(b)) {
-    if (!ArrayBuffer.isView(a) || !ArrayBuffer.isView(b)) {
+  return true;
+}
+
+function equalBytes(a: object, b: object): boolean | undefined {
+  if (!(ArrayBuffer.isView(a) && ArrayBuffer.isView(b))) {
+    return ArrayBuffer.isView(a) || ArrayBuffer.isView(b) ? false : undefined;
+  }
+  if (a.byteLength !== b.byteLength) {
+    return false;
+  }
+  const va = new Uint8Array(a.buffer, a.byteOffset, a.byteLength);
+  const vb = new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
+  for (let i = 0; i < va.length; i++) {
+    if (va[i] !== vb[i]) {
       return false;
     }
-    if (a.byteLength !== b.byteLength) {
+  }
+  return true;
+}
+
+function equalArrays(a: object, b: object): boolean | undefined {
+  if (!(Array.isArray(a) && Array.isArray(b))) {
+    return Array.isArray(a) || Array.isArray(b) ? false : undefined;
+  }
+  if (a.length !== b.length) {
+    return false;
+  }
+  for (let i = 0; i < a.length; i++) {
+    if (!deepEqualStructural(a[i], b[i])) {
       return false;
     }
-    const va = new Uint8Array(a.buffer, a.byteOffset, a.byteLength);
-    const vb = new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
-    for (let i = 0; i < va.length; i++) {
-      if (va[i] !== vb[i]) {
-        return false;
-      }
-    }
-    return true;
   }
-  if (Array.isArray(a) || Array.isArray(b)) {
-    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) {
-      return false;
-    }
-    for (let i = 0; i < a.length; i++) {
-      if (!deepEqualStructural(a[i], b[i])) {
-        return false;
-      }
-    }
-    return true;
-  }
+  return true;
+}
+
+function equalRecords(a: object, b: object): boolean {
   const ra = frameworkCast<Record<string, unknown>>(a);
   const rb = frameworkCast<Record<string, unknown>>(b);
   const keysA = Object.keys(ra);
@@ -347,6 +363,31 @@ export function deepEqualStructural(a: unknown, b: unknown): boolean {
     }
   }
   return true;
+}
+
+const KindEqualities: ReadonlyArray<KindEquality> = [
+  equalDates,
+  equalMaps,
+  equalSets,
+  equalBytes,
+  equalArrays,
+];
+
+/** Structural deep equality covering `Map`, `Set`, `Date`, typed arrays, arrays, and plain objects. */
+export function deepEqualStructural(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) {
+    return true;
+  }
+  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') {
+    return false;
+  }
+  for (const equalKind of KindEqualities) {
+    const equal = equalKind(a, b);
+    if (equal !== undefined) {
+      return equal;
+    }
+  }
+  return equalRecords(a, b);
 }
 
 //#endregion
@@ -926,39 +967,11 @@ export class CassetteTurnSession {
       throw this.latchedStrictError;
     }
     if (this.strict) {
-      if (this.recorded) {
-        const unread: string[] = [];
-        for (const path of Object.keys(this.recorded.entries)) {
-          if (!this.readPaths.has(path)) {
-            unread.push(path);
-          }
-        }
-        if (unread.length > 0) {
-          throw this.latchStrict(
-            replayDivergedError({
-              threadId: this.threadId,
-              reason: 'unconsumed_entries',
-              diff: {
-                expected: unread.sort(),
-                actual: [],
-              },
-            }),
-          );
-        }
-      }
+      this.requireFullyRead();
       return;
     }
 
-    // Check if any recorded entry was unconsumed even without a miss (e.g. step deleted).
-    if (this.recorded) {
-      for (const path of Object.keys(this.recorded.entries)) {
-        if (!this.readPaths.has(path)) {
-          this.draft.delete(path);
-          this.dirty = true;
-          this.diverged = true;
-        }
-      }
-    }
+    this.dropUnread();
 
     if (!this.dirty && this.pendingBlobs.size === 0 && this.pendingEmbeds.size === 0) {
       return;
@@ -995,6 +1008,37 @@ export class CassetteTurnSession {
       doc,
       diverged: this.diverged,
     });
+  }
+
+  /** Paths of the recorded entries this turn never read. */
+  private unreadPaths(): string[] {
+    return Object.keys(this.recorded?.entries ?? {}).filter((path) => !this.readPaths.has(path));
+  }
+
+  private requireFullyRead(): void {
+    const unread = this.unreadPaths();
+    if (unread.length === 0) {
+      return;
+    }
+    throw this.latchStrict(
+      replayDivergedError({
+        threadId: this.threadId,
+        reason: 'unconsumed_entries',
+        diff: {
+          expected: unread.sort(),
+          actual: [],
+        },
+      }),
+    );
+  }
+
+  /** A recorded entry can go unread without a miss (e.g. its step was deleted). */
+  private dropUnread(): void {
+    for (const path of this.unreadPaths()) {
+      this.draft.delete(path);
+      this.dirty = true;
+      this.diverged = true;
+    }
   }
 }
 
@@ -1412,7 +1456,7 @@ export class CassetteManager {
   }
 
   /**
-   * Called from `harness.close()` after draining non-held sessions and `pendingRootDone`:
+   * Called from `harness.close()` after draining non-held sessions and pending root runs:
    * rethrows any unobserved strict error and checks for unconsumed trailing turns.
    */
   async verifyStrictClose(): Promise<void> {

@@ -10,7 +10,7 @@ import { flowSourceOf } from '../builders/flow-source';
 import { paramUses } from '../builders/workflow-params';
 import type { WorkflowSource } from '../builders/workflow-source';
 import { stepChildren } from '../interpreter/step-walk';
-import { hashText } from '../runtime/durable/step-ledger';
+import { hashText } from '../util/hash-text';
 
 //#region Helpers
 

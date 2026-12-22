@@ -210,6 +210,26 @@ export interface TurnError {
 
 //#region Turn execution
 
+/** Announce the turn, able to name the step's tools and to stop the agent's subagents. */
+function beginTurn(
+  bridge: AcpEventBridge,
+  session: AcpSession,
+  tools: AcpToolRunner | undefined,
+): void {
+  if (tools) {
+    bridge.nameToolCalls(
+      (title: string) => tools.wireNameOf(title),
+      (wireName, input) => tools.identityOf(wireName, input),
+    );
+  }
+  bridge.begin();
+  bridge.announceSettings(session);
+  const cancelChild = session.cancelChild?.bind(session);
+  if (cancelChild) {
+    bridge.offerChildStops(cancelChild);
+  }
+}
+
 /**
  * One agent turn: prompt, wait for every bridged call the turn started, and
  * fold the bridge's records into the turn's items.
@@ -236,18 +256,7 @@ export async function runTurn<TContext, I, O>(params: {
   collect?: boolean;
 }): Promise<AcpTurnResult> {
   const { step, baseCtx, session, bridge, tools, turnError } = params;
-  if (tools) {
-    bridge.nameToolCalls(
-      (title: string) => tools.wireNameOf(title),
-      (wireName, input) => tools.identityOf(wireName, input),
-    );
-  }
-  bridge.begin();
-  bridge.announceSettings(session);
-  const cancelChild = session.cancelChild?.bind(session);
-  if (cancelChild) {
-    bridge.offerChildStops(cancelChild);
-  }
+  beginTurn(bridge, session, tools);
   let result: AcpTurnResult;
   let sent = false;
   try {

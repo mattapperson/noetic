@@ -1,5 +1,6 @@
 import type { ItemSchemaRegistry, NoeticConfigError } from '@noetic-tools/types';
 import { frameworkCast } from '@noetic-tools/types';
+import { setHarnessInternals } from '../util/harness-internals';
 import { callDecide, decisionsServerUrl } from './decide-call';
 import { HTTPClient, OpenRouter, OpenRouterSdk } from './deps/adapters';
 import { someStep } from './deps/interpreter';
@@ -14,6 +15,7 @@ import {
   fingerprintRequest,
   handleCassetteMiss,
   isCassetteTainted,
+  replayDivergedError,
   stepIdFromCassettePath,
 } from './deps/runtime';
 import type {
@@ -30,7 +32,7 @@ import type {
   TraceExporter,
 } from './deps/types';
 import type { ExtractClient, ExtractSource } from './extract-call';
-import { callExtract, missingExtractKey } from './extract-call';
+import { callExtract, missingExtractKey, planExtract } from './extract-call';
 import { AgentHarnessModelCaller, noLlmProviderError } from './model-call';
 import type { Spend } from './spend';
 import { DISPATCH_HEADER, GENERATION_HEADER } from './spend';
@@ -57,6 +59,10 @@ type ClientOptions = NonNullable<ConstructorParameters<typeof OpenRouter>[0]>;
 
 /** What the harness's model gateway is built from. */
 export interface LlmGatewayOptions {
+  /** The harness whose steps extract through this gateway. */
+  harness: object;
+  /** Whether a call outside a cassette turn is refused (spec 39). */
+  strictCassette: boolean;
   agentName: string;
   providerConfig?: LlmProviderConfig;
   contextCache?: ContextCacheConfig;
@@ -287,6 +293,12 @@ export class LlmGateway {
       options.callModelOverride && !this.extractClient ? undefined : resolved,
       http,
     );
+    setHarnessInternals(options.harness, {
+      planExtract: (ctx: Context, stepId: string) =>
+        planExtract(ctx, stepId, this.extractClient !== undefined),
+      extract: (stepId: string, source: ExtractSource, ctx: Context) =>
+        this.extract(stepId, source, ctx),
+    });
   }
 
   callModel(request: CallModelRequest, host: ModelCallHost): Promise<LLMResponse> {
@@ -302,11 +314,13 @@ export class LlmGateway {
     }).callModel(request);
   }
 
-  get canExtract(): boolean {
-    return this.extractClient !== undefined;
-  }
-
-  extract(stepId: string, source: ExtractSource, ctx: Context) {
+  private extract(stepId: string, source: ExtractSource, ctx: Context) {
+    if (this.#options.strictCassette && !cassetteTurnOf(ctx)) {
+      throw replayDivergedError({
+        threadId: ctx.threadId,
+        reason: 'live_call_blocked',
+      });
+    }
     return callExtract({
       stepId,
       source,

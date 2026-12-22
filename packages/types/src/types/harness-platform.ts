@@ -1,6 +1,6 @@
 import type { AdapterConfig, AdapterSet } from './adapter-set';
 import { adapterSet } from './adapter-set';
-import type { CwdState } from './context';
+import type { CwdState } from './cwd-state';
 import type { FsAdapter } from './fs-adapter';
 import type { ShellAdapter } from './shell-adapter';
 import type { SubprocessAdapter } from './subprocess-adapter';

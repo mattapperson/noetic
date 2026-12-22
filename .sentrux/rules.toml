@@ -16,24 +16,17 @@
 # do not add exact file-name carve-outs.
 
 [constraints]
-# sentrux 0.5.7 reports 1 "cycle": a single strongly-connected component of
-# 121 files spanning examples/openui-airbnb, packages/core, packages/context,
-# packages/openui, and packages/types. That is the whole barrel-exporting
-# graph collapsed into one component, not a real cycle — an independent
-# file-level SCC pass over the same import graph finds none, and the DSM
-# shows clean layering. (The component's membership has changed as packages
-# moved — it previously named code-agent/lsp ↔ tools/node-factory — but the
-# artifact is the same.) Accept 1 until upstream SCC detection is fixed;
-# a genuinely new cycle still fails, since any value above this ceiling does.
+# The one cycle is the type-only recursion in packages/types: a Context has a
+# harness, a harness runs Steps, and a Step takes a Context. Merging those files
+# or loosening the types would be worse than the cycle. Anything above 1 is new.
+#
+# sentrux resolves an unknown package by its last path segment, so it reads
+# `@openrouter/agent` as any `agent.ts` in the repo. An example file of that name
+# once joined core, context, openui and types into one false cycle that hid the
+# real ones, so name no file `agent.ts`.
 max_cycles = 1
 max_coupling = "B"
-# Pre-existing on `main` before this refactor — `main`'s `sentrux check`
-# has been failing this rule at cc=29 (see the `createLocalSubprocessAdapter`
-# function in what is now `packages/platform-node/src/local-subprocess-adapter.ts`,
-# unchanged across the move). Raising to 29 acknowledges the debt
-# rather than hiding it; the function is on the list for a follow-up
-# refactor that extracts the dispatch table.
-max_cc = 29
+max_cc = 15
 no_god_files = true
 
 # ─────────────────────────────────────────────────────────────────────────────

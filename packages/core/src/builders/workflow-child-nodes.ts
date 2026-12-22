@@ -1,7 +1,7 @@
 /**
  * Hydrators for the JSON workflow nodes that run their children as child
- * executions: `inParallel` (static and fan-out paths), `spawn`, `withContext`,
- * and `subflow` (a named or inline sub-document).
+ * executions: `sequence`, `inParallel` (static and fan-out paths), `spawn`,
+ * `withContext`, and `subflow` (a named or inline sub-document).
  */
 
 import type { ContextData, ContextLayer } from '@noetic-tools/context';
@@ -25,18 +25,47 @@ import type {
   WorkflowDocument,
   WorkflowNode,
 } from '../schemas/workflow';
+import { shorthandStepId, stepEntryToNode } from '../schemas/workflow';
 import { inParallel } from './control-flow-builders';
 import { outputText } from './output-text';
 import { withContext } from './provide-builder';
 import { spawn } from './spawn-builder';
 import { runCode } from './step-builders';
-import { checkManifestName, namedSubprocess } from './workflow-connection-nodes';
+import { checkManifestName } from './workflow-connection-nodes';
 import { documentScope } from './workflow-custom-items';
-import type { HydrationContext } from './workflow-hydrator';
-import { hydrateNode } from './workflow-hydrator';
+import type { HydrationContext } from './workflow-hydration';
+import { hydrateNode } from './workflow-hydration';
 import { fromParam, paramFor } from './workflow-params';
+import { namedSubprocess } from './workflow-subprocess-nodes';
 
 //#region Child-Execution Node Hydrators
+
+export function hydrateSequenceNode(
+  node: WorkflowNode,
+  ctx: HydrationContext,
+): Step<ContextData, string, string> {
+  if (node.kind !== 'sequence') {
+    return frameworkCast(undefined);
+  }
+
+  const children = node.steps.map((s, i) =>
+    hydrateNode(stepEntryToNode(s, shorthandStepId(node.id, i)), ctx),
+  );
+
+  return frameworkCast(
+    runCode({
+      id: node.id,
+      execute: async (input: string, execCtx: Context) => {
+        let current: unknown = input;
+        for (const child of children) {
+          const childInput = outputText(current);
+          current = await ctx.executeStep(child, childInput, execCtx);
+        }
+        return outputText(current);
+      },
+    }),
+  );
+}
 
 export function hydrateInParallelNode(
   node: WorkflowNode,

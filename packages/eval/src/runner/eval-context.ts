@@ -2,8 +2,8 @@ import type { Step } from '@noetic-tools/core';
 import { AgentHarness, InMemoryExporter } from '@noetic-tools/core';
 
 import type { EvalSuiteOptions, ScoreResult } from '../types/eval';
+import type { EvalExecution, ScorerFn } from '../types/scorer';
 import { resolveEnvLlm } from '../utils/env-llm';
-import type { EvalExecution, ScorerFn } from './eval-execution';
 
 //#region Types
 

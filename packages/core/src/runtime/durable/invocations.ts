@@ -2,7 +2,7 @@ import type { Item, StorageGuard } from '@noetic-tools/types';
 import { realHarnessOf } from '@noetic-tools/types';
 import { Panic, Result, TaggedError } from 'better-result';
 import { jsonDigest } from '../../util/json';
-import type { Invocation, SessionRecord, SessionStore } from './session-store';
+import type { Invocation, SessionRecord, SessionStore, StoredSession } from './session-store';
 
 const PREFIX = 'noetic:context:v1:';
 
@@ -262,22 +262,15 @@ export class ContextInvocations {
             catch: storageError,
           }),
         );
-        if (ticket.until !== undefined && this.now() >= ticket.until) {
-          return refused('stale');
-        }
-        if (record?.retired) {
-          return refused('retired');
-        }
-        if (raw !== null && !record) {
-          return refused('unavailable');
-        }
-        if (record && !isPeer(record)) {
-          return refused('conflict');
-        }
         const invocations = record?.invocations ?? [];
         const prior = invocations.find((row) => row.id === ticket.id);
-        if (prior && ticket.fence < prior.fence) {
-          return refused('stale');
+        const reason = this.refusalOf(ticket, {
+          raw,
+          record,
+          prior,
+        });
+        if (reason) {
+          return refused(reason);
         }
         const next = yield* change(prior);
         const updated = {
@@ -310,6 +303,35 @@ export class ContextInvocations {
       }
       return refused('unavailable');
     }, this);
+  }
+
+  /** Why `ticket` may not change the thread as it was just read, if it may not. */
+  private refusalOf(
+    ticket: InvocationTicket,
+    {
+      raw,
+      record,
+      prior,
+    }: StoredSession & {
+      prior: Invocation | undefined;
+    },
+  ): InvocationError['reason'] | undefined {
+    if (ticket.until !== undefined && this.now() >= ticket.until) {
+      return 'stale';
+    }
+    if (record?.retired) {
+      return 'retired';
+    }
+    if (raw !== null && !record) {
+      return 'unavailable';
+    }
+    if (record && !isPeer(record)) {
+      return 'conflict';
+    }
+    if (prior && ticket.fence < prior.fence) {
+      return 'stale';
+    }
+    return undefined;
   }
 }
 

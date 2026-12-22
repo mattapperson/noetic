@@ -34,8 +34,8 @@ import { conditional } from './control-flow-builders';
 import { decide, routeSwitch } from './decide-builders';
 import { schedule } from './every';
 import { loop } from './loop-builder';
-import type { HydrationContext } from './workflow-hydrator';
-import { bindingsFor, documentScopeOf, hydrateNode } from './workflow-hydrator';
+import type { HydrationContext } from './workflow-hydration';
+import { bindingsFor, documentScopeOf, hydrateNode } from './workflow-hydration';
 import {
   emitOption,
   fromParam,

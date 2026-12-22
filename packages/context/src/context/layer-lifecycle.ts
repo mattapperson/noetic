@@ -26,9 +26,11 @@ import {
 } from '@noetic-tools/types';
 import { bindLayerStorage, canSetLayerState, snapshotLayerRead } from './exec-context-factory';
 import { callHook, traceSkipped, withTimeout } from './hook-call';
+import { mostRestrictive } from './most-restrictive';
 import type { LiveChild } from './parent-updates';
 import { createLiveChildren } from './parent-updates';
-import { createScopedStorage, resolveScopeKey } from './scope';
+import { resolveScopeKey } from './scope';
+import { createScopedStorage } from './scoped-storage';
 
 //#region Types
 
@@ -523,35 +525,6 @@ function markRecallStale(
 }
 
 //#endregion
-
-export function mostRestrictive(decisions: SteeringDecision[]): SteeringDecision {
-  const guidances: string[] = [];
-
-  let hasGuide = false;
-  for (const d of decisions) {
-    if (d.action === SteeringAction.Deny) {
-      return d;
-    }
-    if (d.action === SteeringAction.Guide) {
-      hasGuide = true;
-      // Collect every non-empty guidance — a guidance-less Guide must never
-      // overwrite/drop guidance carried by another Guide.
-      if (d.guidance) {
-        guidances.push(d.guidance);
-      }
-    }
-  }
-
-  if (!hasGuide) {
-    return {
-      action: SteeringAction.Allow,
-    };
-  }
-  return {
-    action: SteeringAction.Guide,
-    guidance: guidances.length > 0 ? guidances.join('\n') : undefined,
-  };
-}
 
 function layerItemSchemas(
   layer: ContextLayer,

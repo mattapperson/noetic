@@ -10,20 +10,6 @@ import { frameworkCast, isNoeticError, NoeticErrorImpl } from '@noetic-tools/typ
 import { sameInstance } from '../connections/durability';
 import type { ConnectionCaller, GatedCallOptions } from '../connections/registry-types';
 import { ContextImpl } from '../runtime/context-impl';
-import {
-  artifactsOf,
-  cassetteCollectorOf,
-  cassettePathOf,
-  cassetteTurnOf,
-  handleCassetteMiss,
-  isCassetteTainted,
-} from '../runtime/durable/cassette-helpers';
-import {
-  canonicalizeValue,
-  fingerprintRequest,
-  persistBlobsInValue,
-  restoreBlobsInValue,
-} from '../runtime/durable/cassette-policy';
 import { hashStepInput } from '../runtime/durable/step-ledger';
 import type { PendingEntry, StepConnection } from './connection-steps';
 import {
@@ -33,6 +19,12 @@ import {
   resolveStepConnection,
   signalOf,
 } from './connection-steps';
+import {
+  openStepCassette,
+  persistOutputBlobs,
+  recordOutput,
+  restoreOutputBlobs,
+} from './step-cassette';
 import { turnEndingIn } from './turn-ending';
 
 //#region Types
@@ -57,6 +49,14 @@ interface DocumentCallFields {
   }>;
 }
 
+/** One operation about to run, as compared with what an earlier attempt left on record. */
+interface CallRequest {
+  connection: StepConnection;
+  op: string;
+  argsHash: string | undefined;
+  info: ConnectionOperationInfo | undefined;
+}
+
 //#endregion
 
 //#region Helpers
@@ -72,13 +72,34 @@ async function resolveArgs<TContext, I, O>(
   return step.args ?? {};
 }
 
-function baseEntry(opts: {
-  connection: StepConnection;
-  stepId: string;
-  key: string;
-  prior: PendingEntry | undefined;
-}): PendingEntry {
-  const { connection, stepId, key, prior } = opts;
+/** True for an operation that must not run twice unasked. */
+function hasLastingEffect(info: ConnectionOperationInfo | undefined): boolean {
+  return info?.once === true || info?.effects === true;
+}
+
+/**
+ * An operation with a lasting effect marks its step: a turn resumed under another
+ * flow version will not throw that record away unasked (spec 23 § Versions).
+ */
+function noteLastingEffect(ctx: Context, info: ConnectionOperationInfo | undefined): void {
+  if (hasLastingEffect(info) && ctx instanceof ContextImpl) {
+    ctx.ledger?.noteEffect(ctx.currentDispatch()?.path);
+  }
+}
+
+/** The entry a call keeps from just before it is sent until its result is recorded. */
+function pendingCall(
+  { connection, op, argsHash, info }: CallRequest,
+  {
+    stepId,
+    key,
+    prior,
+  }: {
+    stepId: string;
+    key: string;
+    prior: PendingEntry | undefined;
+  },
+): PendingEntry {
   return {
     stepId,
     kind: 'call',
@@ -95,258 +116,100 @@ function baseEntry(opts: {
           leaseId: connection.resolved.lease.id,
         }
       : {}),
+    op,
+    argsHash,
+    effect: hasLastingEffect(info),
   };
 }
 
-//#endregion
+/** How far a call has got: what is on record of it, and whether it only waits by now. */
+class CallProgress {
+  /** True from just before the call is sent, unless the provider definitely refused it. */
+  sent = false;
+  private endWait: (() => void) | undefined;
 
-//#region Public API
+  constructor(
+    private readonly ctx: Context,
+    private readonly saved: {
+      pending: StepConnection['pending'];
+      entry: PendingEntry;
+    },
+    /** The long operation this call waits for, once the provider has named it. */
+    public taskId: string | undefined,
+  ) {}
 
-/**
- * Executes a `call` step and returns the operation's output.
- *
- * @throws `NoeticConfigError` `CONNECTION_UNKNOWN`, `CONNECTION_UNSATISFIED`, `CONNECTION_NOT_ALLOWED` or `CONNECTION_INVALID` from resolution.
- * @throws `NoeticErrorImpl` `steering_denied` when a gate refuses, or `connection_failed`, `connection_unavailable`, `connection_ref_invalid`, `connection_secret_refused`, `connection_input_required`, `connection_resume_refused`.
- */
-export async function executeCall<TContext, I, O>(
-  step: StepCall<TContext, I, O>,
-  input: I,
-  ctx: Context<TContext>,
-  options: ExecuteCallOptions,
-): Promise<O> {
-  const baseCtx = frameworkCast<Context>(ctx);
-  const target = await evaluateTarget(step.connection, input, ctx, step.id);
-  const args = await resolveArgs(step, input, ctx);
-  const turn = cassetteTurnOf(baseCtx);
-  const collector = cassetteCollectorOf(baseCtx);
-  const targetName = target.name;
-  const stepPath = cassettePathOf(baseCtx);
-  const cassettePath = stepPath ? `${stepPath}/call` : 'call';
-  const cassetteActive = turn !== undefined && collector === undefined;
-  const canonicalReq = cassetteActive
-    ? canonicalizeValue({
-        connection: targetName,
-        op: step.op,
-        args,
-      })
-    : undefined;
-
-  if (collector && targetName) {
-    collector.connections.add(targetName);
-  }
-  if (cassetteActive) {
-    const lookup = turn.lookup({
-      path: cassettePath,
-      stepId: step.id,
-      kind: 'call',
-      request: canonicalReq,
-      tainted: isCassetteTainted(baseCtx),
-    });
-    if (lookup.hit) {
-      await restoreBlobsInValue({
-        storage: turn.manager.storage,
-        artifacts: artifactsOf(baseCtx.harness),
-        threadId: turn.threadId,
-        value: lookup.entry.output,
-      });
-      return frameworkCast<O>(lookup.entry.output);
-    }
-    handleCassetteMiss({
-      turn,
-      ctx: baseCtx,
-      path: cassettePath,
-      stepId: step.id,
-      reason: lookup.reason,
-      expected: lookup.expected,
-      actual: canonicalReq,
-      connections: [
-        targetName,
-      ],
-    });
-  } else if (turn && targetName) {
-    turn.checkStatefulPrefixGuard({
-      path: cassettePath,
-      stepId: step.id,
-      connection: targetName,
-    });
+  async sending(): Promise<void> {
+    await this.saved.pending?.write(this.saved.entry);
+    this.sent = true;
   }
 
-  const connection = await resolveStepConnection({
-    ctx: baseCtx,
-    stepId: step.id,
-    target,
-    use: {
-      op: step.op,
-    },
-    ledgerKey: options.ledgerKey,
-  });
-  refuseWitnessAct(baseCtx, connection.resolved, step.op);
-  // An operation with a lasting effect marks its step: a turn resumed under another
-  // flow version will not throw that record away unasked (spec 23 § Versions).
-  const info = connection.resolved.manifest.operations[step.op];
-  if ((info?.once || info?.effects) && baseCtx instanceof ContextImpl) {
-    baseCtx.ledger?.noteEffect(baseCtx.currentDispatch()?.path);
+  async refused(): Promise<void> {
+    await this.saved.pending?.clear();
+    this.sent = false;
   }
-  const signal = signalOf(baseCtx);
-  const argsHash = hashStepInput(args);
-  const effect = info?.once === true || info?.effects === true;
-  const pending = connection.pending;
-  const unknown = (key: string, retry?: 'same-key' | 'task') =>
-    new NoeticErrorImpl({
-      kind: 'connection_outcome_unknown',
-      connection: connection.resolved.name,
-      op: step.op,
-      key,
-      retry,
+
+  async taskStarted(taskId: string): Promise<void> {
+    await this.saved.pending?.write({
+      ...this.saved.entry,
+      taskId,
     });
-  const prior = await reconcilePending(connection, signal, {
-    ctx: baseCtx,
-    check: (saved) => {
-      if (pending?.unreadable) {
-        throw unknown(connection.idempotencyKey);
-      }
-      if (
-        saved &&
-        (effect || saved.effect) &&
-        !canResume({
-          saved,
-          connection,
-          op: step.op,
-          argsHash,
-          info,
-        })
-      ) {
-        throw unknown(saved.key);
-      }
-    },
-  });
-  const key = prior?.key ?? connection.idempotencyKey;
-  const entry = {
-    ...baseEntry({
-      connection,
-      stepId: step.id,
-      key,
-      prior,
-    }),
-    op: step.op,
-    argsHash,
-    effect,
-  };
-  let sent = false;
-  let knownTask = prior?.taskId;
-  options.onRecorded(async (stored) => {
-    if (stored) {
-      await pending?.clear().catch(() => undefined);
-    }
-  });
-  const document = frameworkCast<DocumentCallFields>(step);
-  const callOptions: GatedCallOptions = {
-    signal,
-    caller: document._caller ?? 'step',
-    idempotencyKey: key,
-    stepId: step.id,
-    declaredOps: document._declaredOps ?? [
-      step.op,
-    ],
-    ...(document._documentSecrets
-      ? {
-          documentSecrets: document._documentSecrets,
-        }
-      : {}),
-    ctx: baseCtx,
-    beforeSend: async () => {
-      await pending?.write(entry);
-      sent = true;
-    },
-    onRefused: async () => {
-      await pending?.clear();
-      sent = false;
-    },
-    onTaskStarted: async (taskId) => {
-      await pending?.write({
-        ...entry,
-        taskId,
-      });
-      knownTask = taskId;
-      markWaiting();
-    },
-  };
-  // Once the long operation has an id on record the step only waits for it, and a
-  // parked turn can come back for it (spec 23 § Parked turns).
-  let stopWaiting: (() => void) | undefined;
-  const markWaiting = (): void => {
-    if (stopWaiting || !(baseCtx instanceof ContextImpl) || !connection.pending) {
+    this.taskId = taskId;
+    this.markWaiting();
+  }
+
+  /**
+   * Once the long operation has an id on record the step only waits for it, and a
+   * parked turn can come back for it (spec 23 § Parked turns).
+   */
+  markWaiting(): void {
+    if (this.endWait || !(this.ctx instanceof ContextImpl) || !this.saved.pending) {
       return;
     }
-    stopWaiting = baseCtx.ledger?.parking.wait(
-      baseCtx.currentDispatch()?.path,
+    this.endWait = this.ctx.ledger?.parking.wait(
+      this.ctx.currentDispatch()?.path,
       Number.POSITIVE_INFINITY,
     );
-  };
-  if (prior?.taskId) {
-    markWaiting();
   }
-  // A previous attempt's long operation is waited on, not started again (spec 35 § Durability).
-  let output: unknown;
-  try {
-    output =
-      prior?.taskId && connection.resolved.awaitTask
-        ? await connection.resolved.awaitTask(prior.taskId, step.op, callOptions)
-        : await connection.resolved.call(step.op, args, callOptions);
-  } catch (error) {
-    const retryWrite = pending !== undefined && info?.once === true && argsHash !== undefined;
-    throw callFailure({
-      error,
-      key,
-      unknown,
-      knowsTask: knownTask !== undefined,
-      hasPending: pending !== undefined,
-      writeSent: sent && effect,
-      retryWrite,
-      aborted: signal.aborted,
-    });
-  } finally {
-    stopWaiting?.();
+
+  stopWaiting(): void {
+    this.endWait?.();
   }
-  if (cassetteActive) {
-    const blobRes = await persistBlobsInValue({
-      turn,
-      artifacts: artifactsOf(baseCtx.harness),
-      value: output,
-    });
-    if (!blobRes.sensitive) {
-      turn.record({
-        path: cassettePath,
-        stepId: step.id,
-        kind: 'call',
-        request: canonicalReq,
-        requestHash: fingerprintRequest(canonicalReq),
-        output,
-        ...(effect && {
-          effect: true,
-        }),
-        connections: [
-          connection.resolved.name,
-        ],
-      });
-    }
-  }
-  return frameworkCast<O>(output);
 }
 
-function canResume({
-  saved,
-  connection,
-  op,
-  argsHash,
-  info,
-}: {
-  saved: PendingEntry;
-  connection: StepConnection;
-  op: string;
-  argsHash: string | undefined;
-  info: ConnectionOperationInfo | undefined;
-}): boolean {
+function unknownOutcome(
+  { connection, op }: CallRequest,
+  key: string,
+  retry?: 'same-key' | 'task',
+): NoeticErrorImpl {
+  return new NoeticErrorImpl({
+    kind: 'connection_outcome_unknown',
+    connection: connection.resolved.name,
+    op,
+    key,
+    retry,
+  });
+}
+
+/**
+ * Checks what an earlier attempt left on record of this call.
+ *
+ * @throws `NoeticErrorImpl` `connection_outcome_unknown` when it may have acted and cannot be picked up.
+ */
+function assertResumable(request: CallRequest, saved: PendingEntry | undefined): void {
+  const { connection, info } = request;
+  if (connection.pending?.unreadable) {
+    throw unknownOutcome(request, connection.idempotencyKey);
+  }
+  if (!saved) {
+    return;
+  }
+  const mayHaveActed = hasLastingEffect(info) || saved.effect;
+  if (mayHaveActed && !canResume(request, saved)) {
+    throw unknownOutcome(request, saved.key);
+  }
+}
+
+function canResume({ connection, op, argsHash, info }: CallRequest, saved: PendingEntry): boolean {
   const { resolved } = connection;
   if (saved.connection !== resolved.name) {
     return false;
@@ -368,39 +231,177 @@ function canResume({
   );
 }
 
+/** What to throw for a failed call: its own error, or that nobody knows whether it acted. */
 function callFailure({
   error,
   key,
-  unknown,
-  knowsTask,
-  hasPending,
-  writeSent,
-  retryWrite,
+  request,
+  progress,
   aborted,
 }: {
   error: unknown;
   key: string;
-  unknown(key: string, retry?: 'same-key' | 'task'): NoeticErrorImpl;
-  knowsTask: boolean;
-  hasPending: boolean;
-  writeSent: boolean;
-  retryWrite: boolean;
+  request: CallRequest;
+  progress: CallProgress;
   aborted: boolean;
 }): unknown {
+  const { connection, info, argsHash } = request;
   const failure = isNoeticError(error) ? error.noeticError : undefined;
   const code = failure?.kind === 'connection_failed' ? failure.error.code : undefined;
-  if (knowsTask && code === 'not_found') {
-    return unknown(key);
+  const hasTask = progress.taskId !== undefined;
+  if (hasTask && code === 'not_found') {
+    return unknownOutcome(request, key);
   }
   if (aborted || turnEndingIn(error)) {
     return error;
   }
-  if (knowsTask) {
+  if (hasTask) {
     return !failure || code === 'unavailable'
-      ? unknown(key, hasPending ? 'task' : undefined)
+      ? unknownOutcome(request, key, connection.pending ? 'task' : undefined)
       : error;
   }
-  return writeSent ? unknown(key, retryWrite ? 'same-key' : undefined) : error;
+  if (!progress.sent || !hasLastingEffect(info)) {
+    return error;
+  }
+  const canRetry =
+    connection.pending !== undefined && info?.once === true && argsHash !== undefined;
+  return unknownOutcome(request, key, canRetry ? 'same-key' : undefined);
+}
+
+//#endregion
+
+//#region Public API
+
+/**
+ * Executes a `call` step and returns the operation's output.
+ *
+ * @throws `NoeticConfigError` `CONNECTION_UNKNOWN`, `CONNECTION_UNSATISFIED`, `CONNECTION_NOT_ALLOWED` or `CONNECTION_INVALID` from resolution.
+ * @throws `NoeticErrorImpl` `steering_denied` when a gate refuses, or `connection_failed`, `connection_unavailable`, `connection_ref_invalid`, `connection_secret_refused`, `connection_input_required`, `connection_resume_refused`.
+ */
+export async function executeCall<TContext, I, O>(
+  step: StepCall<TContext, I, O>,
+  input: I,
+  ctx: Context<TContext>,
+  options: ExecuteCallOptions,
+): Promise<O> {
+  const baseCtx = frameworkCast<Context>(ctx);
+  const target = await evaluateTarget(step.connection, input, ctx, step.id);
+  const args = await resolveArgs(step, input, ctx);
+  const { cassette, recorded } = openStepCassette({
+    ctx: baseCtx,
+    stepId: step.id,
+    kind: 'call',
+    segment: 'call',
+    connections: [
+      target.name,
+    ],
+    request: {
+      connection: target.name,
+      op: step.op,
+      args,
+    },
+  });
+  if (cassette && recorded) {
+    await restoreOutputBlobs(cassette, recorded.output);
+    return frameworkCast<O>(recorded.output);
+  }
+
+  const connection = await resolveStepConnection({
+    ctx: baseCtx,
+    stepId: step.id,
+    target,
+    use: {
+      op: step.op,
+    },
+    ledgerKey: options.ledgerKey,
+  });
+  refuseWitnessAct(baseCtx, connection.resolved, step.op);
+  const info = connection.resolved.manifest.operations[step.op];
+  noteLastingEffect(baseCtx, info);
+  const signal = signalOf(baseCtx);
+  const request: CallRequest = {
+    connection,
+    op: step.op,
+    argsHash: hashStepInput(args),
+    info,
+  };
+  const prior = await reconcilePending(connection, signal, {
+    ctx: baseCtx,
+    check: (saved) => assertResumable(request, saved),
+  });
+  const key = prior?.key ?? connection.idempotencyKey;
+  const progress = new CallProgress(
+    baseCtx,
+    {
+      pending: connection.pending,
+      entry: pendingCall(request, {
+        stepId: step.id,
+        key,
+        prior,
+      }),
+    },
+    prior?.taskId,
+  );
+  options.onRecorded(async (stored) => {
+    if (stored) {
+      await connection.pending?.clear().catch(() => undefined);
+    }
+  });
+  const document = frameworkCast<DocumentCallFields>(step);
+  const callOptions: GatedCallOptions = {
+    signal,
+    caller: document._caller ?? 'step',
+    idempotencyKey: key,
+    stepId: step.id,
+    declaredOps: document._declaredOps ?? [
+      step.op,
+    ],
+    ...(document._documentSecrets
+      ? {
+          documentSecrets: document._documentSecrets,
+        }
+      : {}),
+    ctx: baseCtx,
+    beforeSend: () => progress.sending(),
+    onRefused: () => progress.refused(),
+    onTaskStarted: (taskId) => progress.taskStarted(taskId),
+  };
+  if (prior?.taskId) {
+    progress.markWaiting();
+  }
+  // A previous attempt's long operation is waited on, not started again (spec 35 § Durability).
+  let output: unknown;
+  try {
+    output =
+      prior?.taskId && connection.resolved.awaitTask
+        ? await connection.resolved.awaitTask(prior.taskId, step.op, callOptions)
+        : await connection.resolved.call(step.op, args, callOptions);
+  } catch (error) {
+    throw callFailure({
+      error,
+      key,
+      request,
+      progress,
+      aborted: signal.aborted,
+    });
+  } finally {
+    progress.stopWaiting();
+  }
+  if (cassette) {
+    const { sensitive } = await persistOutputBlobs(cassette, output);
+    if (!sensitive) {
+      recordOutput(cassette, {
+        output,
+        ...(hasLastingEffect(info) && {
+          effect: true,
+        }),
+        connections: [
+          connection.resolved.name,
+        ],
+      });
+    }
+  }
+  return frameworkCast<O>(output);
 }
 
 //#endregion

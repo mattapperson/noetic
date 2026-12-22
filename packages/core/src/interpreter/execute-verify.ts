@@ -28,25 +28,9 @@ import type { ResolvedConnection } from '../connections/registry-types';
 import { emitFrameworkEvent, getBroadcaster } from '../runtime/broadcaster-utils';
 import { ContextImpl } from '../runtime/context-impl';
 import {
-  artifactsOf,
-  cassetteCollectorOf,
-  cassettePathOf,
-  cassetteTurnOf,
-  collectCassetteSideChannels,
-  createCassetteToolCollector,
   enterSuppressedCassetteLane,
-  handleCassetteMiss,
-  hasCassetteStateMutated,
-  isCassetteTainted,
   reapplyCassetteSideChannels,
-  snapshotCassetteSideChannels,
 } from '../runtime/durable/cassette-helpers';
-import {
-  canonicalizeValue,
-  fingerprintRequest,
-  persistBlobsInValue,
-  restoreBlobsInValue,
-} from '../runtime/durable/cassette-policy';
 import type { ConnectionTargetInfo } from './connection-steps';
 import {
   connectionRegistryOf,
@@ -56,6 +40,15 @@ import {
   signalOf,
   withWitnessGuard,
 } from './connection-steps';
+import {
+  keepIfReplayable,
+  openStepCassette,
+  persistOutputBlobs,
+  recordWithSideChannels,
+  restoreOutputBlobs,
+  sideChannelsOf,
+  watchSideChannels,
+} from './step-cassette';
 import { isStepList, stepChildren } from './step-walk';
 import { participantOf, runAct, storeRun, verificationOf, verifyConnectionOf } from './verify-host';
 
@@ -317,6 +310,21 @@ function specOf(step: StepVerify<unknown, unknown, unknown>, id: string): Verify
   };
 }
 
+/** What a verify asks, as its cassette entry compares it. */
+function questionOf<TContext, I, O>(
+  step: StepVerify<TContext, I, O>,
+  input: I,
+): Record<string, unknown> {
+  return {
+    input,
+    intent: step.intent,
+    expect: step.expect,
+    never: step.never,
+    claims: step.claims,
+    constraints: step.constraints,
+  };
+}
+
 /** Appends the `noetic:verification_run` item (spec 34) and streams it. */
 function emitRunItem(opts: {
   ctx: Context;
@@ -354,6 +362,26 @@ function emitRunItem(opts: {
   });
 }
 
+/** Emits the run item of each subject of a list verify, in subject order. */
+function emitRunItems(opts: {
+  ctx: Context;
+  stepId: string;
+  subjects: ReadonlyArray<ConnectionTargetInfo>;
+  outputs: ReadonlyArray<VerifyOutput | undefined>;
+}): void {
+  for (const [i, { name }] of opts.subjects.entries()) {
+    const output = opts.outputs[i];
+    if (output) {
+      emitRunItem({
+        ctx: opts.ctx,
+        stepId: `${opts.stepId}.${name}`,
+        subject: name,
+        output,
+      });
+    }
+  }
+}
+
 /** The `VERIFY_INVALID` an act failure stands for, through any `step_failed` wrapping. */
 function verifyInvalidCause(error: unknown): NoeticConfigError | undefined {
   let current = error;
@@ -363,6 +391,25 @@ function verifyInvalidCause(error: unknown): NoeticConfigError | undefined {
   return isNoeticConfigError(current) && current.code === VerifyConfigErrorCode.Invalid
     ? current
     : undefined;
+}
+
+/**
+ * @throws What a failed `act` fails the step with: a witness asked to act is a malformed
+ *   verify, not a failed action.
+ */
+function assertActed(stepId: string, actError: Error | undefined, output: VerifyOutput): void {
+  if (!actError) {
+    return;
+  }
+  throw (
+    verifyInvalidCause(actError) ??
+    new NoeticErrorImpl({
+      kind: 'verify_act_failed',
+      stepId,
+      cause: actError,
+      run: output.run,
+    })
+  );
 }
 
 function worstOutcome(outputs: ReadonlyArray<VerifyOutput>): RunOutcome {
@@ -391,90 +438,35 @@ async function verifySubject<TContext, I>(opts: {
   const witnessTargets = await Promise.all(
     (step.witnesses ?? []).map((w) => evaluateTarget(w, input, ctx, id)),
   );
-  const turn = cassetteTurnOf(baseCtx);
-  const collector = cassetteCollectorOf(baseCtx);
-  const subjectName = subject.name;
-  const witnessNames = witnessTargets.map((w) => w.name);
-  const stepPath = cassettePathOf(baseCtx);
-  const cassettePath = stepPath ? `${stepPath}/verify:${id}` : `verify:${id}`;
-  const cassetteActive = turn !== undefined && collector === undefined;
-  const canonicalReq = cassetteActive
-    ? canonicalizeValue({
-        subject: subjectName,
-        witnesses: witnessNames,
-        input,
-        intent: step.intent,
-        expect: step.expect,
-        never: step.never,
-        claims: step.claims,
-        constraints: step.constraints,
-      })
-    : undefined;
-
-  if (collector) {
-    if (subjectName) {
-      collector.connections.add(subjectName);
-    }
-    for (const w of witnessNames) {
-      if (w) {
-        collector.connections.add(w);
-      }
-    }
-  }
-  if (cassetteActive) {
-    const lookup = turn.lookup({
-      path: cassettePath,
-      stepId: id,
-      kind: 'verify',
-      request: canonicalReq,
-      tainted: isCassetteTainted(baseCtx),
-    });
-    if (lookup.hit) {
-      const output = frameworkCast<VerifyOutput>(lookup.entry.output);
-      await restoreBlobsInValue({
-        storage: turn.manager.storage,
-        artifacts: artifactsOf(baseCtx.harness),
-        threadId: turn.threadId,
-        value: output,
-      });
-      reapplyCassetteSideChannels({
-        ctx: baseCtx,
-        entry: lookup.entry,
-      });
-      emitRunItem({
-        ctx: baseCtx,
-        stepId: id,
-        subject: subjectName ?? '',
-        output,
-      });
-      return output;
-    }
-    handleCassetteMiss({
-      turn,
+  const { cassette, recorded } = openStepCassette({
+    ctx: baseCtx,
+    stepId: id,
+    kind: 'verify',
+    segment: `verify:${id}`,
+    connections: [
+      subject.name,
+      ...witnessTargets.map((w) => w.name),
+    ],
+    request: {
+      ...questionOf(step, input),
+      subject: subject.name,
+      witnesses: witnessTargets.map((w) => w.name),
+    },
+  });
+  if (cassette && recorded) {
+    const output = frameworkCast<VerifyOutput>(recorded.output);
+    await restoreOutputBlobs(cassette, output);
+    reapplyCassetteSideChannels({
       ctx: baseCtx,
-      path: cassettePath,
-      stepId: id,
-      reason: lookup.reason,
-      expected: lookup.expected,
-      actual: canonicalReq,
-      connections: [
-        subjectName,
-        ...witnessNames,
-      ],
+      entry: recorded,
     });
-  } else if (turn) {
-    for (const conn of [
-      subjectName,
-      ...witnessNames,
-    ]) {
-      if (conn) {
-        turn.checkStatefulPrefixGuard({
-          path: cassettePath,
-          stepId: id,
-          connection: conn,
-        });
-      }
-    }
+    emitRunItem({
+      ctx: baseCtx,
+      stepId: id,
+      subject: subject.name,
+      output,
+    });
+    return output;
   }
 
   const verifier = verifierOf(baseCtx, id);
@@ -504,11 +496,7 @@ async function verifySubject<TContext, I>(opts: {
     ...witnesses.map((w) => participantOf(w.connection, 'witness')),
   ]);
   let actError: Error | undefined;
-  const sideChannelSnapshot = cassetteActive ? snapshotCassetteSideChannels(baseCtx) : undefined;
-  const actCollector =
-    cassetteActive && baseCtx instanceof ContextImpl
-      ? createCassetteToolCollector(baseCtx)
-      : undefined;
+  const watch = cassette && watchSideChannels(cassette);
   const output = await verifier.run(prepared, {
     signal: signalOf(baseCtx),
     now: () => baseCtx.contentNow?.() ?? Date.now(),
@@ -530,7 +518,7 @@ async function verifySubject<TContext, I>(opts: {
       ]),
     ),
     act: async () => {
-      const actCtx = actCollector ? enterSuppressedCassetteLane(ctx, actCollector) : ctx;
+      const actCtx = watch ? enterSuppressedCassetteLane(ctx, watch.collector) : ctx;
       try {
         const result = await withWitnessGuard(
           baseCtx,
@@ -547,8 +535,8 @@ async function verifySubject<TContext, I>(opts: {
         actError = result.error;
         return result;
       } finally {
-        if (actCollector) {
-          actCollector.settled = true;
+        if (watch) {
+          watch.collector.settled = true;
         }
       }
     },
@@ -559,13 +547,7 @@ async function verifySubject<TContext, I>(opts: {
         run,
       }),
   });
-  const sideChannels = sideChannelSnapshot
-    ? collectCassetteSideChannels({
-        ctx: baseCtx,
-        snapshot: sideChannelSnapshot,
-        collector: actCollector,
-      })
-    : undefined;
+  const sideChannels = watch && sideChannelsOf(baseCtx, watch);
   if (!deferEmitRunItem || actError) {
     emitRunItem({
       ctx: baseCtx,
@@ -574,55 +556,18 @@ async function verifySubject<TContext, I>(opts: {
       output,
     });
   }
-  // A witness asked to act is a malformed verify, not a failed action.
-  const invalid = verifyInvalidCause(actError);
-  if (invalid) {
-    throw invalid;
-  }
-  if (actError) {
-    throw new NoeticErrorImpl({
-      kind: 'verify_act_failed',
-      stepId: id,
-      cause: actError,
-      run: output.run,
-    });
-  }
-  if (cassetteActive && sideChannels && sideChannelSnapshot) {
-    if (actCollector?.nonReplayable || hasCassetteStateMutated(baseCtx, sideChannelSnapshot)) {
-      turn.dropSubtree(cassettePath, true);
-    } else {
-      const blobRes = await persistBlobsInValue({
-        turn,
-        artifacts: artifactsOf(baseCtx.harness),
-        value: output,
-      });
-      if (!blobRes.sensitive) {
-        const connSet = new Set<string>([
+  assertActed(id, actError, output);
+  if (cassette && watch && sideChannels && keepIfReplayable(cassette, watch)) {
+    const { sensitive } = await persistOutputBlobs(cassette, output);
+    if (!sensitive) {
+      recordWithSideChannels(cassette, watch, {
+        output,
+        connections: [
           resolvedSubject.connection.name,
           ...witnesses.map((w) => w.connection.name),
-          ...(actCollector?.connections ?? []),
-        ]);
-        const acpSessions = actCollector
-          ? [
-              ...actCollector.acpSessions,
-            ].sort()
-          : [];
-        turn.record({
-          path: cassettePath,
-          stepId: id,
-          kind: 'verify',
-          request: canonicalReq,
-          requestHash: fingerprintRequest(canonicalReq),
-          output,
-          connections: [
-            ...connSet,
-          ].sort(),
-          ...(acpSessions.length > 0 && {
-            acpSessions,
-          }),
-          ...sideChannels,
-        });
-      }
+        ],
+        sideChannels,
+      });
     }
   }
   return output;
@@ -670,106 +615,44 @@ export async function executeVerify<TContext, I, O>(
     targets.map((t) => t.name),
   );
   const baseCtx = frameworkCast<Context>(ctx);
-  const turn = cassetteTurnOf(baseCtx);
-  const outerCollector = cassetteCollectorOf(baseCtx);
-  const stepPath = cassettePathOf(baseCtx);
-  const cassettePath = stepPath ? `${stepPath}/verify` : 'verify';
-  const cassetteActive = turn !== undefined && outerCollector === undefined;
   const witnessTargets = await Promise.all(
     (step.witnesses ?? []).map((w) => evaluateTarget(w, input, ctx, step.id)),
   );
   const subjectNames = targets.map((t) => t.name);
   const witnessNames = witnessTargets.map((w) => w.name);
-  const canonicalReq = cassetteActive
-    ? canonicalizeValue({
-        subjects: subjectNames,
-        witnesses: witnessNames,
-        input,
-        intent: step.intent,
-        expect: step.expect,
-        never: step.never,
-        claims: step.claims,
-        constraints: step.constraints,
-      })
-    : undefined;
-
-  if (outerCollector) {
-    for (const conn of [
+  const { cassette, recorded } = openStepCassette({
+    ctx: baseCtx,
+    stepId: step.id,
+    kind: 'verify',
+    segment: 'verify',
+    connections: [
       ...subjectNames,
       ...witnessNames,
-    ]) {
-      if (conn) {
-        outerCollector.connections.add(conn);
-      }
-    }
-  }
-  if (cassetteActive) {
-    const lookup = turn.lookup({
-      path: cassettePath,
-      stepId: step.id,
-      kind: 'verify',
-      request: canonicalReq,
-      tainted: isCassetteTainted(baseCtx),
-    });
-    if (lookup.hit) {
-      const output = frameworkCast<VerifyEachOutput>(lookup.entry.output);
-      await restoreBlobsInValue({
-        storage: turn.manager.storage,
-        artifacts: artifactsOf(baseCtx.harness),
-        threadId: turn.threadId,
-        value: output,
-      });
-      reapplyCassetteSideChannels({
-        ctx: baseCtx,
-        entry: lookup.entry,
-      });
-      for (const target of targets) {
-        const subjectOutput = output.subjects[target.name];
-        if (subjectOutput) {
-          emitRunItem({
-            ctx: baseCtx,
-            stepId: `${step.id}.${target.name}`,
-            subject: target.name,
-            output: subjectOutput,
-          });
-        }
-      }
-      return frameworkCast<O>(output);
-    }
-    handleCassetteMiss({
-      turn,
+    ],
+    request: {
+      ...questionOf(step, input),
+      subjects: subjectNames,
+      witnesses: witnessNames,
+    },
+  });
+  if (cassette && recorded) {
+    const output = frameworkCast<VerifyEachOutput>(recorded.output);
+    await restoreOutputBlobs(cassette, output);
+    reapplyCassetteSideChannels({
       ctx: baseCtx,
-      path: cassettePath,
-      stepId: step.id,
-      reason: lookup.reason,
-      expected: lookup.expected,
-      actual: canonicalReq,
-      connections: [
-        ...subjectNames,
-        ...witnessNames,
-      ],
+      entry: recorded,
     });
-  } else if (turn) {
-    for (const conn of [
-      ...subjectNames,
-      ...witnessNames,
-    ]) {
-      if (conn) {
-        turn.checkStatefulPrefixGuard({
-          path: cassettePath,
-          stepId: step.id,
-          connection: conn,
-        });
-      }
-    }
+    emitRunItems({
+      ctx: baseCtx,
+      stepId: step.id,
+      subjects: targets,
+      outputs: targets.map((t) => output.subjects[t.name]),
+    });
+    return frameworkCast<O>(output);
   }
 
-  const sideChannelSnapshot = cassetteActive ? snapshotCassetteSideChannels(baseCtx) : undefined;
-  const listCollector =
-    cassetteActive && baseCtx instanceof ContextImpl
-      ? createCassetteToolCollector(baseCtx)
-      : undefined;
-  const listCtx = listCollector ? enterSuppressedCassetteLane(ctx, listCollector) : ctx;
+  const watch = cassette && watchSideChannels(cassette);
+  const listCtx = watch ? enterSuppressedCassetteLane(ctx, watch.collector) : ctx;
   let outputs: VerifyOutput[];
   try {
     outputs = await Promise.all(
@@ -781,35 +664,23 @@ export async function executeVerify<TContext, I, O>(
           input,
           ctx: listCtx,
           executeStep,
-          deferEmitRunItem: cassetteActive,
+          deferEmitRunItem: cassette !== undefined,
         }),
       ),
     );
   } finally {
-    if (listCollector) {
-      listCollector.settled = true;
+    if (watch) {
+      watch.collector.settled = true;
     }
   }
-  const listSideChannels = sideChannelSnapshot
-    ? collectCassetteSideChannels({
-        ctx: baseCtx,
-        snapshot: sideChannelSnapshot,
-        collector: listCollector,
-      })
-    : undefined;
-  if (cassetteActive) {
-    for (let i = 0; i < targets.length; i++) {
-      const target = targets[i];
-      const subjectOutput = outputs[i];
-      if (target && subjectOutput) {
-        emitRunItem({
-          ctx: baseCtx,
-          stepId: `${step.id}.${target.name}`,
-          subject: target.name,
-          output: subjectOutput,
-        });
-      }
-    }
+  const sideChannels = watch && sideChannelsOf(baseCtx, watch);
+  if (cassette) {
+    emitRunItems({
+      ctx: baseCtx,
+      stepId: step.id,
+      subjects: targets,
+      outputs,
+    });
   }
   const result: VerifyEachOutput = {
     outcome: worstOutcome(outputs),
@@ -820,42 +691,17 @@ export async function executeVerify<TContext, I, O>(
       ]),
     ),
   };
-  if (cassetteActive && listSideChannels && sideChannelSnapshot) {
-    if (listCollector?.nonReplayable || hasCassetteStateMutated(baseCtx, sideChannelSnapshot)) {
-      turn.dropSubtree(cassettePath, true);
-    } else {
-      const blobRes = await persistBlobsInValue({
-        turn,
-        artifacts: artifactsOf(baseCtx.harness),
-        value: result,
-      });
-      if (!blobRes.sensitive) {
-        const connSet = new Set<string>([
+  if (cassette && watch && sideChannels && keepIfReplayable(cassette, watch)) {
+    const { sensitive } = await persistOutputBlobs(cassette, result);
+    if (!sensitive) {
+      recordWithSideChannels(cassette, watch, {
+        output: result,
+        connections: [
           ...subjectNames,
           ...witnessNames,
-          ...(listCollector?.connections ?? []),
-        ]);
-        const acpSessions = listCollector
-          ? [
-              ...listCollector.acpSessions,
-            ].sort()
-          : [];
-        turn.record({
-          path: cassettePath,
-          stepId: step.id,
-          kind: 'verify',
-          request: canonicalReq,
-          requestHash: fingerprintRequest(canonicalReq),
-          output: result,
-          connections: [
-            ...connSet,
-          ].sort(),
-          ...(acpSessions.length > 0 && {
-            acpSessions,
-          }),
-          ...listSideChannels,
-        });
-      }
+        ],
+        sideChannels,
+      });
     }
   }
   return frameworkCast<O>(result);

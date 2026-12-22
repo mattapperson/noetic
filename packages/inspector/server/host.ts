@@ -100,6 +100,70 @@ interface SupervisorOpts {
   console: ConsoleBuffer;
 }
 
+async function waitHealthy(proc: Subprocess): Promise<boolean> {
+  const deadline = Date.now() + HEALTH_TIMEOUT_MS;
+  while (Date.now() < deadline) {
+    if (proc.exitCode !== null) {
+      return false;
+    }
+    try {
+      const res = await fetch(`http://localhost:${CHILD_PORT}/status`);
+      if (res.ok) {
+        return true;
+      }
+    } catch {
+      // Not listening yet.
+    }
+    await Bun.sleep(200);
+  }
+  return false;
+}
+
+/** Line-buffered pump of one child output stream into the console buffer
+ *  (and this process's own stdio). `to.sink` collects stderr for the
+ *  failed-boot error tail. */
+async function pumpOutput(
+  stream: unknown,
+  name: 'stdout' | 'stderr',
+  to: {
+    console: ConsoleBuffer;
+    sink?: string[];
+  },
+): Promise<void> {
+  if (!(stream instanceof ReadableStream)) {
+    return;
+  }
+  const decoder = new TextDecoder();
+  let carry = '';
+  for await (const chunk of stream) {
+    const text = decoder.decode(chunk);
+    to.sink?.push(text);
+    (name === 'stderr' ? process.stderr : process.stdout).write(`[agent] ${text}`);
+    carry += text;
+    const parts = carry.split('\n');
+    carry = parts.pop() ?? '';
+    for (const line of parts) {
+      if (line.length > 0) {
+        to.console.push(name, line);
+      }
+    }
+  }
+  if (carry.length > 0) {
+    to.console.push(name, carry);
+  }
+}
+
+function wipeData(): void {
+  rmSync(path.join(DATA_DIR, 'sessions'), {
+    recursive: true,
+    force: true,
+  });
+  rmSync(path.join(DATA_DIR, 'storage'), {
+    recursive: true,
+    force: true,
+  });
+}
+
 function createSupervisor(opts: SupervisorOpts): Supervisor {
   let child: Subprocess | undefined;
   let state: ChildState = 'starting';
@@ -124,25 +188,6 @@ function createSupervisor(opts: SupervisorOpts): Supervisor {
     };
   }
 
-  async function waitHealthy(proc: Subprocess): Promise<boolean> {
-    const deadline = Date.now() + HEALTH_TIMEOUT_MS;
-    while (Date.now() < deadline) {
-      if (proc.exitCode !== null) {
-        return false;
-      }
-      try {
-        const res = await fetch(`http://localhost:${CHILD_PORT}/status`);
-        if (res.ok) {
-          return true;
-        }
-      } catch {
-        // Not listening yet.
-      }
-      await Bun.sleep(200);
-    }
-    return false;
-  }
-
   async function stopChild(): Promise<void> {
     if (!child || child.exitCode !== null) {
       child = undefined;
@@ -160,37 +205,6 @@ function createSupervisor(opts: SupervisorOpts): Supervisor {
     await child.exited;
     clearTimeout(killTimer);
     child = undefined;
-  }
-
-  /** Line-buffered pump of one child output stream into the console buffer
-   *  (and this process's own stdio). `sink` collects stderr for the
-   *  failed-boot error tail. */
-  async function pumpOutput(
-    stream: unknown,
-    name: 'stdout' | 'stderr',
-    sink?: string[],
-  ): Promise<void> {
-    if (!(stream instanceof ReadableStream)) {
-      return;
-    }
-    const decoder = new TextDecoder();
-    let carry = '';
-    for await (const chunk of stream) {
-      const text = decoder.decode(chunk);
-      sink?.push(text);
-      (name === 'stderr' ? process.stderr : process.stdout).write(`[agent] ${text}`);
-      carry += text;
-      const parts = carry.split('\n');
-      carry = parts.pop() ?? '';
-      for (const line of parts) {
-        if (line.length > 0) {
-          opts.console.push(name, line);
-        }
-      }
-    }
-    if (carry.length > 0) {
-      opts.console.push(name, carry);
-    }
   }
 
   async function spawnChild(): Promise<void> {
@@ -216,8 +230,13 @@ function createSupervisor(opts: SupervisorOpts): Supervisor {
       },
     );
     child = proc;
-    void pumpOutput(proc.stdout, 'stdout');
-    void pumpOutput(proc.stderr, 'stderr', stderrChunks);
+    void pumpOutput(proc.stdout, 'stdout', {
+      console: opts.console,
+    });
+    void pumpOutput(proc.stderr, 'stderr', {
+      console: opts.console,
+      sink: stderrChunks,
+    });
     const healthy = await waitHealthy(proc);
     if (healthy) {
       setState('ready');
@@ -230,18 +249,6 @@ function createSupervisor(opts: SupervisorOpts): Supervisor {
       message: 'agent child failed to start — check the agent code',
       stderrTail: stderrChunks.join('').slice(-STDERR_TAIL_CHARS),
     });
-  }
-
-  function wipeData(): void {
-    rmSync(path.join(DATA_DIR, 'sessions'), {
-      recursive: true,
-      force: true,
-    });
-    rmSync(path.join(DATA_DIR, 'storage'), {
-      recursive: true,
-      force: true,
-    });
-    opts.console.push('info', '── session reset: history and layer state wiped ──');
   }
 
   async function restart(): Promise<void> {
@@ -258,6 +265,7 @@ function createSupervisor(opts: SupervisorOpts): Supervisor {
         if (pendingWipe) {
           pendingWipe = false;
           wipeData();
+          opts.console.push('info', '── session reset: history and layer state wiped ──');
         }
         await spawnChild();
         // A save that landed mid-restart coalesces into exactly one more pass.
@@ -371,6 +379,101 @@ async function proxyToChild(request: Request, pathname: string): Promise<Respons
 
 //#endregion
 
+//#region Host API
+
+interface HostApiOpts {
+  hub: ReturnType<typeof createSseHub>;
+  consoleBuffer: ConsoleBuffer;
+  supervisor: Supervisor;
+}
+
+type RouteHandler = (request: Request) => Response | Promise<Response>;
+
+/** The host's own routes, keyed by path, or by method and path when only one method is served. */
+function hostRoutes({
+  hub,
+  consoleBuffer,
+  supervisor,
+}: HostApiOpts): Readonly<Record<string, RouteHandler>> {
+  /** Saves of the agent file since the host started. */
+  let revision = 0;
+
+  return {
+    '/api/types': () =>
+      jsonResponse({
+        files: typeLibs(),
+      }),
+    '/api/console': () =>
+      jsonResponse({
+        lines: consoleBuffer.lines(),
+      }),
+    'POST /api/reset': () => {
+      supervisor.reset();
+      return jsonResponse(
+        {
+          resetting: true,
+        },
+        202,
+      );
+    },
+    'GET /api/code': async () =>
+      jsonResponse({
+        source: await readFile(AGENT_FILE, 'utf8'),
+        path: AGENT_FILE,
+        revision,
+      }),
+    'PUT /api/code': async (request) => {
+      const body = await request.json();
+      const source =
+        typeof body === 'object' && body !== null && 'source' in body ? body.source : undefined;
+      if (typeof source !== 'string') {
+        return jsonResponse(
+          {
+            error: 'expected { source: string }',
+          },
+          400,
+        );
+      }
+      await writeFile(AGENT_FILE, source);
+      revision += 1;
+      return jsonResponse({
+        revision,
+      });
+    },
+    '/api/host/status': () => jsonResponse(supervisor.status()),
+    '/api/host/events': () => hub.response(),
+  };
+}
+
+/** Answers every request to the host: its own routes, and the proxy to the agent child. */
+function createHostApi(opts: HostApiOpts): (request: Request) => Promise<Response> {
+  const routes = hostRoutes(opts);
+  return async (request) => {
+    const url = new URL(request.url);
+    if (request.method === 'OPTIONS') {
+      return new Response(null, {
+        status: 204,
+        headers: CORS_HEADERS,
+      });
+    }
+    if (url.pathname.startsWith('/api/agent/')) {
+      return proxyToChild(request, url.pathname.slice('/api/agent'.length));
+    }
+    const route = routes[`${request.method} ${url.pathname}`] ?? routes[url.pathname];
+    if (route) {
+      return route(request);
+    }
+    return jsonResponse(
+      {
+        error: 'not found',
+      },
+      404,
+    );
+  };
+}
+
+//#endregion
+
 //#region Main
 
 async function main(): Promise<void> {
@@ -384,88 +487,14 @@ async function main(): Promise<void> {
   });
   await watchAgentFile(() => supervisor.trigger());
 
-  let revision = 0;
-
   Bun.serve({
     port: HOST_PORT,
     idleTimeout: 240,
-    async fetch(request) {
-      const url = new URL(request.url);
-      if (request.method === 'OPTIONS') {
-        return new Response(null, {
-          status: 204,
-          headers: CORS_HEADERS,
-        });
-      }
-
-      if (url.pathname.startsWith('/api/agent/')) {
-        return proxyToChild(request, url.pathname.slice('/api/agent'.length));
-      }
-
-      if (url.pathname === '/api/types') {
-        return jsonResponse({
-          files: typeLibs(),
-        });
-      }
-
-      if (url.pathname === '/api/console') {
-        return jsonResponse({
-          lines: consoleBuffer.lines(),
-        });
-      }
-
-      if (url.pathname === '/api/reset' && request.method === 'POST') {
-        supervisor.reset();
-        return jsonResponse(
-          {
-            resetting: true,
-          },
-          202,
-        );
-      }
-
-      if (url.pathname === '/api/code' && request.method === 'GET') {
-        return jsonResponse({
-          source: await readFile(AGENT_FILE, 'utf8'),
-          path: AGENT_FILE,
-          revision,
-        });
-      }
-
-      if (url.pathname === '/api/code' && request.method === 'PUT') {
-        const body = await request.json();
-        const source =
-          typeof body === 'object' && body !== null && 'source' in body ? body.source : undefined;
-        if (typeof source !== 'string') {
-          return jsonResponse(
-            {
-              error: 'expected { source: string }',
-            },
-            400,
-          );
-        }
-        await writeFile(AGENT_FILE, source);
-        revision += 1;
-        return jsonResponse({
-          revision,
-        });
-      }
-
-      if (url.pathname === '/api/host/status') {
-        return jsonResponse(supervisor.status());
-      }
-
-      if (url.pathname === '/api/host/events') {
-        return hub.response();
-      }
-
-      return jsonResponse(
-        {
-          error: 'not found',
-        },
-        404,
-      );
-    },
+    fetch: createHostApi({
+      hub,
+      consoleBuffer,
+      supervisor,
+    }),
   });
 
   const ui = Bun.spawn(

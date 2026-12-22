@@ -1,34 +1,42 @@
-import type { RecallCache } from '@noetic-tools/context';
-import { createScopedStorage, layerStateId, resolveScopeKey } from '@noetic-tools/context';
-import type { ScopedStorage, StorageAdapter, StorageGuard, StreamEvent } from '@noetic-tools/types';
-import { frameworkCast, ItemSchema, NoeticConfigError } from '@noetic-tools/types';
-import type { CheckpointSnapshot } from '../types/checkpoint';
-import type { EventSink } from './broadcaster-utils';
+import type { ContextData, ContextLayer, RecallCache } from '@noetic-tools/context';
+import {
+  buildContextData,
+  createScopedStorage,
+  layerStateId,
+  resolveScopeKey,
+} from '@noetic-tools/context';
 import type {
   AgentHarnessContract,
   Channel,
-  ChannelStore,
   Context,
-  ContextData,
-  ContextLayer,
   CwdState,
-  EventBroadcaster,
-  FrontierFrame,
   FsAdapter,
   Item,
   ItemLog,
   ItemSchemaRegistry,
   LastLayerUsage,
+  ScopedStorage,
   Span,
   StepMeta,
+  StorageAdapter,
+  StorageGuard,
+  StreamEvent,
   TokenUsage,
   Tool,
-} from './context-deps';
-import { buildContextData, defaultItemSchemaRegistry } from './context-deps';
+} from '@noetic-tools/types';
+import {
+  defaultItemSchemaRegistry,
+  frameworkCast,
+  ItemSchema,
+  NoeticConfigError,
+} from '@noetic-tools/types';
+import type { CheckpointSnapshot, FrontierFrame } from '../types/checkpoint';
+import type { ChannelStore } from './channel-store';
 import type { CassetteToolCollector, CassetteTurnSession } from './durable/cassette-policy';
 import type { StepLedger, StepLedgerEntry } from './durable/step-ledger';
 import { hashStepInput } from './durable/step-ledger';
 import { leaseKey } from './durable/turn-lease';
+import type { EventBroadcaster } from './event-broadcaster';
 import { completeItemId, markDeferredItem } from './event-broadcaster';
 import { customItemGates } from './item-gates';
 import { ItemLogImpl } from './item-log-impl';
@@ -1131,7 +1139,7 @@ export class ContextImpl implements Context<ContextData> {
   }
 
   /** Progress stays live. A named writer publishes completion only on acceptance. */
-  emitFromWriter(sink: EventSink, event: StreamEvent): void {
+  emitFromWriter(sink: EventBroadcaster, event: StreamEvent): void {
     const final =
       event.source === 'sdk'
         ? event.type.endsWith('.done') ||
@@ -1642,7 +1650,7 @@ interface Lane {
   namespace?: string;
   draft?: ItemLogImpl;
   events?: Array<{
-    sink: EventSink;
+    sink: EventBroadcaster;
     event: StreamEvent;
   }>;
   sealed?: true;

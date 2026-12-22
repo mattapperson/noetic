@@ -25,25 +25,36 @@ import {
   heldScopeOf,
   isOverdue,
   mayWriteHolds,
+  settledBy,
   toHeldCall,
   waitOnHeldCalls,
 } from './held-calls';
 
+import { ApprovalOutcome } from './tool-call-result';
+
 //#region Types
-
-/** How the approval stage settled a call, as recorded on its `tool.call` span. */
-export const ApprovalOutcome = {
-  Approved: 'approved',
-  Denied: 'denied',
-  /** A call with no id ran unapproved, because no approver is set and it cannot be held. */
-  NoneConfigured: 'none_configured',
-} as const;
-
-export type ApprovalOutcome = (typeof ApprovalOutcome)[keyof typeof ApprovalOutcome];
 
 export interface ToolApproval {
   outcome: ApprovalOutcome;
   decision: SteeringDecision;
+}
+
+interface AskApprovalParams {
+  harness: HoldHost;
+  toolName: string;
+  toolArgs: unknown;
+  callId?: string;
+  /**
+   * The id the call's held record is under, when it is not `callId`. The approver
+   * is still shown `callId`, the id the call goes by everywhere else.
+   */
+  recordId?: string;
+  ctx: Context;
+  /**
+   * The caller already matched the held record to this call, so `toolArgs` need not
+   * hash the same. Set by a seam that sees the arguments in another shape.
+   */
+  matched?: boolean;
 }
 
 const warnedHeld = new WeakMap<HoldHost, Set<string>>();
@@ -123,6 +134,143 @@ function resolveHoldCassettePath(
   return path;
 }
 
+type HoldSource = 'approver' | 'decision' | 'deadline';
+
+interface RecordedHoldOutput {
+  source: HoldSource;
+  approval: ToolApproval;
+}
+
+/** Where a turn's cassette records how a held call was settled. */
+interface HoldBoundary {
+  turn: CassetteTurnSession;
+  ctx: Context;
+  path: string;
+  stepId: string;
+  request: unknown;
+  /** What the cassette holds for this call, when it holds anything that matches. */
+  recorded?: {
+    entry: CassetteEntry;
+    output: RecordedHoldOutput;
+  };
+}
+
+/** Open the call's cassette boundary and look it up, or undefined when no cassette covers it. */
+function openHoldBoundary(
+  { ctx, toolName, toolArgs }: AskApprovalParams,
+  recordId: string | undefined,
+): HoldBoundary | undefined {
+  const turn = cassetteTurnOf(ctx);
+  if (turn === undefined || cassetteCollectorOf(ctx)) {
+    return undefined;
+  }
+  const boundary: HoldBoundary = {
+    turn,
+    ctx,
+    path: resolveHoldCassettePath(turn, ctx, recordId),
+    request: canonicalizeValue({
+      toolName,
+      toolArgs,
+    }),
+    stepId: stepIdFromCassettePath(cassettePathOf(ctx), 'hold'),
+  };
+  const lookup = turn.lookup({
+    path: boundary.path,
+    stepId: boundary.stepId,
+    kind: 'hold',
+    request: boundary.request,
+    tainted: isCassetteTainted(ctx),
+    deferHit: true,
+  });
+  if (lookup.hit) {
+    boundary.recorded = {
+      entry: lookup.entry,
+      output: frameworkCast<RecordedHoldOutput>(lookup.entry.output),
+    };
+    return boundary;
+  }
+  handleCassetteMiss({
+    turn,
+    ctx,
+    path: boundary.path,
+    stepId: boundary.stepId,
+    reason: lookup.reason,
+    expected: lookup.expected,
+    actual: boundary.request,
+  });
+  return boundary;
+}
+
+/** Return `approval`, matching it against the cassette or recording it there. */
+function settleApproval(
+  boundary: HoldBoundary | undefined,
+  approval: ToolApproval,
+  source: HoldSource,
+): ToolApproval {
+  if (!boundary) {
+    return approval;
+  }
+  const { turn, ctx, path, stepId, request, recorded } = boundary;
+  if (recorded) {
+    if (deepEqualStructural(recorded.output.approval, approval)) {
+      turn.acceptHit(recorded.entry);
+      return approval;
+    }
+    handleCassetteMiss({
+      turn,
+      ctx,
+      path,
+      stepId,
+      reason: 'request_changed',
+      expected: recorded.output.approval,
+      actual: approval,
+    });
+  }
+  turn.record({
+    path,
+    stepId,
+    kind: 'hold',
+    request,
+    requestHash: fingerprintRequest(request),
+    output: {
+      source,
+      approval,
+    },
+  });
+  return approval;
+}
+
+/**
+ * Settle a call as the cassette recorded it, when no approver settled it there.
+ *
+ * @throws HoldSignal when the recorded call was held and this one can be.
+ */
+function replayHold(
+  boundary: HoldBoundary | undefined,
+  callId: string | undefined,
+): ToolApproval | undefined {
+  if (!boundary?.recorded) {
+    return undefined;
+  }
+  const { entry, output } = boundary.recorded;
+  if (output.source === 'decision' && callId !== undefined) {
+    // Re-raise the recorded hold so pending() surfaces and the host answers via DecisionItem.
+    throw new HoldSignal();
+  }
+  if (output.source !== 'deadline') {
+    return undefined;
+  }
+  if (callId !== undefined) {
+    // Re-raise as already overdue so the hold settles through finishHeldCalls in live
+    // round order (after any later siblings) without waiting on wall-clock time.
+    throw new HoldSignal({
+      dueAt: 0,
+    });
+  }
+  boundary.turn.acceptHit(entry);
+  return output.approval;
+}
+
 function warnOnce(harness: HoldHost, toolName: string): void {
   const real = realHarnessOf(harness);
   let names = warned.get(real);
@@ -154,110 +302,10 @@ function warnOnce(harness: HoldHost, toolName: string): void {
  *
  * @throws HoldSignal when the call is to be held. The caller writes the record.
  */
-export async function askApproval(params: {
-  harness: HoldHost;
-  toolName: string;
-  toolArgs: unknown;
-  callId?: string;
-  /**
-   * The id the call's held record is under, when it is not `callId`. The approver
-   * is still shown `callId`, the id the call goes by everywhere else.
-   */
-  recordId?: string;
-  ctx: Context;
-  /**
-   * The caller already matched the held record to this call, so `toolArgs` need not
-   * hash the same. Set by a seam that sees the arguments in another shape.
-   */
-  matched?: boolean;
-}): Promise<ToolApproval> {
+export async function askApproval(params: AskApprovalParams): Promise<ToolApproval> {
   const holds = heldCallsOf(params.harness);
   const recordId = params.recordId ?? params.callId;
-  const turn = cassetteTurnOf(params.ctx);
-  const cassetteActive = turn !== undefined && !cassetteCollectorOf(params.ctx);
-  const holdPath = cassetteActive ? resolveHoldCassettePath(turn, params.ctx, recordId) : undefined;
-  const holdCanonicalReq = cassetteActive
-    ? canonicalizeValue({
-        toolName: params.toolName,
-        toolArgs: params.toolArgs,
-      })
-    : undefined;
-  const holdStepId = stepIdFromCassettePath(cassettePathOf(params.ctx), 'hold');
-
-  type HoldSource = 'approver' | 'decision' | 'deadline';
-  interface RecordedHoldOutput {
-    source: HoldSource;
-    approval: ToolApproval;
-  }
-
-  let matchedHoldEntry:
-    | {
-        entry: CassetteEntry;
-        recorded: RecordedHoldOutput;
-      }
-    | undefined;
-
-  if (cassetteActive && holdPath) {
-    const lookup = turn.lookup({
-      path: holdPath,
-      stepId: holdStepId,
-      kind: 'hold',
-      request: holdCanonicalReq,
-      tainted: isCassetteTainted(params.ctx),
-      deferHit: true,
-    });
-    if (lookup.hit) {
-      const recorded = frameworkCast<RecordedHoldOutput>(lookup.entry.output);
-      matchedHoldEntry = {
-        entry: lookup.entry,
-        recorded,
-      };
-    } else {
-      handleCassetteMiss({
-        turn,
-        ctx: params.ctx,
-        path: holdPath,
-        stepId: holdStepId,
-        reason: lookup.reason,
-        expected: lookup.expected,
-        actual: holdCanonicalReq,
-      });
-    }
-  }
-
-  const settleApproval = (approval: ToolApproval, source: HoldSource): ToolApproval => {
-    if (!cassetteActive || !holdPath) {
-      return approval;
-    }
-    if (matchedHoldEntry) {
-      if (deepEqualStructural(matchedHoldEntry.recorded.approval, approval)) {
-        turn?.acceptHit(matchedHoldEntry.entry);
-        return approval;
-      }
-      handleCassetteMiss({
-        turn,
-        ctx: params.ctx,
-        path: holdPath,
-        stepId: holdStepId,
-        reason: 'request_changed',
-        expected: matchedHoldEntry.recorded.approval,
-        actual: approval,
-      });
-    }
-    turn.record({
-      path: holdPath,
-      stepId: holdStepId,
-      kind: 'hold',
-      request: holdCanonicalReq,
-      requestHash: fingerprintRequest(holdCanonicalReq),
-      output: {
-        source,
-        approval,
-      },
-    });
-    return approval;
-  };
-
+  const boundary = openHoldBoundary(params, recordId);
   const held =
     recordId === undefined ? undefined : await holds.load(heldScopeOf(params.ctx), recordId);
   const sameCall =
@@ -266,29 +314,16 @@ export async function askApproval(params: {
   if (held && sameCall) {
     const settled = settledHold(held, holds.now());
     if (settled) {
-      const source: HoldSource =
-        held.resolution === undefined && held.dueAt !== undefined ? 'deadline' : 'decision';
-      return settleApproval(settled, source);
+      return settleApproval(boundary, settled, settledBy(held));
     }
     throw new HoldSignal({
       dueAt: held.dueAt,
       onDue: held.onDue,
     });
   }
-  if (matchedHoldEntry?.recorded.source === 'decision' && params.callId !== undefined) {
-    // Re-raise the recorded hold so pending() surfaces and the host answers via DecisionItem.
-    throw new HoldSignal();
-  }
-  if (matchedHoldEntry?.recorded.source === 'deadline') {
-    if (params.callId !== undefined) {
-      // Re-raise as already overdue so the hold settles through finishHeldCalls in live
-      // round order (after any later siblings) without waiting on wall-clock time.
-      throw new HoldSignal({
-        dueAt: 0,
-      });
-    }
-    turn?.acceptHit(matchedHoldEntry.entry);
-    return matchedHoldEntry.recorded.approval;
+  const replayed = replayHold(boundary, params.callId);
+  if (replayed) {
+    return replayed;
   }
   const approver = params.harness.config.approveToolCall;
   if (!approver) {
@@ -297,6 +332,7 @@ export async function askApproval(params: {
       // call gets by default: it is refused.
       warnOnce(params.harness, params.toolName);
       return settleApproval(
+        boundary,
         denied(
           `'${params.toolName}' needs approval, and there is no approver and no call id to hold it under`,
         ),
@@ -318,6 +354,7 @@ export async function askApproval(params: {
     });
   } catch (e) {
     return settleApproval(
+      boundary,
       denied(
         `approval for tool '${params.toolName}' failed: ${e instanceof Error ? e.message : String(e)}`,
       ),
@@ -325,10 +362,11 @@ export async function askApproval(params: {
     );
   }
   if (decision.action !== SteeringAction.Hold) {
-    return settleApproval(approvalOf(decision), 'approver');
+    return settleApproval(boundary, approvalOf(decision), 'approver');
   }
   if (params.callId === undefined) {
     return settleApproval(
+      boundary,
       denied(`'${params.toolName}' cannot be held: the call has no id`),
       'approver',
     );

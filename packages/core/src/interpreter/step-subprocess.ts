@@ -13,8 +13,8 @@ import { replayDivergedError } from '../runtime/durable/cassette-policy';
 import { ChildAdapterSource, runsInProcess, spawnLinked } from '../runtime/durable/child-links';
 import { DetachedHandleImpl } from '../util/detached-handle';
 import { retryStep } from './execute-run-code';
-import type { StepKindScope } from './step-kind-dispatch';
 import { stepLaunch, withCommandLauncher } from './step-launch';
+import type { StepKindScope } from './step-scope';
 
 /**
  * Resolve the subprocess adapter that should handle dispatch for this step.

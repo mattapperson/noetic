@@ -106,6 +106,74 @@ function ensureDirSync(entries: Map<string, Entry>, path: string): void {
   });
 }
 
+/** A copy that shares no bytes with `entry`. */
+function cloneEntry(entry: Entry): Entry {
+  return entry.kind === 'file'
+    ? {
+        ...entry,
+        bytes: cloneBytes(entry.bytes),
+      }
+    : entry;
+}
+
+/** Move everything beneath the directory `from` to beneath `to`. */
+function moveChildren(entries: Map<string, Entry>, from: string, to: string): void {
+  for (const [path, child] of [
+    ...entries,
+  ]) {
+    if (path.startsWith(`${from}/`)) {
+      entries.set(`${to}${path.slice(from.length)}`, cloneEntry(child));
+      entries.delete(path);
+    }
+  }
+}
+
+function removeEntry(
+  entries: Map<string, Entry>,
+  path: string,
+  options: Parameters<FsAdapter['rm']>[1],
+): void {
+  const entry = entries.get(path);
+  if (!entry) {
+    if (options?.force) {
+      return;
+    }
+    throw new Error(`ENOENT: no such file or directory, rm '${path}'`);
+  }
+  if (entry.kind === 'dir') {
+    const children = [
+      ...entries.keys(),
+    ].filter((p) => p.startsWith(`${path}/`));
+    if (children.length > 0 && !options?.recursive) {
+      throw new Error(`ENOTEMPTY: directory not empty, rm '${path}'`);
+    }
+    for (const child of children) {
+      entries.delete(child);
+    }
+  }
+  if (path !== '/') {
+    entries.delete(path);
+  }
+}
+
+/** The sorted names directly inside the directory at `path`. */
+function childNames(entries: Map<string, Entry>, path: string): string[] {
+  const prefix = path === '/' ? '/' : `${path}/`;
+  const names = new Set<string>();
+  for (const key of entries.keys()) {
+    if (key === path || !key.startsWith(prefix)) {
+      continue;
+    }
+    const rest = key.slice(prefix.length);
+    if (rest.length > 0 && !rest.includes('/')) {
+      names.add(basename(key));
+    }
+  }
+  return [
+    ...names,
+  ].sort();
+}
+
 //#endregion
 
 //#region Public API
@@ -134,6 +202,14 @@ export function createInMemoryFsAdapter(seed?: Record<string, string | Uint8Arra
     return entry;
   }
 
+  function requireFile(path: string): FileEntry {
+    const entry = requireEntry(path);
+    if (entry.kind !== 'file') {
+      throw new Error(`EISDIR: illegal operation on a directory, read '${normalizePath(path)}'`);
+    }
+    return entry;
+  }
+
   async function writeBytes(path: string, bytes: Uint8Array): Promise<void> {
     const normalized = normalizePath(path);
     await ensureDir(parentPath(normalized));
@@ -145,18 +221,10 @@ export function createInMemoryFsAdapter(seed?: Record<string, string | Uint8Arra
 
   const adapter: FsAdapter = {
     async readFile(path) {
-      const entry = requireEntry(path);
-      if (entry.kind !== 'file') {
-        throw new Error(`EISDIR: illegal operation on a directory, read '${normalizePath(path)}'`);
-      }
-      return asBuffer(entry.bytes);
+      return asBuffer(requireFile(path).bytes);
     },
     async readFileText(path) {
-      const entry = requireEntry(path);
-      if (entry.kind !== 'file') {
-        throw new Error(`EISDIR: illegal operation on a directory, read '${normalizePath(path)}'`);
-      }
-      return new TextDecoder().decode(entry.bytes);
+      return new TextDecoder().decode(requireFile(path).bytes);
     },
     async writeFile(path, content) {
       await writeBytes(path, new TextEncoder().encode(content));
@@ -189,59 +257,14 @@ export function createInMemoryFsAdapter(seed?: Record<string, string | Uint8Arra
       const newNormalized = normalizePath(newPath);
       const entry = requireEntry(oldNormalized);
       await ensureDir(parentPath(newNormalized));
-      entries.set(
-        newNormalized,
-        entry.kind === 'file'
-          ? {
-              ...entry,
-              bytes: cloneBytes(entry.bytes),
-            }
-          : entry,
-      );
+      entries.set(newNormalized, cloneEntry(entry));
       entries.delete(oldNormalized);
       if (entry.kind === 'dir') {
-        for (const [path, child] of [
-          ...entries,
-        ]) {
-          if (path.startsWith(`${oldNormalized}/`)) {
-            const moved = `${newNormalized}${path.slice(oldNormalized.length)}`;
-            entries.set(
-              moved,
-              child.kind === 'file'
-                ? {
-                    ...child,
-                    bytes: cloneBytes(child.bytes),
-                  }
-                : child,
-            );
-            entries.delete(path);
-          }
-        }
+        moveChildren(entries, oldNormalized, newNormalized);
       }
     },
     async rm(path, options) {
-      const normalized = normalizePath(path);
-      const entry = entries.get(normalized);
-      if (!entry) {
-        if (options?.force) {
-          return;
-        }
-        throw new Error(`ENOENT: no such file or directory, rm '${normalized}'`);
-      }
-      if (entry.kind === 'dir') {
-        const children = [
-          ...entries.keys(),
-        ].filter((p) => p.startsWith(`${normalized}/`));
-        if (children.length > 0 && !options?.recursive) {
-          throw new Error(`ENOTEMPTY: directory not empty, rm '${normalized}'`);
-        }
-        for (const child of children) {
-          entries.delete(child);
-        }
-      }
-      if (normalized !== '/') {
-        entries.delete(normalized);
-      }
+      removeEntry(entries, normalizePath(path), options);
     },
     async access(path) {
       requireEntry(path);
@@ -258,20 +281,7 @@ export function createInMemoryFsAdapter(seed?: Record<string, string | Uint8Arra
       if (entry.kind !== 'dir') {
         throw new Error(`ENOTDIR: not a directory, scandir '${normalized}'`);
       }
-      const prefix = normalized === '/' ? '/' : `${normalized}/`;
-      const names = new Set<string>();
-      for (const key of entries.keys()) {
-        if (key === normalized || !key.startsWith(prefix)) {
-          continue;
-        }
-        const rest = key.slice(prefix.length);
-        if (rest.length > 0 && !rest.includes('/')) {
-          names.add(basename(key));
-        }
-      }
-      return [
-        ...names,
-      ].sort();
+      return childNames(entries, normalized);
     },
   };
 

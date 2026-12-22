@@ -1,149 +1,5 @@
 import type {
   AdapterSets,
-  ContextObservation,
-  ContextStreamEvent,
-  ContextWindow,
-  RunDueObservationsOptions,
-  RunDueObservationsResult,
-  TriggerObservationConfig,
-  TriggerStatus,
-} from '@noetic-tools/types';
-import { isNoeticError } from '@noetic-tools/types';
-import { modelPlanner } from '../connections/observation-planner';
-import type { TriggerOutcome } from '../connections/trigger-outcomes';
-import type { TriggerRunnerOptions } from '../connections/triggers';
-import type { HeldAnswerRequest } from '../runtime/held-calls';
-import { heldCallsOf, toHeldCall } from '../runtime/held-calls';
-import { realHarnessOf, setHarnessInternals } from '../util/harness-internals';
-import { ConnectionGate } from './connection-gate';
-import { previewContext } from './context-preview';
-import { ContextStreams } from './context-stream';
-import type { LayerStateStore, RecallCache } from './deps/context';
-import {
-  afterModelCallLayers,
-  allocateBudgets,
-  assertLayerBudgets,
-  beforeToolCallLayers,
-  completeLayers,
-  contextToExecCtx,
-  createContextCacheStore,
-  createRecallCache,
-  DEFAULT_PROJECTION,
-  disposeLayers,
-  dropNamedThreadLineages,
-  dropNamedThreadRecalls,
-  executeRerender,
-  initLayers,
-  layerStateId,
-  lineageKey,
-  notifyDecision,
-  onSteerLayers,
-  projectHistoryLayers,
-  recallLayers,
-  recallLayersAtomic,
-  recallLayersEventual,
-  resolveLayerTools,
-  runAppendPipeline,
-  storeLayers,
-} from './deps/context';
-import type { DetachedSpawnOverrides } from './deps/interpreter';
-import {
-  clearPendingEntries,
-  collectAllTools,
-  deduplicateTools,
-  dispatchStepThroughAdapter,
-  execute,
-  isRootRunning,
-  runRootOf,
-  toStep,
-} from './deps/interpreter';
-import type {
-  CassetteConfig,
-  CassetteToolCollector,
-  CassetteTurnSession,
-  ChannelWarning,
-  CheckpointStore,
-  EventBroadcaster,
-  QueuedMessage,
-  RestoreCheckpointOptions,
-  StepLedgerRetention,
-  StepLedgerStore,
-} from './deps/runtime';
-import {
-  ANY_CASSETTE_SESSION,
-  buildItemStream,
-  CassetteManager,
-  ChannelStore,
-  ContextImpl,
-  canonicalizeItems,
-  canonicalizeValue,
-  captureCheckpoint,
-  cassetteBlockedByOf,
-  cassettePathOf,
-  cassetteTurnOf,
-  clearCheckpoint,
-  clearNamedRecall,
-  collectContextTree,
-  createCassetteToolCollector,
-  createInMemoryStorage,
-  createSpendLog,
-  createStepLedgerStore,
-  DEFAULT_CASSETTE_THREAD_ID,
-  Drains,
-  enterSuppressedCassetteLane,
-  filterReasoningStream,
-  filterTextStream,
-  fingerprintRequest,
-  fingerprintToolList,
-  handleCassetteMiss,
-  heldElsewhereUntil,
-  INTERRUPT_REASON,
-  isCassetteTainted,
-  isSteer,
-  laneBase,
-  replayDivergedError,
-  resolveStepLedgerRetention,
-  restoreFromCheckpoint,
-  rewindNamespaceState,
-  rootIdOf,
-  StepLedger,
-  safeSchemaFingerprint,
-  seedNamespaceBaseline,
-  snapshotCwdState,
-  snapshotNamespace,
-  wrapHarnessForCassetteTracking,
-  wrapLayerStoreForCassette,
-} from './deps/runtime';
-import type {
-  OutputSnapshot,
-  ReadDecision,
-  Session,
-  StoredTurnRecord,
-  TurnTools,
-} from './deps/turns';
-import {
-  answerRecorded,
-  awaitApproval,
-  bindContextRunHost,
-  buildItemSchemaRegistry,
-  closeHarness,
-  closeRunAgents,
-  closeThreadAgents,
-  createSession,
-  harnessItemSchemas,
-  isContextThread,
-  keepForLater,
-  LEASE_WAIT_MARGIN_MS,
-  OutputStore,
-  queuedInvocation,
-  readDecision,
-  SessionStoreOps,
-  StoredFlows,
-  stopNestedAgent,
-  storedTurnOf,
-  wakeKept,
-} from './deps/turns';
-import type {
   AgentConfig,
   AgentHarnessContract,
   ApproveRequest,
@@ -158,6 +14,9 @@ import type {
   ContextCacheStore,
   ContextData,
   ContextLayer,
+  ContextObservation,
+  ContextStreamEvent,
+  ContextWindow,
   CustomItem,
   CustomItemOf,
   CustomItemStreamEvent,
@@ -174,7 +33,6 @@ import type {
   ExecuteArgument,
   ExecuteInput,
   ExecuteOptions,
-  ExecutionContext,
   ExecutionScope,
   ExecutionStatus,
   ExternalChannel,
@@ -195,6 +53,8 @@ import type {
   RecallOptions,
   ReconcileSpendOptions,
   RecordedToolCall,
+  RunDueObservationsOptions,
+  RunDueObservationsResult,
   SessionScope,
   SessionUsage,
   ShellAdapter,
@@ -215,37 +75,99 @@ import type {
   StreamingItem,
   StuckTurn,
   SubprocessAdapter,
-  Tool,
   TraceExporter,
   TrailMark,
+  TriggerStatus,
   TurnCut,
   UsageCharge,
   ValidStepChain,
   WriteOffSpendOptions,
-} from './deps/types';
+} from '@noetic-tools/types';
 import {
   frameworkCast,
   isDecisionItem,
   NoeticConfigError,
   NoeticErrorImpl,
-  SteeringAction,
-} from './deps/types';
-import { planExtract } from './extract-call';
-import { hasNamedContext, unknownFlowParam } from './flow-version';
-import type { ForgetHost } from './forget';
-import { forgetExecution, forgetThread, listStoredExecutions, listStoredThreads } from './forget';
+} from '@noetic-tools/types';
+import type { TriggerOutcome } from '../connections/trigger-outcomes';
+import type { HeldAnswerRequest } from '../runtime/held-calls';
+import { heldCallsOf, toHeldCall } from '../runtime/held-calls';
+import { ConnectionGate } from './connection-gate';
+import type { LayerStateStore, RecallCache } from './deps/context';
+import { assertLayerBudgets } from './deps/context';
+import type { DetachedSpawnOverrides } from './deps/interpreter';
+import { dispatchStepThroughAdapter, toStep } from './deps/interpreter';
+import type {
+  CassetteConfig,
+  CassetteToolCollector,
+  CassetteTurnSession,
+  CheckpointStore,
+  EventBroadcaster,
+  QueuedMessage,
+  RestoreCheckpointOptions,
+  StepLedgerRetention,
+  StepLedgerStore,
+} from './deps/runtime';
+import {
+  buildItemStream,
+  CassetteManager,
+  ChannelStore,
+  ContextImpl,
+  cassetteTurnOf,
+  createInMemoryStorage,
+  createSpendLog,
+  createStepLedgerStore,
+  DEFAULT_CASSETTE_THREAD_ID,
+  Drains,
+  filterReasoningStream,
+  filterTextStream,
+  heldElsewhereUntil,
+  INTERRUPT_REASON,
+  isSteer,
+  replayDivergedError,
+  resolveStepLedgerRetention,
+  restoreFromCheckpoint,
+  rootIdOf,
+  StepLedger,
+  snapshotCwdState,
+  wrapHarnessForCassetteTracking,
+} from './deps/runtime';
+import type { OutputSnapshot, ReadDecision, Session, StoredTurnRecord } from './deps/turns';
+import {
+  answerRecorded,
+  awaitApproval,
+  bindContextRunHost,
+  buildItemSchemaRegistry,
+  closeHarness,
+  closeThreadAgents,
+  createSession,
+  harnessItemSchemas,
+  isContextThread,
+  keepForLater,
+  LEASE_WAIT_MARGIN_MS,
+  markClosing,
+  OutputStore,
+  queuedInvocation,
+  readDecision,
+  SessionStoreOps,
+  StoredFlows,
+  stopNestedAgent,
+  storedTurnOf,
+  wakeKept,
+} from './deps/turns';
+import { HarnessLayers } from './harness-layers';
 import type { AgentHarnessOpts, WakeTimeListener } from './harness-options';
 import {
   harnessGraph,
-  harnessLayerStore,
   resolveCheckpointStore,
   resolveEnvironmentAdapters,
 } from './harness-options';
 import { createHarnessSpan, recordChannelWarning, resolveTraceExporter } from './harness-tracing';
 import { LlmGateway } from './llm-client';
-import { keepTrailAndClear, readTrail, recordedToolCalls } from './recorded-tool-calls';
+import { RootRuns } from './root-runs';
 import type { SpendClient } from './spend';
 import { Spend } from './spend';
+import { StoredRuns } from './stored-runs';
 
 //#region Types
 
@@ -331,26 +253,12 @@ export class AgentHarness<
   /** @internal Cassette replay coordinator, present when `opts.cassette` is enabled (spec 39). */
   readonly cassetteManager?: CassetteManager;
   /**
-   * In-flight cassette root `run()`s, each under the promise that resolves once
-   * its `finally` has run. A `nested` one runs inside a tool of another turn,
-   * which owns what it records.
-   */
-  private readonly pendingRootDone = new Map<
-    Promise<void>,
-    {
-      threadId: string;
-      nested: boolean;
-    }
-  >();
-  /**
    * Resolved retention bounds for that ledger. Validated at construction so a bad cap
    * is a loud config error rather than a run that silently records nothing.
    * @internal
    */
   readonly stepLedgerRetention: Required<StepLedgerRetention>;
   private readonly agentGraph?: Step<ContextData, string, string>;
-  /** Harness-wide tool pool merged into every context's `unifiedTools`. */
-  private readonly harnessTools: ReadonlyArray<Tool>;
   /** @internal Context layers configured for this harness. Exposed non-private
    *  so free functions in `runtime/durable/` (checkpoint/restore) can read it
    *  without friend-class gymnastics. Do not access from outside core. */
@@ -364,23 +272,6 @@ export class AgentHarness<
   readonly spend?: Spend;
   /** @internal Channel state; read by the checkpoint functions. */
   readonly channelStore: ChannelStore;
-  /**
-   * Root contexts with a `run()` in flight, keyed by id, with their
-   * re-entrant run depth — see `executeClosingChannels`.
-   */
-  private readonly liveRoots = new Map<
-    string,
-    {
-      ctx: Context;
-      depth: number;
-      /** Epoch ms the outermost run began. */
-      startedAt: number;
-      /** Whether any run on this root threw, so the run's start stays the resume point. */
-      failed: boolean;
-      /** Settles once the outermost run has rebuilt the context and fixed its start. */
-      ready: Promise<void>;
-    }
-  >();
   private readonly storedSessions: SessionStoreOps;
   private readonly version?: string;
   /** The flow each turn stores, and how one is built again (spec 23 § Stored flows). */
@@ -393,8 +284,6 @@ export class AgentHarness<
   private announcedWakeTime: number | undefined | null = null;
   /** The announcement in flight, so two never run out of order. */
   private announcing: Promise<void> = Promise.resolve();
-  /** Checkpoint capture in flight per execution id — see `saveCheckpoint`. */
-  private readonly pendingCheckpoints = new Map<string, Promise<boolean>>();
   private readonly defaultDeliveryMode: DeliveryMode;
   private readonly sessions = new Map<string, Session>();
   /** Whether threads keep their streamed output for display (`opts.interactive`). */
@@ -405,8 +294,6 @@ export class AgentHarness<
   private readonly outputs = new Map<string, OutputStore>();
   /** Forgets in progress, by thread id: a turn of the thread waits for its forget. */
   private readonly forgetting = new Map<string, Promise<unknown>>();
-  /** Ids of the context layers whose state this harness has kept durably. */
-  private readonly durableLayerIds = new Set<string>();
   /** Thread id → what stops recording it. */
   private readonly stopRecording = new Map<string, () => void>();
   /** Threads named by a host-built context's own id, dropped when its run ends. */
@@ -419,31 +306,18 @@ export class AgentHarness<
   // must not reach the registry or the secret resolver (spec 35 § Gates, § Secrets).
   // Core modules read the registry and verifier through `harnessInternal`.
   readonly #connections: ConnectionGate;
+  // Both keep what they were built with, the gate included, in true private fields.
+  private readonly roots: RootRuns;
+  private readonly stored: StoredRuns;
+  /** The context layers: their state, their hooks and their caches. */
+  private readonly layers: HarnessLayers;
 
   readonly layerStateStore: LayerStateStore;
-  /** Tells the plans the context layers keep, as their state changes. */
-  private readonly layerPlans: ReturnType<typeof harnessLayerStore>['plans'];
   /** Per-harness memoization cache for `recallMode: 'eventual'` layers. */
   readonly recallCache: RecallCache;
-  private readonly contextStreams = new ContextStreams((id) => this.sessions.has(id));
   private readonly ownContextRoots = new WeakSet<Context>();
   /** Per-harness pinned anchor output and epoch bookkeeping, keyed by cache lineage. */
   readonly contextCache: ContextCacheStore;
-  /**
-   * Execution ids whose layer `init` hooks have already run, so repeated/nested
-   * `run()` calls and the session turn path never re-init (which would clobber
-   * accumulated in-memory state by re-hydrating from storage). Keyed by
-   * `ctx.id` (the layer-state store's executionId).
-   */
-  private readonly initializedExecutions = new Set<string>();
-  /** Executions restored from a checkpoint: their first layer init keeps the restored state. */
-  private readonly restoredExecutions = new Set<string>();
-  /**
-   * Layer hooks still running per context. `cancel()` waits for them before
-   * `onComplete`/`dispose`, so teardown never races a half-finished `store`
-   * or `recall`. Each hook is bounded by its own timeout.
-   */
-  private readonly runningHooks = new WeakMap<Context, Set<Promise<unknown>>>();
   readonly traceExporter: TraceExporter;
   /**
    * Long-lived shared cwd state. The same reference is seeded into every
@@ -535,7 +409,7 @@ export class AgentHarness<
         restore: (id, opts) => this.restore(id, opts),
         clearCheckpoint: (id) => this.clearCheckpoint(id),
         parseItems: (raw) => this.itemSchemas.parseMany(raw),
-        layerIds: () => this.layerIds(),
+        layerIds: () => this.layers.ids(),
         start: () => this.start(),
         connections: () => this.#connections,
         wake: (opts) => this.wake(opts),
@@ -562,10 +436,11 @@ export class AgentHarness<
       frameworkCast<Step | undefined>(graph),
       version,
     );
-    this.harnessTools = opts.tools ?? [];
     assertLayerBudgets(opts.contextLayers);
     this._contextLayers = opts.contextLayers;
     this.llm = new LlmGateway({
+      harness: this,
+      strictCassette: this.cassetteManager?.strict ?? false,
       agentName: opts.name,
       providerConfig: opts.callModelDefaults,
       contextCache: opts.contextCache,
@@ -575,37 +450,22 @@ export class AgentHarness<
       streamIdleTimeoutMs: DEFAULT_STREAM_IDLE_TIMEOUT_MS,
     });
     this.channelStore = new ChannelStore({
-      onWarning: (warning) => this.recordChannelWarning(warning),
+      onWarning: (warning) =>
+        recordChannelWarning(warning, this.traceExporter, this.roots.live.values()),
     });
     this.traceExporter = resolveTraceExporter(opts.traceExporter);
-    const layers = harnessLayerStore(
-      this,
-      cassetteConfig ? undefined : storageEnv?.layerStateStore,
-      this.durableLayerIds,
-    );
-    this.layerStateStore = layers.store;
-    this.layerPlans = layers.plans;
-    setHarnessInternals(this, {
-      initLayerNamespace: this.initLayerNamespace.bind(this),
-      disposeNamespaces: this.disposeNamespaces.bind(this),
-      recallCacheFor: this.recallCacheFor.bind(this),
-      planExtract: (ctx: Context, stepId: string) => planExtract(ctx, stepId, this.llm.canExtract),
-      extract: (...[id, source, ctx]: Parameters<LlmGateway['extract']>) => {
-        if (this.cassetteManager?.strict && !cassetteTurnOf(ctx)) {
-          throw replayDivergedError({
-            threadId: ctx.threadId,
-            reason: 'live_call_blocked',
-          });
-        }
-        return this.llm.extract(id, source, ctx);
-      },
+    this.layers = new HarnessLayers({
+      harness: this,
+      configured: opts.contextLayers,
+      store: cassetteConfig ? undefined : storageEnv?.layerStateStore,
+      hasSession: (threadId) => this.sessions.has(threadId),
+      keepsSessions: () => this.storedSessions.store !== undefined,
+      callModelLive: (request) => this.callModelLive(request),
+      saveCheckpoint: (ctx) => this.roots.durable.save(ctx),
     });
-
-    this.recallCache = createRecallCache();
-    this.recallCache.onStale = (layer, ctx) => {
-      this.contextStreams.stale(layer, ctx);
-    };
-    this.contextCache = createContextCacheStore();
+    this.layerStateStore = this.layers.store;
+    this.recallCache = this.layers.recallCache;
+    this.contextCache = this.layers.contextCache;
     this.defaultDeliveryMode = opts.defaultDeliveryMode ?? 'next-turn';
     this.itemSchemas = harnessItemSchemas(this.agentGraph, opts.itemSchemas);
     this.rootCwdState = {
@@ -617,7 +477,9 @@ export class AgentHarness<
       connections: opts.connections,
       triggerTurnOn: opts.triggerTurnOn,
       onSchedule: () => this.announceWakeTimeQuietly(),
-      observation: this.observationOptions(opts.triggerObservation),
+      triggerObservation: opts.triggerObservation,
+      now: () => this.now(),
+      callModel: (request) => this.callModel(request),
       storage: this.config.storage ?? createInMemoryStorage(),
       artifacts: this.artifacts,
       secrets: environment?.secrets,
@@ -633,6 +495,21 @@ export class AgentHarness<
     this.#connections.registerGraphNeeds(
       this.agentGraph ? frameworkCast<Step>(this.agentGraph) : undefined,
     );
+    this.roots = new RootRuns({
+      harness: this,
+      agentGraph: this.agentGraph,
+      storage: this.config.storage,
+      llm: this.llm,
+      layers: this.layers,
+      harnessTools: opts.tools ?? [],
+      connections: this.#connections,
+      storesTurns: () => this.storedSessions.store !== undefined,
+      leasesTurns: () => this.storedSessions.leaseOptions !== undefined,
+      saveOutput: (threadId) => this.saveOutputOfRun(threadId),
+      runEnded: (threadId) => this.forgetOwnThread(threadId),
+      finishCancelledPark: (ctx) => this.finishCancelledPark(ctx),
+    });
+    this.stored = this.createStoredRuns();
   }
 
   /**
@@ -757,13 +634,15 @@ export class AgentHarness<
    * @public
    */
   async close(): Promise<void> {
-    this.contextStreams.close();
+    this.layers.streams.close();
     if (this.cassetteManager) {
-      await this.drainCassetteForClose();
+      await this.roots.settleForClose({
+        manager: this.cassetteManager,
+        interactive: this.interactive,
+        sessions: this.sessions,
+      });
     }
-    setHarnessInternals(this, {
-      closing: true,
-    });
+    markClosing(this);
     this.storedSessions.parkWatchers?.stopAll();
     await closeHarness(this, [
       ...[
@@ -772,195 +651,6 @@ export class AgentHarness<
       () => this.#connections.close(),
     ]);
     await this.cassetteManager?.verifyStrictClose();
-  }
-
-  /**
-   * Compute every thread currently blocked on a person-waiting hold: threads
-   * directly suspended inside `waitOnHeldCalls` plus their transitive closure
-   * over `cassetteBlockedByOf(this)`. `waitForIdle()` (`ANY_CASSETTE_SESSION`)
-   * matches only when a blocked thread has a non-idle session, never when only
-   * a root `run()` is held.
-   */
-  private blockedCassetteThreads(): Set<string> {
-    const blocked = new Set(heldCallsOf(this).activeWaiterThreads());
-    if (blocked.size === 0) {
-      return blocked;
-    }
-    const graph = cassetteBlockedByOf(this);
-    const hasBlockedSession = (): boolean => {
-      for (const tid of blocked) {
-        const s = this.sessions.get(tid);
-        if (s && !s.runner.isIdle()) {
-          return true;
-        }
-      }
-      return false;
-    };
-    let changed = true;
-    while (changed) {
-      changed = false;
-      const blockedSession = hasBlockedSession();
-      for (const [waiterThread, targets] of graph) {
-        if (blocked.has(waiterThread)) {
-          continue;
-        }
-        for (const target of targets.keys()) {
-          if (target === ANY_CASSETTE_SESSION ? blockedSession : blocked.has(target)) {
-            blocked.add(waiterThread);
-            changed = true;
-            break;
-          }
-        }
-      }
-    }
-    return blocked;
-  }
-
-  /**
-   * Threads whose stream a ring of waits hangs on: some thread is parked
-   * reading the stream while the stream's own thread waits, directly or through
-   * other threads, on that reader. The shortest ring is a root reading its own
-   * thread's stream. No thread in a ring can move, so only ending the stream
-   * breaks it.
-   *
-   * A thread that waits on a ring from outside it is left alone: it wakes once
-   * the ring breaks, and may still write.
-   *
-   * The waits are kept per thread, so a thread at work while one of its reads
-   * is parked in a ring cannot be told from one that is all in the ring.
-   */
-  private ringReadThreads(busy: ReadonlySet<string>, held: ReadonlySet<string>): Set<string> {
-    const graph = cassetteBlockedByOf(this);
-    const inPlay = (threadId: string): boolean => busy.has(threadId) && !held.has(threadId);
-    const turnThreads = (): string[] =>
-      [
-        ...this.sessions,
-      ]
-        .filter(([, session]) => !session.runner.isIdle())
-        .map(([threadId]) => threadId);
-    const waitsOn = (threadId: string): string[] =>
-      [
-        ...(graph.get(threadId)?.keys() ?? []),
-      ]
-        .flatMap((target) => (target === ANY_CASSETTE_SESSION ? turnThreads() : target))
-        .filter(inPlay);
-    const reaches = (from: string, to: string): boolean => {
-      const seen = new Set([
-        from,
-      ]);
-      const left = [
-        from,
-      ];
-      for (let at = left.pop(); at !== undefined; at = left.pop()) {
-        if (at === to) {
-          return true;
-        }
-        for (const next of waitsOn(at)) {
-          if (!seen.has(next)) {
-            seen.add(next);
-            left.push(next);
-          }
-        }
-      }
-      return false;
-    };
-    const read = new Set<string>();
-    for (const [reader, targets] of graph) {
-      if (!inPlay(reader)) {
-        continue;
-      }
-      for (const [target, waits] of targets) {
-        if (target === ANY_CASSETTE_SESSION || waits.reads === 0 || !inPlay(target)) {
-          continue;
-        }
-        if (reaches(target, reader)) {
-          read.add(target);
-        }
-      }
-    }
-    return read;
-  }
-
-  /**
-   * Wait until every in-flight cassette root `run()` and session turn settles.
-   *
-   * Each pass ends the stream of every thread nothing can still write to, so a
-   * reader of it finishes and commits: a thread with no turn in flight and, on
-   * an interactive harness, no root `run()` (only there does a root write to
-   * its thread's stream), or one a ring of waits hangs on. It then abandons
-   * the threads waiting, directly or through other threads, on a hold; their
-   * streams stay open. Unrelated turns finish and commit.
-   */
-  private async drainCassetteForClose(): Promise<void> {
-    const releases = [
-      ...this.sessions.values(),
-    ].map((session) => session.runner.enterShortfallWait());
-    const abandoned = new Set<string>();
-    try {
-      for (;;) {
-        // Listen before reading the wait graph, so a wait added later wakes this pass.
-        const waiterWait = heldCallsOf(this).whenWaiterAdded();
-        try {
-          const roots = [
-            ...this.pendingRootDone,
-          ].filter(([, { threadId }]) => !abandoned.has(threadId));
-          const turns = [
-            ...this.sessions,
-          ].filter(([threadId, session]) => !abandoned.has(threadId) && !session.runner.isIdle());
-          const rootThreads = new Set(roots.map(([, { threadId }]) => threadId));
-          const busy = new Set([
-            ...rootThreads,
-            ...turns.map(([threadId]) => threadId),
-          ]);
-          const held = this.blockedCassetteThreads();
-          const ringRead = this.ringReadThreads(busy, held);
-          for (const [threadId, session] of this.sessions) {
-            // A held thread's stream stays open: ending it would wake a reader
-            // that is abandoned with it.
-            if (held.has(threadId) || abandoned.has(threadId)) {
-              continue;
-            }
-            const writing =
-              !session.runner.isIdle() || (this.interactive && rootThreads.has(threadId));
-            if (!writing || ringRead.has(threadId)) {
-              session.runner.broadcaster.complete();
-            }
-          }
-          if (busy.size === 0) {
-            return;
-          }
-          const owners = new Set([
-            ...roots.filter(([, { nested }]) => !nested).map(([, { threadId }]) => threadId),
-            ...turns.map(([threadId]) => threadId),
-          ]);
-          let abandonedAny = false;
-          for (const threadId of busy) {
-            if (!held.has(threadId)) {
-              continue;
-            }
-            if (owners.has(threadId)) {
-              this.cassetteManager?.closeTurn(threadId, 'held');
-            }
-            abandoned.add(threadId);
-            abandonedAny = true;
-          }
-          if (abandonedAny) {
-            continue;
-          }
-          await Promise.race([
-            ...roots.map(([done]) => done),
-            ...turns.map(([, session]) => session.runner.whenIdle()),
-            waiterWait.promise,
-          ]);
-        } finally {
-          waiterWait.cancel();
-        }
-      }
-    } finally {
-      for (const release of releases) {
-        release();
-      }
-    }
   }
 
   /**
@@ -1107,15 +797,9 @@ export class AgentHarness<
         }),
       );
     }
-    if (!this.cassetteManager) {
-      const missingModel = this.llm.missingModelFor(this.agentGraph);
-      if (missingModel) {
-        return Promise.reject(missingModel);
-      }
-    }
-    const unknownParam = unknownFlowParam(frameworkCast<Step>(this.agentGraph), this.config.params);
-    if (unknownParam) {
-      return Promise.reject(unknownParam);
+    const refusal = this.roots.refusalOf(this.agentGraph);
+    if (refusal) {
+      return Promise.reject(refusal);
     }
 
     const threadId = options?.threadId ?? DEFAULT_THREAD_ID;
@@ -1314,20 +998,20 @@ export class AgentHarness<
 
   /** Observe layer recall and request handoff for one thread. */
   getContextStream(scope?: SessionScope): AsyncIterable<ContextStreamEvent> {
-    return this.contextStreams.stream(scope?.threadId ?? DEFAULT_THREAD_ID);
+    return this.layers.streams.stream(scope?.threadId ?? DEFAULT_THREAD_ID);
   }
 
   /** Read the latest observation or render a new, isolated preview. */
   async getCurrentContext(render?: true, scope?: SessionScope): Promise<ContextWindow | undefined> {
     const threadId = scope?.threadId ?? DEFAULT_THREAD_ID;
     if (!render) {
-      return this.contextStreams.current(threadId);
+      return this.layers.streams.current(threadId);
     }
     const session = this.sessions.get(threadId);
     const active =
       session?.runner.context ??
       [
-        ...this.liveRoots.values(),
+        ...this.roots.live.values(),
       ].find(({ ctx }) => ctx.threadId === threadId)?.ctx;
     const record = session?.record ?? this.storedSessions.record(threadId);
     const ctx =
@@ -1339,25 +1023,16 @@ export class AgentHarness<
         threadId,
         _preview: true,
       });
-    return previewContext({
-      ctx,
-      liveState: active ? this.layerStateStore : undefined,
-      cache: this.contextCache,
-      storage: this.config.storage,
-      schemas: buildItemSchemaRegistry({
-        base: this.itemSchemas,
-        layers: ctx.layers,
-      }),
-    });
+    return this.layers.preview(ctx, active !== undefined);
   }
 
   /** @internal Start recording a model-bound context assembly. */
   _observeContext(ctx: Context, stepId: string): ContextObservation | undefined {
-    const root = this.liveRoots.get(rootIdOf(ctx))?.ctx ?? ctx;
+    const root = this.roots.live.get(rootIdOf(ctx))?.ctx ?? ctx;
     if (this.ownContextRoots.has(root) && root.threadId === ctx.threadId) {
       this.ownThreads.add(root.threadId);
     }
-    return this.contextStreams.begin(ctx, stepId);
+    return this.layers.streams.begin(ctx, stepId);
   }
 
   async abort(scope?: SessionScope & CancelOptions): Promise<DrainReport | undefined> {
@@ -1463,7 +1138,7 @@ export class AgentHarness<
    * context's outermost run registers, so a context nothing runs on reads idle.
    */
   private executionStatus(executionId: string): ExecutionStatus {
-    const live = this.liveRoots.get(executionId);
+    const live = this.roots.live.get(executionId);
     if (!live) {
       return {
         kind: 'idle',
@@ -1544,8 +1219,8 @@ export class AgentHarness<
             ],
           }),
         start: () => this.start(),
-        run: (graph, ctx) => this.runTurnGraph(graph, ctx),
-        setTurnTools: (ctx, tools) => this.setTurnTools(ctx, tools),
+        run: (graph, ctx) => this.roots.runTurn(graph, ctx),
+        setTurnTools: (ctx, tools) => this.roots.tools.setForTurn(ctx, tools),
         leaseOptions: this.storedSessions.leaseOptions,
         parkGraceMs: this.storedSessions.parkGraceMs,
         parkWatchers: this.storedSessions.parkWatchers,
@@ -1554,7 +1229,7 @@ export class AgentHarness<
         holds: heldCallsOf(this),
         announceWakeTime: () => this.announceWakeTime(),
         announceWakeTimeQuietly: () => this.announceWakeTimeQuietly(),
-        disposeNamespaces: (ctx) => this.disposeNamespaces(ctx),
+        disposeNamespaces: (ctx) => this.layers.namespaces.dispose(ctx),
         wakeIfAnswered: (id, executionId) => this.wakeIfAnswered(id, executionId),
         wake: (opts) => this.wake(opts),
         now: () => this.now(),
@@ -1947,13 +1622,7 @@ export class AgentHarness<
       return true;
     }
     if (action === 'restart') {
-      // The snapshot stays: it holds the turn's input. What the run recorded goes.
-      // What the first run did still happened: its marks go on the trail first.
-      await keepTrailAndClear(this.stepLedgerStore, turn.executionId);
-      await heldCallsOf(this).clear(turn.executionId);
-      if (this.config.storage) {
-        await clearPendingEntries(this.config.storage, turn.executionId);
-      }
+      await this.stored.restart(turn.executionId);
     }
     await this.wake({
       threadId,
@@ -1973,8 +1642,7 @@ export class AgentHarness<
    * @public
    */
   async recordedToolCalls(executionId: string): Promise<RecordedToolCall[]> {
-    const window = await this.stepLedgerStore?.load(executionId);
-    return window ? recordedToolCalls(window) : [];
+    return this.stored.toolCalls(executionId);
   }
 
   /**
@@ -1987,18 +1655,14 @@ export class AgentHarness<
    * @public
    */
   async getAuditTrail(scope: SessionScope | ExecutionScope): Promise<TrailMark[]> {
-    const store = this.stepLedgerStore;
-    if (!store) {
-      return [];
-    }
-    const executionIds =
+    return this.stored.trail(async () =>
       'executionId' in scope
         ? [
             scope.executionId,
           ]
         : ((await this.storedSessions.record(scope.threadId ?? DEFAULT_THREAD_ID)?.executions()) ??
-          []);
-    return readTrail(store, executionIds);
+          []),
+    );
   }
 
   //#endregion
@@ -2038,7 +1702,7 @@ export class AgentHarness<
     options?: ForgetOptions,
   ): Promise<ForgetReport> {
     if ('executionId' in scope) {
-      return forgetExecution(this.forgetHost(), scope.executionId, options);
+      return this.stored.forgetExecution(scope.executionId, options);
     }
     const threadId = scope.threadId;
     if (typeof threadId !== 'string' || threadId === '') {
@@ -2057,7 +1721,7 @@ export class AgentHarness<
         reason: `thread "${threadId}" is already being forgotten`,
       });
     }
-    const forgetting = forgetThread(this.forgetHost(), threadId, options);
+    const forgetting = this.stored.forgetThread(threadId, options);
     this.forgetting.set(
       threadId,
       forgetting.catch(() => undefined),
@@ -2065,8 +1729,7 @@ export class AgentHarness<
     try {
       const report = await forgetting;
       await this.cassetteManager?.forget(threadId);
-      dropNamedThreadRecalls(this.recallCache, threadId);
-      dropNamedThreadLineages(this.contextCache, threadId);
+      this.layers.forgetThread(threadId);
       await closeThreadAgents(this, threadId);
       return report;
     } finally {
@@ -2082,7 +1745,7 @@ export class AgentHarness<
    * @public
    */
   async listStoredThreads(options?: ListStoredOptions): Promise<string[]> {
-    return listStoredThreads(this.forgetHost(), options);
+    return this.stored.listThreads(options);
   }
 
   /**
@@ -2092,11 +1755,11 @@ export class AgentHarness<
    * @public
    */
   async listStoredExecutions(options?: ListStoredOptions): Promise<StoredExecution[]> {
-    return listStoredExecutions(this.forgetHost(), options);
+    return this.stored.listExecutions(options);
   }
 
-  private forgetHost(): ForgetHost {
-    return {
+  private createStoredRuns(): StoredRuns {
+    return new StoredRuns({
       storage: this.config.storage,
       outputStorage: this.outputStorage,
       checkpointStore: this.checkpointStore,
@@ -2115,9 +1778,8 @@ export class AgentHarness<
           (session.arriving ?? 0) > 0
         );
       },
-      executionBusy: (executionId) => this.liveRoots.has(executionId),
+      executionBusy: (executionId) => this.roots.live.has(executionId),
       closeSpend: async (owns, patienceMs) => (await this.spend?.close(owns, patienceMs)) ?? [],
-      clearCheckpoint: (executionId) => this.clearCheckpoint(executionId),
       settleOutput: async (threadId) => {
         const output = this.outputs.get(threadId);
         this.outputs.delete(threadId);
@@ -2126,26 +1788,14 @@ export class AgentHarness<
       dropThread: (threadId) => {
         this.storedSessions.parkWatchers?.stop(threadId);
         this.sessions.delete(threadId);
-        this.contextStreams.drop(threadId);
+        this.layers.streams.drop(threadId);
       },
-      layerIds: () => this.layerIds(),
+      layerIds: () => this.layers.ids(),
       releaseConnections: (executionId) => this.#connections.registry.releaseRun(executionId),
       subprocess: this.subprocess,
+      flows: this.flows,
       harness: this,
-    };
-  }
-
-  /** Ids of the layers that may keep durable state: this harness's thread-wide layers, and any it has kept state for. */
-  private layerIds(): string[] {
-    const ids = new Set(this.durableLayerIds);
-    for (const layer of this._contextLayers ?? []) {
-      if (layer.scope !== 'execution') {
-        ids.add(layer.id);
-      }
-    }
-    return [
-      ...ids,
-    ];
+    });
   }
 
   //#endregion
@@ -2398,22 +2048,6 @@ export class AgentHarness<
     return this.config.now?.() ?? Date.now();
   }
 
-  /** `triggerObservation` as the trigger runner takes it: a planner named by model becomes one that asks it. */
-  private observationOptions(
-    config: TriggerObservationConfig | undefined,
-  ): TriggerRunnerOptions['observation'] {
-    const planner = config?.planner;
-    return {
-      schedule: config?.schedule,
-      intervalMs: config?.intervalMs,
-      now: () => this.now(),
-      planner:
-        planner === undefined || typeof planner === 'function'
-          ? planner
-          : modelPlanner((request) => this.callModel(request), planner),
-    };
-  }
-
   private requireSession(scope: SessionScope | undefined): Session {
     const threadId = scope?.threadId ?? DEFAULT_THREAD_ID;
     let session = this.sessions.get(threadId);
@@ -2479,21 +2113,8 @@ export class AgentHarness<
     return approval.decision;
   }
 
-  async notifyDecision(
-    layers: ContextLayer[],
-    record: DecisionRecord,
-    ctx: Context,
-  ): Promise<void> {
-    await this.trackHook(
-      ctx,
-      notifyDecision({
-        layers,
-        record,
-        ctx: this.toExecCtx(ctx),
-        store: this.storeFor(ctx),
-        recallCache: this.recallCacheFor(ctx),
-      }),
-    );
+  notifyDecision(layers: ContextLayer[], record: DecisionRecord, ctx: Context): Promise<void> {
+    return this.layers.notifyDecision(layers, record, ctx);
   }
 
   //#endregion
@@ -2512,294 +2133,8 @@ export class AgentHarness<
     input: StepsInput<T>,
     ctx: Context,
   ): Promise<StepsOutput<T>>;
-  async run<I, O>(s: Steps<ContextData, I, O>, input: I, ctx: Context): Promise<O> {
-    const root = toStep<ContextData, I, O>(s);
-    // Called from inside a step that a bare `execute()` is running on this
-    // root (a tool running a step on `toolCtx.ctx`): join that run. Treating
-    // the context as a fresh root would initialize its layers mid-run and, on
-    // return, close its channels and ACP sessions under the outer step.
-    if (ctx.parent === null && !this.liveRoots.has(ctx.id) && isRootRunning(ctx)) {
-      return execute(root, input, ctx);
-    }
-    // Register in `pendingRootDone` synchronously BEFORE `prepareRun` so `close()` called
-    // on the same tick still waits for this root run to finish and commit.
-    let resolveRootDone: (() => void) | undefined;
-    if (
-      this.cassetteManager &&
-      ctx.parent === null &&
-      ctx instanceof ContextImpl &&
-      !this.liveRoots.has(ctx.id)
-    ) {
-      const donePromise = new Promise<void>((resolve) => {
-        resolveRootDone = resolve;
-      });
-      this.pendingRootDone.set(donePromise, {
-        threadId: ctx.threadId,
-        nested: ctx.cassetteCollector !== undefined,
-      });
-      void donePromise.finally(() => {
-        this.pendingRootDone.delete(donePromise);
-      });
-    }
-    let restore: (() => void) | undefined;
-    try {
-      await this.dropRerunsOnFailure(ctx, async () => {
-        restore = await this.prepareRun(root, ctx);
-      });
-      return await this.executeClosingChannels(root, input, {
-        ctx,
-      });
-    } finally {
-      restore?.();
-      resolveRootDone?.();
-    }
-  }
-
-  /**
-   * Everything `run()` does before the root executes: fail fast on a missing
-   * model provider, connect, negotiate the root, wire the tool pool and run the
-   * layers' `init` hooks. Returns what puts the tool pool back when the run
-   * attached connections into a pool it found already built.
-   */
-  private async prepareRun<I, O>(
-    root: Step<ContextData, I, O>,
-    ctx: Context,
-  ): Promise<(() => void) | undefined> {
-    if (!this.cassetteManager) {
-      const missingModel = this.llm.missingModelFor(root);
-      if (missingModel) {
-        throw missingModel;
-      }
-    }
-    const unknownParam = unknownFlowParam(frameworkCast<Step>(root), this.config.params);
-    if (unknownParam) {
-      throw unknownParam;
-    }
-    // Populate the unified tool pool when an embedder drives a step directly on
-    // a bare `createContext()` context (the turn pipeline does this per turn).
-    // Without it, steps that resolve tools dynamically from `ctx.unifiedTools`
-    // — and any sub-agents spawned from them — would see no tools.
-    await this.start();
-    this.#connections.negotiateRoot(frameworkCast<Step>(root));
-    if (!ctx.unifiedTools) {
-      // A root run is its own turn: it attaches the entries its steps list.
-      const connectionTools =
-        ctx.parent === null
-          ? await this.#connections.openTurn(ctx, undefined, frameworkCast<Step>(root))
-          : this.#connections.tools(runRootOf(ctx).id);
-      this.setUnifiedTools(ctx, [
-        ...collectAllTools(root),
-        ...this.harnessTools,
-        ...connectionTools,
-      ]);
-    }
-    const restore = ctx.unifiedTools
-      ? await this.attachGraphTools(frameworkCast<Step>(root), ctx)
-      : undefined;
-    // Hydrate/recall/persist context on the bare `run()` path too (issue #48):
-    // configuring `context` + `storage` must "just work" without going through
-    // `execute()`/`seedSessionHistory`. Idempotent — see `ensureLayersInit`.
-    await this.ensureLayersInit(ctx);
-    return restore;
-  }
-
-  /**
-   * Attaches the entries a graph built mid-turn lists (a JSON document a step
-   * hydrates) and adds their tools to `ctx`'s pool for this run only, so the
-   * rest of the turn keeps the tool set — and the prompt cache — it started
-   * with. Returns what restores the pool.
-   */
-  private async attachGraphTools(root: Step, ctx: Context): Promise<(() => void) | undefined> {
-    const tools = await this.#connections.attachGraph(runRootOf(ctx), root);
-    if (!tools) {
-      return undefined;
-    }
-    const pool = frameworkCast<{
-      unifiedTools?: ReadonlyArray<Tool>;
-    }>(ctx);
-    const before = pool.unifiedTools;
-    pool.unifiedTools = deduplicateTools([
-      ...(before ?? []),
-      ...tools,
-    ]);
-    return () => {
-      pool.unifiedTools = before;
-    };
-  }
-
-  /**
-   * Runs `prepare`, ending any rerun allowance `ctx` carries from its restore
-   * when it throws: a run that fails before executing still ends the restore's
-   * allowance, as one that executes does.
-   */
-  private async dropRerunsOnFailure(ctx: Context, prepare: () => Promise<void>): Promise<void> {
-    try {
-      await prepare();
-    } catch (error) {
-      this.#connections.dropReruns(ctx);
-      if (ctx.parent === null && !this.liveRoots.has(ctx.id)) {
-        await this.#connections.release(ctx.id);
-      }
-      throw error;
-    }
-  }
-
-  /**
-   * Run a session turn's flow. The agent graph's connection needs were registered
-   * when the harness was built; a flow rebuilt from a thread's stored source
-   * (spec 23 § Versions) is negotiated here, as any other root is.
-   */
-  private async runTurnGraph(
-    graph: Step<ContextData, string, string>,
-    ctx: Context,
-  ): Promise<string> {
-    if (this.storedSessions.store) {
-      this.requireNamedStorage(
-        ctx instanceof ContextImpl && ctx.ledger?.writerTerm !== undefined,
-        frameworkCast<Step>(graph),
-      );
-    }
-    if (graph !== this.agentGraph) {
-      this.#connections.negotiateRoot(frameworkCast<Step>(graph));
-    }
-    // A turn resumed on its stored flow may read a param this harness no longer has.
-    const unknownParam = unknownFlowParam(frameworkCast<Step>(graph), this.config.params);
-    if (unknownParam) {
-      throw unknownParam;
-    }
-    await this.dropRerunsOnFailure(ctx, () => this.ensureLayersInit(ctx));
-    return this.executeClosingChannels(graph, '', {
-      ctx,
-      storedTurn: this.storedSessions.store !== undefined,
-    });
-  }
-
-  /**
-   * Run `execute`, closing the execution's external channels when the
-   * OUTERMOST run on a root context finishes (spec 06 Lifecycle: handles flip
-   * `closed`, channel streams end). Patterns re-enter `run()` with the same
-   * root context (`ctx.harness.run(step, input, ctx)`), so a depth count —
-   * not the return itself — marks root completion. Child-context runs never
-   * close anything.
-   */
-  private async executeClosingChannels<I, O>(
-    s: Step<ContextData, I, O>,
-    input: I,
-    {
-      ctx,
-      storedTurn,
-    }: {
-      ctx: Context;
-      storedTurn?: boolean;
-    },
-  ): Promise<O> {
-    if (ctx.parent !== null) {
-      return execute(s, input, ctx);
-    }
-    const live = this.liveRoots.get(ctx.id);
-    const entry = live ?? {
-      ctx,
-      depth: 0,
-      startedAt: Date.now(),
-      failed: false,
-      ready: Promise.resolve(),
-    };
-    entry.depth += 1;
-    this.liveRoots.set(ctx.id, entry);
-
-    let rootCassetteTurn: CassetteTurnSession | undefined;
-    if (!live && this.cassetteManager && ctx instanceof ContextImpl && !ctx.cassetteCollector) {
-      const existingTurn = this.cassetteManager.activeTurnOf(ctx.threadId);
-      if (!existingTurn || existingTurn !== ctx.cassetteTurn) {
-        const activeRoot = this.cassetteManager.activeRootOf(ctx.threadId);
-        if (existingTurn || (activeRoot && activeRoot !== ctx.id)) {
-          this.liveRoots.delete(ctx.id);
-          throw new NoeticConfigError({
-            code: 'CASSETTE_CONCURRENT_ROOT',
-            message: `Thread '${ctx.threadId}' already has an active root run in cassette mode.`,
-            hint: 'Await the first harness.run() on this threadId before starting another root run on the same threadId.',
-          });
-        }
-        try {
-          rootCassetteTurn = await this.cassetteManager.openTurn({
-            threadId: ctx.threadId,
-            messageCount: 1,
-            rootContextId: ctx.id,
-          });
-        } catch (openError) {
-          this.liveRoots.delete(ctx.id);
-          throw openError;
-        }
-        const base = frameworkCast<ContextImpl>(laneBase(ctx));
-        frameworkCast<{
-          cassetteTurn?: CassetteTurnSession;
-        }>(base).cassetteTurn = rootCassetteTurn;
-        base.cassetteTainted = false;
-      }
-    }
-
-    if (!live) {
-      // A restored or sequentially re-run root context reuses its id — clear
-      // any closure from a previous completion so its channels work again.
-      this.channelStore.openExecution(ctx.id);
-      this.#connections.grantReruns(ctx);
-      entry.ready = this.beginDurableRun(ctx, storedTurn).then(() =>
-        this.reconcileConnections(ctx),
-      );
-    }
-    try {
-      await entry.ready;
-      const result = await execute(s, input, ctx);
-      if (rootCassetteTurn) {
-        await rootCassetteTurn.commit();
-        this.cassetteManager?.closeTurn(ctx.threadId, 'committed');
-        rootCassetteTurn = undefined;
-      }
-      return result;
-    } catch (error) {
-      entry.failed = true;
-      if (rootCassetteTurn) {
-        const strictErr =
-          isNoeticError(error) && error.noeticError.kind === 'replay_diverged'
-            ? error
-            : rootCassetteTurn.latchedStrictError;
-        // `run()` directly rejects its returned promise, so the caller observes the error;
-        // do not queue it in `unobservedStrictErrors` or `close()` would rethrow it.
-        this.cassetteManager?.closeTurn(ctx.threadId, 'failed');
-        rootCassetteTurn = undefined;
-        if (strictErr) {
-          throw strictErr;
-        }
-      }
-      throw error;
-    } finally {
-      entry.depth -= 1;
-      if (entry.depth <= 0) {
-        this.liveRoots.delete(ctx.id);
-        this.channelStore.closeExecution(ctx.id);
-        await closeRunAgents(this, ctx.id);
-        if (entry.failed) {
-          // A failed run keeps its pool leases, unrenewed, so a resume within the
-          // reclaim window gets the same connections back and an abandoned one
-          // frees them (spec 35 § Pools and leases).
-          this.#connections.orphanRun(ctx.id);
-        } else {
-          await this.#connections.releaseRun(ctx.id);
-          // A turn's ledger is still needed if the host goes away before the
-          // thread record commits the answer. ThreadRecord.end clears it.
-          if (!storedTurn) {
-            await this.endDurableRun(ctx);
-          }
-        }
-        // The turn's own connections end with it; a resume attaches them again.
-        await this.#connections.release(ctx.id);
-        await this.saveOutputOfRun(ctx.threadId);
-        this.forgetOwnThread(ctx.threadId);
-        if (rootCassetteTurn) {
-          this.cassetteManager?.closeTurn(ctx.threadId, 'failed');
-        }
-      }
-    }
+  run<I, O>(s: Steps<ContextData, I, O>, input: I, ctx: Context): Promise<O> {
+    return this.roots.run(s, input, ctx);
   }
 
   /**
@@ -2822,131 +2157,14 @@ export class AgentHarness<
    */
   private forgetOwnThread(threadId: string): void {
     // The thread is named by its context's id, so that context's root run is its only one.
-    if (!this.ownThreads.delete(threadId) || this.liveRoots.has(threadId)) {
+    if (!this.ownThreads.delete(threadId) || this.roots.live.has(threadId)) {
       return;
     }
     this.stopRecording.get(threadId)?.();
     this.stopRecording.delete(threadId);
     this.outputs.delete(threadId);
     this.sessions.delete(threadId);
-    this.contextStreams.drop(threadId);
-  }
-
-  /**
-   * Save the baseline before a leased turn can reach a provider. A turn with
-   * no baseline and no completed ledger entry could otherwise restore as a
-   * fresh execution and lose its pending intents.
-   *
-   * An unfinished run starts again from storage, including its ledger.
-   */
-  private async beginDurableRun(ctx: Context, storedTurn?: boolean): Promise<void> {
-    if (!this.checkpointStore || !(ctx instanceof ContextImpl)) {
-      return;
-    }
-    if (ctx.hasUnfinishedRun()) {
-      await this.rebuildFromStorage(ctx);
-    }
-    ctx.beginRun();
-    const saved = this.saveCheckpoint(ctx);
-    if (storedTurn && this.storedSessions.leaseOptions && !(await saved)) {
-      await ctx.ledger?.verifyHeld();
-      throw new NoeticErrorImpl({
-        kind: 'ledger_write_failed',
-        executionId: ctx.id,
-        path: 'snapshot',
-        cause: new Error('The turn baseline could not be saved.'),
-      });
-    }
-  }
-
-  /**
-   * Before a resumed run replays anything, checks the connections its ledger and
-   * pending entries were recorded against, discarding the ledger from the first
-   * entry whose connection was replaced (spec 35 § Durability).
-   *
-   * @throws NoeticErrorImpl `connection_resume_refused` when a replaced connection is unsafe to drive again.
-   */
-  private async reconcileConnections(ctx: Context): Promise<void> {
-    await this.#connections.reconcile(ctx, this.config.storage);
-  }
-
-  /**
-   * Stand `ctx` at its stored baseline and give it the stored ledger. Without a
-   * snapshot (its save failed), the baseline the context fixed in memory when the run
-   * began is the best record left.
-   */
-  private async rebuildFromStorage(ctx: ContextImpl): Promise<void> {
-    await this.pendingCheckpoints.get(ctx.id);
-    const snapshot = await this.checkpointStore?.load(ctx.id).catch(() => null);
-    ctx.savedChildNamespaces = snapshot?.childNamespaces;
-    ctx.allowItemTypes(snapshot?.customItemTypes ?? []);
-    const itemSchemas = ctx.itemSchemas ?? this.itemSchemas;
-    ctx.rebase(
-      snapshot
-        ? {
-            items: itemSchemas.parseMany(snapshot.itemLog.items),
-            occurrences: snapshot.occurrences,
-            responseItems: snapshot.responseItems && itemSchemas.parseMany(snapshot.responseItems),
-            namespaceItems: Object.fromEntries(
-              Object.entries(snapshot.namespaceItems ?? {}).map(([name, items]) => [
-                name,
-                itemSchemas.parseMany(items),
-              ]),
-            ),
-          }
-        : ctx.runBaseline(),
-    );
-    const recovered = await this.stepLedgerStore?.load(ctx.id);
-    if (recovered) {
-      ctx.ledger?.adopt(recovered);
-    }
-  }
-
-  /**
-   * A finished run is the next run's starting point: persist the live log and counts,
-   * then drop the run's positional ledger entries, which no later resume can reach.
-   * They are kept when the snapshot failed to land, since that snapshot still points
-   * at this run's start. A failed run skips this entirely — it is what a resume repeats.
-   */
-  private async endDurableRun(ctx: Context): Promise<void> {
-    if (!this.checkpointStore || !(ctx instanceof ContextImpl)) {
-      return;
-    }
-    ctx.endRun();
-    if (await this.saveCheckpoint(ctx)) {
-      await ctx.ledger?.dropPaths();
-    }
-    if (this.config.storage) {
-      await clearPendingEntries(this.config.storage, ctx.id);
-    }
-  }
-
-  /**
-   * Idempotently run layer `init` hooks for `ctx` (keyed by `ctx.id`). Init
-   * MUST complete before any recall/store fires so init-bearing layers are not
-   * treated as disabled. Guarded so nested/repeated `run()` calls and the
-   * session turn path never re-init — re-init would re-hydrate from storage and
-   * clobber accumulated in-memory state.
-   */
-  private async ensureLayersInit(ctx: Context): Promise<void> {
-    const layers = ctx.layers;
-    const storage = this.config.storage;
-    if (!layers || layers.length === 0 || !storage) {
-      return;
-    }
-    if (this.initializedExecutions.has(ctx.id)) {
-      return;
-    }
-    this.initializedExecutions.add(ctx.id);
-    const keep = this.restoredExecutions.delete(ctx.id);
-    this.layerPlans.watch(ctx, layers);
-    await initLayers({
-      layers,
-      ctx: this.toExecCtx(ctx),
-      storage,
-      store: this.storeFor(ctx),
-      keep,
-    });
+    this.layers.streams.drop(threadId);
   }
 
   /**
@@ -3176,343 +2394,40 @@ export class AgentHarness<
     return this.channelStore.subscribe(channel, executionId);
   }
 
-  /** Resolves layer-provided tools and merges with step tools into ctx.unifiedTools. */
-  /** The tools a session turn offers: its own first (one named like another replaces it), then the flow's, the harness's and its connections'. */
-  private setTurnTools(ctx: Context, tools: TurnTools): void {
-    const stepTools = tools.graph ? collectAllTools(tools.graph) : [];
-    this.setUnifiedTools(ctx, [
-      ...tools.turn,
-      ...stepTools,
-      ...this.harnessTools,
-      ...tools.connections,
-    ]);
+  initLayers(layers: ContextLayer[], ctx: Context, storage: StorageAdapter): Promise<void> {
+    return this.layers.init(layers, ctx, storage);
   }
 
-  private setUnifiedTools(ctx: Context, stepTools: Tool[]): void {
-    const layers = ctx.layers;
-    const layerTools = layers && layers.length > 0 ? resolveLayerTools(layers, this, ctx) : [];
-    const allTools = deduplicateTools([
-      ...stepTools,
-      ...layerTools,
-    ]);
-    if (allTools.length > 0) {
-      const impl = frameworkCast<{
-        unifiedTools: ReadonlyArray<Tool>;
-      }>(ctx);
-      impl.unifiedTools = allTools;
-    }
+  recallLayers(layers: ContextLayer[], input: string, ctx: Context): Promise<RecallLayerOutput[]> {
+    return this.layers.recall(layers, input, ctx);
   }
 
-  private storeFor(ctx: Context): LayerStateStore {
-    return wrapLayerStoreForCassette(this.layerStateStore, ctx);
-  }
-
-  private toExecCtx(ctx: Context): ExecutionContext {
-    return contextToExecCtx(ctx, {
-      callModel: (request) => this.callModelForLayer(ctx, request),
-    });
-  }
-
-  private async callModelForLayer(ctx: Context, request: CallModelRequest): Promise<LLMResponse> {
-    const turn = cassetteTurnOf(ctx);
-    if (!turn || (ctx instanceof ContextImpl && ctx.cassetteCollector)) {
-      return this.callModel(request);
-    }
-    const basePath = cassettePathOf(ctx);
-    const ordinal =
-      ctx instanceof ContextImpl ? ctx.nextBoundaryOrdinal(`${basePath}/layer-call`) : 0;
-    const path = basePath ? `${basePath}/layer-call#${ordinal}` : `layer-call#${ordinal}`;
-    const rawItems = 'items' in request && Array.isArray(request.items) ? request.items : [];
-    const canonicalReq = canonicalizeValue({
-      model: request.model ?? this.config.model,
-      instructions: request.instructions,
-      input: canonicalizeItems(rawItems),
-      params: request.params,
-      tools: fingerprintToolList(request.tools),
-      toolChoice: request.toolChoice,
-      outputJsonSchema: request.outputJsonSchema ?? safeSchemaFingerprint(request.outputSchema),
-    });
-    const lookup = turn.lookup({
-      path,
-      stepId: 'layer-call',
-      kind: 'layer-call',
-      request: canonicalReq,
-      tainted: isCassetteTainted(ctx),
-    });
-    if (lookup.hit) {
-      return {
-        ...frameworkCast<LLMResponse>(lookup.entry.output),
-        billedCost: 0,
-      };
-    }
-    handleCassetteMiss({
-      turn,
-      ctx,
-      path,
-      stepId: 'layer-call',
-      reason: lookup.reason,
-      expected: lookup.expected,
-      actual: canonicalReq,
-    });
-    const suppressedCtx = enterSuppressedCassetteLane(ctx, createCassetteToolCollector(ctx));
-    const response = await this.callModelLive(
-      frameworkCast<CallModelRequest>({
-        ...request,
-        ctx: suppressedCtx,
-      }),
-    );
-    turn.record({
-      path,
-      stepId: 'layer-call',
-      kind: 'layer-call',
-      request: canonicalReq,
-      requestHash: fingerprintRequest(canonicalReq),
-      output: response,
-      usage: response.usage,
-      cost: response.cost,
-    });
-    return response;
-  }
-
-  /** Load the active layer set once per namespace in this execution. */
-  private async initLayerNamespace(ctx: ContextImpl): Promise<void> {
-    const { contextNamespace, layers } = ctx;
-    const owner = ctx.namespaceOwner();
-    if (owner.isolateNamespaces) {
-      owner.namespaceStorage ??= createInMemoryStorage({
-        swap: true,
-      });
-    }
-    const storage = owner.namespaceStorage ?? this.config.storage;
-    if (contextNamespace === undefined || !storage) {
-      return;
-    }
-    const leased = ctx.ledger?.writerTerm !== undefined;
-    if (leased || (!owner.isolateNamespaces && this.storedSessions.store)) {
-      this.requireNamedStorage(leased);
-    }
-    if (!layers?.length) {
-      return;
-    }
-    const active = layers.filter((layer) => {
-      for (let view: Context | null = ctx; view; view = view.parent) {
-        if (view.id === owner.id && !owner.isolateNamespaces) {
-          break;
-        }
-        if (this.layerStateStore.isDisabled?.(view.id, layer.id)) {
-          return false;
-        }
-        if (view.id === owner.id) {
-          break;
-        }
-      }
-      return true;
-    });
-    if (active.length !== layers.length) {
-      ctx.setNamespaceLayers(active);
-    }
-    const namespaces = owner.layerNamespaces;
-    const entry = namespaces.get(contextNamespace) ?? {
-      layers: new Map<string, ContextLayer>(),
-      initialized: false,
-    };
-    const conflict = active.find((layer) => {
-      const loaded = entry.layers.get(layer.id);
-      return loaded && loaded !== layer && owner.scopedLayerCount(contextNamespace, layer.id) > 1;
-    });
-    if (conflict) {
-      throw new NoeticConfigError({
-        code: 'WORKFLOW_VALIDATION_FAILED',
-        message: `Context '${contextNamespace}' has overlapping scoped layers named '${conflict.id}'.`,
-        hint: 'Use distinct layer IDs for different definitions in overlapping withContext scopes.',
-      });
-    }
-    entry.view = ctx;
-    const exec = this.toExecCtx(ctx);
-    ctx.noteScopedLineage(lineageKey(exec));
-    namespaces.set(contextNamespace, entry);
-    this.layerPlans.watch(ctx, active);
-    const ready = (entry.ready ?? Promise.resolve()).then(async () => {
-      const unseen = entry.initialized
-        ? active.filter((layer) => entry.layers.get(layer.id) === undefined)
-        : active;
-      if (unseen.length > 0) {
-        try {
-          for (const activeLayer of unseen) {
-            const layer = ctx.baseLayer(activeLayer);
-            const before =
-              leased && owner.isolateNamespaces ? await snapshotNamespace(ctx) : undefined;
-            try {
-              await initLayers({
-                layers: [
-                  layer,
-                ],
-                ctx: exec,
-                storage,
-                store: this.storeFor(ctx),
-                keep: true,
-                readOnly: leased,
-                guard: leased ? ctx.layerWriterGuard() : undefined,
-                active: () => !ctx.aborted,
-              });
-              if (ctx.aborted) {
-                throw new NoeticErrorImpl({
-                  kind: 'cancelled',
-                  reason: ctx.abortReason ?? 'context aborted',
-                });
-              }
-              entry.layers.set(layer.id, layer);
-            } catch (error) {
-              if (before) {
-                await rewindNamespaceState(ctx, before);
-              }
-              throw error;
-            }
-          }
-        } finally {
-          const seeded = leased && !ctx.aborted && (await seedNamespaceBaseline(ctx));
-          entry.baselinePending ||= seeded;
-        }
-      }
-      if (entry.baselinePending && !(await this.saveCheckpoint(ctx.checkpointOwner()))) {
-        await ctx.ledger?.verifyHeld();
-        throw new NoeticErrorImpl({
-          kind: 'ledger_write_failed',
-          executionId: rootIdOf(ctx),
-          path: 'snapshot',
-          cause: new Error('The named layer baseline could not be saved.'),
-        });
-      }
-      entry.baselinePending = false;
-      entry.initialized = true;
-    });
-    entry.ready = ready;
-    try {
-      await ready;
-    } finally {
-      if (entry.ready === ready) {
-        entry.ready = undefined;
-      }
-    }
-  }
-
-  private requireNamedStorage(leased: boolean, graph?: Step): void {
-    if (
-      (leased && this.config.storage?.swapGuarded && this.checkpointStore?.saveGuarded) ||
-      (graph && !hasNamedContext(graph))
-    ) {
-      return;
-    }
-    throw new NoeticConfigError({
-      code: 'WORKFLOW_VALIDATION_FAILED',
-      message:
-        'Durable named contexts require a turn lease, guarded storage and guarded checkpoints.',
-      hint: 'Run the workflow with harness.execute() using a storage adapter with swapGuarded and its default checkpoint store.',
-    });
-  }
-
-  async initLayers(layers: ContextLayer[], ctx: Context, storage: StorageAdapter): Promise<void> {
-    this.layerPlans.watch(ctx, layers);
-    await initLayers({
-      layers,
-      ctx: this.toExecCtx(ctx),
-      storage,
-      store: this.storeFor(ctx),
-    });
-  }
-
-  async recallLayers(
-    layers: ContextLayer[],
-    input: string,
-    ctx: Context,
-  ): Promise<RecallLayerOutput[]> {
-    return this.trackHook(
-      ctx,
-      recallLayers({
-        layers,
-        query: input,
-        ctx: this.toExecCtx(ctx),
-        log: ctx.itemLog,
-        budgets: this.layerBudgets(layers),
-        store: this.storeFor(ctx),
-        itemSchemas: this.itemSchemas,
-      }),
-    );
-  }
-
-  /** Allocate per-layer recall budgets from the harness projection policy. */
-  private layerBudgets(layers: ContextLayer[]): Map<string, number> {
-    const policy = this.config.projection ?? DEFAULT_PROJECTION;
-    const { allocations } = allocateBudgets({
-      layers,
-      totalBudget: policy.tokenBudget,
-      systemPromptTokens: 0,
-      responseReserve: policy.responseReserve,
-    });
-    return new Map(
-      allocations.map((a) => [
-        a.layerId,
-        a.allocated,
-      ]),
-    );
-  }
-
-  async recallLayersAtomic(
+  recallLayersAtomic(
     layers: ContextLayer[],
     input: string,
     ctx: Context,
     budgets: Map<string, number>,
     opts?: RecallOptions,
   ): Promise<RecallLayerOutput[]> {
-    return this.trackHook(
+    return this.layers.recallAtomic(layers, input, {
       ctx,
-      recallLayersAtomic({
-        layers,
-        query: input,
-        ctx: this.toExecCtx(ctx),
-        log: ctx.itemLog,
-        budgets,
-        store: this.storeFor(ctx),
-        itemSchemas: this.itemSchemas,
-        forceAtomic: this.config.forceAtomicRecall,
-        ...opts,
-      }),
-    );
+      budgets,
+      opts,
+    });
   }
 
-  async recallLayersEventual(
+  recallLayersEventual(
     layers: ContextLayer[],
     input: string,
     ctx: Context,
     budgets: Map<string, number>,
     opts?: RecallOptions,
   ): Promise<RecallLayerOutput[]> {
-    return this.trackHook(
+    return this.layers.recallEventual(layers, input, {
       ctx,
-      recallLayersEventual({
-        layers,
-        query: input,
-        ctx: this.toExecCtx(ctx),
-        log: ctx.itemLog,
-        budgets,
-        store: this.storeFor(ctx),
-        itemSchemas: this.itemSchemas,
-        forceAtomic: this.config.forceAtomicRecall,
-        cache: this.recallCacheFor(ctx),
-        ...opts,
-      }),
-    );
-  }
-
-  private recallCacheFor(ctx: Context): RecallCache {
-    if (ctx.contextNamespace !== undefined && ctx instanceof ContextImpl) {
-      const owner = ctx.namespaceOwner();
-      if (owner.isolateNamespaces) {
-        owner.namespaceRecallCache ??= createRecallCache();
-        return owner.namespaceRecallCache;
-      }
-    }
-    return this.recallCache;
+      budgets,
+      opts,
+    });
   }
 
   /** Render a read-only preview and return its projected items. */
@@ -3521,95 +2436,12 @@ export class AgentHarness<
     return preview?.items ?? [];
   }
 
-  async storeLayers(layers: ContextLayer[], response: LLMResponse, ctx: Context): Promise<void> {
-    const storage = this.config.storage;
-    if (!storage) {
-      return;
-    }
-    await this.trackHook(
-      ctx,
-      storeLayers({
-        layers,
-        response,
-        ctx: this.toExecCtx(ctx),
-        log: ctx.itemLog,
-        store: this.storeFor(ctx),
-        storage,
-        recallCache: this.recallCacheFor(ctx),
-      }),
-    );
+  storeLayers(layers: ContextLayer[], response: LLMResponse, ctx: Context): Promise<void> {
+    return this.layers.afterResponse(layers, response, ctx);
   }
 
-  async disposeLayers(layers: ContextLayer[], ctx: Context): Promise<void> {
-    // Drop the init guard so a deliberate dispose→run cycle re-hydrates from
-    // storage (disposeLayers also clears the layer-state store for this id).
-    this.initializedExecutions.delete(ctx.id);
-    await disposeLayers({
-      layers,
-      ctx: this.toExecCtx(ctx),
-      store: this.storeFor(ctx),
-    });
-    this.layerPlans.forget(ctx.id);
-  }
-
-  private async disposeNamespaces(ctx: Context, aborted = false): Promise<void> {
-    if (!(ctx instanceof ContextImpl)) {
-      return;
-    }
-    const owner = ctx.namespaceOwner();
-    if (owner.id !== ctx.id) {
-      return;
-    }
-    for (const [contextNamespace, entry] of owner.layerNamespaces) {
-      if (entry.view?.aborted) {
-        clearNamedRecall(entry.view);
-      }
-      const writer =
-        !aborted && entry.view?.aborted ? owner.pendingNamespace(contextNamespace) : undefined;
-      // Take the entry before awaiting so cancellation and turn cleanup cannot both dispose it.
-      owner.layerNamespaces.delete(contextNamespace);
-      const dispose = async () => {
-        await writer;
-        await entry.ready?.catch(() => undefined);
-        const view = entry.view;
-        if (view) {
-          const layers = [
-            ...entry.layers.values(),
-          ].filter((layer) => layer !== undefined);
-          const exec = this.toExecCtx(view);
-          if (aborted) {
-            await completeLayers({
-              layers,
-              ctx: exec,
-              log: view.itemLog,
-              outcome: 'aborted',
-              store: this.storeFor(ctx),
-            });
-          }
-          await disposeLayers({
-            layers,
-            ctx: exec,
-            store: this.storeFor(ctx),
-          });
-        } else {
-          this.layerStateStore.cleanup(
-            layerStateId({
-              id: ctx.id,
-              contextNamespace,
-              namespaceBoundaryId: ctx.namespaceBoundaryId,
-            }),
-          );
-        }
-      };
-      if (writer) {
-        // A losing branch can finish its hook after the winner releases the turn lease.
-        void dispose().catch((error: unknown) => {
-          console.warn(`[noetic] context '${contextNamespace}' cleanup failed:`, error);
-        });
-      } else {
-        await dispose();
-      }
-    }
+  disposeLayers(layers: ContextLayer[], ctx: Context): Promise<void> {
+    return this.layers.dispose(layers, ctx);
   }
 
   //#region Checkpoint boundaries
@@ -3634,31 +2466,7 @@ export class AgentHarness<
    * logic live beside the other durability machinery.
    */
   async checkpoint(ctx: Context): Promise<void> {
-    await this.saveCheckpoint(ctx);
-  }
-
-  /**
-   * Capture `ctx` behind any capture still in flight for the same execution, and
-   * resolve true when this one landed. Every step in the tree checkpoints its root,
-   * and concurrent paths would otherwise race their writes: on a networked adapter an
-   * older snapshot could land last and win.
-   */
-  private saveCheckpoint(ctx: Context): Promise<boolean> {
-    const prior = this.pendingCheckpoints.get(ctx.id);
-    const next = (prior ?? Promise.resolve(true)).then(() => {
-      // A harness that was replaced must not overwrite the new holder's snapshot.
-      if (ctx instanceof ContextImpl && ctx.ledger?.isHeld === false) {
-        return false;
-      }
-      return captureCheckpoint(this, ctx);
-    });
-    this.pendingCheckpoints.set(ctx.id, next);
-    void next.finally(() => {
-      if (this.pendingCheckpoints.get(ctx.id) === next) {
-        this.pendingCheckpoints.delete(ctx.id);
-      }
-    });
-    return next;
+    await this.roots.durable.save(ctx);
   }
 
   /**
@@ -3704,7 +2512,7 @@ export class AgentHarness<
       return null;
     }
     if (restored.fromSnapshot) {
-      this.restoredExecutions.add(executionId);
+      this.layers.keepRestored(executionId);
     }
     // The restored ledger is a new one: it records under this harness's version too.
     if (restored.ctx instanceof ContextImpl) {
@@ -3733,15 +2541,7 @@ export class AgentHarness<
    * behind, and nothing else enumerates them.
    */
   async clearCheckpoint(executionId: string): Promise<void> {
-    await clearCheckpoint(this, executionId);
-    // Calls the execution held for a person have nobody left to answer to.
-    await heldCallsOf(this).clear(executionId);
-    // Nor is anything left to pick up what its steps were waiting on.
-    if (this.config.storage) {
-      await clearPendingEntries(this.config.storage, executionId);
-    }
-    // The flow a turn stored is read only to resume that turn.
-    await this.flows.drop(executionId);
+    await this.stored.clear(executionId);
   }
 
   //#endregion
@@ -3789,7 +2589,7 @@ export class AgentHarness<
       agentName: this.config.name,
       log: createSpendLog(storage),
       client: (): SpendClient | undefined => this.llm?.sdkClient,
-      liveRoot: (executionId) => this.liveRoots.get(executionId)?.ctx,
+      liveRoot: (executionId) => this.roots.live.get(executionId)?.ctx,
       chargeSession: (threadId, charge) => this.chargeSession(threadId, charge),
       sessionBroadcaster: (threadId) => this.sessions.get(threadId)?.runner.broadcaster,
     });
@@ -3855,86 +2655,14 @@ export class AgentHarness<
       return draining;
     }
     if (ctx.aborted) {
-      await this.saveCancellation(ctx);
+      await this.roots.saveCancellation(ctx);
       return undefined;
     }
     if (drainMs) {
-      return this.drains.run(ctx, drainMs, () => this.cancelNow(ctx, reason));
+      return this.drains.run(ctx, drainMs, () => this.roots.cancel(ctx, reason));
     }
-    await this.cancelNow(ctx, reason);
+    await this.roots.cancel(ctx, reason);
     return undefined;
-  }
-
-  /** Abort `ctx`'s tree and tear its layers down. The abort happens before the first `await`. */
-  private async cancelNow(ctx: Context, reason: string | undefined): Promise<void> {
-    if (ctx.aborted) {
-      await this.saveCancellation(ctx);
-      return;
-    }
-    // Snapshot the tree first: `abort()` cascades and clears each context's
-    // child registry, so collecting afterwards would find nothing.
-    const tree = collectContextTree(ctx);
-    const saved = this.saveCancellation(ctx);
-    ctx.abort(reason);
-    try {
-      if (saved) {
-        await saved;
-      }
-    } finally {
-      for (const node of tree.reverse()) {
-        await this.teardownCancelledContext(node);
-      }
-      // Cancellation completes the root execution (spec 06 Lifecycle): close
-      // its external channels so handles flip `closed` and streams end.
-      if (ctx.parent === null) {
-        this.channelStore.closeExecution(ctx.id);
-      }
-    }
-  }
-
-  private saveCancellation(ctx: Context): Promise<void> | undefined {
-    const scope = laneBase(ctx);
-    if (scope instanceof ContextImpl && realHarnessOf(scope.harness) === this) {
-      if (scope.parent !== null) {
-        return scope.ledger?.cancelSpawn(scope.dispatchPath());
-      }
-      return scope.ledger?.cancelSpawn()?.then(() => this.finishCancelledPark(scope));
-    }
-  }
-
-  /**
-   * Run the layer lifecycle's abort path for one cancelled context: wait for
-   * its in-flight layer hooks to settle, then `onComplete` with
-   * `outcome: 'aborted'`, then `dispose`. Both always run under cancellation
-   * (spec 09, Cancellation item 6).
-   */
-  private async teardownCancelledContext(ctx: Context): Promise<void> {
-    const layers = ctx.layers ?? [];
-    if (layers.length === 0) {
-      return;
-    }
-    await Promise.allSettled(this.runningHooks.get(laneBase(ctx)) ?? []);
-    await this.disposeNamespaces(ctx, true);
-    await completeLayers({
-      layers: [
-        ...layers,
-      ],
-      ctx: this.toExecCtx(ctx),
-      log: ctx.itemLog,
-      outcome: 'aborted',
-      store: this.storeFor(ctx),
-    });
-    await this.disposeLayers(
-      [
-        ...layers,
-      ],
-      ctx,
-    );
-  }
-
-  /** Records a channel warning on every live root's span (see `recordChannelWarning`). */
-  private recordChannelWarning(warning: ChannelWarning): void {
-    recordChannelWarning(warning, this.traceExporter, this.liveRoots.values());
   }
 
   createSpan(name: string, parent: Span | null): Span {
@@ -3949,107 +2677,49 @@ export class AgentHarness<
     this.layerStateStore.set(executionId, layerId, state);
   }
 
-  async beforeToolCall(
+  beforeToolCall(
     layers: ContextLayer[],
     toolName: string,
     toolArgs: unknown,
     ctx: Context,
     callId?: string,
   ): Promise<SteeringDecision> {
-    const hasHook = layers.some((l) => l.hooks.beforeToolCall);
-    if (!hasHook) {
-      return {
-        action: SteeringAction.Allow,
-      };
-    }
-    return this.trackHook(
-      ctx,
-      beforeToolCallLayers({
-        layers,
+    return this.layers.beforeToolCall(
+      layers,
+      {
         toolName,
         toolArgs,
         callId,
-        ctx: this.toExecCtx(ctx),
-        store: this.storeFor(ctx),
-      }),
+      },
+      ctx,
     );
   }
 
-  async afterModelCall(
+  afterModelCall(
     layers: ContextLayer[],
     response: LLMResponse,
     ctx: Context,
   ): Promise<SteeringDecision> {
-    const hasHook = layers.some((l) => l.hooks.afterModelCall);
-    if (!hasHook) {
-      return {
-        action: SteeringAction.Allow,
-      };
-    }
-    return this.trackHook(
-      ctx,
-      afterModelCallLayers({
-        layers,
-        response,
-        ctx: this.toExecCtx(ctx),
-        store: this.storeFor(ctx),
-      }),
-    );
+    return this.layers.afterModelCall(layers, response, ctx);
   }
 
-  async onSteer(
+  onSteer(
     layers: ContextLayer[],
     params: Pick<OnSteerParams, 'steer' | 'point' | 'action' | 'pendingCalls'>,
     ctx: Context,
   ): Promise<SteerVerdict> {
-    return this.trackHook(
-      ctx,
-      onSteerLayers({
-        layers,
-        ...params,
-        ctx: this.toExecCtx(ctx),
-        store: this.storeFor(ctx),
-      }),
-    );
+    return this.layers.onSteer(layers, params, ctx);
   }
 
-  /** Record `hook` as running on `ctx` until it settles (see `runningHooks`). */
-  private trackHook<T>(ctx: Context, hook: Promise<T>): Promise<T> {
-    const owner =
-      ctx instanceof ContextImpl && ctx.contextNamespace !== undefined
-        ? ctx.namespaceOwner()
-        : laneBase(ctx);
-    let running = this.runningHooks.get(owner);
-    if (!running) {
-      running = new Set();
-      this.runningHooks.set(owner, running);
-    }
-    running.add(hook);
-    const forget = (): void => {
-      running.delete(hook);
-    };
-    hook.then(forget, forget);
-    return hook;
-  }
-
-  async projectHistory(
+  projectHistory(
     layers: ContextLayer[],
     items: ReadonlyArray<Item>,
     ctx: Context,
   ): Promise<ReadonlyArray<Item>> {
-    const hasHook = layers.some((l) => l.hooks.projectHistory);
-    if (!hasHook) {
-      return items;
-    }
-    return projectHistoryLayers({
-      layers,
-      items,
-      ctx: this.toExecCtx(ctx),
-      store: this.storeFor(ctx),
-    });
+    return this.layers.projectHistory(layers, items, ctx);
   }
 
-  async runAppendPipeline(
+  runAppendPipeline(
     layers: ContextLayer[],
     items: Item[],
     ctx: Context,
@@ -4062,26 +2732,10 @@ export class AgentHarness<
       scope: 'self' | 'slot-after' | 'all';
     }[];
   }> {
-    const hasHook = layers.some((l) => l.hooks.onItemAppend);
-    if (!hasHook) {
-      return {
-        items,
-        rerenderRequests: [],
-      };
-    }
-    const piped = await runAppendPipeline({
-      layers,
-      items,
-      ctx: this.toExecCtx(ctx),
-      log: ctx.itemLog,
-      store: this.storeFor(ctx),
-    });
-    // Layer state can mutate as items land, so the snapshot must follow the fold.
-    await this.checkpoint(ctx);
-    return piped;
+    return this.layers.runAppendPipeline(layers, items, ctx);
   }
 
-  async executeRerender(
+  executeRerender(
     requests: {
       layerId: string;
       slot: number;
@@ -4100,16 +2754,11 @@ export class AgentHarness<
       tokenCount: number;
     }[]
   > {
-    return executeRerender({
-      requests,
-      layers,
-      ctx: this.toExecCtx(ctx),
-      log: ctx.itemLog,
+    return this.layers.rerender(requests, layers, {
+      ctx,
       budgets,
-      store: this.storeFor(ctx),
       query,
-      itemSchemas: this.itemSchemas,
-      observe: opts?.observe,
+      opts,
     });
   }
 }

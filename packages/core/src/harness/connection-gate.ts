@@ -1,10 +1,17 @@
-import type { ConnectionEntries, ConnectionStatus } from '@noetic-tools/types';
+import type {
+  CallModelRequest,
+  ConnectionEntries,
+  ConnectionStatus,
+  LLMResponse,
+  TriggerObservationConfig,
+} from '@noetic-tools/types';
 import { namedEntries } from '../connections/entries';
 import type { HarnessConnections, HarnessConnectionsOptions } from '../connections/harness-wiring';
 import { createHarnessConnections } from '../connections/harness-wiring';
+import { modelPlanner } from '../connections/observation-planner';
 import type { ConnectionRuntime } from '../connections/registry';
 import type { StepConnections } from '../connections/step-tools';
-import type { TriggerRunner } from '../connections/triggers';
+import type { TriggerRunner, TriggerRunnerOptions } from '../connections/triggers';
 import { connectionViewLayer } from '../connections/views';
 import type { AttachedEntry } from '../types/connection-entry';
 import { setHarnessInternals } from '../util/harness-internals';
@@ -17,6 +24,38 @@ import {
 } from './deps/interpreter';
 import { ContextImpl } from './deps/runtime';
 import type { Context, ContextLayer, Step, StorageAdapter, Tool } from './deps/types';
+
+//#region Types
+
+export interface ConnectionGateOptions extends Omit<HarnessConnectionsOptions, 'observation'> {
+  readonly verifier?: unknown;
+  /** How connections with no event for a trigger are watched. */
+  readonly triggerObservation?: TriggerObservationConfig;
+  /** The harness clock. */
+  now(): number;
+  /** Asks the model that plans an observation, when `triggerObservation.planner` names one. */
+  callModel(request: CallModelRequest): Promise<LLMResponse>;
+}
+
+//#endregion
+
+/** `triggerObservation` as the trigger runner takes it: a planner named by model becomes one that asks it. */
+function observationOptions({
+  triggerObservation: config,
+  now,
+  callModel,
+}: ConnectionGateOptions): TriggerRunnerOptions['observation'] {
+  const planner = config?.planner;
+  return {
+    schedule: config?.schedule,
+    intervalMs: config?.intervalMs,
+    now,
+    planner:
+      planner === undefined || typeof planner === 'function'
+        ? planner
+        : modelPlanner(callModel, planner),
+  };
+}
 
 /**
  * A harness's connections, as the harness drives them: providers and triggers,
@@ -44,12 +83,11 @@ export class ConnectionGate {
    * them without anything public on the harness. A harness with no connections
    * still has a registry, for the ones its turns and steps attach.
    */
-  constructor(
-    options: HarnessConnectionsOptions & {
-      readonly verifier?: unknown;
-    },
-  ) {
-    this.#connections = createHarnessConnections(options);
+  constructor(options: ConnectionGateOptions) {
+    this.#connections = createHarnessConnections({
+      ...options,
+      observation: observationOptions(options),
+    });
     setHarnessInternals(options.harness, {
       connectionRegistry: this.#connections.registry,
       verifier: options.verifier,

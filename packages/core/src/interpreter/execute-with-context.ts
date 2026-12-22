@@ -51,6 +51,40 @@ function mergeLayers(
   ];
 }
 
+type LayeredContext = Context<ContextData> & {
+  layers?: ContextLayer[];
+  unifiedTools?: ReadonlyArray<Tool>;
+};
+
+/** Adds the tools `layers` provide to the unified tool set, when the context has one. */
+function addLayerTools(ctx: LayeredContext, layers: ContextLayer[]): void {
+  if (!ctx.unifiedTools || layers.length === 0) {
+    return;
+  }
+  const layerTools = resolveLayerTools(layers, ctx.harness, ctx);
+  if (layerTools.length > 0) {
+    ctx.unifiedTools = deduplicateTools([
+      ...ctx.unifiedTools,
+      ...layerTools,
+    ]);
+  }
+}
+
+/** Removes the prompt-cache pins of `layers` under each of `lineages`. */
+function dropLayerPins(
+  ctx: LayeredContext,
+  layers: ContextLayer[],
+  lineages: Iterable<string>,
+): void {
+  const cache = ctx.harness.contextCache;
+  if (!cache || layers.length === 0) {
+    return;
+  }
+  for (const key of lineages) {
+    unpinLayers(cache, key, layers);
+  }
+}
+
 export interface ExecuteWithContextOpts {
   /** Store holding layer state; without it the provided layers are not initialized or disposed. */
   layerStore?: LayerStateStore;
@@ -79,12 +113,7 @@ export async function executeWithContext<TContext, I, O>(
   executeStep: ExecuteStepFn,
   opts?: ExecuteWithContextOpts,
 ): Promise<O> {
-  const baseCtx = frameworkCast<
-    Context<ContextData> & {
-      layers?: ContextLayer[];
-      unifiedTools?: ReadonlyArray<Tool>;
-    }
-  >(ctx);
+  const baseCtx = frameworkCast<LayeredContext>(ctx);
   const previousLayers = baseCtx.layers;
   const previousUnifiedTools = baseCtx.unifiedTools;
   const newLayers = resolveLayers(step);
@@ -95,16 +124,7 @@ export async function executeWithContext<TContext, I, O>(
   // Attach layers to the current context (no isolation)
   baseCtx.layers = mergedLayers;
 
-  // Merge new layer-provided tools into the unified tool set
-  if (baseCtx.unifiedTools && newLayers.length > 0) {
-    const layerTools = resolveLayerTools(newLayers, baseCtx.harness, baseCtx);
-    if (layerTools.length > 0) {
-      baseCtx.unifiedTools = deduplicateTools([
-        ...baseCtx.unifiedTools,
-        ...layerTools,
-      ]);
-    }
-  }
+  addLayerTools(baseCtx, newLayers);
 
   const layerStore = opts?.layerStore;
   const execCtx = contextToExecCtx(baseCtx);
@@ -150,12 +170,10 @@ export async function executeWithContext<TContext, I, O>(
         ),
       );
     }
-    if (baseCtx.harness.contextCache && scopedLayers.length > 0) {
-      unpinLayers(baseCtx.harness.contextCache, lineageKey(execCtx), scopedLayers);
-      for (const key of scoped?.lineages ?? []) {
-        unpinLayers(baseCtx.harness.contextCache, key, scopedLayers);
-      }
-    }
+    dropLayerPins(baseCtx, scopedLayers, [
+      lineageKey(execCtx),
+      ...(scoped?.lineages ?? []),
+    ]);
   }
 }
 

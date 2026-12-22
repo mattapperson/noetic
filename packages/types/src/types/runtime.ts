@@ -4,7 +4,6 @@ import type { LLMResponse, ModelParams, RoundUsage, ServerToolSpec, ToolChoice }
 import type { ConnectionEntries } from './connection';
 import type { Context, RestoreContextOptions } from './context';
 import type { ContextCacheConfig, ContextCacheStore } from './context-cache';
-import type { ContextDetachedSpawnOverrides } from './context-harness';
 import type {
   ContextData,
   ContextLayer,
@@ -18,7 +17,7 @@ import type {
   ContextStreamEvent,
   ContextWindow,
 } from './context-window';
-import type { DetachedHandle } from './detached';
+import type { ContextDetachedSpawnOverrides, DetachedHandle } from './detached';
 import type {
   HarnessJudgmentContract,
   HeldCallHandler,

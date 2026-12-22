@@ -48,6 +48,18 @@ export interface Request<R> {
   delivered?: true;
 }
 
+/** A checked send on its way into the mailbox. */
+interface Admission<T, R> {
+  id: string;
+  route: ChannelRoute;
+  issuedAt: number;
+  payload: T;
+  digest: string;
+  request?: Request<R>;
+  /** The mailbox held this request before the send was checked. */
+  replay: boolean;
+}
+
 export class ChannelMailbox<T, R> {
   private readonly key: string;
   private readonly now: () => number;
@@ -143,86 +155,106 @@ export class ChannelMailbox<T, R> {
       if (!(yield* Result.await(channelIO(() => this.host.ensureWake())))) {
         return channelRefused('wake');
       }
-      return this.edit((box) => {
-        const prior = box.entries.find((row) => row.receipt.id === id);
-        if (prior) {
-          if (
-            !sameRoute(prior.route, route) ||
-            prior.issuedAt !== issuedAt ||
-            prior.request?.deadline !== request?.deadline ||
-            prior.digest !== digest
-          ) {
-            return channelRefused('denied');
-          }
-          return stored(box, prior.receipt);
-        }
-        if (replay) {
-          return channelRefused('stale');
-        }
-        if (!Number.isSafeInteger(issuedAt) || issuedAt < box.cutoff || issuedAt > this.now()) {
-          return channelRefused('stale');
-        }
-        if (!box.routes.some((row) => sameRoute(row, route))) {
-          return channelRefused('denied');
-        }
-        if (
-          box.entries.length >= this.host.maxReceipts ||
-          box.entries.filter(live).length >= (this.queue.capacity ?? 1000)
-        ) {
-          return channelRefused('full');
-        }
-        if (request) {
-          if (!Number.isSafeInteger(request.deadline) || request.deadline <= this.now()) {
-            return channelRefused('stale');
-          }
-          const edges = box.entries.flatMap((row) =>
-            row.request && !row.request.terminal
-              ? [
-                  [
-                    row.request.caller.threadId,
-                    row.route.to,
-                  ] as const,
-                ]
-              : [],
-          );
-          if (edges.length >= (this.host.requests?.maxOutstanding ?? 0)) {
-            return channelRefused('full');
-          }
-          if (closesCycle(edges, request.caller.threadId, route.to)) {
-            return channelRefused('cycle');
-          }
-        }
-        const receipt: ChannelReceipt = {
-          id,
-          status: 'pending',
-        };
-        const envelope = {
-          id,
-          route,
-          payload,
-        };
-        return stored(
-          {
-            ...box,
-            entries: [
-              ...box.entries,
-              {
-                receipt,
-                route,
-                issuedAt,
-                items: this.host.items(envelope),
-                digest,
-                fence: 0,
-                attempts: 0,
-                request,
-              },
-            ],
-          },
-          receipt,
-          request && this.before(request.deadline, writer),
-        );
-      }, writer);
+      const admission = {
+        id,
+        route,
+        issuedAt,
+        payload,
+        digest,
+        request,
+        replay: replay === true,
+      };
+      return this.edit((box) => this.enter(box, admission, writer), writer);
     }, this);
+  }
+
+  /** Add a send to the mailbox as it was just read, or answer with the receipt it already has. */
+  private enter(
+    box: Mailbox<R>,
+    admission: Admission<T, R>,
+    writer?: StorageGuard,
+  ): Edit<R, ChannelReceipt> {
+    const { id, route, issuedAt, payload, digest, request, replay } = admission;
+    const prior = box.entries.find((row) => row.receipt.id === id);
+    if (prior) {
+      return sameSend(prior, admission) ? stored(box, prior.receipt) : channelRefused('denied');
+    }
+    if (replay) {
+      return channelRefused('stale');
+    }
+    if (!Number.isSafeInteger(issuedAt) || issuedAt < box.cutoff || issuedAt > this.now()) {
+      return channelRefused('stale');
+    }
+    if (!box.routes.some((row) => sameRoute(row, route))) {
+      return channelRefused('denied');
+    }
+    if (
+      box.entries.length >= this.host.maxReceipts ||
+      box.entries.filter(live).length >= (this.queue.capacity ?? 1000)
+    ) {
+      return channelRefused('full');
+    }
+    const refusal = request && this.requestRefusal(box, request, route);
+    if (refusal) {
+      return channelRefused(refusal);
+    }
+    const receipt: ChannelReceipt = {
+      id,
+      status: 'pending',
+    };
+    const envelope = {
+      id,
+      route,
+      payload,
+    };
+    return stored(
+      {
+        ...box,
+        entries: [
+          ...box.entries,
+          {
+            receipt,
+            route,
+            issuedAt,
+            items: this.host.items(envelope),
+            digest,
+            fence: 0,
+            attempts: 0,
+            request,
+          },
+        ],
+      },
+      receipt,
+      request && this.before(request.deadline, writer),
+    );
+  }
+
+  /** Why the mailbox cannot take a new request on `route`, if it cannot. */
+  private requestRefusal(
+    box: Mailbox<R>,
+    request: Request<R>,
+    route: ChannelRoute,
+  ): ChannelError['reason'] | undefined {
+    if (!Number.isSafeInteger(request.deadline) || request.deadline <= this.now()) {
+      return 'stale';
+    }
+    const edges = box.entries.flatMap((row) =>
+      row.request && !row.request.terminal
+        ? [
+            [
+              row.request.caller.threadId,
+              row.route.to,
+            ] as const,
+          ]
+        : [],
+    );
+    if (edges.length >= (this.host.requests?.maxOutstanding ?? 0)) {
+      return 'full';
+    }
+    if (closesCycle(edges, request.caller.threadId, route.to)) {
+      return 'cycle';
+    }
+    return undefined;
   }
 
   /** Disable future intake and settle any outstanding requests under the route fence. */
@@ -654,6 +686,19 @@ function sameRoute(left: ChannelRoute, right: ChannelRoute): boolean {
     left.from === right.from &&
     left.to === right.to &&
     left.revision === right.revision
+  );
+}
+
+/** True when `prior` was admitted from this same send. */
+function sameSend<T, R>(
+  prior: Entry<R>,
+  { route, issuedAt, digest, request }: Admission<T, R>,
+): boolean {
+  return (
+    sameRoute(prior.route, route) &&
+    prior.issuedAt === issuedAt &&
+    prior.request?.deadline === request?.deadline &&
+    prior.digest === digest
   );
 }
 

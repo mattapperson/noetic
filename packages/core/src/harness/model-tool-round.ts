@@ -48,9 +48,8 @@ import {
   noticeHeld,
   waitOnHeldCalls,
 } from '../runtime/held-calls';
-import type { ApprovalOutcome } from '../runtime/tool-approval';
-import type { ToolCallResult } from '../runtime/tool-call';
 import { createToolResultItem, executeToolCall } from '../runtime/tool-call';
+import type { ApprovalOutcome, ToolCallResult } from '../runtime/tool-call-result';
 import { emitToolUi } from '../runtime/tool-ui';
 import { findTool } from '../util/tool-name';
 import type { CallSpanCollector } from './call-span-collector';
@@ -529,34 +528,152 @@ async function finishHeldCalls({
   commitHeldOrderCassette(cassetteState, actualSettleOrder);
 }
 
-async function executeFunctionCall(
+interface FunctionCallParams {
+  fc: Extract<
+    Item,
+    {
+      type: 'function_call';
+    }
+  >;
+  request: CallModelRequest;
+  allowedTools: Tool[];
+  allItems: Item[];
+  conversationInput: ReturnType<typeof itemsToInput>;
+  emitIfAllowed: (eventType: string, data: Record<string, unknown>) => void;
+  calls?: CallLedger;
+  round?: number;
+  callIndex?: number;
+  /**
+   * The call was held and is being looked at again: its start was already
+   * announced, and so was its hold, for this reason. A hold for another reason
+   * (approved, then its result left open) is a new question, announced again.
+   */
+  announced?: HeldCall['reason'];
+}
+
+/** Whether a call's result is kept in the round's ledger, and taken from it on a resume. */
+function keepsResult(request: CallModelRequest, tool: Tool | undefined): boolean {
+  const inCassette = request.ctx !== undefined && cassetteTurnOf(request.ctx) !== undefined;
+  // A tool that opts out of recording (`durable: false`) always runs again.
+  return !inCassette && tool?.durable !== false;
+}
+
+/** Tell the host a call is held, unless it was already told for this reason. */
+function announceHold(
+  scope: ToolRoundScope,
+  { request, announced, emitIfAllowed }: FunctionCallParams,
+  held: NonNullable<ToolCallResult['held']>,
+): void {
+  if (announced === held.reason) {
+    return;
+  }
+  emitIfAllowed('tool_call_held', {
+    ...held,
+  });
+  if (!request.ctx) {
+    return;
+  }
+  noticeHeld({
+    harness: scope.harness,
+    ctx: request.ctx,
+    held,
+    emit: (settled) =>
+      emitIfAllowed('tool_call_settled', {
+        ...settled,
+      }),
+  });
+}
+
+/** Drop the intent and the answered hold a call that just finished left in storage. */
+async function clearHoldRecords(
   scope: ToolRoundScope,
   params: {
-    fc: Extract<
-      Item,
-      {
-        type: 'function_call';
-      }
-    >;
-    request: CallModelRequest;
-    allowedTools: Tool[];
-    allItems: Item[];
-    conversationInput: ReturnType<typeof itemsToInput>;
-    emitIfAllowed: (eventType: string, data: Record<string, unknown>) => void;
-    calls?: CallLedger;
-    round?: number;
-    callIndex?: number;
-    /**
-     * The call was held and is being looked at again: its start was already
-     * announced, and so was its hold, for this reason. A hold for another reason
-     * (approved, then its result left open) is a new question, announced again.
-     */
-    announced?: HeldCall['reason'];
+    executionId: string;
+    callId: string;
+    toolResult: ToolCallResult;
+    /** False when the call's result could not be recorded. */
+    stored: boolean | undefined;
   },
+): Promise<void> {
+  const { executionId, callId, toolResult, stored } = params;
+  // The intent of a durable call is dropped once its result is on record. A result
+  // that could not be recorded keeps it, so a resume asks rather than runs again.
+  if (toolResult.armed && stored !== false) {
+    await heldCallsOf(scope.harness).disarm(executionId, callId);
+  }
+  if (toolResult.settled) {
+    await heldCallsOf(scope.harness).close(executionId, callId);
+  }
+}
+
+/** Put a finished call's result in the conversation, and tell the host it completed. */
+async function appendCallResult(
+  scope: ToolRoundScope,
+  params: FunctionCallParams,
+  call: {
+    tool: Tool | undefined;
+    args: unknown;
+    toolResult: ToolCallResult;
+    itemId: string;
+    replayed: boolean;
+  },
+): Promise<void> {
+  const { fc, request, allItems, conversationInput, emitIfAllowed } = params;
+  const { tool, args, toolResult } = call;
+  // Owner-scoped result validation: a tool's `toolResults` schemas apply
+  // only to that tool's own result items. Harness-level `opts.itemSchemas`
+  // stay global by design; sibling tools' schemas never reject this item.
+  const outputItem = createToolResultItem({
+    id: call.itemId,
+    output: toolResult.output,
+    callId: fc.callId,
+    roundItemSchemas: scope.itemSchemas.extend(tool?.itemSchemas),
+    tool,
+    callItem: fc,
+    args,
+    result: toolResult.result,
+    error: toolResult.error,
+  });
+  allItems.push(outputItem);
+  conversationInput.push({
+    type: 'function_call_output',
+    callId: fc.callId,
+    output: await modelOutputOf({
+      tool,
+      toolResult,
+      args,
+      emitIfAllowed,
+      callId: fc.callId,
+    }),
+  });
+  scope.emitItemAppended(request.ctx, outputItem);
+  const content =
+    toolResult.error === true ? undefined : presentToolContent(tool, toolResult.result, args);
+  emitIfAllowed('tool_call_completed', {
+    ...callIdentity(fc, tool),
+    error: toolResult.error === true,
+    output: toolResult.output,
+    ...(content
+      ? {
+          content,
+        }
+      : {}),
+    ...(call.replayed
+      ? {
+          replayed: true,
+        }
+      : {}),
+  });
+}
+
+async function executeFunctionCall(
+  scope: ToolRoundScope,
+  params: FunctionCallParams,
 ): Promise<FunctionCallOutcome> {
   const { fc, request, allowedTools, allItems, conversationInput } = params;
+  const toolForCall = findTool(allowedTools, fc.name);
   if (!params.announced) {
-    params.emitIfAllowed('tool_call_started', callStartedData(fc, findTool(allowedTools, fc.name)));
+    params.emitIfAllowed('tool_call_started', callStartedData(fc, toolForCall));
   }
   let parsedArgs: unknown;
   try {
@@ -578,18 +695,15 @@ async function executeFunctionCall(
       `executeFunctionCall invoked without tools on CallModelRequest (tool name: ${fc.name}).`,
     );
   }
-  const toolForCall = findTool(allowedTools, fc.name);
-  // An earlier attempt of this round may have finished this call: go on with what
-  // it produced instead of running the tool again.
   // A durable tool's call marks its model step as having had a lasting effect.
   if (toolForCall?.durable === true) {
     // Under the round, which is what gets recorded: a note at the step's own path
     // would mark nothing until the whole step finished.
     params.calls?.noteEffect(fc);
   }
-  // A tool that opts out of recording (`durable: false`) always runs again.
-  const inCassette = request.ctx !== undefined && cassetteTurnOf(request.ctx) !== undefined;
-  const keeps = !inCassette && toolForCall?.durable !== false;
+  // An earlier attempt of this round may have finished this call: go on with what
+  // it produced instead of running the tool again.
+  const keeps = keepsResult(request, toolForCall);
   const recorded = keeps ? params.calls?.take(fc) : undefined;
   const toolResult =
     recorded ??
@@ -612,22 +726,7 @@ async function executeFunctionCall(
     }));
   // Held: it has no result yet. Nothing goes into the conversation for it.
   if (toolResult.held) {
-    if (params.announced !== toolResult.held.reason) {
-      params.emitIfAllowed('tool_call_held', {
-        ...toolResult.held,
-      });
-      if (request.ctx) {
-        noticeHeld({
-          harness: scope.harness,
-          ctx: request.ctx,
-          held: toolResult.held,
-          emit: (settled) =>
-            params.emitIfAllowed('tool_call_settled', {
-              ...settled,
-            }),
-        });
-      }
-    }
+    announceHold(scope, params, toolResult.held);
     return {
       held: toolResult.held.reason,
     };
@@ -641,14 +740,14 @@ async function executeFunctionCall(
           ...toolResult,
           itemId,
         });
-  // The intent of a durable call is dropped once its result is on record. A result
-  // that could not be recorded keeps it, so a resume asks rather than runs again.
   const writes = request.ctx !== undefined && mayWriteHolds(request.ctx);
-  if (toolResult.armed && stored !== false && writes) {
-    await heldCallsOf(scope.harness).disarm(heldScopeOf(request.ctx), fc.callId);
-  }
-  if (toolResult.settled && writes) {
-    await heldCallsOf(scope.harness).close(heldScopeOf(request.ctx), fc.callId);
+  if (writes && (toolResult.armed || toolResult.settled)) {
+    await clearHoldRecords(scope, {
+      executionId: heldScopeOf(request.ctx),
+      callId: fc.callId,
+      toolResult,
+      stored,
+    });
   }
   if (recorded && request.ctx) {
     // A host that died between recording the result and the two steps above left
@@ -664,51 +763,12 @@ async function executeFunctionCall(
       result: recorded,
     });
   }
-  // Owner-scoped result validation: a tool's `toolResults` schemas apply
-  // only to that tool's own result items. Harness-level `opts.itemSchemas`
-  // stay global by design; sibling tools' schemas never reject this item.
-  const outputItem = createToolResultItem({
-    id: itemId,
-    output: toolResult.output,
-    callId: fc.callId,
-    roundItemSchemas: scope.itemSchemas.extend(toolForCall?.itemSchemas),
+  await appendCallResult(scope, params, {
     tool: toolForCall,
-    callItem: fc,
     args: parsedArgs,
-    result: toolResult.result,
-    error: toolResult.error,
-  });
-  allItems.push(outputItem);
-  conversationInput.push({
-    type: 'function_call_output',
-    callId: fc.callId,
-    output: await modelOutputOf({
-      tool: toolForCall,
-      toolResult,
-      args: parsedArgs,
-      emitIfAllowed: params.emitIfAllowed,
-      callId: fc.callId,
-    }),
-  });
-  scope.emitItemAppended(request.ctx, outputItem);
-  const content =
-    toolResult.error === true
-      ? undefined
-      : presentToolContent(toolForCall, toolResult.result, parsedArgs);
-  params.emitIfAllowed('tool_call_completed', {
-    ...callIdentity(fc, toolForCall),
-    error: toolResult.error === true,
-    output: toolResult.output,
-    ...(content
-      ? {
-          content,
-        }
-      : {}),
-    ...(recorded
-      ? {
-          replayed: true,
-        }
-      : {}),
+    toolResult,
+    itemId,
+    replayed: recorded !== undefined,
   });
   return {
     approval: toolResult.approval,
@@ -869,7 +929,7 @@ function recordUnrunToolCall(
 ): void {
   const { fc, request, allowedTools, allItems, conversationInput } = params;
   const toolForCall = findTool(allowedTools, fc.name);
-  // Owner-scoped result validation (see executeFunctionCall).
+  // Owner-scoped result validation (see appendCallResult).
   const outputItem = createToolResultItem({
     output: params.output,
     callId: fc.callId,

@@ -7,7 +7,7 @@ import type { Context, Item } from '@noetic-tools/types';
 import { frameworkCast, NoeticErrorImpl } from '@noetic-tools/types';
 import { ThreadRecord } from '../../src/harness/thread-record';
 import { createSessionStore } from '../../src/runtime/durable/session-store';
-import type { LedgerFence } from '../../src/runtime/durable/turn-lease';
+import type { LedgerFence } from '../../src/runtime/durable/step-ledger';
 import { createInMemoryStorage } from '../../src/runtime/in-memory-storage';
 import type { QueuedMessage } from '../../src/runtime/message-queue';
 import { makeMessage } from '../_helpers';

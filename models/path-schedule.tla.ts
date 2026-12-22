@@ -29,14 +29,25 @@ const running = () =>
   ].filter(isRunning).length;
 const hasSlot = () => running() < limit;
 
-/** `startReady`: skip what is behind a failure, then start ready paths in order. */
-const startReady = () => {
+/** `skipBlocked`: skip what is behind a failure. */
+const skipBlocked = () => {
   if (d === 'waiting' && isBad(c)) {
     d = 'skipped';
   }
   if (e === 'waiting' && isBad(d)) {
     e = 'skipped';
   }
+};
+
+const noteEarlyRuns = () => {
+  if ((isRunning(d) && c !== 'done') || (isRunning(e) && d !== 'done')) {
+    ghostRanEarly = true;
+  }
+};
+
+/** `startReady`: skip what is behind a failure, then start ready paths in order. */
+const startReady = () => {
+  skipBlocked();
   if (a === 'waiting' && hasSlot()) {
     a = 'running';
   }
@@ -49,9 +60,7 @@ const startReady = () => {
   if (e === 'waiting' && d === 'done' && hasSlot()) {
     e = 'running';
   }
-  if ((isRunning(d) && c !== 'done') || (isRunning(e) && d !== 'done')) {
-    ghostRanEarly = true;
-  }
+  noteEarlyRuns();
 };
 
 export const begin = (concurrency: 1 | 2) => {

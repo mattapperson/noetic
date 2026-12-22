@@ -1,4 +1,4 @@
-import type { Context } from '@noetic-tools/types';
+import type { Context, StorageGuard } from '@noetic-tools/types';
 import { frameworkCast, NoeticErrorImpl } from '@noetic-tools/types';
 import { Result } from 'better-result';
 import type {
@@ -13,8 +13,22 @@ import { channelIO, channelRefused, intakeIO, jsonPayload } from './channel-cont
 import type { ChannelMailbox, Entry, Request } from './channel-mailbox';
 import { awaitingIntake, replace, stored } from './channel-mailbox';
 import { ContextImpl } from './context-impl';
+import type { StepLedger } from './durable/step-ledger';
 import type { HoldHost } from './held-calls';
 import { heldCallsOf, holdAndWait } from './held-calls';
+
+/** A durable root execution inside a step that runs its own code or a model. */
+type NativeCaller = ContextImpl & {
+  readonly ledger: StepLedger;
+};
+
+/** What `ask` works with once the caller has been checked. */
+interface AcceptedAsk<R> {
+  caller: NativeCaller;
+  harness: HoldHost;
+  requests: ChannelRequests<R>;
+  threadId: string;
+}
 
 export class NativeRequests<T, R> {
   private readonly now: () => number;
@@ -35,26 +49,11 @@ export class NativeRequests<T, R> {
    * A recovered caller repeats both writes against the same call identity.
    */
   async ask(ctx: Context, input: ChannelAsk): Promise<Result<ChannelReply<R>, ChannelError>> {
-    const requests = this.host.requests;
-    const harness = frameworkCast<HoldHost>(ctx.harness);
-    const threadId = harness.heldThreadOf?.(ctx);
-    if (
-      !requests ||
-      !this.host.storage.swapGuarded ||
-      !threadId ||
-      !(ctx instanceof ContextImpl) ||
-      ctx.parent ||
-      ctx.ledger?.writerTerm === undefined ||
-      !nativeCall(ctx) ||
-      !harness.config.storage?.swap ||
-      threadId !== input.route.from ||
-      ctx.id !== input.executionId
-    ) {
-      return channelRefused('unsupported');
+    const accepted = this.acceptAsk(ctx, input);
+    if (accepted.isErr()) {
+      return Result.err(accepted.error);
     }
-    if (threadId === input.route.to) {
-      return channelRefused('cycle');
-    }
+    const { caller, harness, requests, threadId } = accepted.value;
     const wake = await channelIO(() => requests.ensureCallerWake(threadId));
     if (wake.isErr()) {
       return Result.err(wake.error);
@@ -62,14 +61,14 @@ export class NativeRequests<T, R> {
     if (!wake.value) {
       return channelRefused('wake');
     }
-    await ctx.ledger.verifyHeld();
-    const writer = ctx.writerGuard();
+    await caller.ledger.verifyHeld();
+    const writer = caller.writerGuard();
     const admitted = await this.mailbox.admit(
       input,
       {
         caller: {
           threadId,
-          executionId: ctx.id,
+          executionId: caller.id,
         },
         deadline: input.deadline,
         ready: false,
@@ -81,7 +80,7 @@ export class NativeRequests<T, R> {
     }
     const { id } = admitted.value;
     const answer = await holdAndWait({
-      ctx,
+      ctx: caller,
       harness,
       record: {
         callId: id,
@@ -94,18 +93,7 @@ export class NativeRequests<T, R> {
         },
       },
       keepAnswer: true,
-      opened: async () => {
-        await ctx.ledger?.verifyHeld();
-        const ready = await this.mailbox.markReady(id, writer);
-        if (ready.isErr()) {
-          throw new NoeticErrorImpl({
-            kind: 'ledger_write_failed',
-            executionId: ctx.id,
-            path: 'channel.ask',
-            cause: ready.error,
-          });
-        }
-      },
+      opened: () => this.publishReady(caller, id, writer),
       announce: false,
     });
     if (!answer.resolution) {
@@ -132,10 +120,10 @@ export class NativeRequests<T, R> {
       : enabled;
     let current = allowed;
     if (allowed.isOk() && allowed.value) {
-      await ctx.ledger.verifyHeld();
+      await caller.ledger.verifyHeld();
       current = await this.mailbox.enabled(entry.route);
     }
-    if (ctx.aborted) {
+    if (caller.aborted) {
       return channelRefused('stale');
     }
     return current.map((yes) =>
@@ -147,20 +135,59 @@ export class NativeRequests<T, R> {
     );
   }
 
+  /** Check that this execution can hold a call and wait here for the reply. */
+  private acceptAsk(ctx: Context, input: ChannelAsk): Result<AcceptedAsk<R>, ChannelError> {
+    const requests = this.host.requests;
+    const harness = frameworkCast<HoldHost>(ctx.harness);
+    const threadId = harness.heldThreadOf?.(ctx);
+    if (
+      !requests ||
+      !this.host.storage.swapGuarded ||
+      !threadId ||
+      !isNativeCaller(ctx) ||
+      ctx.ledger.writerTerm === undefined ||
+      !harness.config.storage?.swap ||
+      threadId !== input.route.from ||
+      ctx.id !== input.executionId
+    ) {
+      return channelRefused('unsupported');
+    }
+    if (threadId === input.route.to) {
+      return channelRefused('cycle');
+    }
+    return Result.ok({
+      caller: ctx,
+      harness,
+      requests,
+      threadId,
+    });
+  }
+
+  /** Let the recipient see a request once its hold is on record. */
+  private async publishReady(
+    caller: NativeCaller,
+    id: string,
+    writer: StorageGuard,
+  ): Promise<void> {
+    await caller.ledger.verifyHeld();
+    const ready = await this.mailbox.markReady(id, writer);
+    if (ready.isErr()) {
+      throw new NoeticErrorImpl({
+        kind: 'ledger_write_failed',
+        executionId: caller.id,
+        path: 'channel.ask',
+        cause: ready.error,
+      });
+    }
+  }
+
   /** Settle a request from the authenticated destination execution. */
   async reply(
     ctx: Context,
     id: string,
     value: unknown,
   ): Promise<Result<ChannelReply<R>, ChannelError>> {
-    if (
-      !(ctx instanceof ContextImpl) ||
-      !ctx.ledger ||
-      ctx.parent ||
-      !nativeCall(ctx) ||
-      !this.host.requests ||
-      !this.host.storage.swapGuarded
-    ) {
+    if (!isNativeCaller(ctx) || !this.host.requests || !this.host.storage.swapGuarded) {
       return channelRefused('unsupported');
     }
     const box = await this.mailbox.read();
@@ -425,7 +452,10 @@ export class NativeRequests<T, R> {
   }
 }
 
-function nativeCall(ctx: ContextImpl): boolean {
+function isNativeCaller(ctx: Context): ctx is NativeCaller {
+  if (!(ctx instanceof ContextImpl) || !ctx.ledger || ctx.parent) {
+    return false;
+  }
   const kind = ctx.currentKind();
   return ctx.currentDispatch() !== undefined && (kind === 'runCode' || kind === 'callModel');
 }

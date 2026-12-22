@@ -61,6 +61,34 @@ export async function bindTranscript(policy: Policy | undefined, settings: objec
   );
 }
 
+/**
+ * Whether the step can go on from a kept transcript: a first attempt, on a connection
+ * of its own, that sends text alone and serves no tools.
+ */
+function mayTakeTranscript({
+  session,
+  sessions,
+  recorded,
+  blocks,
+  servesTools,
+}: {
+  session: AcpSessionPolicy | undefined;
+  sessions: AcpSessionRecords | undefined;
+  recorded: AcpSessionRecord | undefined;
+  blocks: readonly AcpContentBlock[] | undefined;
+  servesTools: boolean;
+}): boolean {
+  return (
+    sessions !== undefined &&
+    !recorded &&
+    !session?.reuse &&
+    !session?.load &&
+    (session?.keepAlive ?? 'step') === 'step' &&
+    !blocks?.length &&
+    !servesTools
+  );
+}
+
 /** Plan the provider's prompt and cursor without changing the unscoped ACP path. */
 export async function prepareTranscript(opts: {
   ctx: Context;
@@ -76,19 +104,10 @@ export async function prepareTranscript(opts: {
   servesTools: boolean;
   render(): ReturnType<typeof renderLayerContext>;
 }) {
-  const { ctx, session, policy, binding } = opts;
+  const { ctx, policy, binding } = opts;
   const projected = policy ? await policy.project(opts.history) : opts.history;
   const input = ctx.itemLog.items.slice(opts.history.length);
-  const eligible =
-    policy &&
-    binding &&
-    opts.sessions &&
-    !opts.recorded &&
-    !session?.reuse &&
-    !session?.load &&
-    (session?.keepAlive ?? 'step') === 'step' &&
-    !opts.blocks?.length &&
-    !opts.servesTools;
+  const eligible = policy && binding && mayTakeTranscript(opts);
   const rendered = eligible ? await opts.render() : undefined;
   const transcript =
     eligible && rendered?.text === ''
@@ -120,29 +139,51 @@ export async function prepareTranscript(opts: {
     history(loaded?: boolean) {
       return loaded && warm ? projected.slice(warm.boundary) : projected;
     },
-    async keep(resolution: SessionResolution, result: AcpTurnResult) {
-      const { connection, session: live } = resolution.live;
-      if (
-        !transcript ||
-        !connection.reattach ||
-        !connection.detach ||
-        !connection.loadCompletedSession ||
-        input.length !== 1 ||
-        !textHistory(input, opts.prompt) ||
-        result.items.length === 0
-      ) {
-        return;
-      }
-      const known = [
-        ...transcript.history,
-        ...input,
-        ...result.items,
-      ];
-      if (textHistory(known)) {
-        await transcript.keep(live.sessionId, known);
-      }
-    },
+    keep: (resolution: SessionResolution, result: AcpTurnResult) =>
+      keepTurn({
+        transcript,
+        input,
+        prompt: opts.prompt,
+        resolution,
+        result,
+      }),
   };
+}
+
+/** Store the finished turn's cursor, when its session can be loaded again and is all plain text. */
+async function keepTurn({
+  transcript,
+  input,
+  prompt,
+  resolution,
+  result,
+}: {
+  transcript: Awaited<ReturnType<typeof takeTranscript>>;
+  input: readonly Item[];
+  prompt: string;
+  resolution: SessionResolution;
+  result: AcpTurnResult;
+}): Promise<void> {
+  const { connection, session } = resolution.live;
+  if (
+    !transcript ||
+    !connection.reattach ||
+    !connection.detach ||
+    !connection.loadCompletedSession ||
+    input.length !== 1 ||
+    !textHistory(input, prompt) ||
+    result.items.length === 0
+  ) {
+    return;
+  }
+  const known = [
+    ...transcript.history,
+    ...input,
+    ...result.items,
+  ];
+  if (textHistory(known)) {
+    await transcript.keep(session.sessionId, known);
+  }
 }
 
 /**

@@ -19,7 +19,7 @@ import {
   Slot,
   SteeringAction,
 } from '@noetic-tools/types';
-import { mostRestrictive } from '../layer-lifecycle';
+import { mostRestrictive } from '../most-restrictive';
 
 //#region Constants
 

@@ -19,7 +19,7 @@ import type {
   WorkflowNode,
 } from '@noetic-tools/types';
 import { NoeticConfigError, walkWorkflow } from '@noetic-tools/types';
-import type { HydrationContext } from './workflow-hydrator';
+import type { HydrationContext } from './workflow-hydration';
 
 //#region Types
 

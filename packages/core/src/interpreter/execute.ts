@@ -1,6 +1,5 @@
-import type { ContextData, LayerStateStore } from '@noetic-tools/context';
-import { layerStateId } from '@noetic-tools/context';
-import type { AgentHooks, Context, Item, Step, StorageAdapter } from '@noetic-tools/types';
+import type { ContextData } from '@noetic-tools/context';
+import type { AgentHooks, Context, Step } from '@noetic-tools/types';
 import {
   frameworkCast,
   isNoeticConfigError,
@@ -23,33 +22,19 @@ import {
 } from '../runtime/broadcaster-utils';
 import { ContextImpl } from '../runtime/context-impl';
 import { drainsOf } from '../runtime/drain';
-import {
-  isCassetteTainted,
-  normalizeLayerStateExecId,
-  reapplyCassetteSideChannels,
-} from '../runtime/durable/cassette-helpers';
-import type { CassetteLayerWrite } from '../runtime/durable/cassette-policy';
-import {
-  deepEqualStructural,
-  fingerprintRequest,
-  safeCloneState,
-} from '../runtime/durable/cassette-policy';
-import {
-  loadAcceptedNamespace,
-  markNamespaceState,
-  publishNamespaceState,
-  recordNamespaceState,
-  replayNamespaceState,
-  rewindNamespaceState,
-  snapshotNamespace,
-} from '../runtime/durable/namespace-checkpoints';
-import type { StepLedger } from '../runtime/durable/step-ledger';
 import { REPLAY_KEY_PREFIX } from '../runtime/durable/step-ledger';
-import { harnessInternal } from '../util/harness-internals';
-import { allowCustomItems, appendReplayed, beginEmitItems, emitStepItems } from './emit-items';
-import { retryStep } from './execute-run-code';
-import type { RecordedCleanup } from './step-kind-dispatch';
+import { allowCustomItems, beginEmitItems, emitStepItems } from './emit-items';
+import { assertNamedRunning, primeNamedHistory, stageNamedStep } from './named-context';
 import { dispatchStepKind, executeLocally } from './step-kind-dispatch';
+import type { ReplayedStep } from './step-recording';
+import {
+  openStepRecord,
+  RecordedCleanups,
+  recordToLedger,
+  replayFromLedger,
+  StepReceipt,
+} from './step-recording';
+import { dispatchWithRetry } from './step-retry';
 import { isMutableContext } from './typeguards';
 import { pinAroundStep, replayAroundStep } from './wait-around';
 
@@ -97,18 +82,101 @@ function resolveStepEmit<TContext, I, O>(step: Step<TContext, I, O>): EmitOption
   return undefined;
 }
 
-function stepEventData<TContext, I, O>(
-  step: Step<TContext, I, O>,
-  broadcaster: EventSink | undefined,
-) {
+/** The lifecycle events of one dispatch, which the step's `emit` option can filter. */
+interface StepEvents {
+  readonly broadcaster: EventSink | undefined;
+  readonly agentName: string;
+  /** Joins a decision completion to its step's lifecycle events. */
+  readonly invocationId: string | undefined;
+  emit(eventType: 'step_started' | 'step_completed'): void;
+}
+
+function stepEvents<TContext, I, O>(step: Step<TContext, I, O>, ctx: Context): StepEvents {
+  const broadcaster = getBroadcaster(ctx);
+  const agentName = ctx.harness.config.name;
   const invocationId = step.kind === 'decide' && broadcaster ? crypto.randomUUID() : undefined;
-  return {
+  const data = {
     stepId: step.id,
     kind: step.kind,
     ...(invocationId && {
       invocationId,
     }),
   };
+  const emitOption = emitOn(resolveStepEmit(step), ctx);
+  return {
+    broadcaster,
+    agentName,
+    invocationId,
+    emit: (eventType) => {
+      if (shouldEmit(emitOption, eventType, data)) {
+        emitFrameworkEvent({
+          broadcaster,
+          agentName,
+          eventType,
+          data,
+        });
+      }
+    },
+  };
+}
+
+/** @throws When the step may not start: spawned too deep, or its context was aborted. */
+function assertCanStart(stepId: string, ctx: Context): void {
+  // Depth guard — classified as step_failed (not budget_exceeded) because depth
+  // is a structural safety limit, not a user-configurable budget field.
+  if (ctx.depth >= MAX_DEPTH) {
+    throw new NoeticErrorImpl({
+      kind: 'step_failed',
+      stepId,
+      cause: new Error(`Maximum spawn depth ${MAX_DEPTH} exceeded (depth: ${ctx.depth})`),
+      retriesExhausted: true,
+    });
+  }
+
+  // Abort check
+  if (ctx.aborted) {
+    throw new NoeticErrorImpl({
+      kind: 'cancelled',
+      reason: ctx.abortReason ?? 'context aborted',
+    });
+  }
+}
+
+function countStep(ctx: Context): void {
+  if (isMutableContext(ctx)) {
+    ctx.stepCount = (ctx.stepCount || 0) + 1;
+  }
+}
+
+/** @throws `NoeticConfigError` `CASSETTE_EMPTY_STEP_ID` for a step whose entries would have no path of their own. */
+function assertCassetteId<TContext, I, O>(
+  step: Step<TContext, I, O>,
+  impl: ContextImpl | null,
+): void {
+  if (
+    impl?.cassetteTurn &&
+    !impl.cassetteCollector &&
+    step.id.length === 0 &&
+    CASSETTE_KEY_OWNING_KINDS.has(step.kind)
+  ) {
+    throw new NoeticConfigError({
+      code: 'CASSETTE_EMPTY_STEP_ID',
+      message: `Step kind '${step.kind}' requires a non-empty id in cassette mode.`,
+      hint: 'Set a stable, non-empty `id` on this step so cassette entries have a unique path.',
+    });
+  }
+}
+
+/**
+ * Pins the step to its slot while a durable wait runs its actions (see `pinAroundStep`).
+ * Undefined, rather than a settled promise, when there is nothing to wait for.
+ */
+function pinToSlot(
+  lane: ContextImpl | null,
+  ledgerKey: string | undefined,
+  kind: Step['kind'],
+): Promise<void> | undefined {
+  return lane ? pinAroundStep(lane, ledgerKey, kind) : undefined;
 }
 
 /**
@@ -168,212 +236,6 @@ export function resolveLedgerKey<TContext, I, O>(
 }
 
 /**
- * Resume path: when a previous run recorded this exact step at `ledgerKey` on the same
- * input, replay its output instead of re-running, put the items it appended back on
- * `stepCtx`'s item log, and emit `step_replayed`. Returns `{ hit: false }` when there
- * is nothing to replay so the caller dispatches the step normally.
- *
- * The items go back through `stepCtx` so the lanes above it note them too: a parent
- * that completes on this resumed run records everything beneath it, replayed or not.
- */
-function replayFromLedger<TContext, I, O>(opts: {
-  ledger: StepLedger | undefined;
-  ledgerKey: string | undefined;
-  inputHash: string | undefined;
-  positionalPath: string | undefined;
-  step: Step<TContext, I, O>;
-  stepCtx: Context<TContext>;
-  broadcaster: EventSink | undefined;
-  agentName: string;
-}):
-  | {
-      hit: true;
-      output: O;
-      runs: number | undefined;
-      restored: Promise<void>[];
-    }
-  | {
-      hit: false;
-    } {
-  const { ledger, ledgerKey, inputHash, positionalPath, step, stepCtx, broadcaster, agentName } =
-    opts;
-  if (!ledger || ledgerKey === undefined || ledger.isEmpty) {
-    return {
-      hit: false,
-    };
-  }
-  const impl = asContextImpl(frameworkCast<Context>(stepCtx));
-  const replayed = ledger.take(
-    ledgerKey,
-    {
-      id: step.id,
-      kind: step.kind,
-      inputHash,
-      contextNamespace: stepCtx.contextNamespace,
-      namespaceOwner: impl?.namespacePath(),
-    },
-    positionalPath,
-  );
-  if (!replayed) {
-    return {
-      hit: false,
-    };
-  }
-  const items = parseRecordedItems(stepCtx, replayed.items ?? []);
-  if (!items) {
-    return {
-      hit: false,
-    };
-  }
-  const seq = ledger.sequenceOf(ledgerKey);
-  const display = appendReplayed(stepCtx, {
-    items,
-    displayItems: parseRecordedItems(stepCtx, replayed.displayItems ?? []) ?? [],
-    emitted: replayed.streamed ?? [],
-    namespaces: replayed.itemNamespaces,
-  });
-  const namespaceState =
-    impl && replayed.namespaceState && seq !== undefined
-      ? replayNamespaceState(impl, replayed.namespaceState, seq)
-      : undefined;
-  emitFrameworkEvent({
-    broadcaster,
-    agentName,
-    eventType: 'step_replayed',
-    data: {
-      stepId: step.id,
-      kind: step.kind,
-    },
-  });
-  return {
-    hit: true,
-    output: frameworkCast<O>(replayed.output),
-    runs: replayed.runs,
-    restored: [
-      display,
-      namespaceState,
-    ].filter((task) => task !== undefined),
-  };
-}
-
-/**
- * Recorded items, parsed through the context's item schemas, or null when one no longer
- * parses — a registry that changed since the run was recorded. The step then runs fresh
- * rather than half-replaying its history.
- */
-function parseRecordedItems<TContext>(ctx: Context<TContext>, raw: unknown[]): Item[] | null {
-  if (raw.length === 0) {
-    return [];
-  }
-  try {
-    return frameworkCast<Context>(ctx).itemSchemas?.parseMany(raw) ?? frameworkCast<Item[]>(raw);
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Record a completed step's output, input hash, and the items it appended, so a resumed
- * run replays this step rather than re-executing it. A no-op without a ledger or ledger
- * key. Only successes reach here — a step that threw skips this call in `execute` and
- * runs again on resume.
- */
-async function recordToLedger<TContext, I, O>(opts: {
-  ledger: StepLedger | undefined;
-  ledgerKey: string | undefined;
-  inputHash: string | undefined;
-  lane: ContextImpl | null;
-  /** The dispatch's positional path, where what ran beneath it recorded. */
-  positionalPath: string | undefined;
-  step: Step<TContext, I, O>;
-  output: O;
-  /** Body runs of a JSON workflow loop, for `$runs` on replay. */
-  runs: number | undefined;
-}): Promise<boolean> {
-  const { ledger, ledgerKey, inputHash, lane, positionalPath, step, output, runs } = opts;
-  lane?.sealNamedState();
-  const namespaceState =
-    lane && (lane.contextNamespace !== undefined || lane.namespaceStates()?.size)
-      ? await recordNamespaceState(lane)
-      : undefined;
-  if (!ledger || ledgerKey === undefined || lane?.namespaceStateMissing()) {
-    if (lane && namespaceState) {
-      lane.skipNamespaceState();
-      await publishNamespaceState(lane, namespaceState);
-    }
-    if (lane?.contextNamespace !== undefined) {
-      await verifyUnrecordedWriter(lane);
-    }
-    lane?.acceptNamedItems();
-    return false;
-  }
-  const items = lane?.appendedItems() ?? [];
-  const streamed = lane?.emittedIndices() ?? [];
-  const itemNamespaces = lane?.itemNamespaces();
-  const displayItems = lane?.displayItems();
-  const stored = await ledger.record(
-    {
-      path: ledgerKey,
-      stepId: step.id,
-      kind: step.kind,
-      output,
-      inputHash,
-      contextNamespace: lane?.contextNamespace,
-      ...(namespaceState && {
-        namespaceState,
-      }),
-      ...(items.length > 0
-        ? {
-            items,
-            ...(itemNamespaces?.some((name) => name !== null) && {
-              itemNamespaces,
-            }),
-          }
-        : {}),
-      ...(streamed.length > 0
-        ? {
-            streamed,
-          }
-        : {}),
-      ...(displayItems?.length && {
-        displayItems,
-      }),
-      ...(runs === undefined
-        ? {}
-        : {
-            runs,
-          }),
-      completedAt: new Date().toISOString(),
-    },
-    positionalPath,
-    namespaceState || displayItems?.length ? lane?.writerGuard() : undefined,
-  );
-  const seq = ledger.sequenceOf(ledgerKey);
-  if (stored) {
-    lane?.acceptNamedItems();
-  }
-  if (lane && namespaceState) {
-    await publishNamespaceState(lane, namespaceState);
-    if (stored && seq !== undefined) {
-      markNamespaceState(lane, namespaceState, seq);
-    } else {
-      lane.skipNamespaceState();
-      if (lane.contextNamespace !== undefined) {
-        await verifyUnrecordedWriter(lane);
-      }
-      lane.acceptNamedItems();
-    }
-  }
-  /* A positional record prunes what recorded beneath it. A `key:` record sits at no
-   * position, so the rounds and child steps that recorded under this dispatch's path
-   * are dropped here: the step now replays from its key, and nothing reads them. */
-  if (stored && ledgerKey.startsWith(REPLAY_KEY_PREFIX) && positionalPath) {
-    await ledger.dropWithin(positionalPath, ledgerKey);
-  }
-  return stored;
-}
-
-/**
  * Run one of the harness's step hooks (spec 08 § Step hooks). A hook that throws fails
  * the step it ran for: a Noetic error passes through as is, anything else becomes
  * `step_failed` with the hook's error as its cause.
@@ -403,6 +265,36 @@ async function runStepHook(stepId: string, hook: () => Promise<void>): Promise<v
 function stepHooksOf(ctx: Context): AgentHooks | undefined {
   const hooks = ctx.harness.config.hooks;
   return hooks?.beforeStep || hooks?.afterStep ? hooks : undefined;
+}
+
+function publishStepOutput<TContext, I, O>(
+  step: Step<TContext, I, O>,
+  ctx: Context,
+  output: O,
+): void {
+  const scope = recordedScopeOf(step);
+  if (scope) {
+    recordStepOutput(
+      ctx,
+      {
+        scope,
+        id: step.id,
+      },
+      output,
+    );
+  }
+}
+
+/** Publishes a replayed step's output, and a loop's count of runs, for expressions to read. */
+function publishReplay<TContext, I, O>(
+  step: Step<TContext, I, O>,
+  ctx: Context,
+  replay: ReplayedStep<O>,
+): void {
+  publishStepOutput(step, ctx, replay.output);
+  if (replay.runs !== undefined) {
+    recordLoopRuns(ctx, step, replay.runs);
+  }
 }
 
 //#endregion
@@ -485,43 +377,10 @@ async function runStep<TContext, I, O>(
   // Under a graceful stop no new step starts: it waits here until the tree is cancelled.
   const drains = drainsOf(baseCtx);
   await drains?.hold(baseCtx);
-  // Depth guard — classified as step_failed (not budget_exceeded) because depth
-  // is a structural safety limit, not a user-configurable budget field.
-  if (ctx.depth >= MAX_DEPTH) {
-    throw new NoeticErrorImpl({
-      kind: 'step_failed',
-      stepId: step.id,
-      cause: new Error(`Maximum spawn depth ${MAX_DEPTH} exceeded (depth: ${ctx.depth})`),
-      retriesExhausted: true,
-    });
-  }
-
-  // Abort check
-  if (ctx.aborted) {
-    throw new NoeticErrorImpl({
-      kind: 'cancelled',
-      reason: ctx.abortReason ?? 'context aborted',
-    });
-  }
-
-  // Increment step count
-  if (isMutableContext(baseCtx)) {
-    baseCtx.stepCount = (baseCtx.stepCount || 0) + 1;
-  }
-
-  // Emit step_started framework event (respects step.emit option)
-  const broadcaster = getBroadcaster(baseCtx);
-  const agentName = baseCtx.harness.config.name;
-  const startedData = stepEventData(step, broadcaster);
-  const emit = emitOn(resolveStepEmit(step), baseCtx);
-  if (shouldEmit(emit, 'step_started', startedData)) {
-    emitFrameworkEvent({
-      broadcaster,
-      agentName,
-      eventType: 'step_started',
-      data: startedData,
-    });
-  }
+  assertCanStart(step.id, baseCtx);
+  countStep(baseCtx);
+  const events = stepEvents(step, baseCtx);
+  events.emit('step_started');
 
   /* Register the step as in flight, so a checkpoint records it in the frontier, and
    * run it on its own lane: a view of the context that carries this dispatch's path.
@@ -529,18 +388,7 @@ async function runStep<TContext, I, O>(
    * context cannot interleave each other's paths. Steps with empty ids stay on the
    * caller's lane — they are not reattachable by id and add no path segment. */
   const impl = asContextImpl(baseCtx);
-  if (
-    impl?.cassetteTurn &&
-    !impl.cassetteCollector &&
-    step.id.length === 0 &&
-    CASSETTE_KEY_OWNING_KINDS.has(step.kind)
-  ) {
-    throw new NoeticConfigError({
-      code: 'CASSETTE_EMPTY_STEP_ID',
-      message: `Step kind '${step.kind}' requires a non-empty id in cassette mode.`,
-      hint: 'Set a stable, non-empty `id` on this step so cassette entries have a unique path.',
-    });
-  }
+  assertCassetteId(step, impl);
   const frame = {
     stepId: step.id,
     input,
@@ -554,30 +402,22 @@ async function runStep<TContext, I, O>(
   // Before replay: a recorded entry may hold this step's custom items.
   allowCustomItems(step, stepCtx);
   const ledgerKey = resolveLedgerKey(step, input, stepCtx);
-  const pinned = lane && pinAroundStep(lane, ledgerKey, step.kind);
+  const pinned = pinToSlot(lane, ledgerKey, step.kind);
   if (pinned) {
     await pinned.catch((error: unknown) => {
       lane?.leaveStep(frame);
       throw error;
     });
   }
-  if (ledgerKey === undefined) {
-    lane?.skipLedger();
-  }
-  const inputHash = ledgerKey === undefined ? undefined : lane?.currentDispatch()?.inputHash;
-  const positionalPath = lane?.currentDispatch()?.path;
-  const ledger = impl?.ledger;
+  const record = openStepRecord(ledgerKey, impl, lane);
   const replay = replayFromLedger({
-    ledger,
-    ledgerKey,
-    inputHash,
-    positionalPath,
+    record,
     step,
     stepCtx,
-    broadcaster,
-    agentName,
+    broadcaster: events.broadcaster,
+    agentName: events.agentName,
   });
-  if (replay.hit) {
+  if (replay) {
     try {
       if (replay.restored.length) {
         await Promise.all(replay.restored);
@@ -589,27 +429,22 @@ async function runStep<TContext, I, O>(
       lane?.leaveStep(frame);
     }
     assertNamedRunning(lane);
-    publishStepOutput(step, baseCtx, replay.output);
-    if (replay.runs !== undefined) {
-      recordLoopRuns(baseCtx, step, replay.runs);
-    }
+    publishReplay(step, baseCtx, replay);
     return replay.output;
   }
 
   // Parking needs to know which steps are in flight (spec 23 § Parked turns).
-  const leaveParking = ledger?.parking.enter(lane?.currentDispatch()?.path);
-  const prior = ledgerKey === undefined ? undefined : ledger?.sequenceOf(ledgerKey);
-  const hasReceipt = () => ledgerKey !== undefined && ledger?.sequenceOf(ledgerKey) !== prior;
-  let accepted = false;
+  const leaveParking = record.ledger?.parking.enter(lane?.currentDispatch()?.path);
+  const receipt = new StepReceipt(record);
   try {
     const hooks = stepHooksOf(baseCtx);
     const hookStep = frameworkCast<Step>(step);
     const hookCtx = frameworkCast<Context>(stepCtx);
     let result: O;
-    let cleanup: RecordedCleanup | undefined;
+    const cleanups = new RecordedCleanups();
     let undo: (() => Promise<void>) | undefined;
     try {
-      if (namespace !== undefined && lane) {
+      if (namespace !== undefined) {
         undo = await stageNamedStep(lane);
       }
       const before = hooks?.beforeStep;
@@ -622,16 +457,8 @@ async function runStep<TContext, I, O>(
           stepCtx,
           baseCtx,
           ledgerKey,
-          invocationId: startedData.invocationId,
-          onRecorded: (release) => {
-            const prior = cleanup;
-            cleanup = prior
-              ? async (stored, failed) => {
-                  await prior(stored, failed);
-                  await release(stored, failed);
-                }
-              : release;
-          },
+          invocationId: events.invocationId,
+          onRecorded: cleanups.add,
           executeStep: (s, i, c) => execute(s, i, c),
         });
       result = await dispatchWithRetry({
@@ -639,10 +466,7 @@ async function runStep<TContext, I, O>(
         ctx: stepCtx,
         lane,
         dispatch,
-        async release() {
-          await cleanup?.(false, true);
-          cleanup = undefined;
-        },
+        release: cleanups.releaseFailed,
       });
       // Inside the try, so an item the schemas refuse fails the dispatch like any other
       // error; before the ledger record, so the entry holds the items and replays them.
@@ -658,25 +482,15 @@ async function runStep<TContext, I, O>(
         publishStepOutput(step, baseCtx, result);
       }
     } catch (error) {
-      await cleanup?.(false, true);
+      await cleanups.run(false, true);
       await undo?.();
       throw error;
     } finally {
       lane?.leaveStep(frame);
     }
 
-    const emitCompleted = () => {
-      if (shouldEmit(emit, 'step_completed', startedData)) {
-        emitFrameworkEvent({
-          broadcaster,
-          agentName,
-          eventType: 'step_completed',
-          data: startedData,
-        });
-      }
-    };
     if (namespace === undefined) {
-      emitCompleted();
+      events.emit('step_completed');
     }
 
     /* Record the completed step so a resumed run replays this output rather than
@@ -685,29 +499,24 @@ async function runStep<TContext, I, O>(
     let stored = false;
     try {
       assertNamedRunning(lane);
-      stored = await recordToLedger({
-        ledger,
-        ledgerKey,
-        inputHash,
-        lane,
-        positionalPath,
+      stored = await recordToLedger(record, {
         step,
         output: result,
         runs: step.kind === 'loop' ? loopRuns(baseCtx, step) : undefined,
       });
-      accepted = true;
+      receipt.accept();
     } catch (error) {
-      if (!hasReceipt()) {
+      if (!receipt.isWritten()) {
         await undo?.();
       }
       throw error;
     } finally {
-      await cleanup?.(stored, false);
+      await cleanups.run(stored, false);
     }
     if (namespace !== undefined) {
       assertNamedRunning(lane);
       publishStepOutput(step, baseCtx, result);
-      emitCompleted();
+      events.emit('step_completed');
     }
 
     /* Durability boundary (spec 23): snapshot after each completed step, so a crash
@@ -718,287 +527,8 @@ async function runStep<TContext, I, O>(
 
     return result;
   } finally {
-    if (!accepted && !hasReceipt()) {
-      lane?.releaseDispatch();
-    }
+    receipt.close();
     drains?.release(frameworkCast<Context>(stepCtx));
     leaveParking?.();
-  }
-}
-
-function publishStepOutput<TContext, I, O>(
-  step: Step<TContext, I, O>,
-  ctx: Context,
-  output: O,
-): void {
-  const scope = recordedScopeOf(step);
-  if (scope) {
-    recordStepOutput(
-      ctx,
-      {
-        scope,
-        id: step.id,
-      },
-      output,
-    );
-  }
-}
-
-function assertNamedRunning(ctx: ContextImpl | null): void {
-  if (ctx?.contextNamespace !== undefined && ctx.aborted) {
-    throw new NoeticErrorImpl({
-      kind: 'cancelled',
-      reason: ctx.abortReason ?? 'context aborted',
-    });
-  }
-}
-
-/** Retention and durable:false can leave the step without a fenced receipt. */
-async function verifyUnrecordedWriter(ctx: ContextImpl): Promise<void> {
-  assertNamedRunning(ctx);
-  const ledger = ctx.ledger;
-  if (ledger?.writerTerm === undefined) {
-    return;
-  }
-  const { storage } = frameworkCast<{
-    storage?: StorageAdapter;
-  }>(ctx.harness.config);
-  const guard = ctx.writerGuard();
-  if (!guard.check(await storage?.get(guard.key))) {
-    await ledger.verifyHeld();
-    throw new NoeticErrorImpl({
-      kind: 'cancelled',
-      reason: 'named writer cancelled',
-    });
-  }
-}
-
-function snapshotAncestorLayerStates(ctx: ContextImpl): Map<string, unknown> {
-  const out = new Map<string, unknown>();
-  const store =
-    'layerStateStore' in ctx.harness
-      ? frameworkCast<LayerStateStore>(ctx.harness.layerStateStore)
-      : undefined;
-  if (!store) {
-    return out;
-  }
-  for (let cur: Context | null = ctx; cur !== null; cur = cur.parent) {
-    const execId = layerStateId(cur);
-    for (const layer of cur.layers ?? []) {
-      const val = store.get(execId, layer.id);
-      const cloned = safeCloneState(val);
-      out.set(`${execId}\0${layer.id}`, cloned.ok ? cloned.value : val);
-    }
-  }
-  return out;
-}
-
-function diffAncestorLayerStates(
-  ctx: ContextImpl,
-  before: Map<string, unknown>,
-): CassetteLayerWrite[] {
-  const writes: CassetteLayerWrite[] = [];
-  const store =
-    'layerStateStore' in ctx.harness
-      ? frameworkCast<LayerStateStore>(ctx.harness.layerStateStore)
-      : undefined;
-  if (!store) {
-    return writes;
-  }
-  for (let cur: Context | null = ctx; cur !== null; cur = cur.parent) {
-    const execId = layerStateId(cur);
-    for (const layer of cur.layers ?? []) {
-      const after = store.get(execId, layer.id);
-      const prev = before.get(`${execId}\0${layer.id}`);
-      if (!deepEqualStructural(prev, after)) {
-        const cloned = safeCloneState(after);
-        writes.push({
-          executionId: normalizeLayerStateExecId(execId, ctx),
-          layerId: layer.id,
-          state: cloned.ok ? cloned.value : after,
-        });
-      }
-    }
-  }
-  return writes;
-}
-
-function dispatchWithRetry<TContext, I, O>({
-  step,
-  ctx,
-  lane,
-  dispatch,
-  release,
-}: {
-  step: Step<TContext, I, O>;
-  ctx: Context<TContext>;
-  lane: ContextImpl | null;
-  dispatch: () => Promise<O>;
-  release: () => Promise<void>;
-}): Promise<O> {
-  const retry = step.execution?.retry;
-  // runCode shares the attempt budget between launch and its local body.
-  if (!retry || step.kind === 'runCode') {
-    return dispatch();
-  }
-  const cassetteTurn = lane?.cassetteTurn;
-  const cassetteActive = cassetteTurn !== undefined && lane?.cassetteCollector === undefined;
-  const stepPath = lane?.currentPath() ?? '';
-
-  // On replay, reapply any recorded retry#<k> side-channel folds before attempt 0 runs.
-  const preloadedRetryKeys: string[] = [];
-  if (cassetteActive && cassetteTurn.recorded && !isCassetteTainted(lane!)) {
-    const prefix = `${stepPath}/retry#`;
-    const retryKeys = Object.keys(cassetteTurn.recorded.entries)
-      .filter((k) => k.startsWith(prefix))
-      .sort((a, b) => Number(a.slice(prefix.length)) - Number(b.slice(prefix.length)));
-    for (const rk of retryKeys) {
-      const entry = cassetteTurn.recorded.entries[rk];
-      if (entry) {
-        cassetteTurn.readPaths.add(rk);
-        preloadedRetryKeys.push(rk);
-        reapplyCassetteSideChannels({
-          ctx: lane!,
-          entry,
-        });
-      }
-    }
-  }
-
-  let rewind: (() => Promise<void>) | undefined;
-  let itemStart = 0;
-  let beforeLayers: Map<string, unknown> | undefined;
-  let beforeCwd:
-    | {
-        cwd: string;
-        previousCwd?: string;
-      }
-    | undefined;
-  let beforeMeta: unknown;
-  const currentRetryKeys = new Set<string>();
-
-  return retryStep({
-    stepId: step.id,
-    ctx,
-    retry,
-    run: async (attempt) => {
-      if (attempt === 0 && retry.maxAttempts > 1 && lane?.contextNamespace !== undefined) {
-        rewind = await markNamedAttempt(lane);
-      }
-      await release();
-      if (attempt > 0) {
-        await rewind?.();
-        if (cassetteActive && lane) {
-          lane.resetBoundaryOrdinals();
-          for (const rk of preloadedRetryKeys) {
-            if (!currentRetryKeys.has(rk)) {
-              cassetteTurn.readPaths.delete(rk);
-            }
-          }
-          cassetteTurn.dropSubtree(stepPath, false, (key) => currentRetryKeys.has(key));
-          if (lane.contextNamespace === undefined) {
-            const appendedItems = lane.itemLog.items.slice(itemStart);
-            const layerWrites = beforeLayers ? diffAncestorLayerStates(lane, beforeLayers) : [];
-            const cwdChanged =
-              beforeCwd !== undefined &&
-              (lane.cwdState.cwd !== beforeCwd.cwd ||
-                lane.cwdState.previousCwd !== beforeCwd.previousCwd);
-            const metaChanged = !deepEqualStructural(beforeMeta, lane.lastStepMeta);
-            if (appendedItems.length > 0 || layerWrites.length > 0 || cwdChanged || metaChanged) {
-              const retryPath = `${stepPath}/retry#${attempt}`;
-              const req = {
-                attempt,
-              };
-              currentRetryKeys.add(retryPath);
-              cassetteTurn.record({
-                path: retryPath,
-                stepId: step.id,
-                kind: 'retry',
-                request: req,
-                requestHash: fingerprintRequest(req),
-                output: null,
-                ...(layerWrites.length > 0 && {
-                  layerWrites,
-                }),
-                ...(metaChanged &&
-                  lane.lastStepMeta !== undefined && {
-                    lastStepMeta: lane.lastStepMeta,
-                  }),
-                ...(cwdChanged && {
-                  cwd: {
-                    cwd: lane.cwdState.cwd,
-                    ...(lane.cwdState.previousCwd !== undefined && {
-                      previousCwd: lane.cwdState.previousCwd,
-                    }),
-                  },
-                }),
-                ...(appendedItems.length > 0 && {
-                  appendedItems,
-                }),
-              });
-            }
-          }
-        }
-      }
-      if (cassetteActive && lane && lane.contextNamespace === undefined) {
-        itemStart = lane.itemLog.items.length;
-        beforeLayers = snapshotAncestorLayerStates(lane);
-        beforeCwd = {
-          cwd: lane.cwdState.cwd,
-          ...(lane.cwdState.previousCwd !== undefined && {
-            previousCwd: lane.cwdState.previousCwd,
-          }),
-        };
-        beforeMeta = lane.lastStepMeta;
-      }
-      return dispatch();
-    },
-  });
-}
-
-async function markNamedAttempt(ctx: ContextImpl): Promise<() => Promise<void>> {
-  const state = await snapshotNamespace(ctx);
-  const items = ctx.markNamedItems();
-  return async () => {
-    items();
-    await rewindNamespaceState(ctx, state);
-  };
-}
-
-async function stageNamedStep(lane: ContextImpl): Promise<(() => Promise<void>) | undefined> {
-  if (lane.contextNamespace === undefined) {
-    return undefined;
-  }
-  primeNamedHistory(lane);
-  await loadAcceptedNamespace(lane);
-  await harnessInternal<(ctx: ContextImpl) => Promise<void>>(
-    lane.harness,
-    'initLayerNamespace',
-  )?.(lane);
-  assertNamedRunning(lane);
-  const state = await snapshotNamespace(lane);
-  lane.stageNamedItems();
-  return () => {
-    lane.closeNamedItems();
-    return rewindNamespaceState(lane, state);
-  };
-}
-
-function primeNamedHistory(ctx: ContextImpl): void {
-  const owner = ctx.namespacePath();
-  for (const [, entry] of ctx.ledger?.acceptedHistory() ?? []) {
-    if (entry.namespaceState?.owner !== owner || !entry.itemNamespaces) {
-      continue;
-    }
-    const items = parseRecordedItems(ctx, entry.items ?? []);
-    if (!items) {
-      continue;
-    }
-    for (const [i, item] of items.entries()) {
-      const named = entry.itemNamespaces[i];
-      if (named) {
-        ctx.putNamedHistory(named, item, true);
-      }
-    }
   }
 }

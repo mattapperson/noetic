@@ -19,11 +19,11 @@ import type {
 import { NoeticErrorImpl } from '@noetic-tools/types';
 import { ContextImpl } from '../runtime/context-impl';
 import { finishInvocation, isPeer } from '../runtime/durable/invocations';
-import type { SessionRecord } from '../runtime/durable/session-store';
-import type { LedgerFence } from '../runtime/durable/turn-lease';
+import type { SessionRecord, SessionStore } from '../runtime/durable/session-store';
+import type { LedgerFence } from '../runtime/durable/step-ledger';
 import { uncancelledGuard } from '../runtime/durable/turn-lease';
 import type { ParkResult, TurnUsage } from '../runtime/session-runner';
-import type { QueuedMessage, SessionStore, TurnRestoreOptions } from './deps/runtime';
+import type { QueuedMessage, TurnRestoreOptions } from './deps/runtime';
 
 //#region Types
 
@@ -364,87 +364,38 @@ export class ThreadRecord {
       kept?: true;
     } = {},
   ): Promise<void> {
-    const start = (record: SessionRecord): SessionRecord => ({
-      ...record,
-      steers: record.steers?.filter(
-        (steer) => !messageIds.includes(steer.id) && !removed.includes(steer.id),
-      ),
-      executions: withExecution(record.executions, ctx.id),
-      ...this.withLayers(record),
-      turn: {
-        executionId: ctx.id,
-        invocationId: record.turn?.executionId === ctx.id ? record.turn.invocationId : undefined,
-        messageIds: [
-          ...messageIds,
-        ],
-        ...(record.turn?.executionId === ctx.id
-          ? {
-              inputItems: record.turn.inputItems,
-              resourceId: record.turn.resourceId,
-            }
-          : {
-              inputItems: inputItems && [
-                ...inputItems,
-              ],
-              resourceId: ctx.resourceId,
-            }),
-        ...(flow.version === undefined
-          ? {}
-          : {
-              version: flow.version,
-            }),
-        ...(flow.stored === undefined
-          ? {}
-          : {
-              flow: flow.stored,
-            }),
-        // Kept until the turn ends: why it is not on the flow it began under.
-        ...rebuildOf(record.turn, ctx.id, flow),
-        // Kept until the turn ends, even when it resumes under a new execution (its
-        // checkpoint was not written): how often it was cut counts toward giving up.
-        ...(record.turn?.cut !== undefined &&
-        (record.turn.executionId === ctx.id || isSameList(record.turn.messageIds, messageIds))
-          ? {
-              cut: record.turn.cut,
-            }
-          : {}),
-        // Kept until the turn ends: a host that dies part way through going on
-        // must not find the same step stuck again.
-        ...(record.turn?.executionId === ctx.id && record.turn.accept !== undefined
-          ? {
-              accept: record.turn.accept,
-            }
-          : {}),
-      },
-    });
     const peer = ctx instanceof ContextImpl && ctx.invocationId !== undefined;
     const guard = kept || peer ? this.fence?.writeGuard?.(ctx.id) : undefined;
     return this.updateHeld(
       ctx,
       (record) => {
-        if (!peer && isPeer(record)) {
+        const refused = whyNotBegin(record, {
+          peer,
+          messageIds,
+          kept,
+          guarded: guard !== undefined,
+          resumeId: this.host.store.swapGuarded ? resumeId : undefined,
+        });
+        if (refused !== undefined) {
           throw new NoeticErrorImpl({
             kind: 'cancelled',
-            reason: 'The recipient session requires a durable invocation.',
+            reason: refused,
           });
         }
-        if (kept && (!guard || !keepsDelivery(record, messageIds))) {
-          throw new NoeticErrorImpl({
-            kind: 'cancelled',
-            reason: 'The saved input was no longer ready to take.',
-          });
-        }
-        if (
-          this.host.store.swapGuarded &&
-          resumeId !== undefined &&
-          record.turn?.executionId !== resumeId
-        ) {
-          throw new NoeticErrorImpl({
-            kind: 'cancelled',
-            reason: 'The stored turn ended before it could resume.',
-          });
-        }
-        return start(record);
+        return {
+          ...record,
+          steers: record.steers?.filter(
+            (steer) => !messageIds.includes(steer.id) && !removed.includes(steer.id),
+          ),
+          executions: withExecution(record.executions, ctx.id),
+          ...this.withLayers(record),
+          turn: begunTurn(record.turn, {
+            ctx,
+            messageIds,
+            flow,
+            inputItems,
+          }),
+        };
       },
       {
         mustWrite: removed.length > 0,
@@ -708,9 +659,9 @@ export class ThreadRecord {
     },
   ): Promise<void> {
     const peer = ctx instanceof ContextImpl && ctx.invocationId !== undefined;
-    const namespaceItems = ctx instanceof ContextImpl ? ctx.namespaceItems() : undefined;
+    const namespaceItems = namedItemsOf(ctx);
     const guard =
-      peer || (namespaceItems && Object.keys(namespaceItems).length > 0)
+      peer || namespaceItems
         ? this.fence?.writeGuard?.(ctx.id, answer === undefined && ctx.aborted)
         : undefined;
     try {
@@ -740,30 +691,16 @@ export class ThreadRecord {
             ...(ctx instanceof ContextImpl && {
               responseItems: ctx.responseHistory(),
             }),
-            ...(namespaceItems &&
-              Object.keys(namespaceItems).length > 0 && {
-                namespaceItems,
-              }),
+            ...(namespaceItems && {
+              namespaceItems,
+            }),
             steers: record.steers?.filter((steer) => queuedIds.includes(steer.id)),
             items: [
               ...history,
             ],
             // The receipt and the end of the turn must land together. Until then
             // duplicate delivery must still be able to replay this turn's ledger.
-            ...(answer !== undefined &&
-            record.turn?.executionId === ctx.id &&
-            !record.turn.invocationId
-              ? {
-                  done: [
-                    ...(MAX_DONE_TURNS > 1 ? (record.done ?? []).slice(1 - MAX_DONE_TURNS) : []),
-                    {
-                      messageIds: record.turn.messageIds,
-                      text: answer,
-                      executionId: ctx.id,
-                    },
-                  ],
-                }
-              : {}),
+            ...withReceipt(record, ctx.id, answer),
           };
         },
         {
@@ -775,12 +712,9 @@ export class ThreadRecord {
     } catch (error) {
       // Storage may have committed the compare-and-set before its reply was lost.
       const stored = await this.stored().catch(() => undefined);
-      if (
-        !(error instanceof NoeticErrorImpl) ||
-        error.noeticError.kind !== 'ledger_write_failed' ||
-        answer === undefined ||
-        !savedAnswer(stored, ctx.id, answer)
-      ) {
+      const landed =
+        isFailedWrite(error) && answer !== undefined && savedAnswer(stored, ctx.id, answer);
+      if (!landed) {
         throw error;
       }
     }
@@ -1080,6 +1014,122 @@ function savedAnswer(
         (row) => row.executionId === executionId && row.status === 'completed' && row.text === text,
       ),
   );
+}
+
+function isFailedWrite(error: unknown): boolean {
+  return error instanceof NoeticErrorImpl && error.noeticError.kind === 'ledger_write_failed';
+}
+
+/** What `ctx` holds in each named context, or undefined when it holds nothing in any. */
+function namedItemsOf(ctx: Context): ReturnType<ContextImpl['namespaceItems']> | undefined {
+  const items = ctx instanceof ContextImpl ? ctx.namespaceItems() : {};
+  return Object.keys(items).length > 0 ? items : undefined;
+}
+
+/** The finished turns `record` remembers, with the one on `executionId` when it answered a message. */
+function withReceipt(
+  record: SessionRecord,
+  executionId: string,
+  answer: string | undefined,
+): Pick<SessionRecord, 'done'> {
+  const { turn } = record;
+  if (answer === undefined || turn?.executionId !== executionId || turn.invocationId) {
+    return {};
+  }
+  return {
+    done: [
+      ...(MAX_DONE_TURNS > 1 ? (record.done ?? []).slice(1 - MAX_DONE_TURNS) : []),
+      {
+        messageIds: turn.messageIds,
+        text: answer,
+        executionId,
+      },
+    ],
+  };
+}
+
+/** Why a turn may not begin on `record`, or undefined when it may. */
+function whyNotBegin(
+  record: SessionRecord,
+  start: {
+    /** The turn is a durable invocation. */
+    peer: boolean;
+    messageIds: ReadonlyArray<string>;
+    /** The messages were taken from storage, where they must still be. */
+    kept: true | undefined;
+    guarded: boolean;
+    /** The execution the turn must still be on record under. */
+    resumeId: string | undefined;
+  },
+): string | undefined {
+  if (!start.peer && isPeer(record)) {
+    return 'The recipient session requires a durable invocation.';
+  }
+  if (start.kept && (!start.guarded || !keepsDelivery(record, start.messageIds))) {
+    return 'The saved input was no longer ready to take.';
+  }
+  if (start.resumeId !== undefined && record.turn?.executionId !== start.resumeId) {
+    return 'The stored turn ended before it could resume.';
+  }
+  return undefined;
+}
+
+/** The record of a turn beginning on `ctx`, keeping what `prior` holds of the same turn. */
+function begunTurn(
+  prior: SessionRecord['turn'],
+  {
+    ctx,
+    messageIds,
+    flow,
+    inputItems,
+  }: {
+    ctx: Context;
+    messageIds: ReadonlyArray<string>;
+    flow: TurnFlowRecord;
+    inputItems: ReadonlyArray<Item> | undefined;
+  },
+): NonNullable<SessionRecord['turn']> {
+  const same = prior?.executionId === ctx.id ? prior : undefined;
+  // Kept until the turn ends, even when it resumes under a new execution (its
+  // checkpoint was not written): how often it was cut counts toward giving up.
+  const cut = same || (prior && isSameList(prior.messageIds, messageIds)) ? prior?.cut : undefined;
+  return {
+    executionId: ctx.id,
+    invocationId: same?.invocationId,
+    messageIds: [
+      ...messageIds,
+    ],
+    inputItems: same
+      ? same.inputItems
+      : inputItems && [
+          ...inputItems,
+        ],
+    resourceId: same ? same.resourceId : ctx.resourceId,
+    ...(flow.version === undefined
+      ? {}
+      : {
+          version: flow.version,
+        }),
+    ...(flow.stored === undefined
+      ? {}
+      : {
+          flow: flow.stored,
+        }),
+    // Kept until the turn ends: why it is not on the flow it began under.
+    ...rebuildOf(prior, ctx.id, flow),
+    ...(cut === undefined
+      ? {}
+      : {
+          cut,
+        }),
+    // Kept until the turn ends: a host that dies part way through going on
+    // must not find the same step stuck again.
+    ...(same?.accept === undefined
+      ? {}
+      : {
+          accept: same.accept,
+        }),
+  };
 }
 
 /** The rebuild failure the turn on `executionId` keeps: the one just found, else the one on record. */

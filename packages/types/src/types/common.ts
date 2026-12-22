@@ -1,4 +1,4 @@
-import type { DecisionMeta } from './decide';
+import type { DecisionMeta } from './decision-meta';
 import type { FunctionCallItem, Item } from './items';
 
 /**

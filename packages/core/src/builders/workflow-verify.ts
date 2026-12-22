@@ -22,8 +22,8 @@ import type { WorkflowNode } from '../schemas/workflow';
 import { getDefaultRegistrar } from '../types/step-registrar';
 import type { VerifyEachOutput } from './verify-builder';
 import { documentHandle } from './workflow-connections';
-import type { ConnectionRef, HydrationContext } from './workflow-hydrator';
-import { bindingsFor, hydrateStepList } from './workflow-hydrator';
+import type { ConnectionRef, HydrationContext } from './workflow-hydration';
+import { bindingsFor, hydrateStepList } from './workflow-hydration';
 import type { ParamUse } from './workflow-params';
 import { fromParam, isParamUse, paramFor } from './workflow-params';
 

@@ -26,6 +26,11 @@ interface Subject {
   readonly connection: string;
 }
 
+/** An object schema whose listed fields are all it has. */
+type ClosedSchema = {
+  properties: Record<string, unknown>;
+} & Record<string, unknown>;
+
 //#endregion
 
 //#region Public API
@@ -198,9 +203,7 @@ function jsonOf(schema: z.ZodType): JsonSchemaObject | undefined {
  * A schema that says more may come (`additionalProperties` true or a schema,
  * `patternProperties`, a combinator, a `$ref`) is not checked.
  */
-function closed(schema: unknown): schema is {
-  properties: Record<string, unknown>;
-} & Record<string, unknown> {
+function closed(schema: unknown): schema is ClosedSchema {
   return (
     isPlainRecord(schema) &&
     isPlainRecord(schema.properties) &&
@@ -254,6 +257,23 @@ function unknownName(names: ReadonlyArray<string>, payload: JsonSchemaObject): s
   return undefined;
 }
 
+/** Why a field `required` names need not be in an object `offered` describes. */
+function missingField(required: unknown, offered: ClosedSchema, path: string): string | undefined {
+  const mustHave = Array.isArray(offered.required) ? offered.required : [];
+  for (const key of Array.isArray(required) ? required : []) {
+    if (typeof key !== 'string') {
+      continue;
+    }
+    if (!Object.hasOwn(offered.properties, key)) {
+      return `${path}.${key} is not declared`;
+    }
+    if (!mustHave.includes(key)) {
+      return `${path}.${key} is optional there and required here`;
+    }
+  }
+  return undefined;
+}
+
 /**
  * Why a value `offered` allows need not fit `expected`, as far as object
  * fields, array items and plain types show; nothing when they agree or the
@@ -277,17 +297,9 @@ function mismatch(expected: unknown, offered: unknown, path: string): string | u
   if (want !== 'object' || !closed(offered)) {
     return undefined;
   }
-  const mustHave = Array.isArray(offered.required) ? offered.required : [];
-  for (const key of Array.isArray(expected.required) ? expected.required : []) {
-    if (typeof key !== 'string') {
-      continue;
-    }
-    if (!Object.hasOwn(offered.properties, key)) {
-      return `${path}.${key} is not declared`;
-    }
-    if (!mustHave.includes(key)) {
-      return `${path}.${key} is optional there and required here`;
-    }
+  const missing = missingField(expected.required, offered, path);
+  if (missing) {
+    return missing;
   }
   const wanted = isPlainRecord(expected.properties) ? expected.properties : {};
   for (const [key, inner] of Object.entries(wanted)) {

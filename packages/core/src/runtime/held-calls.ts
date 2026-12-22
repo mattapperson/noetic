@@ -1245,6 +1245,13 @@ function messageOf(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
 
+/** What settled a hold: an answer, or its deadline when nobody gave one. */
+export function settledBy(
+  record: Pick<HeldRecord, 'dueAt' | 'resolution'>,
+): 'decision' | 'deadline' {
+  return record.resolution === undefined && record.dueAt !== undefined ? 'deadline' : 'decision';
+}
+
 /** True once a hold with a `deny` deadline has run out. */
 export function isOverdue(record: Pick<HeldRecord, 'dueAt' | 'onDue'>, now: number): boolean {
   return record.dueAt !== undefined && record.onDue !== 'keep' && record.dueAt <= now;
