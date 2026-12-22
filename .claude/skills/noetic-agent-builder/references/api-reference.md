@@ -119,7 +119,7 @@ callModel({
 
 The agent harness assembles the View before calling the model: context layer items (`role: developer`) banded around the conversation history. The `instructions` field is not a View item — it is sent as the request's separate `instructions` field, followed by the text of any `role: system` messages pulled out of the View.
 
-`AgentHarness.execute` accepts a plain string, one item, or an item array. Use an `InputMessageItem` when the input needs structured content; its `content` array supports `input_text`, `input_image`, `input_file`, and `input_video` parts. Set `videoUrl` to a URL or base64 data URL and choose an OpenRouter model with video input support.
+`AgentHarness.execute` accepts a plain string, one item, or an item array. Use an `InputMessageItem` when the input needs structured content; its `content` array supports `input_text`, `input_image`, `input_file`, `input_video`, and `input_audio` parts. Set `videoUrl` to a URL or base64 data URL and choose an OpenRouter model with video input support. An audio part is `{ type: 'input_audio', inputAudio: { data, format } }`: raw base64 and a format such as `wav` or `mp3`.
 
 ### invokeTool
 
@@ -472,7 +472,7 @@ tool<I, O>({
   inputJsonSchema?: Record<string, unknown>;  // explicit fallback/override after Zod and StandardJSONSchemaV1
   execute: (args: I, toolCtx: ToolExecutionContext) => Promise<O>;
   needsApproval?: boolean;                // harness approveToolCall decides each call (see Tool approval)
-  toModelOutput?: (result: O, args: I) => string | ReadonlyArray<InputContentPart>; // what the model gets instead of the JSON text, e.g. an input_image
+  toModelOutput?: (result: O, args: I) => ToolModelOutput; // what the model gets instead of the JSON text, e.g. an input_image
   context?: ToolContextDeclaration;
   ui?: ToolUiDeclaration<I, O>;           // call/progress/result/error render fns (generative UI)
   itemSchemas?: ItemSchemaExtensions;     // { items?, developerMessages?, toolCalls?, toolResults? }
@@ -1639,7 +1639,7 @@ function retargetCwdForSpawn(ctx: Context, nextCwd: string): () => void;
 
 ### Usage roll-up
 
-`ctx.tokens` / `ctx.cost` cover the context **and every descendant**. Each model call is charged to the calling context and then up its `usageParent` chain at spend time (`recordUsage` in `@noetic-tools/types`, called by `trackUsage`) — so spawn children (even ones that throw), `inParallel` paths in every mode (including failed paths and `race` losers whose call lands late), detached spawns, and `createContext({ parent })` / `restore({ parent })` children all bill their parent. There is no settle-time merge, so re-running a child context never double-counts. Opt out per context with `createContext({ parent, rollUpUsage: false })` (`usageParent` becomes `null`; abort cascade and cwd still follow `parent`). Charge non-model spend with `recordUsage(ctx, { inputTokens, outputTokens, cachedTokens?, cost? })`; a direct `ctx.cost` write stays local. Never sum child costs into the parent by hand. Subprocess-adapter detached steps run in their own root context and do not roll up.
+`ctx.tokens` / `ctx.cost` cover the context **and every descendant**. `ctx.tokens.cached` (part of `input`) and `ctx.tokens.reasoning` (part of `output`) stay `undefined` until a provider reports a figure; `HarnessResponse.usage` and `getUsage()` carry them as `cachedTokens` and `reasoningTokens`. Each model call is charged to the calling context and then up its `usageParent` chain at spend time (`recordUsage` in `@noetic-tools/types`, called by `trackUsage`) — so spawn children (even ones that throw), `inParallel` paths in every mode (including failed paths and `race` losers whose call lands late), detached spawns, and `createContext({ parent })` / `restore({ parent })` children all bill their parent. There is no settle-time merge, so re-running a child context never double-counts. Opt out per context with `createContext({ parent, rollUpUsage: false })` (`usageParent` becomes `null`; abort cascade and cwd still follow `parent`). Charge non-model spend with `recordUsage(ctx, { inputTokens, outputTokens, cachedTokens?, reasoningTokens?, cost? })`; a direct `ctx.cost` write stays local. Never sum child costs into the parent by hand. Subprocess-adapter detached steps run in their own root context and do not roll up.
 
 The mutation policy's `sessionCwd` is anchored to the launch cwd and does NOT follow agent `cd` — `cd` is a UX convenience, not a sandbox-widening mechanism.
 
@@ -1935,7 +1935,7 @@ interface DecideResponse {
   answers: Readonly<Record<string, DecideAnswer>>;
   source: 'native' | 'estimated';
   modelId: string;           // model that answered
-  usage: { inputTokens: number; outputTokens: number };
+  usage: RoundUsage;         // cache and reasoning counts only when the provider reports them
   cost?: number;
 }
 ```

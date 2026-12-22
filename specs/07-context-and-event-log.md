@@ -143,6 +143,15 @@ interface InputVideoPart {
   readonly videoUrl: string;
 }
 
+/** User audio input: base64 data (not a data URL) and its format, e.g. `wav` or `mp3`. */
+interface InputAudioPart {
+  readonly type: 'input_audio';
+  readonly inputAudio: {
+    readonly data: string;
+    readonly format: string;
+  };
+}
+
 /** Reasoning trace content. */
 type ReasoningTextPart = ReasoningTextContent;
 
@@ -150,7 +159,12 @@ type ReasoningTextPart = ReasoningTextContent;
 type SummaryTextPart = ReasoningSummaryText;
 
 /** User/developer input content variants. */
-type InputContentPart = InputTextPart | InputImagePart | InputFilePart | InputVideoPart;
+type InputContentPart =
+  | InputTextPart
+  | InputImagePart
+  | InputFilePart
+  | InputVideoPart
+  | InputAudioPart;
 
 /** Content part variants for message items. */
 type ContentPart = OutputTextPart | RefusalPart | InputContentPart;
@@ -244,7 +258,7 @@ Execution metadata from the most recent step. Available on `ctx.lastStepMeta` af
 ```typescript
 interface StepMeta {
   toolCalls?: FunctionCallItem[];
-  usage?: { inputTokens: number; outputTokens: number; cachedTokens?: number };
+  usage?: { inputTokens: number; outputTokens: number; cachedTokens?: number; reasoningTokens?: number };
   cost?: number;  // USD
   responseItems?: ReadonlyArray<Item>;
   decision?: DecisionMeta;  // set by decide steps: model, native/estimated source, refused question ids (spec 32)
@@ -254,6 +268,8 @@ interface TokenUsage {
   input: number;
   output: number;
   total: number;
+  cached?: number;     // prompt tokens read from the provider's cache
+  reasoning?: number;  // output tokens spent on reasoning, already in `output`
 }
 ```
 
@@ -266,7 +282,7 @@ Framework abstraction over the model result. Contains the response items and tok
 ```typescript
 interface LLMResponse {
   items: Item[];
-  usage: { inputTokens: number; outputTokens: number; cachedTokens?: number };
+  usage: { inputTokens: number; outputTokens: number; cachedTokens?: number; reasoningTokens?: number };
   cost?: number;
 }
 ```
@@ -291,6 +307,7 @@ interface UsageCharge {
   inputTokens: number;
   outputTokens: number;
   cachedTokens?: number;  // omitted = provider reported nothing about caching
+  reasoningTokens?: number;  // already in outputTokens; omitted = not reported
   cost?: number;          // USD
 }
 

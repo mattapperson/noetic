@@ -1,5 +1,5 @@
 import type { Item, ProjectionPolicy } from '@noetic-tools/types';
-import { estimateTokens } from '@noetic-tools/types';
+import { estimateItemTokens } from '@noetic-tools/types';
 import { stripUnresolvedToolCalls } from './strip-unresolved';
 
 //#region Types
@@ -22,15 +22,10 @@ interface AssembleViewParams {
 
 //#region Helpers
 
-/** Conservative per-item token estimate (serialized form ⇒ never under-counts). */
-function itemTokens(item: Item): number {
-  return estimateTokens(JSON.stringify(item));
-}
-
 function totalTokens(items: ReadonlyArray<Item>): number {
   let total = 0;
   for (const item of items) {
-    total += itemTokens(item);
+    total += estimateItemTokens(item);
   }
   return total;
 }
@@ -47,7 +42,7 @@ function keepFrontWithinBudget(items: ReadonlyArray<Item>, budget: number): Item
   const kept: Item[] = [];
   let used = 0;
   for (const item of items) {
-    const cost = itemTokens(item);
+    const cost = estimateItemTokens(item);
     if (used + cost > budget) {
       continue;
     }
@@ -72,7 +67,7 @@ function keepRecentWithinBudget(
   let used = 0;
   for (let i = windowed.length - 1; i >= 0; i--) {
     const item = windowed[i];
-    const cost = itemTokens(item);
+    const cost = estimateItemTokens(item);
     if (used + cost > budget) {
       break;
     }

@@ -1232,11 +1232,12 @@ none; every attempt's spend is charged all the same:
   model call's. The protocol specifies the `usage` a `session/prompt` answer
   reports as the session's running total, so the runtime charges nothing from
   it on its own; an adapter whose bridge reports each turn's own figures reads
-  them with `usageOf` (`defineAcpAgent`), as a `RoundUsage`. `claudeCode()`
-  and `codex()` do, with `turnUsage`: claude-agent-acp 0.93 and codex-acp
-  2.2.2 each tally the turn alone, and both leave cache reads and writes out
-  of `inputTokens`, so the turn's input is all three, with `cachedTokens` and
-  `cacheWriteTokens` as the bridge reports them. A preset's `usageOf` option
+  them with `usageOf` (`defineAcpAgent`), as a `RoundUsage`. `claudeCode()`,
+  `codex()` and `antigravity()` do, with `turnUsage`: claude-agent-acp 0.93,
+  codex-acp 2.2.2 and `agy acp` each tally the turn alone, and leave cache reads
+  and writes out of `inputTokens`, so the turn's input is all three, with `cachedTokens` and
+  `cacheWriteTokens` as the bridge reports them. `thoughtTokens` become
+  `reasoningTokens`, which the turn's output already counts. A preset's `usageOf` option
   replaces its reader, or with `false` charges no turn — for a bridge that
   reports the session's running total.
 - `model` — the model the turn ran with: the current value of the session's

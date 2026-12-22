@@ -99,7 +99,7 @@ Advertised `AgentCapabilities` are **derived, not configured**:
 | Capability | Advertised when |
 |---|---|
 | `loadSession` | `options.history` is provided |
-| `promptCapabilities.image` / `audio` / `embeddedContext` | the corresponding content blocks are convertible into the harness's `Item` model (image and embedded context are; audio is not until the `Item` model carries it) |
+| `promptCapabilities.image` / `audio` / `embeddedContext` | the corresponding content blocks are convertible into the harness's `Item` model (all three are; an audio block becomes an `input_audio` part whose `format` is its media type's subtype, `mp3` for `audio/mpeg`) |
 | `mcpCapabilities` | never — MCP server passthrough is not implemented; see Future Considerations |
 
 `authMethods` is empty: a served harness runs with the credentials of the
@@ -170,8 +170,8 @@ workspaces from one process requires the factory form.
 
 1. **Convert.** The `ContentBlock[]` prompt becomes one user
    `InputMessageItem` — text blocks to `input_text` parts, images to
-   `input_image` parts, and resource links / embedded context rendered as
-   text through the same `contentBlockText` the client direction uses, so
+   `input_image` parts, audio to `input_audio` parts, and resource links /
+   embedded context rendered as text through the same `contentBlockText` the client direction uses, so
    nothing the client sent disappears from the transcript.
 2. **Attach, then execute.** A `getFullStream({ threadId: sessionId })`
    iterator is bound **before** `execute()` — `turn_started` is emitted
@@ -196,7 +196,7 @@ The translation is the client direction's `AcpEventBridge` table (spec 27,
 | `response.reasoning.delta` | `agent_thought_chunk` |
 | `tool_call_started` (framework, carries `callId`) | `tool_call` — `toolCallId` = `callId`; `title`, `kind` and `locations` as the event carries them, else from the tool's `presentation` declaration in the serve options (below); status `pending` while gated or when the event says so, `in_progress` once running |
 | `tool_progress` of a call it started | `tool_call_update` — what the report changed: `status`, `title`, `kind`, `locations`, `content`, `input` as `rawInput`, and `progress` as `_meta.progress` |
-| `tool_call_completed` | `tool_call_update` — `completed` or `failed`; its structured `content` (diffs, images, resources) when it carries any it can show — a data-URL `input_image` or audio `input_file` as the media block, a video's data as a `resource`, a plain URL as a `resource_link` — else the output — or the error — as text content |
+| `tool_call_completed` | `tool_call_update` — `completed` or `failed`; its structured `content` (diffs, images, resources) when it carries any it can show — a data-URL `input_image`, an `input_audio` or an audio `input_file` as the media block, a video's data as a `resource`, a plain URL as a `resource_link` — else the output — or the error — as text content |
 | `response.output_item.done` of an `image_generation_call` | `agent_message_chunk` with the image (a data URL's media type, else `image/png`) |
 | `plan_updated` with entries, `plan_removed` | `plan` — the wire shows one plan: an update shows its entries, whatever its id; a removal clears them only when it removes the plan shown. A markdown or file plan is not sent |
 
@@ -423,7 +423,7 @@ history: {
 `session/load` loads the stored items, installs them with
 `seedSessionHistory(sessionId, items)`, and replays them to the client as
 `session/update` notifications — in item order, tool calls and their outputs
-included — before responding, as the protocol requires. Loading a session
+included, a message's text and each of its media parts as a content block of its own — before responding, as the protocol requires. Loading a session
 that is already live is refused (`invalidParams`): its pumps are running
 against the existing entry.
 

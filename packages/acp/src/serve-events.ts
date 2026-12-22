@@ -16,6 +16,7 @@ import type {
 } from '@noetic-tools/types';
 import { frameworkCast, parseDataUrl } from '@noetic-tools/types';
 import { z } from 'zod';
+import { audioMimeTypeOf } from './audio-format';
 
 //#region Types
 
@@ -217,6 +218,13 @@ const ContentPartSchema = z.discriminatedUnion('type', [
     videoUrl: z.string(),
   }),
   z.object({
+    type: z.literal('input_audio'),
+    inputAudio: z.object({
+      data: z.string(),
+      format: z.string(),
+    }),
+  }),
+  z.object({
     type: z.literal('resource_link'),
     uri: z.string(),
     name: z.string(),
@@ -237,6 +245,13 @@ const ContentPartSchema = z.discriminatedUnion('type', [
     newText: z.string(),
   }),
 ]);
+
+/** Any part that carries text: the user's or the model's. */
+const TextPartSchema = z.object({
+  text: z.string(),
+  /** Set on an embedded resource, which is a block of its own. */
+  uri: z.undefined().optional(),
+});
 
 /** Every part an editor can show has a schema: a part added to `ToolContent` fails to compile here. */
 type CoveredContent = z.infer<typeof ContentPartSchema>['type'];
@@ -364,6 +379,11 @@ const BLOCKS: BlockMappers = {
   input_image: (content) => mediaBlock('image', content.imageUrl) ?? linkBlock(content.imageUrl),
   input_file: fileBlock,
   input_video: (content) => videoBlock(content.videoUrl),
+  input_audio: ({ inputAudio }) => ({
+    type: 'audio',
+    data: inputAudio.data,
+    mimeType: audioMimeTypeOf(inputAudio.format),
+  }),
   resource_link: (content) => content,
   resource: ({ uri, mimeType, text, blob }) => ({
     type: 'resource',
@@ -382,14 +402,48 @@ const BLOCKS: BlockMappers = {
   }),
 };
 
+/** One piece of content that is a block on the wire, as that block. */
+function toBlock(content: Exclude<ShownContent, ContentOf<'diff'>>): WireBlock {
+  // The registry is keyed by the union's own tags, so its mapper takes this part.
+  return frameworkCast<(part: ShownContent) => WireBlock>(BLOCKS[content.type])(content);
+}
+
+/**
+ * A stored message's content, as the blocks a client is shown: text that sits
+ * together as one block, media as its own. A part the wire cannot show is left out.
+ */
+export function messageBlocks(content: unknown): WireBlock[] {
+  const blocks: WireBlock[] = [];
+  for (const part of Array.isArray(content) ? content : []) {
+    const text = TextPartSchema.safeParse(part);
+    const last = blocks.at(-1);
+    if (text.success && last?.type === 'text') {
+      blocks[blocks.length - 1] = {
+        type: 'text',
+        text: last.text + text.data.text,
+      };
+      continue;
+    }
+    if (text.success) {
+      blocks.push({
+        type: 'text',
+        text: text.data.text,
+      });
+      continue;
+    }
+    const shown = ContentPartSchema.safeParse(part);
+    if (shown.success && shown.data.type !== 'diff') {
+      blocks.push(toBlock(shown.data));
+    }
+  }
+  return blocks.filter((block) => block.type !== 'text' || block.text.length > 0);
+}
+
 /** One piece of structured content, as the wire's tool-call content. */
 function wireContent(content: ShownContent): AcpToolCallContent {
   if (content.type === 'diff') {
     return content;
   }
-
-  // The registry is keyed by the union's own tags, so its mapper takes this part.
-  const toBlock = frameworkCast<(part: ShownContent) => WireBlock>(BLOCKS[content.type]);
   return {
     type: 'content',
     content: toBlock(content),
