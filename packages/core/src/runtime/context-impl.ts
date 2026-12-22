@@ -31,6 +31,7 @@ import {
   NoeticConfigError,
 } from '@noetic-tools/types';
 import type { CheckpointSnapshot, FrontierFrame } from '../types/checkpoint';
+import { rootOf } from '../util/root-context';
 import type { ChannelStore } from './channel-store';
 import type { CassetteToolCollector, CassetteTurnSession } from './durable/cassette-policy';
 import type { StepLedger, StepLedgerEntry } from './durable/step-ledger';
@@ -1798,6 +1799,12 @@ class AppendRecord {
 
 /** The context each lane views, so `laneOf` never stacks a proxy on a proxy. */
 const laneTargets = new WeakMap<ContextImpl, ContextImpl>();
+
+/** @internal The run's root context itself, one object for every lane that views it. */
+export function liveRootOf(ctx: Context): Context {
+  const root = rootOf(ctx);
+  return root instanceof ContextImpl ? (laneTargets.get(root) ?? root) : root;
+}
 
 /**
  * A view of `ctx` that reads `lane` as its dispatch and forwards every other read and
