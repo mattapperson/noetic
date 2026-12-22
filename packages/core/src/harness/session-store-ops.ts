@@ -47,6 +47,22 @@ type WakeScope = {
 
 //#region Stored session operations
 
+/** What the stored sessions need from their harness. */
+interface SessionStoreHost {
+  storage: StorageAdapter | undefined;
+  durable: boolean;
+  version(): string | undefined;
+  ownsTurn(turn: StoredTurnRecord): boolean;
+  restore(id: string, opts?: TurnRestoreOptions): Promise<Context | null>;
+  clearCheckpoint(id: string): Promise<void>;
+  parseItems(raw: unknown[]): Item[];
+  layerIds(): string[];
+  start(): Promise<void>;
+  connections(): ConnectionGate;
+  wake(opts: { threadId: string; options?: ExecuteOptions }): Promise<string[]>;
+  now(): number;
+}
+
 export class SessionStoreOps {
   /** Set when sessions are durable and storage can compare-and-set. */
   readonly leaseOptions: TurnLeaseOptions | undefined;
@@ -59,24 +75,15 @@ export class SessionStoreOps {
   /** Stored sessions for `execute()` threads. Present exactly when durability is on. */
   readonly store: SessionStore | undefined;
 
+  // It reaches the connections, so nothing holding `ctx.harness` may read it (spec 35 § Gates).
+  readonly #host: SessionStoreHost;
+
   constructor(
-    private readonly host: {
-      storage: StorageAdapter | undefined;
-      durable: boolean;
-      version(): string | undefined;
-      ownsTurn(turn: StoredTurnRecord): boolean;
-      restore(id: string, opts?: TurnRestoreOptions): Promise<Context | null>;
-      clearCheckpoint(id: string): Promise<void>;
-      parseItems(raw: unknown[]): Item[];
-      layerIds(): string[];
-      start(): Promise<void>;
-      connections(): ConnectionGate;
-      wake(opts: { threadId: string; options?: ExecuteOptions }): Promise<string[]>;
-      now(): number;
-    },
+    host: SessionStoreHost,
     lease: TurnLeaseConfig,
     park: boolean | ParkConfig | undefined,
   ) {
+    this.#host = host;
     this.store = host.durable
       ? createSessionStore(host.storage ?? createInMemoryStorage())
       : undefined;
@@ -88,7 +95,7 @@ export class SessionStoreOps {
 
   contextInvocations(ensureWake: EnsureContextWake): ContextInvocations {
     return new ContextInvocations(this.leaseOptions ? this.store : undefined, ensureWake, () =>
-      this.host.now(),
+      this.#host.now(),
     );
   }
 
@@ -142,7 +149,7 @@ export class SessionStoreOps {
     if (!this.store) {
       return [];
     }
-    const now = this.host.now();
+    const now = this.#host.now();
     const ids = scope?.threadId
       ? [
           scope.threadId,
@@ -200,7 +207,7 @@ export class SessionStoreOps {
       (await runnableInvocation({
         store: this.store,
         threadId,
-        revision: this.host.version(),
+        revision: this.#host.version(),
       }))
     );
   }
@@ -237,7 +244,7 @@ export class SessionStoreOps {
       return false;
     }
     // A stuck turn waits for the host to settle it, however the wake was asked for.
-    if (turn.stuck || !this.host.ownsTurn(turn)) {
+    if (turn.stuck || !this.#host.ownsTurn(turn)) {
       return false;
     }
     const cut = turn.parked ? undefined : this.cuts?.markOf(id, turn);
@@ -313,7 +320,7 @@ export class SessionStoreOps {
       return false;
     }
     const options = scope?.options ?? (await threads.options(id, turn, cut));
-    if (!idle() || !this.host.ownsTurn(turn)) {
+    if (!idle() || !this.#host.ownsTurn(turn)) {
       return false;
     }
     session.runner.queue.enqueueAll(
@@ -362,12 +369,12 @@ export class SessionStoreOps {
     return new ThreadRecord(
       {
         store: this.store,
-        version: this.host.version(),
-        restore: (executionId, opts) => this.host.restore(executionId, opts),
-        clearCheckpoint: (executionId) => this.host.clearCheckpoint(executionId),
-        parseItems: (raw) => this.host.parseItems(raw),
-        now: () => this.host.now(),
-        layerIds: () => this.host.layerIds(),
+        version: this.#host.version(),
+        restore: (executionId, opts) => this.#host.restore(executionId, opts),
+        clearCheckpoint: (executionId) => this.#host.clearCheckpoint(executionId),
+        parseItems: (raw) => this.#host.parseItems(raw),
+        now: () => this.#host.now(),
+        layerIds: () => this.#host.layerIds(),
       },
       threadId,
     );
@@ -382,19 +389,19 @@ export class SessionStoreOps {
     if (config.autoWake === false) {
       return undefined;
     }
-    const storage = this.host.storage;
+    const storage = this.#host.storage;
     return new ParkWatchers(
       {
         listen: async (connection, request) => {
-          await this.host.start();
-          return this.host.connections().registry.listenRaw(connection, request);
+          await this.#host.start();
+          return this.#host.connections().registry.listenRaw(connection, request);
         },
         waits: async (executionId) => (storage ? resumableWaitsOf(storage, executionId) : []),
         tasks: async (executionId) => (storage ? pendingTasksOf(storage, executionId) : []),
         taskState: async (task, signal) => {
           try {
-            await this.host.start();
-            const status = await this.host
+            await this.#host.start();
+            const status = await this.#host
               .connections()
               .registry.taskStatus(task.connection, task.taskId, signal);
             return status.state;
@@ -404,7 +411,7 @@ export class SessionStoreOps {
         },
         wake: async (threadId, options) =>
           (
-            await this.host.wake({
+            await this.#host.wake({
               threadId,
               options,
             })
@@ -413,7 +420,7 @@ export class SessionStoreOps {
           const turn = (await this.store?.load(threadId))?.turn;
           return turn?.parked && !turn.stuck ? turn.executionId : undefined;
         },
-        now: () => this.host.now(),
+        now: () => this.#host.now(),
       },
       config.wakeDebounceMs ?? DEFAULT_WAKE_DEBOUNCE_MS,
       config.taskPollMs ?? DEFAULT_TASK_POLL_MS,

@@ -17,7 +17,6 @@ import type {
   CassetteManager,
   CassetteTurnSession,
   QueuedMessage,
-  SessionCtxExtension,
   TurnLeaseOptions,
 } from './deps/runtime';
 import {
@@ -45,7 +44,7 @@ import type {
 } from './deps/types';
 import { savedItemIds } from './model-rounds';
 import type { ParkWatchers } from './park-watchers';
-import { steerInConversation, steerItems } from './steer-inbox';
+import { bindSessionQueue, steerInConversation, steerItems } from './steer-inbox';
 import type { StoredFlows, TurnFlow } from './stored-flows';
 import { isRebuildFailure } from './stored-flows';
 import type { StoredTurnRecord, ThreadRecord } from './thread-record';
@@ -863,7 +862,7 @@ async function buildTurnContext({
     if (!resumed || turn?.invocationId !== undefined) {
       views.bind(ctx);
     }
-    frameworkCast<Context & SessionCtxExtension>(ctx)._sessionQueue = session.runner.queue;
+    bindSessionQueue(ctx, session.runner.queue);
     await host.start();
     const connectionTools = await host.connections.openTurn(ctx, options.connections, graph);
     host.setTurnTools(ctx, {

@@ -258,7 +258,6 @@ export class AgentHarness<
    * @internal
    */
   readonly stepLedgerRetention: Required<StepLedgerRetention>;
-  private readonly agentGraph?: Step<ContextData, string, string>;
   /** @internal Context layers configured for this harness. Exposed non-private
    *  so free functions in `runtime/durable/` (checkpoint/restore) can read it
    *  without friend-class gymnastics. Do not access from outside core. */
@@ -274,10 +273,7 @@ export class AgentHarness<
   readonly channelStore: ChannelStore;
   private readonly storedSessions: SessionStoreOps;
   private readonly version?: string;
-  /** The flow each turn stores, and how one is built again (spec 23 § Stored flows). */
-  private readonly flows: StoredFlows;
   private readonly cutOfContext = new WeakMap<Context, TurnCut>();
-  private readonly turnOptionsFor?: (turn: StoredTurn) => ExecuteOptions | Promise<ExecuteOptions>;
   /** Who hears when the next wake time changes (`onWakeTimeChange`). */
   private readonly wakeTimeListeners = new Set<WakeTimeListener>();
   /** The wake time listeners last heard; `null` until they have heard one. */
@@ -285,7 +281,6 @@ export class AgentHarness<
   /** The announcement in flight, so two never run out of order. */
   private announcing: Promise<void> = Promise.resolve();
   private readonly defaultDeliveryMode: DeliveryMode;
-  private readonly sessions = new Map<string, Session>();
   /** Whether threads keep their streamed output for display (`opts.interactive`). */
   readonly interactive: boolean;
   /** Where display output is kept: the harness's storage, or memory without one. */
@@ -306,6 +301,13 @@ export class AgentHarness<
   // must not reach the registry or the secret resolver (spec 35 § Gates, § Secrets).
   // Core modules read the registry and verifier through `harnessInternal`.
   readonly #connections: ConnectionGate;
+  // The same holds for what keeps the providers themselves: a session holds the options
+  // of its turns, a flow the entries its steps list, and `turnOptions` gives them again.
+  readonly #sessions = new Map<string, Session>();
+  readonly #agentGraph?: Step<ContextData, string, string>;
+  /** The flow each turn stores, and how one is built again (spec 23 § Stored flows). */
+  readonly #flows: StoredFlows;
+  readonly #turnOptionsFor?: (turn: StoredTurn) => ExecuteOptions | Promise<ExecuteOptions>;
   // Both keep what they were built with, the gate included, in true private fields.
   private readonly roots: RootRuns;
   private readonly stored: StoredRuns;
@@ -405,7 +407,7 @@ export class AgentHarness<
         storage: this.config.storage,
         durable: this.checkpointStore !== undefined,
         version: () => this.version,
-        ownsTurn: (turn) => this.flows.ownsTurn(turn),
+        ownsTurn: (turn) => this.#flows.ownsTurn(turn),
         restore: (id, opts) => this.restore(id, opts),
         clearCheckpoint: (id) => this.clearCheckpoint(id),
         parseItems: (raw) => this.itemSchemas.parseMany(raw),
@@ -424,14 +426,14 @@ export class AgentHarness<
     bindContextRunHost(this, {
       journal: (ensureWake) => this.storedSessions.contextInvocations(ensureWake),
     });
-    this.turnOptionsFor = opts.turnOptions;
+    this.#turnOptionsFor = opts.turnOptions;
     this.spend = this.checkpointStore
       ? this.createSpend(this.config.storage ?? createInMemoryStorage())
       : undefined;
     const { graph, version } = harnessGraph(opts);
-    this.agentGraph = graph;
+    this.#agentGraph = graph;
     this.version = version;
-    this.flows = new StoredFlows(
+    this.#flows = new StoredFlows(
       this.checkpointStore ? this.config.storage : undefined,
       frameworkCast<Step | undefined>(graph),
       version,
@@ -458,7 +460,7 @@ export class AgentHarness<
       harness: this,
       configured: opts.contextLayers,
       store: cassetteConfig ? undefined : storageEnv?.layerStateStore,
-      hasSession: (threadId) => this.sessions.has(threadId),
+      hasSession: (threadId) => this.#sessions.has(threadId),
       keepsSessions: () => this.storedSessions.store !== undefined,
       callModelLive: (request) => this.callModelLive(request),
       saveCheckpoint: (ctx) => this.roots.durable.save(ctx),
@@ -467,7 +469,7 @@ export class AgentHarness<
     this.recallCache = this.layers.recallCache;
     this.contextCache = this.layers.contextCache;
     this.defaultDeliveryMode = opts.defaultDeliveryMode ?? 'next-turn';
-    this.itemSchemas = harnessItemSchemas(this.agentGraph, opts.itemSchemas);
+    this.itemSchemas = harnessItemSchemas(this.#agentGraph, opts.itemSchemas);
     this.rootCwdState = {
       cwd: opts.initialCwd ?? '/',
     };
@@ -489,15 +491,15 @@ export class AgentHarness<
       verifier: opts.verification,
       broadcasters: () =>
         [
-          ...this.sessions.values(),
+          ...this.#sessions.values(),
         ].map((session) => session.runner.broadcaster),
     });
     this.#connections.registerGraphNeeds(
-      this.agentGraph ? frameworkCast<Step>(this.agentGraph) : undefined,
+      this.#agentGraph ? frameworkCast<Step>(this.#agentGraph) : undefined,
     );
     this.roots = new RootRuns({
       harness: this,
-      agentGraph: this.agentGraph,
+      agentGraph: this.#agentGraph,
       storage: this.config.storage,
       llm: this.llm,
       layers: this.layers,
@@ -587,14 +589,14 @@ export class AgentHarness<
   async waitForIdle(): Promise<void> {
     const releases = this.cassetteManager
       ? [
-          ...this.sessions.values(),
+          ...this.#sessions.values(),
         ].map((session) => session.runner.enterShortfallWait())
       : [];
     try {
       for (;;) {
         await this.#connections.triggers.idle();
         const busy = [
-          ...this.sessions.values(),
+          ...this.#sessions.values(),
         ].filter((session) =>
           this.cassetteManager
             ? !session.runner.isIdle()
@@ -639,7 +641,7 @@ export class AgentHarness<
       await this.roots.settleForClose({
         manager: this.cassetteManager,
         interactive: this.interactive,
-        sessions: this.sessions,
+        sessions: this.#sessions,
       });
     }
     markClosing(this);
@@ -788,7 +790,7 @@ export class AgentHarness<
   }
 
   private deliverInput(input: ExecuteInput, options?: ExecuteOptions): Promise<void> {
-    if (!this.agentGraph) {
+    if (!this.#agentGraph) {
       return Promise.reject(
         new NoeticConfigError({
           code: 'NO_STEP_CONFIGURED',
@@ -797,7 +799,7 @@ export class AgentHarness<
         }),
       );
     }
-    const refusal = this.roots.refusalOf(this.agentGraph);
+    const refusal = this.roots.refusalOf(this.#agentGraph);
     if (refusal) {
       return Promise.reject(refusal);
     }
@@ -809,7 +811,7 @@ export class AgentHarness<
       return forgetting.then(() => this.deliverInput(input, options));
     }
     const deliveryMode = options?.deliveryMode ?? this.defaultDeliveryMode;
-    const session = this.getOrCreateSession(threadId);
+    const session = this.#getOrCreateSession(threadId);
     if (
       this.cassetteManager &&
       session.runner.getStatus().kind !== 'idle' &&
@@ -907,7 +909,7 @@ export class AgentHarness<
     scope?: SessionScope,
   ): Promise<HarnessResponse<Item | CustomItemOf<DeclaredItems<TItem>>>> {
     const threadId = scope?.threadId ?? DEFAULT_THREAD_ID;
-    const session = this.requireSession(scope);
+    const session = this.#requireSession(scope);
     const pending = session.runner.getAgentResponse();
     if (!this.cassetteManager) {
       return frameworkCast(pending);
@@ -934,7 +936,7 @@ export class AgentHarness<
   getItemStream(
     scope?: SessionScope,
   ): AsyncIterable<StreamingItem | CustomStreamingItem<DeclaredItems<TItem>>> {
-    const session = this.requireSession(scope);
+    const session = this.#requireSession(scope);
     return frameworkCast(buildItemStream(session.runner.broadcaster, this.itemSchemas));
   }
 
@@ -979,12 +981,12 @@ export class AgentHarness<
   }
 
   getTextStream(scope?: SessionScope): AsyncIterable<string> {
-    const session = this.requireSession(scope);
+    const session = this.#requireSession(scope);
     return filterTextStream(session.runner.broadcaster);
   }
 
   getReasoningStream(scope?: SessionScope): AsyncIterable<string> {
-    const session = this.requireSession(scope);
+    const session = this.#requireSession(scope);
     return filterReasoningStream(session.runner.broadcaster);
   }
 
@@ -992,7 +994,7 @@ export class AgentHarness<
   getFullStream(
     scope?: SessionScope,
   ): AsyncIterable<StreamEvent | CustomItemStreamEvent<DeclaredItems<TItem>>> {
-    const session = this.requireSession(scope);
+    const session = this.#requireSession(scope);
     return session.runner.broadcaster;
   }
 
@@ -1007,7 +1009,7 @@ export class AgentHarness<
     if (!render) {
       return this.layers.streams.current(threadId);
     }
-    const session = this.sessions.get(threadId);
+    const session = this.#sessions.get(threadId);
     const active =
       session?.runner.context ??
       [
@@ -1040,8 +1042,8 @@ export class AgentHarness<
     // A parked turn lives in storage, so a harness that never ran the thread can
     // still be the one asked to abort it.
     const session =
-      this.sessions.get(threadId) ??
-      (this.storedSessions.store ? this.getOrCreateSession(threadId) : undefined);
+      this.#sessions.get(threadId) ??
+      (this.storedSessions.store ? this.#getOrCreateSession(threadId) : undefined);
     if (!session) {
       return undefined;
     }
@@ -1091,7 +1093,7 @@ export class AgentHarness<
   }
 
   private async finishCancelledPark(ctx: Context): Promise<void> {
-    const turn = await this.sessions.get(ctx.threadId)?.record?.turn();
+    const turn = await this.#sessions.get(ctx.threadId)?.record?.turn();
     if (turn?.executionId === ctx.id && turn.parked) {
       await this.dropCancelledPark(ctx.threadId, ctx.id);
     }
@@ -1100,7 +1102,7 @@ export class AgentHarness<
   private async dropCancelledPark(threadId: string, executionId: string): Promise<void> {
     await this.storedSessions.dropParked(threadId, executionId);
     this.storedSessions.parkWatchers?.stop(threadId, executionId);
-    const session = this.sessions.get(threadId);
+    const session = this.#sessions.get(threadId);
     if (session && this.storedSessions.leaseOptions?.storage.swapGuarded) {
       await wakeKept(session);
     }
@@ -1114,7 +1116,7 @@ export class AgentHarness<
       return this.executionStatus(scope.executionId);
     }
     const threadId = scope?.threadId ?? DEFAULT_THREAD_ID;
-    const session = this.sessions.get(threadId);
+    const session = this.#sessions.get(threadId);
     if (!session) {
       return {
         kind: 'idle',
@@ -1164,13 +1166,13 @@ export class AgentHarness<
 
   getQueueSize(scope?: SessionScope): number {
     const threadId = scope?.threadId ?? DEFAULT_THREAD_ID;
-    const session = this.sessions.get(threadId);
+    const session = this.#sessions.get(threadId);
     return session ? session.runner.queue.size : 0;
   }
 
   getUsage(scope?: SessionScope): SessionUsage {
     const threadId = scope?.threadId ?? DEFAULT_THREAD_ID;
-    const usage = this.sessions.get(threadId)?.runner.getUsage() ?? {
+    const usage = this.#sessions.get(threadId)?.runner.getUsage() ?? {
       inputTokens: 0,
       outputTokens: 0,
     };
@@ -1184,7 +1186,7 @@ export class AgentHarness<
   }
 
   seedSessionHistory(threadId: string, items: ReadonlyArray<Item>): void {
-    const session = this.getOrCreateSession(threadId);
+    const session = this.#getOrCreateSession(threadId);
     if (session.record) {
       // Queued ahead of any turn on this thread, so the next turn reads it back.
       void session.record.seed(items);
@@ -1196,8 +1198,8 @@ export class AgentHarness<
     session.responseItems = undefined;
   }
 
-  private getOrCreateSession(threadId: string): Session {
-    const existing = this.sessions.get(threadId);
+  #getOrCreateSession(threadId: string): Session {
+    const existing = this.#sessions.get(threadId);
     if (existing) {
       return existing;
     }
@@ -1205,8 +1207,8 @@ export class AgentHarness<
     const session = createSession(
       {
         agentName: this.config.name,
-        graph: this.agentGraph,
-        flows: this.flows,
+        graph: this.#agentGraph,
+        flows: this.#flows,
         connections: this.#connections,
         createContext: (opts) => this.createContext(opts),
         turnSchemas: (graph, layers, extra) =>
@@ -1245,7 +1247,7 @@ export class AgentHarness<
         session.runner.broadcaster.observe((event) => output.record(event)),
       );
     }
-    this.sessions.set(threadId, session);
+    this.#sessions.set(threadId, session);
     if (record) {
       void record.usage().then((usage) => session.runner.seedUsage(usage));
     }
@@ -1274,9 +1276,9 @@ export class AgentHarness<
     await this.#connections.triggers.recover();
     return this.storedSessions.wake(scope, {
       forgetting: (threadId) => this.forgetting.has(threadId),
-      current: (threadId) => this.sessions.get(threadId),
-      open: (threadId) => this.getOrCreateSession(threadId),
-      options: (threadId, turn, cut) => this.storedTurnOptions(threadId, turn, cut),
+      current: (threadId) => this.#sessions.get(threadId),
+      open: (threadId) => this.#getOrCreateSession(threadId),
+      options: (threadId, turn, cut) => this.#storedTurnOptions(threadId, turn, cut),
     });
   }
 
@@ -1291,7 +1293,7 @@ export class AgentHarness<
     await this.forgetting.get(threadId);
     // Through the session's own record, when there is one: a seed it queued lands first.
     const record = await (
-      this.sessions.get(threadId)?.record ?? this.storedSessions.record(threadId)
+      this.#sessions.get(threadId)?.record ?? this.storedSessions.record(threadId)
     )?.stored();
     if (!record) {
       return undefined;
@@ -1310,15 +1312,15 @@ export class AgentHarness<
   }
 
   /** The options a stored turn is woken with when the wake names none: `turnOptions`, or none. */
-  private async storedTurnOptions(
+  async #storedTurnOptions(
     threadId: string,
     turn: StoredTurnRecord,
     cut: StoredTurn['cut'],
   ): Promise<ExecuteOptions> {
-    if (!this.turnOptionsFor) {
+    if (!this.#turnOptionsFor) {
       return {};
     }
-    return await this.turnOptionsFor(storedTurnOf(threadId, turn, cut));
+    return await this.#turnOptionsFor(storedTurnOf(threadId, turn, cut));
   }
 
   /**
@@ -1361,7 +1363,7 @@ export class AgentHarness<
       }
       return row?.steers?.length ? this.keptDueAt(threadId, now) : undefined;
     }
-    if (!this.flows.ownsTurn(turn)) {
+    if (!this.#flows.ownsTurn(turn)) {
       return (turn.invocationId !== undefined || turn.parked) &&
         (await this.storedSessions.wasCancelled(threadId, turn.executionId))
         ? this.wakeAfterLease(threadId, now)
@@ -1380,7 +1382,7 @@ export class AgentHarness<
     }
     // A turn with no park on record is cut off, unless it is simply running here.
     // (One that is parked, or cut, may still be closing out in this process: it counts.)
-    const runner = this.sessions.get(threadId)?.runner;
+    const runner = this.#sessions.get(threadId)?.runner;
     const closingCut = runner?.context !== undefined && this.cutOfContext.has(runner.context);
     if (runner && runner.getStatus().kind !== 'idle' && !closingCut) {
       // Running here. Should this process die, the turn is cut off, and it can be
@@ -1528,7 +1530,7 @@ export class AgentHarness<
     }
     if (answer.durableWake) {
       const record =
-        this.sessions.get(answer.threadId)?.record ?? this.storedSessions.record(answer.threadId);
+        this.#sessions.get(answer.threadId)?.record ?? this.storedSessions.record(answer.threadId);
       if (!record) {
         throw new NoeticErrorImpl({
           kind: 'hold_refused',
@@ -1543,7 +1545,7 @@ export class AgentHarness<
 
   /** A thread's turn was answered: resume it if parked, now or once it comes to rest. */
   private async wakeAnswered(threadId: string, options?: ExecuteOptions): Promise<void> {
-    const runner = this.sessions.get(threadId)?.runner;
+    const runner = this.#sessions.get(threadId)?.runner;
     if (runner?.context === undefined) {
       await this.wake({
         threadId,
@@ -1766,7 +1768,7 @@ export class AgentHarness<
       sessionStore: this.storedSessions.store,
       leaseOptions: this.storedSessions.leaseOptions,
       threadBusy: (threadId) => {
-        const session = this.sessions.get(threadId);
+        const session = this.#sessions.get(threadId);
         if (!session) {
           return false;
         }
@@ -1787,13 +1789,13 @@ export class AgentHarness<
       },
       dropThread: (threadId) => {
         this.storedSessions.parkWatchers?.stop(threadId);
-        this.sessions.delete(threadId);
+        this.#sessions.delete(threadId);
         this.layers.streams.drop(threadId);
       },
       layerIds: () => this.layers.ids(),
       releaseConnections: (executionId) => this.#connections.registry.releaseRun(executionId),
       subprocess: this.subprocess,
-      flows: this.flows,
+      flows: this.#flows,
       harness: this,
     });
   }
@@ -1894,7 +1896,7 @@ export class AgentHarness<
       return;
     }
     // The runner is still closing the parked turn out; let it go idle first.
-    await this.sessions.get(threadId)?.runner.whenIdle();
+    await this.#sessions.get(threadId)?.runner.whenIdle();
     await this.wake({
       threadId,
     });
@@ -1983,7 +1985,7 @@ export class AgentHarness<
       return false;
     }
     const turn = await record.turn();
-    if (turn && !this.flows.ownsTurn(turn)) {
+    if (turn && !this.#flows.ownsTurn(turn)) {
       return false;
     }
     if (!turn?.parked || turn.messageIds.includes(message.id)) {
@@ -2015,7 +2017,7 @@ export class AgentHarness<
    */
   heldThreadOf(ctx: Context): string | undefined {
     const executionId = rootIdOf(ctx);
-    for (const [threadId, session] of this.sessions) {
+    for (const [threadId, session] of this.#sessions) {
       const running = session.runner.context;
       if (running && rootIdOf(running) === executionId) {
         return threadId;
@@ -2036,7 +2038,7 @@ export class AgentHarness<
 
   /** The execution of the thread's turn in flight: running here, or stored. */
   private async turnExecutionId(threadId: string): Promise<string | undefined> {
-    const running = this.sessions.get(threadId)?.runner.context;
+    const running = this.#sessions.get(threadId)?.runner.context;
     if (running) {
       return rootIdOf(running);
     }
@@ -2048,14 +2050,14 @@ export class AgentHarness<
     return this.config.now?.() ?? Date.now();
   }
 
-  private requireSession(scope: SessionScope | undefined): Session {
+  #requireSession(scope: SessionScope | undefined): Session {
     const threadId = scope?.threadId ?? DEFAULT_THREAD_ID;
-    let session = this.sessions.get(threadId);
+    let session = this.#sessions.get(threadId);
     if (session) {
       return session;
     }
     // Lazily create so consumers can attach stream listeners before the first execute.
-    session = this.getOrCreateSession(threadId);
+    session = this.#getOrCreateSession(threadId);
     return session;
   }
 
@@ -2163,7 +2165,7 @@ export class AgentHarness<
     this.stopRecording.get(threadId)?.();
     this.stopRecording.delete(threadId);
     this.outputs.delete(threadId);
-    this.sessions.delete(threadId);
+    this.#sessions.delete(threadId);
     this.layers.streams.drop(threadId);
   }
 
@@ -2353,7 +2355,7 @@ export class AgentHarness<
     }
     return {
       threadId,
-      _broadcaster: this.getOrCreateSession(threadId).runner.broadcaster,
+      _broadcaster: this.#getOrCreateSession(threadId).runner.broadcaster,
     };
   }
 
@@ -2591,7 +2593,7 @@ export class AgentHarness<
       client: (): SpendClient | undefined => this.llm?.sdkClient,
       liveRoot: (executionId) => this.roots.live.get(executionId)?.ctx,
       chargeSession: (threadId, charge) => this.chargeSession(threadId, charge),
-      sessionBroadcaster: (threadId) => this.sessions.get(threadId)?.runner.broadcaster,
+      sessionBroadcaster: (threadId) => this.#sessions.get(threadId)?.runner.broadcaster,
     });
   }
 
@@ -2601,7 +2603,7 @@ export class AgentHarness<
       return false;
     }
     // The live session's own record, when there is one, so the two writes queue in order.
-    const record = this.sessions.get(threadId)?.record ?? this.storedSessions.record(threadId);
+    const record = this.#sessions.get(threadId)?.record ?? this.storedSessions.record(threadId);
     if (!record) {
       return false;
     }
@@ -2611,7 +2613,7 @@ export class AgentHarness<
       cost: charge.cost ?? 0,
       billedCost: charge.billedCost ?? charge.cost ?? 0,
     });
-    this.sessions.get(threadId)?.runner.seedUsage(usage);
+    this.#sessions.get(threadId)?.runner.seedUsage(usage);
     return true;
   }
 

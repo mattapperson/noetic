@@ -112,11 +112,16 @@ export class ParkWatchers {
   /** The harness closed: a wake still being tried is given up. */
   private closed = false;
 
+  // It listens around the gates, so nothing holding `ctx.harness` may read it (spec 35 § Gates).
+  readonly #host: ParkWatcherHost;
+
   constructor(
-    private readonly host: ParkWatcherHost,
+    host: ParkWatcherHost,
     private readonly debounceMs: number,
     private readonly taskPollMs: number,
-  ) {}
+  ) {
+    this.#host = host;
+  }
 
   /** True when the thread's parked turn is being watched. */
   has(threadId: string): boolean {
@@ -178,7 +183,7 @@ export class ParkWatchers {
     }
     const until = turn.until;
     const tick = (): void => {
-      const left = until - this.host.now();
+      const left = until - this.#host.now();
       if (left <= 0) {
         void this.fire(threadId, watcher, turn);
         return;
@@ -195,7 +200,7 @@ export class ParkWatchers {
   ): Promise<void> {
     let waits: ParkedWait[];
     try {
-      waits = await this.host.waits(turn.executionId);
+      waits = await this.#host.waits(turn.executionId);
     } catch {
       // The deadline still wakes it.
       return;
@@ -214,7 +219,7 @@ export class ParkWatchers {
   ): Promise<void> {
     const signal = watcher.controller.signal;
     const key = `${turn.executionId}\u0000${wait.connection}\u0000${wait.event}`;
-    const stream = await this.host.listen(wait.connection, {
+    const stream = await this.#host.listen(wait.connection, {
       event: wait.event,
       cursor: this.seen.get(key) ?? wait.cursor,
       signal,
@@ -245,10 +250,10 @@ export class ParkWatchers {
    */
   private async pollTasks(threadId: string, watcher: Watcher, turn: ParkedTurn): Promise<void> {
     const signal = watcher.controller.signal;
-    const tasks = await this.host.tasks(turn.executionId);
+    const tasks = await this.#host.tasks(turn.executionId);
     while (tasks.length > 0 && !signal.aborted) {
       for (const task of tasks) {
-        const state = await this.host.taskState(task, signal);
+        const state = await this.#host.taskState(task, signal);
         const key = `${turn.executionId}\u0000task\u0000${task.taskId}`;
         if (state === 'working') {
           // Back at work: the state it left is news again the next time it comes,
@@ -281,10 +286,10 @@ export class ParkWatchers {
       // The turn this watcher stood in for is gone: another harness woke it, and
       // what the thread holds now, if anything, is a different turn or the same
       // one stopped. Waking by thread id would resume that one.
-      if ((await this.host.parked(threadId)) !== turn.executionId) {
+      if ((await this.#host.parked(threadId)) !== turn.executionId) {
         return;
       }
-      if (await this.host.wake(threadId, turn.options)) {
+      if (await this.#host.wake(threadId, turn.options)) {
         return;
       }
       await pause(WAKE_RETRY_MS);

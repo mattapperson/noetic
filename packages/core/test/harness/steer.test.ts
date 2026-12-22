@@ -26,7 +26,7 @@ import { frameworkCast, SteerAction, SteerPoint } from '@noetic-tools/types';
 import { z } from 'zod';
 import { tool } from '../../src/builders/tool-builder';
 import { AgentHarness } from '../../src/harness/agent-harness';
-import { openSteerInbox, SteerInbox } from '../../src/harness/steer-inbox';
+import { bindSessionQueue, openSteerInbox, SteerInbox } from '../../src/harness/steer-inbox';
 import { createInMemoryStorage } from '../../src/runtime/in-memory-storage';
 import type { QueuedMessage, SessionCtxExtension } from '../../src/runtime/message-queue';
 import { MessageQueue } from '../../src/runtime/message-queue';
@@ -155,14 +155,14 @@ function makeRig(rounds: ScriptedRound[], contextLayers?: ContextLayer[]): Rig {
       contextLayers,
     }),
     {
-      _sessionQueue: queue,
       _broadcaster: {
         emit: (event: EmittedEvent) => {
           events.push(event);
         },
       },
-    } satisfies SessionCtxExtension & Record<string, unknown>,
+    } satisfies Record<string, unknown>,
   );
+  bindSessionQueue(ctx, queue);
   return {
     harness,
     client,
@@ -897,9 +897,8 @@ describe('openSteerInbox', () => {
       name: 'steer',
       params: {},
     });
-    const root = Object.assign(harness.createContext(), {
-      _sessionQueue: new MessageQueue(),
-    } satisfies SessionCtxExtension);
+    const root = harness.createContext();
+    bindSessionQueue(root, new MessageQueue());
     return {
       harness,
       root,
