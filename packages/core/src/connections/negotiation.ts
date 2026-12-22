@@ -16,6 +16,8 @@ import type {
   ExtensionRange,
 } from '@noetic-tools/types';
 import { ConnectionUnsatisfiedError, satisfiesRange } from '@noetic-tools/types';
+import type { DocumentRequirement } from '../util/model-visibility';
+import { isForModel } from '../util/model-visibility';
 import { ownValue } from './values';
 
 //#region Types
@@ -26,6 +28,11 @@ export interface ConnectionUse {
   readonly events?: ReadonlyArray<string>;
   readonly senses?: ReadonlyArray<string>;
 }
+
+/** A requirement with the parent profile ranges its profile implies (`profile.parents`). */
+type CheckedRequirement = DocumentRequirement & {
+  readonly parents?: Readonly<Record<string, string>>;
+};
 
 //#endregion
 
@@ -113,7 +120,7 @@ function checkExtensions(
 function checkParts(
   name: string,
   manifest: ConnectionManifest,
-  requirement: ConnectionRequirement,
+  requirement: CheckedRequirement,
 ): void {
   for (const op of requirement.operations ?? []) {
     if (!ownValue(manifest.operations, op)) {
@@ -123,6 +130,19 @@ function checkParts(
           kind: 'operation',
           op,
         },
+      });
+    }
+  }
+  for (const op of requirement.documentOperations ?? []) {
+    const info = ownValue(manifest.operations, op);
+    if (info && !isForModel(info)) {
+      throw new ConnectionUnsatisfiedError({
+        connection: name,
+        missing: {
+          kind: 'operation',
+          op,
+        },
+        hint: `The server keeps '${op}' for its own page, so no document may call it. Call it from a step the host's own code writes.`,
       });
     }
   }
@@ -155,17 +175,14 @@ function checkParts(
 //#region Public API
 
 /**
- * Checks `manifest` offers what `requirement` asks. `parents` are the parent
- * profile ranges the required profile implies (`profile.parents`).
+ * Checks `manifest` offers what `requirement` asks.
  *
  * @throws ConnectionUnsatisfiedError (`CONNECTION_UNSATISFIED`) naming the first missing part.
  */
 export function checkRequirement(
   name: string,
   manifest: ConnectionManifest,
-  requirement: ConnectionRequirement & {
-    readonly parents?: Readonly<Record<string, string>>;
-  },
+  requirement: CheckedRequirement,
 ): void {
   const profiles: Record<string, string> = {};
   if (requirement.profile) {

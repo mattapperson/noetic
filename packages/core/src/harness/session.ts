@@ -404,9 +404,21 @@ async function rejectInvalidInvocation({
   if (!turn?.invocationId || !invalidSetup(error)) {
     return;
   }
-  if (await record?.rejectInvocation(turn.executionId, () => host.flows.ownsTurn(turn))) {
+  if (
+    await record?.rejectInvocation(turn.executionId, failureOf(error), () =>
+      host.flows.ownsTurn(turn),
+    )
+  ) {
     await host.announceWakeTimeQuietly();
   }
+}
+
+/** What a receipt says of a failure: the error's kind or code, never its message. */
+function failureOf(error: unknown): string | undefined {
+  if (error instanceof NoeticConfigError) {
+    return error.code;
+  }
+  return isNoeticError(error) ? error.noeticError.kind : undefined;
 }
 
 function invalidSetup(error: unknown): boolean {
@@ -1226,7 +1238,7 @@ async function failTurn({
     await host.holds.clear(ctx.id);
   }
   if (record && !replaced && ctx.abortReason !== INTERRUPT_REASON) {
-    if (await record.endFailedInvocation(ctx)) {
+    if (await record.endFailedInvocation(ctx, failureOf(error))) {
       await host.announceWakeTimeQuietly();
       throw error;
     }

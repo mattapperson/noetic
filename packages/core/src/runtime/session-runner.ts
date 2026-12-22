@@ -48,6 +48,7 @@ export interface TurnUsage {
   inputTokens: number;
   outputTokens: number;
   cachedTokens?: number;
+  reasoningTokens?: number;
   cost: number;
   billedCost: number;
 }
@@ -142,6 +143,8 @@ export class SessionRunner {
    *  explicitly reported 0 cached tokens stays distinguishable from a provider
    *  that reports nothing about caching at all (see `SessionUsage`). */
   private totalCachedTokens: number | undefined;
+  /** `undefined` until some turn reports a reasoning figure, as for the cache. */
+  private totalReasoningTokens: number | undefined;
   private totalCost = 0;
   private totalBilledCost = 0;
   private readonly onTurnUsage?: (usage: TurnUsage) => Promise<void>;
@@ -270,6 +273,7 @@ export class SessionRunner {
       inputTokens: this.totalInputTokens,
       outputTokens: this.totalOutputTokens,
       cachedTokens: this.totalCachedTokens,
+      reasoningTokens: this.totalReasoningTokens,
       cost: this.totalCost > 0 ? this.totalCost : undefined,
       billedCost: this.totalBilledCost > 0 ? this.totalBilledCost : undefined,
     };
@@ -280,6 +284,7 @@ export class SessionRunner {
     this.totalInputTokens = usage.inputTokens;
     this.totalOutputTokens = usage.outputTokens;
     this.totalCachedTokens = usage.cachedTokens;
+    this.totalReasoningTokens = usage.reasoningTokens;
     this.totalCost = usage.cost ?? 0;
     this.totalBilledCost = usage.billedCost ?? 0;
   }
@@ -711,6 +716,9 @@ export class SessionRunner {
     if (spent.cachedTokens !== undefined) {
       this.totalCachedTokens = (this.totalCachedTokens ?? 0) + spent.cachedTokens;
     }
+    if (spent.reasoningTokens !== undefined) {
+      this.totalReasoningTokens = (this.totalReasoningTokens ?? 0) + spent.reasoningTokens;
+    }
     this.totalCost += spent.cost;
     this.totalBilledCost += spent.billedCost;
     await this.onTurnUsage?.(spent);
@@ -808,6 +816,7 @@ function usageOf(ctx: Context): TurnUsage {
     inputTokens: ctx.tokens.input,
     outputTokens: ctx.tokens.output,
     cachedTokens: ctx.tokens.cached,
+    reasoningTokens: ctx.tokens.reasoning,
     cost: ctx.cost,
     billedCost: ctx.billedCost,
   };
@@ -820,6 +829,10 @@ function usageSince(start: TurnUsage, ctx: Context): TurnUsage {
     outputTokens: now.outputTokens - start.outputTokens,
     cachedTokens:
       now.cachedTokens === undefined ? undefined : now.cachedTokens - (start.cachedTokens ?? 0),
+    reasoningTokens:
+      now.reasoningTokens === undefined
+        ? undefined
+        : now.reasoningTokens - (start.reasoningTokens ?? 0),
     cost: now.cost - start.cost,
     billedCost: now.billedCost - start.billedCost,
   };
@@ -848,6 +861,7 @@ function buildResponse(text: string, ctx: Context): HarnessResponse {
       // here would re-erase the distinction between "nothing was cached" and
       // "this provider says nothing about caching". Matches `SessionUsage`.
       cachedTokens: ctx.tokens.cached,
+      reasoningTokens: ctx.tokens.reasoning,
     },
     cost: ctx.cost > 0 ? ctx.cost : undefined,
     billedCost: ctx.billedCost > 0 ? ctx.billedCost : undefined,

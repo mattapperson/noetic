@@ -45,6 +45,7 @@ import {
   satisfiesRange,
 } from '@noetic-tools/types';
 import { z } from 'zod';
+import { isUiUri, toolUi, UI_RESOURCE_MIME_TYPE } from './ui';
 import type { EventInfo, ResourceInfo, ToolInfo } from './wire';
 import { COVERAGE_URI, IDENTITY_CHANGED_EVENT, IDENTITY_URI, UniversalTool } from './wire';
 
@@ -77,6 +78,8 @@ export interface Discovery {
   readonly routes: ReadonlyMap<string, OperationRoute>;
   /** Read name → resource URI. */
   readonly readUris: ReadonlyMap<string, string>;
+  /** The listed `ui://` resources, by URI. */
+  readonly uiResources: ReadonlyMap<string, ResourceInfo>;
   /** Tool names of the universal parts the server serves. */
   readonly universal: ReadonlySet<string>;
   readonly hasCoverage: boolean;
@@ -743,6 +746,7 @@ function operationInfo(
           sense: def.sense,
         }),
     ...toolAnnotations(tool),
+    ...toolUi(tool),
     ...(part?.origin ?? prefixOrigin(name, declaration)),
   };
 }
@@ -923,6 +927,26 @@ function servedEvents(
   return events;
 }
 
+/** The `ui://` resources a server listed, by URI. */
+function uiResources(served: ServedParts): ReadonlyMap<string, ResourceInfo> {
+  return new Map(
+    served.resources
+      .filter((resource) => isUiUri(resource.uri))
+      .map((resource) => [
+        resource.uri,
+        resource,
+      ]),
+  );
+}
+
+/** Whether a resource is a page for a host that renders MCP Apps: one of its MIME type, or that a tool names. */
+function isAppPage(resource: ResourceInfo, named: ReadonlySet<string | undefined>): boolean {
+  return (
+    isUiUri(resource.uri) &&
+    (resource.mimeType === UI_RESOURCE_MIME_TYPE || named.has(resource.uri))
+  );
+}
+
 function profileLess(served: ServedParts): Discovery {
   const events = servedEvents(served, new Map(), NO_DECLARATION);
   const operations: Record<string, ConnectionOperationInfo> = {};
@@ -942,6 +966,7 @@ function profileLess(served: ServedParts): Discovery {
             outputSchema: tool.outputSchema,
           }),
       ...toolAnnotations(tool),
+      ...toolUi(tool),
     };
     routes.set(tool.name, {
       tool: tool.name,
@@ -962,6 +987,7 @@ function profileLess(served: ServedParts): Discovery {
     },
     routes,
     readUris: new Map(),
+    uiResources: uiResources(served),
     universal: new Set(),
     hasCoverage: false,
   };
@@ -1032,8 +1058,13 @@ function declared(
   guardAliasTargets(operations, routes, index);
   const resources: Record<string, ConnectionResourceInfo> = {};
   const readUris = new Map<string, string>();
+  const appPages = new Set(served.tools.map((tool) => toolUi(tool).ui?.resourceUri));
   for (const resource of served.resources) {
-    if (resource.uri === IDENTITY_URI || resource.uri.startsWith(COVERAGE_URI)) {
+    if (
+      resource.uri === IDENTITY_URI ||
+      resource.uri.startsWith(COVERAGE_URI) ||
+      (isAppPage(resource, appPages) && !index.reads.has(resource.name))
+    ) {
       continue;
     }
     resources[resource.name] = resourceInfo(resource, index.reads.get(resource.name), declaration);
@@ -1069,6 +1100,7 @@ function declared(
       declaration,
       routes,
       readUris,
+      uiResources: uiResources(served),
       universal: new Set(
         served.tools.map((t) => t.name).filter((name) => UNIVERSAL_TOOLS.has(name)),
       ),

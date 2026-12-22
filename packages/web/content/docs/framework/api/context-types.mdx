@@ -188,13 +188,14 @@ type ContentPart =
 | `output` | `number` | Output tokens generated |
 | `total` | `number` | Total tokens |
 | `cached` | `number` | Prompt tokens served from the provider's cache, accumulated over the execution (optional) |
+| `reasoning` | `number` | Output tokens spent on reasoning, already counted in `output` (optional) |
 
 ## StepMeta
 
 | Field | Type | Description |
 |---|---|---|
 | `toolCalls` | `FunctionCallItem[]` | Tool calls made in this step (optional) |
-| `usage` | `RoundUsage` — `{ inputTokens, outputTokens, cachedTokens?, cacheWriteTokens? }` | Token usage for the step. The two cache fields are `undefined` when the provider reports no cache figures, which is not the same as a reported zero (optional) |
+| `usage` | `RoundUsage` — `{ inputTokens, outputTokens, cachedTokens?, cacheWriteTokens?, reasoningTokens? }` | Token usage for the step. The two cache fields are `undefined` when the provider reports no cache figures, which is not the same as a reported zero (optional) |
 | `cost` | `number` | Step cost in USD (optional) |
 | `billedCost` | `number` | USD the step's call actually paid — see `LLMResponse.billedCost` (optional) |
 | `responseItems` | `ReadonlyArray<Item>` | Items produced by this step (optional) |

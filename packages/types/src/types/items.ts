@@ -79,6 +79,15 @@ export interface InputVideoPart {
   readonly videoUrl: string;
 }
 
+/** @public User audio input: base64 data (not a data URL) and its format, e.g. `wav` or `mp3`. */
+export interface InputAudioPart {
+  readonly type: 'input_audio';
+  readonly inputAudio: {
+    readonly data: string;
+    readonly format: string;
+  };
+}
+
 /** @public Reasoning trace content. */
 export type ReasoningTextPart = ReasoningTextContent;
 
@@ -86,7 +95,12 @@ export type ReasoningTextPart = ReasoningTextContent;
 export type SummaryTextPart = ReasoningSummaryText;
 
 /** @public User/developer input content variants. */
-export type InputContentPart = InputTextPart | InputImagePart | InputFilePart | InputVideoPart;
+export type InputContentPart =
+  | InputTextPart
+  | InputImagePart
+  | InputFilePart
+  | InputVideoPart
+  | InputAudioPart;
 
 /** @public Content part variants for message items. */
 export type ContentPart = OutputTextPart | RefusalPart | InputContentPart;

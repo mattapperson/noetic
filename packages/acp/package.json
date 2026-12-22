@@ -1,6 +1,6 @@
 {
   "name": "@noetic-tools/acp",
-  "version": "2.0.0-next.14",
+  "version": "2.0.0-next.16",
   "type": "module",
   "description": "Both directions of the Agent Client Protocol for Noetic. Drives any ACP-speaking coding agent (Claude Code, Codex, Gemini CLI, …) as a step, and serves a Noetic harness as an ACP agent for editors like Zed (toAcpAgent / serveAcp).",
   "license": "Apache-2.0",
@@ -44,6 +44,11 @@
       "bun": "./src/remote.ts",
       "types": "./dist/remote.d.ts",
       "default": "./dist/remote.js"
+    },
+    "./keeper": {
+      "bun": "./src/keeper/main.ts",
+      "types": "./dist/keeper/main.d.ts",
+      "default": "./dist/keeper/main.js"
     },
     "./package.json": "./package.json"
   },

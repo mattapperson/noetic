@@ -131,11 +131,54 @@ export function estimateTokens(text: string): number {
   return Math.ceil(text.length / 4);
 }
 
+/** The most tokens one image, file, audio or video part is estimated to cost. */
+const MAX_MEDIA_TOKENS = 4096;
+
+const MEDIA_PART_TYPES: ReadonlySet<unknown> = new Set([
+  'input_image',
+  'input_file',
+  'input_audio',
+  'input_video',
+]);
+
+function isMediaPart(value: unknown): boolean {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    'type' in value &&
+    MEDIA_PART_TYPES.has(value.type)
+  );
+}
+
+/**
+ * @internal
+ * Estimate an item's tokens from its serialized form. Media sent inline is base64
+ * that a model never reads as text, so a media part costs a fixed amount at most:
+ * priced by its length, one recording would push the whole history out of the budget.
+ */
+export function estimateItemTokens(item: Item): number {
+  let mediaTokens = 0;
+  const text = JSON.stringify(item, (_key, value: unknown) => {
+    if (!isMediaPart(value)) {
+      return value;
+    }
+    const tokens = estimateTokens(JSON.stringify(value));
+    if (tokens <= MAX_MEDIA_TOKENS) {
+      return value;
+    }
+    mediaTokens += MAX_MEDIA_TOKENS;
+    return undefined;
+  });
+  return estimateTokens(text) + mediaTokens;
+}
+
 /** @public One unit of spend to charge to a context: a model call, or any other billed work. */
 export interface UsageCharge {
   inputTokens: number;
   outputTokens: number;
   cachedTokens?: number;
+  /** Output tokens spent on reasoning, already in `outputTokens`. */
+  reasoningTokens?: number;
   /** USD the work cost. */
   cost?: number;
   /** USD actually paid now. Defaults to `cost`; 0 for work replayed from a recorded run. */
@@ -153,6 +196,9 @@ function addCharge(ctx: UsageMutableContext, charge: UsageCharge): void {
   // cached".
   if (charge.cachedTokens !== undefined) {
     ctx.tokens.cached = (ctx.tokens.cached ?? 0) + charge.cachedTokens;
+  }
+  if (charge.reasoningTokens !== undefined) {
+    ctx.tokens.reasoning = (ctx.tokens.reasoning ?? 0) + charge.reasoningTokens;
   }
   if (charge.cost) {
     ctx.cost = ctx.cost + charge.cost;

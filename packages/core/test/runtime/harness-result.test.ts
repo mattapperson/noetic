@@ -351,6 +351,48 @@ describe('AgentHarness session accessors', () => {
     expect(harness.getUsage().cachedTokens).toBe(10);
   });
 
+  it('getUsage() and the response report reasoning tokens once a turn reports them', async () => {
+    const harness = new AgentHarness({
+      name: 'test',
+      agentGraph: echoStep,
+      params: {},
+      _testCallModel: createScriptedCallModel([
+        makeLLMResponse('unreported', {
+          usage: {
+            inputTokens: 10,
+            outputTokens: 5,
+          },
+        }),
+        makeLLMResponse('none', {
+          usage: {
+            inputTokens: 10,
+            outputTokens: 5,
+            reasoningTokens: 0,
+          },
+        }),
+        makeLLMResponse('some', {
+          usage: {
+            inputTokens: 10,
+            outputTokens: 5,
+            reasoningTokens: 3,
+          },
+        }),
+      ]),
+    });
+
+    await harness.execute('one');
+    expect((await harness.getAgentResponse()).usage.reasoningTokens).toBeUndefined();
+    expect(harness.getUsage().reasoningTokens).toBeUndefined();
+
+    await harness.execute('two');
+    expect((await harness.getAgentResponse()).usage.reasoningTokens).toBe(0);
+    expect(harness.getUsage().reasoningTokens).toBe(0);
+
+    await harness.execute('three');
+    expect((await harness.getAgentResponse()).usage.reasoningTokens).toBe(3);
+    expect(harness.getUsage().reasoningTokens).toBe(3);
+  });
+
   it('getUsage() still accounts for a turn that failed after the model billed', async () => {
     // The model call is nested inside a `runCode` graph so the throw happens
     // AFTER usage was tracked — a `_testCallModel` that throws would never

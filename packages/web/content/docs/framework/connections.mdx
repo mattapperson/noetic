@@ -110,7 +110,7 @@ A record key that disagrees with `mcp({ name })`, or a list entry with no name, 
 | Stdio | `{ name, command, args?, env?: [{ name, value }] }` (`type: 'stdio'` may be given; ACP leaves it out) |
 | In process | `{ transport }`, a caller-built MCP transport |
 
-Options sit beside those fields: `auth`, `fetch` (remote), `cwd` and `spawn` (stdio), `webhooks` when the server delivers events by webhook, `profiles` / `extensions` — the definitions the bridge checks a declaring server against — and `timeoutMs`, `requestTimeoutMs`, `pollIntervalMs`, `clientInfo`. A header or environment variable given twice is `CONNECTION_INVALID`. A stdio server that must run elsewhere — where an ACP agent runs, a container — takes `spawn`, which starts the process there and returns its stdio as a `{ readable, writable, close }` stream (`Spawn` from `@noetic-tools/types`; an ACP agent's `agent.spawn` is one); the bridge speaks MCP over it. `policy`, `expose`, `look` and `pool` belong to the entry, not to `mcp()`.
+Options sit beside those fields: `auth`, `fetch` (remote), `cwd` and `spawn` (stdio), `webhooks` when the server delivers events by webhook, `profiles` / `extensions` — the definitions the bridge checks a declaring server against — and `timeoutMs`, `requestTimeoutMs`, `pollIntervalMs`, `enableUiExtension` ([MCP Apps](#mcp-apps)), `clientInfo`. A header or environment variable given twice is `CONNECTION_INVALID`. A stdio server that must run elsewhere — where an ACP agent runs, a container — takes `spawn`, which starts the process there and returns its stdio as a `{ readable, writable, close }` stream (`Spawn` from `@noetic-tools/types`; an ACP agent's `agent.spawn` is one); the bridge speaks MCP over it. `policy`, `expose`, `look` and `pool` belong to the entry, not to `mcp()`.
 
 ### Signing in to a remote server
 
@@ -224,7 +224,7 @@ How a connection's operations reach the model is its `expose` setting:
 | `'call'` | Only `<name>_ops` and `<name>_call` (which also reads, `{ read }`). Nothing is rendered into the context; the model lists what it needs. |
 | `'none'` | None; the connection is for steps and triggers only. |
 
-A server with no profile has no eager set, so its tools are exposed as they are. Every call through any of these tools passes the same [gates](#gates) as a step.
+A server with no profile has no eager set, so its tools are exposed as they are. An operation the server keeps for its own page (`ui.visibility` without `'model'`) is in none of these tools, and a model's call to it is refused. A JSON workflow that calls one is refused before its first call on that connection, or, in a named sub-workflow (`ref`), when it makes the call. Every call through any of these tools passes the same [gates](#gates) as a step.
 
 When two connections offer the same profile operation — `ui.tap` on an `ios` and an `android` device — the model gets one `ui_tap` tool with a `target` argument naming the connection, instead of two near-identical tools. Two or more `'call'` connections likewise share one `ops` and one `call` tool, each taking `target`.
 
@@ -640,7 +640,7 @@ Every connection call — from the model, a step, or a document — passes the s
 5. `beforeToolCall` layers and the harness approver, as for any tool.
 6. Secrets are filled in, and the call is sent.
 
-A refusal fails a step with `steering_denied` and returns a tool error to the model. Author-written steps are gated like everything else. On a harness with no approver, a step's call that needs approval is held for a person, whether a `step.call` or a JSON `call` node makes it.
+A refusal fails a step with `steering_denied` and returns a tool error to the model. Author-written steps are gated like everything else. On a harness with no approver, a step's call that needs approval is held for a person, whether a `step.call` or a JSON `call` node makes it. A held call keeps its answer if you relax the `policy` while it waits: a call a person denied is refused, and one nobody answered yet keeps waiting.
 
 ## Errors
 
@@ -775,6 +775,40 @@ console.log(shop.connection.calls); // [{ op: 'ui.tap', … }]
 `mcp()` receives events by webhook, push, or poll, preferring them in that order among those the event type offers; callers never see the difference. Webhook delivery is used only when you pass a receiver — `createWebhookReceiver()` from [`@noetic-tools/platform-node`](/docs/framework/platform-packages#webhook-receiver) — as `mcp(server, { webhooks: { receiver } })`. Deliveries are verified (Standard Webhooks signature, five-minute timestamp window). A trigger drops an event it has already taken by its id; for any other listener the bridge drops duplicate delivery ids.
 
 [Agent plugins](/docs/framework/context-layers/agent-plugins) turn each plugin MCP server into an `mcp()` connection entry with `expose: 'call'` (`pluginConnections()`), which you attach to the harness or a turn, so a plugin's tools and a configured server's tools share one registry, one naming rule, and one set of gates.
+
+### MCP Apps
+
+A server can give a tool a page of its own ([MCP Apps](https://github.com/modelcontextprotocol/ext-apps)). `mcp()` puts what the tool says in `manifest.operations[op].ui`: `resourceUri`, the `ui://` page that shows its result, and `visibility`, who may call it (`'model'`, `'app'`, or both; absent means both). An operation without `'model'` never reaches the model, and a JSON workflow cannot call it with arguments of its own. Your code can: with a `step.call`, or a node of a workflow you wrote whose arguments come from a harness param function.
+
+If your app renders these pages, pass `enableUiExtension: true`, and read what the page needs from the `McpConnection`:
+
+```ts
+import { createMemoryArtifactStore, mcp } from '@noetic-tools/mcp';
+
+const [board] = await mcp({
+  type: 'http',
+  url: 'https://board.example.com/mcp',
+  enableUiExtension: true,
+}).connect({
+  name: 'board',
+  signal: AbortSignal.timeout(1e4),
+  artifacts: createMemoryArtifactStore(),
+});
+
+const signal = AbortSignal.timeout(6e4);
+const uri = board?.manifest.operations.show_board?.ui?.resourceUri;
+if (board && uri) {
+  const result = await board.call('show_board', {}, { signal, idempotencyKey: 'show-1', includeRaw: true });
+  const [page] = await board.readUiResource(uri, { signal });
+  const csp = page?._meta?.ui?.csp ?? board.uiResources.get(uri)?._meta?.ui?.csp;
+  // Render page.text in a sandboxed frame under `csp`, and hand it result.raw.
+  console.log(page?.text, csp, result.status === 'ok' ? result.raw : result);
+}
+```
+
+`uiResources` holds the pages the server listed, by URI. `readUiResource()` reads only a page that a tool names or the server listed. `includeRaw` works on `call()` and `tasks.result()`. Pages and raw results come as the server sent them, so scrub them before you store or show them. The frame, its sandbox, and the calls the page makes back are your app's: before you make such a call, check that the operation's `visibility` allows `'app'`.
+
+To act on model calls, wrap the provider: `CallOptions.toolCallId` tells your `call()` which of the model's tool calls it serves. A step that runs a model tool itself gets an id of its own there.
 
 ## Related Pages
 

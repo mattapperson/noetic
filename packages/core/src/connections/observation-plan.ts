@@ -18,6 +18,7 @@ import type {
   ObservedChange,
 } from '@noetic-tools/types';
 import { hashString, OBSERVED_RECORD, ObservationPlanSchema } from '@noetic-tools/types';
+import { isForModel } from '../util/model-visibility';
 import { evaluatePolicy } from './policy';
 import { isPlainRecord, ownValue } from './values';
 
@@ -197,6 +198,9 @@ export function refusalOf(op: string, on: ReadCheck): string | undefined {
   if (!info) {
     return `the connection has no operation '${op}'`;
   }
+  if (origin === 'generated' && !isForModel(info)) {
+    return `operation '${op}' is for the server's own page, not the model`;
+  }
   if (info.effects === true || info.once === true) {
     return `operation '${op}' has effects; an observation plan only reads`;
   }
@@ -297,6 +301,12 @@ export function manifestFingerprint(
         info.outputSchema ?? null,
         info.effects ?? null,
         info.annotations?.readOnlyHint ?? null,
+        // A plan a model wrote may not name such an operation, so it is stale.
+        ...(isForModel(info)
+          ? []
+          : [
+              'not-for-model',
+            ]),
       ]),
     ),
   );

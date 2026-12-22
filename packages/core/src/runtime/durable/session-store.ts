@@ -48,6 +48,18 @@ const InvocationSchema = z.object({
     'withdrawn',
   ]),
   text: z.string().optional(),
+  /** What the run spent, as of when it last parked, was cut off or ended. */
+  usage: z
+    .object({
+      input: z.number(),
+      output: z.number(),
+      total: z.number(),
+      cached: z.number().optional(),
+      reasoning: z.number().optional(),
+    })
+    .optional(),
+  /** The kind of the `NoeticError`, or the code of the `NoeticConfigError`, that failed the run. */
+  failure: z.string().optional(),
 });
 
 /** @internal A durable handoff and its receipt. */
@@ -73,6 +85,7 @@ export const SessionRecordSchema = z.object({
       inputTokens: z.number(),
       outputTokens: z.number(),
       cachedTokens: z.number().optional(),
+      reasoningTokens: z.number().optional(),
       cost: z.number().optional(),
       billedCost: z.number().optional(),
     })

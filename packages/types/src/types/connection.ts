@@ -191,6 +191,19 @@ export interface ConnectionOperationAnnotations {
   readonly openWorldHint?: boolean;
 }
 
+/** @public The server's own interface for an operation (MCP Apps, a tool's `_meta.ui`). */
+export interface ConnectionOperationUi {
+  /** The `ui://` page that shows the operation's result. */
+  readonly resourceUri?: string;
+  /**
+   * Who may call the operation: the model, the server's own page (`'app'`), or
+   * both. Absent means both. Without `'model'`, no model tool offers it and
+   * the gates refuse a call from a model or a document. A `step.call` the
+   * host's code wrote may still make one.
+   */
+  readonly visibility?: ReadonlyArray<'model' | 'app'>;
+}
+
 /** @public One operation a connection offers. */
 export interface ConnectionOperationInfo extends ConnectionPartOrigin {
   readonly name: string;
@@ -204,6 +217,8 @@ export interface ConnectionOperationInfo extends ConnectionPartOrigin {
   readonly sense?: SenseId;
   /** The server's hints about the operation, when it publishes any. */
   readonly annotations?: ConnectionOperationAnnotations;
+  /** Present when the server gives the operation an interface of its own. */
+  readonly ui?: ConnectionOperationUi;
 }
 
 /** @public One readable resource (a profile `read`). */
@@ -257,6 +272,11 @@ export interface CallOptions {
   readonly idempotencyKey: string;
   /** Set only by the harness after approval; sent as `_meta["tools.noetic/confirmed"]`. */
   readonly confirmed?: boolean;
+  /**
+   * The id of the tool call this serves, when it came through a model's tool. A
+   * step that runs such a tool itself has no call, and gets an id of its own.
+   */
+  readonly toolCallId?: string;
 }
 
 /** @public A call's immediate outcome: a result, a refusal, or a long operation to wait on. */

@@ -49,7 +49,12 @@ function documentTarget(
 ): StepConnectionTarget<ContextData, string> {
   checkManifestName(name, where, ctx);
   const entry = ctx.connections?.[name];
-  return entry ? documentHandle(name, entry, ctx.connectionUses?.get(name)) : name;
+  return entry
+    ? documentHandle(name, entry, {
+        use: ctx.connectionUses?.get(name),
+        bounded: ctx.acpBounds !== undefined,
+      })
+    : name;
 }
 
 /**

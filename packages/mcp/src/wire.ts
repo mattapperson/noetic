@@ -30,6 +30,7 @@
  */
 
 import { z } from 'zod';
+import { ResourceMetaSchema, ToolMetaSchema } from './ui';
 
 //#region Capability keys and names
 
@@ -113,6 +114,7 @@ export const ToolResultSchema = z.looseObject({
   content: z.array(ContentBlockSchema).optional(),
   structuredContent: z.record(z.string(), z.unknown()).optional(),
   isError: z.boolean().optional(),
+  _meta: z.record(z.string(), z.unknown()).optional().catch(undefined),
 });
 
 /** @public A `CallToolResult`, loosely. */
@@ -132,6 +134,7 @@ export const CallResponseSchema = z.looseObject({
   content: z.array(ContentBlockSchema).optional(),
   structuredContent: z.record(z.string(), z.unknown()).optional(),
   isError: z.boolean().optional(),
+  _meta: z.record(z.string(), z.unknown()).optional().catch(undefined),
   task: z
     .looseObject({
       taskId: z.string().min(1),
@@ -167,6 +170,7 @@ export const ToolInfoSchema = z.looseObject({
       taskSupport: z.string().optional(),
     })
     .optional(),
+  _meta: ToolMetaSchema,
 });
 
 /** @public One tool, as `tools/list` describes it. */
@@ -184,6 +188,7 @@ export const ResourceInfoSchema = z.looseObject({
   name: z.string(),
   description: z.string().optional(),
   mimeType: z.string().optional(),
+  _meta: ResourceMetaSchema,
 });
 
 /** @public One resource, as `resources/list` describes it. */
@@ -201,7 +206,11 @@ export const ResourceContentSchema = z.looseObject({
   mimeType: z.string().optional(),
   text: z.string().optional(),
   blob: z.string().optional(),
+  _meta: ResourceMetaSchema,
 });
+
+/** @public The contents of one resource. */
+export type ResourceContent = z.infer<typeof ResourceContentSchema>;
 
 /** @public A `resources/read` result. */
 export const ReadResourceResultSchema = z.looseObject({

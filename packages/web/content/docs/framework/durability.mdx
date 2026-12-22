@@ -403,6 +403,7 @@ Later, in this process or another one:
 ```ts validate=none
 await harness.wake();               // resume turns that are due, and turns that were cut off
 await harness.wake({ threadId });   // the event for this thread arrived: resume it now
+await harness.wake({ threadId, executionId }); // the same, unless the thread is on another run by now
 const at = await harness.getNextWakeTime(); // a parked deadline or the next cron() tick, or undefined
 await harness.waitForIdle();                // nothing due is unread, and no turn is running
 const stop = harness.onWakeTimeChange((at) => setMyAlarm(at)); // told whenever that time changes

@@ -23,6 +23,14 @@ export interface Entry<R> {
   until?: number;
   attempts: number;
   request?: Request<R>;
+  /** The execution that sent a message with its context. A request has its `caller`. */
+  sender?: Caller;
+}
+
+/** An execution that can replay what it sent. */
+interface Caller {
+  threadId: string;
+  executionId: string;
 }
 
 interface Mailbox<R> {
@@ -38,12 +46,11 @@ interface Mailbox<R> {
 }
 
 export interface Request<R> {
-  caller: {
-    threadId: string;
-    executionId: string;
-  };
+  caller: Caller;
   deadline: number;
   ready: boolean;
+  /** The caller polls for the outcome: it holds no call that a signal could wake. */
+  poll?: true;
   terminal?: ChannelReply<R>;
   delivered?: true;
 }
@@ -56,6 +63,7 @@ interface Admission<T, R> {
   payload: T;
   digest: string;
   request?: Request<R>;
+  sender?: Caller;
   /** The mailbox held this request before the send was checked. */
   replay: boolean;
 }
@@ -162,6 +170,14 @@ export class ChannelMailbox<T, R> {
         payload,
         digest,
         request,
+        ...(writer && !request
+          ? {
+              sender: {
+                threadId: route.from,
+                executionId,
+              },
+            }
+          : {}),
         replay: replay === true,
       };
       return this.edit((box) => this.enter(box, admission, writer), writer);
@@ -174,24 +190,27 @@ export class ChannelMailbox<T, R> {
     admission: Admission<T, R>,
     writer?: StorageGuard,
   ): Edit<R, ChannelReceipt> {
-    const { id, route, issuedAt, payload, digest, request, replay } = admission;
+    const { id, route, issuedAt, payload, digest, request, sender, replay } = admission;
+    const terminal = request?.terminal;
     const prior = box.entries.find((row) => row.receipt.id === id);
     if (prior) {
-      return sameSend(prior, admission) ? stored(box, prior.receipt) : channelRefused('denied');
+      if (!sameSend(prior, admission)) {
+        return channelRefused('denied');
+      }
+      if (!terminal || prior.request?.terminal) {
+        return stored(box, prior.receipt);
+      }
+      return stored(replace(box, prior, withTerminal(prior, terminal, this.now())), prior.receipt);
     }
-    if (replay) {
-      return channelRefused('stale');
-    }
-    if (!Number.isSafeInteger(issuedAt) || issuedAt < box.cutoff || issuedAt > this.now()) {
+    if (replay || !this.admits(box, issuedAt)) {
       return channelRefused('stale');
     }
     if (!box.routes.some((row) => sameRoute(row, route))) {
       return channelRefused('denied');
     }
-    if (
-      box.entries.length >= this.host.maxReceipts ||
-      box.entries.filter(live).length >= (this.queue.capacity ?? 1000)
-    ) {
+    // A request that is already over takes a receipt, but no place in the queue.
+    const isFull = !terminal && box.entries.filter(live).length >= (this.queue.capacity ?? 1000);
+    if (box.entries.length >= this.host.maxReceipts || isFull) {
       return channelRefused('full');
     }
     const refusal = request && this.requestRefusal(box, request, route);
@@ -200,7 +219,7 @@ export class ChannelMailbox<T, R> {
     }
     const receipt: ChannelReceipt = {
       id,
-      status: 'pending',
+      status: terminal ? 'withdrawn' : 'pending',
     };
     const envelope = {
       id,
@@ -216,17 +235,23 @@ export class ChannelMailbox<T, R> {
             receipt,
             route,
             issuedAt,
-            items: this.host.items(envelope),
+            items: terminal ? undefined : this.host.items(envelope),
             digest,
             fence: 0,
             attempts: 0,
             request,
+            sender,
           },
         ],
       },
       receipt,
       request && this.before(request.deadline, writer),
     );
+  }
+
+  /** Whether a send issued at `issuedAt` is neither from the future nor from before the receipts kept. */
+  private admits(box: Mailbox<R>, issuedAt: number): boolean {
+    return Number.isSafeInteger(issuedAt) && issuedAt >= box.cutoff && issuedAt <= this.now();
   }
 
   /** Why the mailbox cannot take a new request on `route`, if it cannot. */
@@ -237,6 +262,9 @@ export class ChannelMailbox<T, R> {
   ): ChannelError['reason'] | undefined {
     if (!Number.isSafeInteger(request.deadline) || request.deadline <= this.now()) {
       return 'stale';
+    }
+    if (request.terminal) {
+      return undefined;
     }
     const edges = box.entries.flatMap((row) =>
       row.request && !row.request.terminal
@@ -302,7 +330,10 @@ export class ChannelMailbox<T, R> {
     });
   }
 
-  /** Prune receipts after the last authorized replay; earlier IDs can never enter again. */
+  /**
+   * Prune receipts after the last authorized replay; earlier IDs can never enter again.
+   * What an execution sent is kept until it closes, since until then it can replay the send.
+   */
   prune(before: number): Promise<Result<number, ChannelError>> {
     return this.edit((box) =>
       Result.gen(async function* () {
@@ -311,20 +342,14 @@ export class ChannelMailbox<T, R> {
         }
         const cutoff = Math.max(box.cutoff, before);
         const entries: Entry<R>[] = [];
-        const requests = this.host.requests;
         for (const entry of box.entries) {
-          const { request } = entry;
-          if (live(entry) || entry.issuedAt >= cutoff) {
+          if (
+            live(entry) ||
+            entry.issuedAt >= cutoff ||
+            owesReply(entry) ||
+            (yield* Result.await(this.canReplay(entry)))
+          ) {
             entries.push(entry);
-          } else if (request) {
-            const { threadId, executionId } = request.caller;
-            if (
-              !request.delivered ||
-              !requests ||
-              !(yield* Result.await(channelIO(() => requests.callerClosed(threadId, executionId))))
-            ) {
-              entries.push(entry);
-            }
           }
         }
         return stored(
@@ -337,6 +362,29 @@ export class ChannelMailbox<T, R> {
         );
       }, this),
     );
+  }
+
+  /** True while the execution that sent `entry` could send it again. */
+  private canReplay({ request, sender }: Entry<R>): Promise<Result<boolean, ChannelError>> {
+    const caller = request?.caller ?? sender;
+    const requests = this.host.requests;
+    if (!caller || !requests) {
+      return Promise.resolve(Result.ok(request !== undefined));
+    }
+    return channelIO(
+      async () => !(await requests.callerClosed(caller.threadId, caller.executionId)),
+    );
+  }
+
+  /** True while a sweep still has a message to hand over or a reply to deliver. */
+  async hasWork(): Promise<Result<boolean, ChannelError>> {
+    return (await this.read()).map(({ entries }) =>
+      entries.some((row) => awaitingIntake(row) || owesReply(row)),
+    );
+  }
+
+  async find(id: string): Promise<Result<Entry<R> | undefined, ChannelError>> {
+    return (await this.read()).map(({ entries }) => entries.find((row) => row.receipt.id === id));
   }
 
   /** Destinations with outstanding work, in admission order. Reading never consumes a message. */
@@ -660,6 +708,11 @@ function live<R>(entry: Entry<R>): boolean {
   return awaitingIntake(entry) || Boolean(entry.request && !entry.request.terminal);
 }
 
+/** True for a request whose caller has not been given its outcome. */
+function owesReply<R>(entry: Entry<R>): boolean {
+  return entry.request !== undefined && !entry.request.delivered;
+}
+
 function withTerminal<R>(row: Entry<R>, result: ChannelReply<R>, now: number): Entry<R> {
   const request = row.request;
   if (!request || request.terminal) {
@@ -698,6 +751,7 @@ function sameSend<T, R>(
     sameRoute(prior.route, route) &&
     prior.issuedAt === issuedAt &&
     prior.request?.deadline === request?.deadline &&
+    prior.request?.poll === request?.poll &&
     prior.digest === digest
   );
 }

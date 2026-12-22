@@ -9,7 +9,17 @@ description: Typed communication channels for inter-step and inter-process messa
 
 `send(entry, ctx)` admits a workflow message under the caller's current lease and cancellation fence. The mailbox owns delivery once it admits the message. For messages from a trusted external producer, call `send(entry)`. Use the original trusted issue time with the stable root execution and call IDs on replay. On each wake, read the destinations from the `destinations()` result and call `dispatch(destination)` to accept messages in order. A blocked receipt indicates that intake needs recovery. Use `revoke(route)` when authority changes. Prune only after the last authorized retry.
 
-To support native asks, also supply a reply schema and a resource check, and sweep `deliverReplies(harness)` on the caller owner. Keep routes that can wait for each other in the same mailbox. A caller uses `ask(ctx, input)` and the destination execution uses `reply(ctx, id, value)`. The caller can park while waiting. Expiry and cancellation still release the hold, and revoked reply access returns a redacted status. Pruning retains the terminal result until the caller's execution has irreversibly closed.
+To support native asks, also supply a reply schema and a resource check, and sweep `deliverReplies(harness)` on the caller owner. Keep routes that can wait for each other in the same mailbox. A caller uses `ask(ctx, input)` and the destination execution uses `reply(ctx, id, value)`. The caller can park while waiting. Expiry and cancellation still release the hold, and revoked reply access returns a redacted status. Pruning retains the terminal result, and any message sent with a `ctx`, until the caller's execution has irreversibly closed, so size `maxReceipts` for everything open executions can send. `hasWork()` tells the sweep whether a message or an outcome is still to be handed over. A polled request counts until its caller's execution has closed.
+
+Some callers already keep a call open somewhere else, such as a tool call a coding agent is waiting on. Poll from those, with the same `ask`:
+
+```ts validate=none
+const asked = await mailbox.ask(ctx, entry, { mode: 'poll' }); // admits it once, then reads it
+// Result of { status: 'pending' } | { status: 'reply', value } | { status: 'expired' | 'cancelled' | 'failed' | 'revoked' }
+await mailbox.ask(ctx, entry, { mode: 'cancel' }); // ends it, even if it was never admitted
+```
+
+A polled ask holds nothing, so the turn does not park. Keep `entry` the same on every call: its execution and call IDs name the request. A cancel counts only if it returns `Ok`: a mailbox at `maxReceipts` refuses it as `full`. The recipient of a cancelled request stops at the next `deliverReplies` sweep.
 
 ```ts
 import { z } from 'zod';
@@ -32,6 +42,15 @@ const mailbox = new DurableChannel(queue, {
 const send = (ctx: Context, entry: ChannelSend) => mailbox.send(entry, ctx);
 const ask = (ctx: Context, entry: ChannelAsk) => mailbox.ask(ctx, entry);
 const reply = (ctx: Context, id: string, value: string) => mailbox.reply(ctx, id, value);
+```
+
+`contextInvocations(destination, ensureWake).receipt({ threadId, id })` reads how an accepted message is going. `status` says whether it ended, and `text`, `usage` (the tokens it spent) and `failure` (the kind of the `NoeticError`, or the code of the `NoeticConfigError`, that failed it) say how. `waiting: true` means the run has nothing to do yet: it is parked, stuck, or was cut off and is waiting out its back-off. Skip it in a sweep, because naming a run in `wake()` resumes it at once, back-off or not. Start or resume a run by naming it, and a late wake never starts the message behind it:
+
+```ts validate=none
+const receipt = (await invocations.receipt({ threadId, id })).unwrap();
+if (receipt.status === 'queued' || (receipt.status === 'running' && !receipt.waiting)) {
+  await destination.wake({ threadId, executionId: receipt.executionId });
+}
 ```
 
 ## Quick Example

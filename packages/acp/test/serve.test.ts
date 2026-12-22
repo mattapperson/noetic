@@ -526,12 +526,13 @@ describe('ServePermissionBroker', () => {
 });
 
 describe('toAcpAgent over loopback', () => {
-  it('negotiates capabilities: no loadSession without history, image prompts on', async () => {
+  it('negotiates capabilities: no loadSession without history, image and audio prompts on', async () => {
     const rig = await createServeRig({
       script: {},
     });
     expect(rig.connection.agentCapabilities.loadSession).toBe(false);
     expect(rig.connection.agentCapabilities.promptCapabilities?.image).toBe(true);
+    expect(rig.connection.agentCapabilities.promptCapabilities?.audio).toBe(true);
     await rig.close();
   });
 
@@ -922,6 +923,74 @@ describe('toAcpAgent over loopback', () => {
     const kinds = updateKinds(rig.updates);
     expect(kinds).toContain('user_message_chunk');
     expect(kinds).toContain('agent_message_chunk');
+    await rig.close();
+  });
+
+  it('replays the media of a stored message, and a turn that was only spoken', async () => {
+    const message = (id: string, content: unknown[]): Item =>
+      frameworkCast<Item>({
+        id,
+        type: 'message',
+        role: 'user',
+        status: 'completed',
+        content,
+      });
+    const audio = {
+      type: 'input_audio',
+      inputAudio: {
+        data: 'AAAA',
+        format: 'm4a',
+      },
+    };
+    const text = (value: string) => ({
+      type: 'input_text',
+      text: value,
+    });
+    const rig = await createServeRig({
+      script: {},
+      serve: {
+        history: {
+          load: async () => [
+            message('m1', [
+              audio,
+            ]),
+            message('m2', [
+              text('one '),
+              text('two'),
+              audio,
+              text(''),
+            ]),
+          ],
+          save: async () => undefined,
+        },
+      },
+    });
+    await rig.connection.loadSession({
+      sessionId: 'spoken',
+      cwd: '/workspace',
+    });
+    const block = {
+      type: 'audio',
+      data: 'AAAA',
+      mimeType: 'audio/mp4',
+    };
+    const replayed = rig.updates.flatMap((update) => {
+      const record = frameworkCast<Record<string, unknown>>(update);
+      const inner = frameworkCast<Record<string, unknown>>(record.update ?? record);
+      return inner.sessionUpdate === 'user_message_chunk'
+        ? [
+            inner.content,
+          ]
+        : [];
+    });
+    expect(replayed).toEqual([
+      block,
+      {
+        type: 'text',
+        text: 'one two',
+      },
+      block,
+    ]);
     await rig.close();
   });
 
@@ -1431,6 +1500,72 @@ describe('session surface edges', () => {
     const secondPart = inputs[1]?.[0]?.content[0];
     assert(secondPart);
     expect(secondPart.imageUrl).toBe('https://example.com/x.png');
+    await rig.close();
+  });
+
+  it.each([
+    [
+      'audio/wav',
+      'wav',
+    ],
+    [
+      'audio/x-wav',
+      'wav',
+    ],
+    [
+      'audio/mpeg',
+      'mp3',
+    ],
+    [
+      'audio/ogg; codecs=opus',
+      'ogg',
+    ],
+    [
+      'audio/vnd.wave',
+      'wav',
+    ],
+    [
+      'Audio/Wave',
+      'wav',
+    ],
+    [
+      'audio/mp4',
+      'm4a',
+    ],
+    [
+      'audio/constructor',
+      'constructor',
+    ],
+  ])('an audio prompt of type %s becomes one input_audio item of format %s', async (mimeType, format) => {
+    const rig = await createServeRig({
+      script: {},
+    });
+    const session = await rig.connection.newSession({
+      cwd: '/workspace',
+    });
+    await session.prompt({
+      content: [
+        {
+          type: 'audio',
+          data: 'AAAA',
+          mimeType,
+        },
+      ],
+    });
+    const input = frameworkCast<
+      Array<{
+        content: unknown[];
+      }>
+    >(rig.mock.executed[0]?.input);
+    expect(input[0]?.content).toEqual([
+      {
+        type: 'input_audio',
+        inputAudio: {
+          data: 'AAAA',
+          format,
+        },
+      },
+    ]);
     await rig.close();
   });
 

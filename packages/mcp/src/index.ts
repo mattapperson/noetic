@@ -31,7 +31,7 @@ export {
   DEFAULT_REQUEST_TIMEOUT_MS,
   resolveMcpConfig,
 } from './config';
-export type { McpConnectionInit } from './connection';
+export type { McpCallOptions, McpConnectionInit } from './connection';
 export { McpConnection } from './connection';
 export type {
   Catalog,
@@ -47,7 +47,10 @@ export { coverageUri, parseAnomalies, parseCoverage } from './evidence';
 export { createMemoryArtifactStore } from './memory-artifacts';
 export { McpProvider, mcp } from './provider';
 export { SpawnedTransport } from './stream-transport';
+export type { McpResult, McpTasks } from './tasks';
 export { originAwareFetch } from './transports';
+export type { McpUiMeta } from './ui';
+export { UI_EXTENSION, UI_RESOURCE_MIME_TYPE } from './ui';
 export type {
   McpWebhooks,
   SeenIds,
@@ -64,7 +67,12 @@ export {
   verifyWebhook,
   WEBHOOK_TOLERANCE_SEC,
 } from './webhooks';
-export type { EventDelivery } from './wire';
+export type {
+  EventDelivery,
+  ResourceContent as McpResourceContent,
+  ResourceInfo as McpResource,
+  ToolResult as McpToolResult,
+} from './wire';
 export {
   COVERAGE_URI,
   EVENTS_EXTENSION,

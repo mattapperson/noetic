@@ -29,11 +29,12 @@ import {
   presentToolCall,
   sameToolName,
 } from '@noetic-tools/types';
+import { audioFormatOf } from './audio-format';
 import { clientFsAdapter, clientShellAdapter } from './client-adapters';
 import { contentBlockText } from './items';
 import { isAbsolutePath } from './paths';
 import type { ServeSessionUpdate, ServeToolCallPresentation } from './serve-events';
-import { pumpTurnEvents } from './serve-events';
+import { messageBlocks, pumpTurnEvents } from './serve-events';
 import type { ServeToolPresentation } from './serve-permissions';
 import {
   createServePermissionLayer,
@@ -148,6 +149,16 @@ function contentBlocksToItems(prompt: ReadonlyArray<AcpContentBlock>): Item[] {
       });
       continue;
     }
+    if (block.type === 'audio') {
+      parts.push({
+        type: 'input_audio',
+        inputAudio: {
+          data: block.data,
+          format: audioFormatOf(block.mimeType),
+        },
+      });
+      continue;
+    }
     const text = contentBlockText(block);
     if (text.length > 0) {
       parts.push({
@@ -195,17 +206,14 @@ function replayUpdates(items: ReadonlyArray<Item>): ServeSessionUpdate[] {
   for (const item of items) {
     const record = frameworkCast<Record<string, unknown>>(item);
     if (record.type === 'message') {
-      const text = messageText(record);
-      if (text.length === 0) {
-        continue;
+      const sessionUpdate =
+        record.role === 'assistant' ? 'agent_message_chunk' : 'user_message_chunk';
+      for (const content of messageBlocks(record.content)) {
+        updates.push({
+          sessionUpdate,
+          content,
+        });
       }
-      updates.push({
-        sessionUpdate: record.role === 'assistant' ? 'agent_message_chunk' : 'user_message_chunk',
-        content: {
-          type: 'text',
-          text,
-        },
-      });
       continue;
     }
     if (record.type === 'function_call' && typeof record.callId === 'string') {
@@ -236,23 +244,6 @@ function replayUpdates(items: ReadonlyArray<Item>): ServeSessionUpdate[] {
     }
   }
   return updates;
-}
-
-function messageText(record: Record<string, unknown>): string {
-  if (!Array.isArray(record.content)) {
-    return '';
-  }
-  const texts: string[] = [];
-  for (const part of record.content) {
-    if (typeof part !== 'object' || part === null) {
-      continue;
-    }
-    const text = frameworkCast<Record<string, unknown>>(part).text;
-    if (typeof text === 'string') {
-      texts.push(text);
-    }
-  }
-  return texts.join('');
 }
 
 //#endregion
@@ -321,6 +312,7 @@ class ServeAgent implements acp.Agent {
         loadSession: this.options.history !== undefined,
         promptCapabilities: {
           image: true,
+          audio: true,
           embeddedContext: true,
         },
       },

@@ -885,6 +885,7 @@ describe('a held call on durable storage', () => {
 
     // What the host passes with the decision reaches the turn it resumes.
     const wake = spyOn(second, 'wake');
+    const executionId = await executionOf(storage);
     const options = {
       ...THREAD,
       resourceId: 'the-approver',
@@ -898,8 +899,10 @@ describe('a held call on durable storage', () => {
       },
       options,
     );
+    // The wake names the run that was answered, so it never starts a later one.
     expect(wake).toHaveBeenCalledWith({
       threadId: 't',
+      executionId,
       options,
     });
     const response = await second.getAgentResponse(THREAD);
