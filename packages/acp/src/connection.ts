@@ -40,7 +40,7 @@ import type {
   LiveHandles,
   SubprocessHandle,
 } from '@noetic-tools/types';
-import { AcpCapabilityError, AcpConnectError } from '@noetic-tools/types';
+import { AcpCapabilityError, AcpConnectError, letsGoOfAgent } from '@noetic-tools/types';
 import { z } from 'zod';
 import { clientCapabilitiesFor, NoeticAcpClient } from './client';
 import { KEEPER_METHODS, KEEPER_PROMPT_ID } from './keeper/relay';
@@ -441,14 +441,11 @@ class AcpSessionImpl implements AcpSession {
     const interruption = Promise.withResolvers<never>();
     const onAbort = () => {
       const reason = opts.signal?.reason;
-      if (
-        typeof reason === 'string' &&
-        (reason === 'acp_link_lost' || reason === 'turn_cut' || reason.startsWith('lease_lost: '))
-      ) {
+      if (letsGoOfAgent(reason)) {
         interruption.reject(
           new AcpConnectError({
             agentId: this.agentId,
-            message: reason,
+            message: String(reason),
           }),
         );
         return;

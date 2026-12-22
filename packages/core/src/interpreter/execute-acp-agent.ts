@@ -12,6 +12,7 @@ import {
   frameworkCast,
   isAcpConnectError,
   isNoeticError,
+  letsGoOfAgent,
   NoeticErrorImpl,
 } from '@noetic-tools/types';
 import { acpAdapterNames } from './acp-adapters';
@@ -41,6 +42,7 @@ import {
   applySessionSelection,
   assertReuseIsKeptAlive,
   detachSession,
+  discardIfFresh,
   finalizeSession,
   openSession,
 } from './acp-session';
@@ -95,7 +97,7 @@ async function releaseSession(
   }: Pick<Awaited<ReturnType<typeof acpRecovery>>, 'ledger' | 'sessions' | 'bridgePath'> & {
     ctx: Context<ContextData>;
     resolution: SessionResolution;
-    /** Whether a later host can reattach to the agent. */
+    /** Whether a later host finds the agent on record and can reattach to it. */
     recoverable: boolean;
   },
   stored: boolean,
@@ -106,6 +108,12 @@ async function releaseSession(
   );
   if (sessions && recoverable && (owns === false || (!stored && (!ctx.aborted || wasCut(ctx))))) {
     await detachSession(resolution, ctx);
+    return;
+  }
+  // No host can take the agent over, and one let go of is not stopped by its
+  // signal: stop what this step started, however long it asked to keep it.
+  if (!stored && letsGoOfAgent(ctx.abortReason)) {
+    await discardIfFresh(resolution, ctx);
     return;
   }
   await finalizeSession(resolution, ctx);
@@ -366,6 +374,7 @@ async function runAcpStep<TContext, I, O>(params: {
   const recoveryHandle =
     step.session?.reuse || resolution.live.host.subprocesses ? undefined : connection.reattach;
   ledger?.noteEffect(position);
+  let onRecord = recorded !== undefined;
   let isAnswered = false;
   scope.onRecorded(async (stored, failed) => {
     if (failed && isAnswered && !baseCtx.aborted) {
@@ -378,7 +387,7 @@ async function runAcpStep<TContext, I, O>(params: {
         sessions,
         resolution,
         bridgePath,
-        recoverable: recoveryHandle !== undefined && connection.detach !== undefined,
+        recoverable: onRecord && recoveryHandle !== undefined && connection.detach !== undefined,
       },
       stored,
     );
@@ -399,6 +408,7 @@ async function runAcpStep<TContext, I, O>(params: {
       fingerprint: session.fingerprint ?? recorded?.fingerprint,
       subprocess: adapters.subprocess,
     });
+    onRecord = true;
     await ledger?.verifyHeld();
     checkTranscript(policy);
   };

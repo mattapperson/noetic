@@ -17,7 +17,7 @@ import type {
   SubprocessOpenOptions,
   ToolBridgeAddress,
 } from '@noetic-tools/types';
-import { AcpConnectError, frameworkCast } from '@noetic-tools/types';
+import { AcpConnectError, frameworkCast, letsGoOfAgent } from '@noetic-tools/types';
 import type { KeeperEntry, KeeperLink } from './keeper/client';
 import { attachKeeper, keeperHandleOf, startKeeper } from './keeper/client';
 import { serverEnv } from './server-env';
@@ -221,7 +221,11 @@ export async function openLocalLink(
   signal?.addEventListener(
     'abort',
     () => {
-      void keeper?.then((link) => link?.stop());
+      // Let go of, the agent is the next host's: the connection detaches from it,
+      // or closes it when no host can reach it again.
+      if (!letsGoOfAgent(signal.reason)) {
+        void keeper?.then((link) => link?.stop());
+      }
     },
     {
       once: true,
