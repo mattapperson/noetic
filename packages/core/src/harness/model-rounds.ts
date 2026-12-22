@@ -118,6 +118,7 @@ const RoundOutputSchema = z.object({
     outputTokens: z.number(),
     cachedTokens: z.number().optional(),
     cacheWriteTokens: z.number().optional(),
+    reasoningTokens: z.number().optional(),
   }),
   cost: z.number(),
   cut: z.boolean().optional(),

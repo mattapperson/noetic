@@ -10,6 +10,8 @@ export const GenAI = {
   USAGE_CACHED_INPUT_TOKENS: 'gen_ai.usage.cached_input_tokens',
   /** Prompt tokens written into the provider's cache. Absent if unreported. */
   USAGE_CACHE_WRITE_TOKENS: 'gen_ai.usage.cache_write_tokens',
+  /** Output tokens spent on reasoning, already in the output count. Absent if unreported. */
+  USAGE_REASONING_TOKENS: 'gen_ai.usage.reasoning.output_tokens',
   COST: 'gen_ai.cost',
 } as const;
 

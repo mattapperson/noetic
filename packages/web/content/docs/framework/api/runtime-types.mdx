@@ -280,7 +280,7 @@ What `cancel` and `abort` resolve with after a [graceful stop](/docs/framework/r
 ```ts validate=none
 interface HarnessResponse {
   readonly items: ReadonlyArray<Item>;
-  readonly usage: { inputTokens: number; outputTokens: number; cachedTokens?: number };
+  readonly usage: { inputTokens: number; outputTokens: number; cachedTokens?: number; reasoningTokens?: number };
   readonly cost?: number;       // USD the turn's work cost, replayed work included
   readonly billedCost?: number; // USD the turn actually paid — 0 for replayed work
   readonly heldCost?: number;   // USD held for cut-off paid calls with no settled bill yet
@@ -391,7 +391,7 @@ interface DecideResponse {
   answers: Readonly<Record<string, DecideAnswer>>;
   source: 'native' | 'estimated';
   modelId: string;
-  usage: { inputTokens: number; outputTokens: number };
+  usage: RoundUsage;
   cost?: number;
   billedCost?: number;
 }
@@ -493,6 +493,7 @@ interface RoundUsage {
   outputTokens: number;
   cachedTokens?: number;
   cacheWriteTokens?: number;
+  reasoningTokens?: number;
 }
 
 interface LLMResponse {
@@ -513,6 +514,7 @@ interface LLMResponse {
 | `usage.inputTokens` | `number` | Input tokens consumed |
 | `usage.outputTokens` | `number` | Output tokens generated |
 | `usage.cachedTokens` | `number` | Cached tokens used (optional) |
+| `usage.reasoningTokens` | `number` | Output tokens spent on reasoning, already in `outputTokens`; `undefined` when the provider reports no figure (optional) |
 | `cost` | `number` | USD the work behind the response cost, including rounds replayed from a recorded run (optional) |
 | `billedCost` | `number` | USD this call actually paid: `cost` less what replayed rounds supplied, so `0` when every round replayed. Absent means the whole `cost` was paid now (optional) |
 | `recall` | `boolean` | The call ended early after applying a steer whose `onSteer` layers asked for recall. The `callModel` step runs recall again and continues the call (optional) |

@@ -188,6 +188,7 @@ export const CheckpointSnapshotSchema = z.object({
         output: z.number(),
         total: z.number(),
         cached: z.number().optional(),
+        reasoning: z.number().optional(),
       }),
       cost: z.number(),
     })

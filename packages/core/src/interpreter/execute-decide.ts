@@ -283,6 +283,7 @@ async function askHarness<TContext, I, O>(
           inputTokens: spent.inputTokens,
           outputTokens: spent.outputTokens,
           cachedTokens: spent.cachedTokens,
+          reasoningTokens: spent.reasoningTokens,
         },
       };
     }

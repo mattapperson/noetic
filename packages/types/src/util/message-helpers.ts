@@ -136,6 +136,8 @@ export interface UsageCharge {
   inputTokens: number;
   outputTokens: number;
   cachedTokens?: number;
+  /** Output tokens spent on reasoning, already in `outputTokens`. */
+  reasoningTokens?: number;
   /** USD the work cost. */
   cost?: number;
   /** USD actually paid now. Defaults to `cost`; 0 for work replayed from a recorded run. */
@@ -153,6 +155,9 @@ function addCharge(ctx: UsageMutableContext, charge: UsageCharge): void {
   // cached".
   if (charge.cachedTokens !== undefined) {
     ctx.tokens.cached = (ctx.tokens.cached ?? 0) + charge.cachedTokens;
+  }
+  if (charge.reasoningTokens !== undefined) {
+    ctx.tokens.reasoning = (ctx.tokens.reasoning ?? 0) + charge.reasoningTokens;
   }
   if (charge.cost) {
     ctx.cost = ctx.cost + charge.cost;

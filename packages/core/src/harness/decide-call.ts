@@ -33,6 +33,7 @@ import { Result, TaggedError } from 'better-result';
 import { z } from 'zod';
 import { answersSchema } from '../util/decide-answers';
 import { isErrorStatus, statusOf } from '../util/status-code';
+import { sumUsage } from './call-spend';
 import type { Spend } from './spend';
 
 //#region Types
@@ -706,10 +707,7 @@ async function callEstimated(
     throw failed.reason;
   }
 
-  const usage = {
-    inputTokens: sum(runs.map((r) => r.usage.inputTokens)),
-    outputTokens: sum(runs.map((r) => r.usage.outputTokens)),
-  };
+  const usage = sumUsage(runs.map((r) => r.usage));
   const cost = runs.some((r) => r.cost !== undefined)
     ? sum(runs.map((r) => r.cost ?? 0))
     : undefined;

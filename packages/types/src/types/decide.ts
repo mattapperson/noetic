@@ -1,5 +1,6 @@
 import type { ZodError, ZodType } from 'zod';
 import { z } from 'zod';
+import type { RoundUsage } from './common';
 import type { Context } from './context';
 import type { ContextObservation } from './context-window';
 import type { DecisionSource } from './decision-meta';
@@ -278,10 +279,7 @@ export interface DecideResponse {
   source: DecisionSource;
   /** Model that answered, as reported by the provider. */
   modelId: string;
-  usage: {
-    inputTokens: number;
-    outputTokens: number;
-  };
+  usage: RoundUsage;
   cost?: number;
   /** Out-of-pocket cost billed for this call (`0` on cassette replay). */
   billedCost?: number;

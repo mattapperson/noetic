@@ -486,7 +486,7 @@ interface DecideResponse {
   answers: Readonly<Record<string, DecideAnswer>>;
   source: 'native' | 'estimated';
   modelId: string;             // the model that answered, as the provider reports it
-  usage: { inputTokens: number; outputTokens: number };
+  usage: RoundUsage;         // cache and reasoning counts only when the provider reports them
   cost?: number;
   /** What was actually billed on this call (`0` when replayed from a cassette, `39-cassette-replay`). */
   billedCost?: number;

@@ -54,6 +54,9 @@ export class CallSpanCollector {
     if (usage.cacheWriteTokens !== undefined) {
       span.setAttribute(GenAI.USAGE_CACHE_WRITE_TOKENS, usage.cacheWriteTokens);
     }
+    if (usage.reasoningTokens !== undefined) {
+      span.setAttribute(GenAI.USAGE_REASONING_TOKENS, usage.reasoningTokens);
+    }
     if (cost !== undefined) {
       span.setAttribute(GenAI.COST, cost);
     }
