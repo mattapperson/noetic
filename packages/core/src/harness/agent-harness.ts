@@ -895,14 +895,22 @@ export class AgentHarness<
       return;
     }
     const steersRunningTurn = session.runner.getStatus().kind === 'generating' && isSteer(message);
-    session.runner.enqueue(message);
+    const stored = steersRunningTurn ? session.record?.keepSteer(message) : undefined;
+    session.runner.enqueue(
+      stored
+        ? {
+            ...message,
+            stored,
+          }
+        : message,
+    );
     if (steersRunningTurn) {
-      void session.record?.keepSteer(message);
       // A round waiting on a held call offers the steer to the layers at once.
       const running = session.runner.context;
       if (running) {
         heldCallsOf(this).notify(rootIdOf(running));
       }
+      await stored;
     }
   }
 

@@ -16,6 +16,7 @@ import {
 } from '../runtime/durable/namespace-checkpoints';
 import type { StepLedger, StepLedgerEntry } from '../runtime/durable/step-ledger';
 import { REPLAY_KEY_PREFIX } from '../runtime/durable/step-ledger';
+import { dropReplayedSteers } from '../runtime/steer-inbox';
 import { appendReplayed } from './emit-items';
 import { verifyUnrecordedWriter } from './named-context';
 import { parseRecordedItems } from './recorded-items';
@@ -146,6 +147,9 @@ export function replayFromLedger<TContext, I, O>(opts: {
   const items = parseRecordedItems(stepCtx, replayed.items ?? []);
   if (!items) {
     return undefined;
+  }
+  if (replayed.steers) {
+    dropReplayedSteers(frameworkCast<Context>(stepCtx), replayed.steers);
   }
   const seq = ledger.sequenceOf(ledgerKey);
   const display = appendReplayed(stepCtx, {

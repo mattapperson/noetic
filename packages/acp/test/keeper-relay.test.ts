@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'bun:test';
-import { AcpRelay, KEEPER_METHODS, KEEPER_PROMPT_ID } from '../src/keeper/relay';
+import { AcpRelay, KEEPER_METHODS, KEEPER_PROMPT_ID, KEEPER_STEER_ID } from '../src/keeper/relay';
 
 type Message = Record<string, unknown>;
 
@@ -140,6 +140,166 @@ describe('AcpRelay', () => {
       result: {},
     });
     expect(r.toHost).toEqual([]);
+  });
+
+  it('cancels a turn a steer started for a host that went away', () => {
+    const r = rig();
+    openSession(r);
+    const steer = () =>
+      r.host({
+        jsonrpc: '2.0',
+        id: 'steer',
+        method: '_session/steering',
+        params: {
+          sessionId: 's1',
+          prompt: [],
+        },
+      });
+    const answer = (outcome: string) =>
+      r.agent({
+        jsonrpc: '2.0',
+        id: r.toAgent.at(-1)?.id,
+        result: {
+          outcome,
+        },
+      });
+
+    steer();
+    r.relay.detach();
+    answer('injected');
+    expect(r.toAgent.at(-1)).toMatchObject({
+      method: '_session/steering',
+    });
+
+    r.relay.attach();
+    steer();
+    r.relay.detach();
+    answer('startedNewTurn');
+    expect(r.toAgent.at(-1)).toEqual({
+      jsonrpc: '2.0',
+      method: 'session/cancel',
+      params: {
+        sessionId: 's1',
+      },
+    });
+  });
+
+  it('cancels again when a host goes away before the turn its steer started is known to be over', () => {
+    const r = rig();
+    openSession(r);
+    const send = (method: string) => {
+      r.host({
+        jsonrpc: '2.0',
+        id: method,
+        method,
+        params: {
+          sessionId: 's1',
+          prompt: [],
+        },
+      });
+      return r.toAgent.at(-1)?.id;
+    };
+    r.agent({
+      jsonrpc: '2.0',
+      id: send('_session/steering'),
+      result: {
+        outcome: 'startedNewTurn',
+      },
+    });
+    // The host that asked is here: cancelling is its job.
+    expect(r.toAgent.at(-1)).toMatchObject({
+      method: '_session/steering',
+    });
+    r.relay.detach();
+    expect(r.toAgent.at(-1)).toMatchObject({
+      method: 'session/cancel',
+    });
+
+    // The next prompt follows only once that turn is over.
+    r.relay.attach();
+    send('session/prompt');
+    r.relay.detach();
+    expect(r.toAgent.at(-1)).toMatchObject({
+      method: 'session/prompt',
+    });
+  });
+
+  it('remembers what became of each steer sent with an id', () => {
+    const r = rig();
+    openSession(r);
+    const steer = (steerId: string) => {
+      r.host({
+        jsonrpc: '2.0',
+        id: steerId,
+        method: '_session/steering',
+        params: {
+          sessionId: 's1',
+          prompt: [],
+          _meta: {
+            [KEEPER_STEER_ID]: steerId,
+          },
+        },
+      });
+      return r.toAgent.at(-1)?.id;
+    };
+    const ask = (method: string) => {
+      r.host({
+        jsonrpc: '2.0',
+        id: 'q',
+        method,
+        params: {
+          sessionId: 's1',
+        },
+      });
+      return r.toHost.at(-1);
+    };
+    const answer = (id: unknown, outcome: string) =>
+      r.agent({
+        jsonrpc: '2.0',
+        id,
+        result: {
+          outcome,
+        },
+      });
+    answer(steer('a'), 'injected');
+    answer(steer('b'), 'promptRequired');
+    r.agent({
+      jsonrpc: '2.0',
+      id: steer('c'),
+      error: {
+        code: -32600,
+        message: 'no',
+      },
+    });
+    const again = steer('b');
+    r.relay.detach();
+    r.relay.attach();
+
+    // `b` was sent again: what the first sending came to no longer holds.
+    expect(ask(KEEPER_METHODS.session)).toMatchObject({
+      result: {
+        steersLeft: true,
+        steers: {
+          a: 'injected',
+          c: 'failed',
+        },
+      },
+    });
+    expect(r.toHost.at(-1)).not.toHaveProperty('result.steers.b');
+
+    ask(KEEPER_METHODS.steers);
+    answer(again, 'injected');
+    expect(r.toHost.at(-1)).toMatchObject({
+      id: 'q',
+      result: {
+        strayed: false,
+        steers: {
+          a: 'injected',
+          b: 'injected',
+          c: 'failed',
+        },
+      },
+    });
   });
 
   it('reports what it knows of a session, and tracks mode and config updates', () => {

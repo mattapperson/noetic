@@ -102,6 +102,9 @@ interface AcpSession {
   readonly configOptions?: ReadonlyArray<AcpSessionConfigOption>;
   readonly availableCommands: ReadonlyArray<AcpAvailableCommand>;
   prompt(opts: AcpPromptOptions): Promise<AcpTurnResult>;
+  /** Whether the agent advertised steering; see § Steering a running turn. */
+  readonly steerable?: boolean;
+  steer?(opts: AcpSteerOptions): Promise<AcpSteerResult>;
   cancel(): Promise<void>;
   setMode(modeId: string): Promise<void>;
   setModel(modelId: string): Promise<void>;
@@ -143,6 +146,86 @@ the rejection's `code` and `data`, with the original rejection as its own
 `cause`, so a caller can still branch on a code such as auth-required. An
 abort (a `DOMException`) is not a protocol error, and a step aborted while its
 session opens fails with `cancelled`.
+
+### Steering a running turn
+
+`prompt()` queues turns. `steer({ content })` instead puts a message into the
+turn that is running, at once, through the extension request
+`_session/steering`. An agent that takes it advertises
+`_meta.steering.supported: true` on its `initialize` answer, which is
+`session.steerable` on every session: new, loaded, or attached through the
+keeper, which answers `initialize` from its cache. The `prompt()` or
+`resumeTurn()` in flight stays the one request that collects the turn.
+
+`AcpSteerResult.taken` has two meanings:
+
+- `true`: the running turn took the message (`injected`).
+- `false`: no turn took it and none is running on it; the caller sends it as a
+  prompt. The agent is not steerable, no turn is in flight here (a reattached
+  session has none until `resumeTurn()`), the turn is being cancelled, or the
+  agent found it over (`promptRequired`, `startedNewTurn`). In all but the last
+  case nothing was sent.
+
+Everything else rejects, because the agent may have received the message: a
+transport failure, the agent's death, its JSON-RPC error, and an answer with any
+other outcome. Content the agent did not advertise is refused with
+`AcpCapabilityError` before anything is sent, as `prompt()` refuses it.
+
+**A turn no prompt asked for.** Every request carries
+`_meta.steering.idleBehavior: 'promptRequired'`, which asks the agent not to
+start a turn when none is running. An agent that ignores it (codex-acp 2.2.2) starts
+one and answers `startedNewTurn` when the turn ended as the message arrived.
+That turn has no `session/prompt` to collect it or to say when it ends, so:
+
+- the session cancels it, and `steer()` resolves `taken: false` only once it has
+  stopped: no update for half a second, and the agent's thread not reported as
+  `active` (`_meta.codex.threadStatus`, which codex-acp puts on
+  `session_info_update`). An agent that reports no status is judged by the
+  silence alone;
+- the session's next prompt is not sent while a steer is unanswered or such a
+  turn is running, since updates name no turn. With no steer, turns queue as they
+  always do. Aborting that prompt's signal ends its wait, and it is never sent;
+- its output from then on reaches neither a turn's result nor
+  `onSessionUpdate`. Updates of the session's state still do;
+- one that has not stopped after 30 seconds rejects the steer, and the next
+  prompt cancels it and waits again, rejecting if it still runs;
+- the keeper cancels it when the host that sent the steer is gone, and marks the
+  session `steersLeft` in its `_noetic/keeper/session` answer, as it does while a
+  steer of an earlier host is unanswered. Once the next host has collected the
+  turn, or when it first steers or prompts, it asks `_noetic/keeper/steers`,
+  which answers once every such steer is, with whether one started a turn
+  (`strayed`) and, before that, the agent's last reported status. That host
+  cancels the turn and waits for it to stop as if the steer were its own. The
+  keeper drops what the turn said while no host held the session. A steer may be
+  unanswered until the first host's turn ends, and that turn may wait on a host,
+  so `resumeTurn()` does not wait for steers, and with one left, a prompt that
+  skips `resumeTurn()` while that turn runs is rejected, unsent.
+
+A steer takes the session for the host that sends it, as a prompt does, so that
+host follows a turn it starts even when the keeper had no turn to hand over.
+
+`prompt()` and `resumeTurn()` take `onStart`, called once the turn is the one
+running on the session, with a `steer` (`AcpTurnSteer`) for that turn and no
+other: after it, or when `resumeTurn()` collects a turn already over, it sends
+nothing new. `AcpSession.steer()` reaches whichever turn runs.
+
+**A host that dies before the answer.** `steer({ content, steerId })` names the
+message, under `_meta['noetic/steer-id']`, and the keeper keeps the agent's last
+answer to each id (`failed` for an error). It tells a reattached host in its
+`_noetic/keeper/session` answer, and in the `_noetic/keeper/steers` one for a
+steer that was still unanswered. Once that host has called `resumeTurn()`,
+steering again with the same id, during the turn or after it, answers for the
+first sending: `taken: true` with nothing sent when a turn took it, a rejection
+when the agent failed on it. One the agent did not take, or the keeper never
+saw, is sent as a new steer is. A keeper started by a release that kept no
+answers reports none, so there a message can be sent twice.
+
+Steers of one session go one at a time, in order. A second one sent behind a
+steer that started a turn would be `injected` into that turn, not the caller's.
+
+The agent keeps what the cancelled turn was sent in its history, so the message
+appears there twice once the caller prompts with it, and work the turn did
+before it was cancelled is not undone.
 
 ## Transport
 
@@ -836,6 +919,43 @@ args, env, spawn: agent.spawn })`: `AcpAgent.spawn` — `spawnOn(adapter)` for a
 preset — starts it there and carries its stdio back to noetic. Because nothing
 reaches the agent's own MCP client, an agent whose adapter drops a
 `session/new` server list — pi-acp does — still gets the tools.
+
+### Messages for a running step
+
+A steer (`08-runtime` § Steers) that arrives while an ACP step runs on the
+session's own context goes to the agent at once, through the turn's own
+`steer`. The host calls `execute()` as it does for any thread, and never
+handles whether the message was taken:
+
+- **Taken.** The message leaves the thread's queue, joins the conversation
+  through the `onItemAppend` pipeline, and is announced with `inbox_injected`
+  (no `round`: the agent's rounds are its own). The step's result covers it.
+- **Not taken**, whatever the reason: the agent cannot be steered, the turn ended
+  first, the agent failed on it, or the message holds more than text. It stays
+  queued with those behind it, keeping their order, and runs as the thread's
+  next turn. When the agent was asked, or the message was not text, the step
+  says so with `steer_not_taken` (`{ messageId, error? }`). A later step of the
+  same turn, or its next attempt, may still take it (`inbox_injected`).
+
+The layers' `onSteer` hooks see it at the `before_round` point first, with no
+pending calls; a deferred steer is offered again when the queue next changes, and a
+`recall` it asks for has nothing to run again until the next prompt. The step
+does not end while a steer is unanswered, unless its turn is aborted. An agent
+run by a model's tool call (`acpAgentTool`), or inside another ACP step, takes no
+steers, and neither does a model called inside an ACP step, whether or not the
+step's own agent can be steered: they are for the step the session is on, until its
+last tool call is over. A retry in a named context starts without the failed
+attempt's conversation, so the steers that attempt took are queued again for it.
+
+**A host that dies.** On a durable thread `execute()` resolves once the message is
+stored, the agent is given it only then, and it is dropped by the write that ends its turn, so it is there for the turn's next
+host. That host offers it again under the message's id (`steerId`), once the turn
+it collects is running or over, and the keeper answers for the first sending
+(§ Steering a running turn): a message the agent took is not sent again. One a
+finished step took is not either: the step's record names it (`steers`), also when
+the step ran in a spawn whose conversation does not come back. Only where nobody can
+say (the agent failed on it, or the keeper is gone too) can the agent be given a message
+twice, never losing it instead.
 
 ### Prompt content
 

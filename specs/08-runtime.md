@@ -843,7 +843,7 @@ When an applied steer's layers ask for `recall`, the model call ends at the roun
 
 A stream stopped by a steer reports no usage for that round; the provider sends usage only with a finished response. When a steer is staged while the model writes its final answer, the call runs one more round so the model answers the steer itself. A `between-rounds` steer that arrives during the final answer stays queued and runs as the next turn.
 
-Steers reach model calls on the session's own context. A spawned child takes them only when spawned with `steers: 'forward'` (see `04-spawn`); `inParallel` paths and other spawns leave them queued until control returns.
+An ACP step takes steers too: they go into the agent's running turn (`27-acp-agent-steps` § Messages for a running step). Steers reach model calls on the session's own context. A spawned child takes them only when spawned with `steers: 'forward'` (see `04-spawn`); `inParallel` paths and other spawns leave them queued until control returns.
 
 With durability on, a steer sent into a running turn is kept in the thread's session record until the turn ends, so a turn resumed on a new harness still applies it (see `23a-step-level-resume` § Sessions).
 
@@ -1138,8 +1138,9 @@ its events, and pass the step's `emit` filter.
 | `{name}:steer_accepted` | Emitted when a steer is queued while a turn runs. Always precedes the `inbox_injected` that applies it. Data: `{ messageId, turnId, deliveryMode }` |
 | `{name}:steer_pending` | Emitted once per steer when it is deferred at `before_tool_call`, waiting for tool calls to finish. Data: `{ messageId, waitingOn: callId[] }` |
 | `{name}:steer_dropped` | Emitted when a layer drops a steer, or a turn started with `keptSteers: 'drop'` drops an unapplied steer its stored record kept. The record event follows a successful write. Data: `{ messageId, point }` from a layer, `{ messageId, reason: 'kept_steers' }` from the record |
+| `{name}:steer_not_taken` | Emitted when an ACP step's agent did not take a steer it was offered. The message stays queued: a later step of the turn may take it, and it runs as the next turn otherwise. Data: `{ stepId, messageId, error? }` |
 | `{name}:flow_rebuild_failed` | Emitted when a stored turn begins on this harness's flow because the JSON workflow it began under could not be rebuilt (`23-durable-execution` § Stored flows). Data: `{ threadId, executionId, version, reason, message }`, `reason` one of `no_builder`, `unreadable`, `build_failed`, `hash_mismatch`. |
-| `{name}:inbox_injected` | Emitted when applied steers are added before a model call. Data: `{ round, count, messageIds }` |
+| `{name}:inbox_injected` | Emitted when applied steers are added before a model call, or taken by a running ACP agent (then without `round`). Data: `{ round, count, messageIds }` |
 | `{name}:model_call_steered` | Emitted when a steer stops a round's stream at an item boundary. Data: `{ round, itemCount }` |
 | `{name}:step_started` | Emitted before each step executes. Data: `{ stepId, kind }` |
 | `{name}:step_completed` | Emitted after each step completes. Data: `{ stepId, kind }` |

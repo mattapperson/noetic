@@ -21,6 +21,10 @@
  *   `_noetic/keeper/turn` (hand the session to this host: send the turn's
  *   updates and the agent's waiting requests again, then the turn's result
  *   once there is one).
+ * - Cancels a turn a steer (`_session/steering`) started for a host that went
+ *   away, and tells a later host of it: `_noetic/keeper/steers` answers once
+ *   the agent has answered every steer an earlier host left, with what became
+ *   of each sent with an id.
  * - Follows the agent's subagents: a child session announced on a session it
  *   knows (`subagent_update`, or codex-acp's draft `subagent_spawned`) belongs
  *   to that session's root, so the child's updates and requests — and a
@@ -36,6 +40,8 @@ type Id = string | number;
 type Json = Record<string, unknown>;
 
 export const KEEPER_PROMPT_ID = 'noetic/prompt-id';
+
+export const KEEPER_STEER_ID = 'noetic/steer-id';
 
 /** Where a host request's response goes. */
 interface Asked {
@@ -86,6 +92,19 @@ interface SessionState {
     epoch: number;
     hostId: Id;
   };
+  /** The holder took the session without the last turn's updates, which it may still ask for. */
+  owesTurn?: boolean;
+  /** The last update that said whether the agent is working (codex-acp's thread status). */
+  statusLine?: string;
+  /** A steer started a turn no prompt collects, and no prompt was sent since. */
+  strayed?: boolean;
+  /** What the agent answered each steer sent with an id, by that id. */
+  steers?: Map<string, string>;
+  /** A reattached host waiting for the steers an earlier one left. */
+  steersWaiter?: {
+    epoch: number;
+    hostId: Id;
+  };
   /**
    * The agent's requests still waiting on an answer, by the agent's id: the
    * session's own and its descendants'.
@@ -105,6 +124,10 @@ export interface KeeperSessionInfo {
   modes?: unknown;
   configOptions?: unknown;
   turn: 'running' | 'finished' | 'idle';
+  /** An earlier host left a steer unanswered, or a turn one started: see `_noetic/keeper/steers`. */
+  steersLeft?: true;
+  /** What became of each answered steer sent with an id. */
+  steers?: Record<string, string>;
 }
 
 //#endregion
@@ -115,7 +138,30 @@ export interface KeeperSessionInfo {
 export const KEEPER_METHODS = {
   session: '_noetic/keeper/session',
   turn: '_noetic/keeper/turn',
+  steers: '_noetic/keeper/steers',
 } as const;
+
+/** The extension request that puts a message into a running turn. */
+export const STEERING_METHOD = '_session/steering';
+
+/** The requests that take a session for the host that sends them: it follows what they start. */
+const CLAIMING_METHODS: ReadonlySet<string> = new Set([
+  'session/prompt',
+  'session/load',
+  STEERING_METHOD,
+]);
+
+/** The updates that are a turn's output, rather than the session's state. */
+const TURN_OUTPUT: ReadonlySet<unknown> = new Set([
+  'user_message_chunk',
+  'agent_message_chunk',
+  'agent_thought_chunk',
+  'tool_call',
+  'tool_call_update',
+  'plan',
+  'plan_update',
+  'plan_removed',
+]);
 
 /** Updates kept per session while no host holds it, beyond which the oldest go. */
 const MAX_BACKLOG = 1e4;
@@ -173,6 +219,36 @@ function announcedChild(params: unknown): string | undefined {
   return typeof child === 'string' ? child : undefined;
 }
 
+/** Whether an update of this kind is a turn's output. */
+export function isTurnOutput(kind: unknown): boolean {
+  return TURN_OUTPUT.has(kind);
+}
+
+function reportsStatus(update: Json): boolean {
+  const codex = isRecord(update._meta) ? update._meta.codex : undefined;
+  return isRecord(codex) && codex.threadStatus !== undefined;
+}
+
+/** What the agent says became of a steer; `failed`, codex-acp's word, for an error. */
+function steerOutcome(answer: Answer): string {
+  const outcome = 'result' in answer && isRecord(answer.result) ? answer.result.outcome : undefined;
+  return typeof outcome === 'string' ? outcome : 'failed';
+}
+
+/** The id a request's `_meta` carries under `key`. */
+function metaId(params: Json, key: string): string | undefined {
+  const id = isRecord(params._meta) ? params._meta[key] : undefined;
+  return typeof id === 'string' ? id : undefined;
+}
+
+function steersOf(session: SessionState): Pick<KeeperSessionInfo, 'steers'> {
+  return session.steers?.size
+    ? {
+        steers: Object.fromEntries(session.steers),
+      }
+    : {};
+}
+
 function line(message: Json): string {
   return JSON.stringify({
     jsonrpc: '2.0',
@@ -226,6 +302,12 @@ export class AcpRelay {
   detach(): void {
     this.attached = false;
     this.epoch += 1;
+    for (const [sessionId, session] of this.sessions) {
+      // The host may have gone before it cancelled the turn its steer started.
+      if (session.strayed) {
+        this.cancelTurn(sessionId);
+      }
+    }
   }
 
   /** Whether a host ever prompted the agent. */
@@ -274,6 +356,10 @@ export class AcpRelay {
       );
       return;
     }
+    if (method === KEEPER_METHODS.steers) {
+      this.awaitSteers(sessionIdOf(params), hostId);
+      return;
+    }
     if (method === 'initialize' && this.initialized !== undefined) {
       this.answerHost(hostId, {
         result: this.initialized,
@@ -289,12 +375,16 @@ export class AcpRelay {
       params,
     });
     const sessionId = sessionIdOf(params);
-    if (sessionId && (method === 'session/prompt' || method === 'session/load')) {
+    if (sessionId && CLAIMING_METHODS.has(method)) {
       const session = this.session(sessionId);
       this.claim(sessionId, session, false);
+      if (method === STEERING_METHOD) {
+        // Sent again: what the first sending came to no longer holds.
+        session.steers?.delete(metaId(params, KEEPER_STEER_ID) ?? '');
+      }
       if (method === 'session/prompt') {
-        const id = isRecord(params._meta) ? params._meta[KEEPER_PROMPT_ID] : undefined;
-        if (typeof id === 'string' && session.prompts?.has(id)) {
+        const id = metaId(params, KEEPER_PROMPT_ID);
+        if (id !== undefined && session.prompts?.has(id)) {
           this.asked.delete(keeperId);
           this.answerHost(hostId, {
             error: {
@@ -306,11 +396,13 @@ export class AcpRelay {
         }
         this.prompted = true;
         session.turn = keeperId;
-        session.promptId = typeof id === 'string' ? id : undefined;
+        session.promptId = id;
         if (session.promptId !== undefined) {
           session.prompts ??= new Set();
           session.prompts.add(session.promptId);
         }
+        session.strayed = undefined;
+        session.owesTurn = false;
         session.finished = undefined;
         session.collectedBy = undefined;
         session.waiter = undefined;
@@ -341,7 +433,82 @@ export class AcpRelay {
       modes: session.modes,
       configOptions: session.configOptions,
       turn: session.turn !== undefined ? 'running' : session.finished ? 'finished' : 'idle',
+      ...(session.strayed || this.hasSteerLeft(sessionId)
+        ? {
+            steersLeft: true,
+          }
+        : {}),
+      ...steersOf(session),
     };
+  }
+
+  /** Whether the agent still owes an answer to a steer of an earlier host. */
+  private hasSteerLeft(sessionId: string | undefined): boolean {
+    for (const asked of this.asked.values()) {
+      if (
+        asked.method === STEERING_METHOD &&
+        asked.epoch !== this.epoch &&
+        sessionIdOf(asked.params) === sessionId
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** Answer this host once the agent has answered every steer an earlier one left. */
+  private awaitSteers(sessionId: string | undefined, hostId: Id): void {
+    const session = sessionId ? this.sessions.get(sessionId) : undefined;
+    if (!session) {
+      this.answerHost(hostId, {
+        result: {
+          strayed: false,
+        },
+      });
+      return;
+    }
+    if (session.turn !== undefined && session.claimedBy !== this.epoch) {
+      // The steer may wait for that turn, and the turn for an answer only a
+      // host that takes it is asked for: waiting here could last forever.
+      this.answerHost(hostId, {
+        error: {
+          code: -32602,
+          message: `Session ${sessionId} is still running a turn an earlier host started: collect it with resumeTurn() first.`,
+        },
+      });
+      return;
+    }
+    session.steersWaiter = {
+      epoch: this.epoch,
+      hostId,
+    };
+    this.answerSteers(sessionId, session);
+  }
+
+  private answerSteers(sessionId: string | undefined, session: SessionState): void {
+    const waiter = session.steersWaiter;
+    if (!waiter || !this.isLive(waiter.epoch) || this.hasSteerLeft(sessionId)) {
+      return;
+    }
+    session.steersWaiter = undefined;
+    if (session.strayed) {
+      // This host waits for the turn to stop, so it follows the session now, and
+      // is told whether the agent is at work. What the turn said while no host
+      // held the session is nobody's.
+      session.backlog = session.backlog.filter(
+        (raw) => !isTurnOutput(updateOf(parse(raw)?.params)?.sessionUpdate),
+      );
+      this.claim(sessionId, session, false);
+      if (session.statusLine !== undefined) {
+        this.send.toHost(session.statusLine);
+      }
+    }
+    this.answerHost(waiter.hostId, {
+      result: {
+        strayed: session.strayed === true,
+        ...steersOf(session),
+      },
+    });
   }
 
   /**
@@ -396,9 +563,16 @@ export class AcpRelay {
    */
   private claim(sessionId: string | undefined, session: SessionState, replayTurn: boolean): void {
     if (session.claimedBy === this.epoch) {
+      if (replayTurn && session.owesTurn) {
+        session.owesTurn = false;
+        for (const update of session.journal) {
+          this.send.toHost(update);
+        }
+      }
       return;
     }
     session.claimedBy = this.epoch;
+    session.owesTurn = !replayTurn;
     const missed = replayTurn ? session.journal : session.backlog;
     // A host that never saw the root's children announced — they were started
     // by an earlier turn — is told of them first, so it can place their
@@ -501,6 +675,45 @@ export class AcpRelay {
     if (this.isLive(asked.epoch)) {
       this.answerHost(asked.hostId, answer);
     }
+    if (asked.method === STEERING_METHOD) {
+      this.steerAnswered(asked, answer);
+    }
+  }
+
+  /**
+   * A steer may have started a turn of its own. No prompt waits on it, so
+   * nothing ends it but a cancel: its host's, or the keeper's when that is gone.
+   */
+  private steerAnswered(asked: Asked, answer: Answer): void {
+    const sessionId = sessionIdOf(asked.params);
+    const session = sessionId ? this.sessions.get(sessionId) : undefined;
+    if (!sessionId || !session) {
+      return;
+    }
+    const outcome = steerOutcome(answer);
+    const steerId = metaId(asked.params, KEEPER_STEER_ID);
+    if (steerId !== undefined) {
+      session.steers ??= new Map();
+      session.steers.set(steerId, outcome);
+    }
+    if (outcome === 'startedNewTurn') {
+      session.strayed = true;
+      if (!this.isLive(asked.epoch)) {
+        this.cancelTurn(sessionId);
+      }
+    }
+    this.answerSteers(sessionId, session);
+  }
+
+  private cancelTurn(sessionId: string): void {
+    this.send.toAgent(
+      line({
+        method: 'session/cancel',
+        params: {
+          sessionId,
+        },
+      }),
+    );
   }
 
   /** Keep what an answer says about the agent and its sessions; the session it names. */
@@ -600,7 +813,7 @@ export class AcpRelay {
     }
     const session = this.session(rootId);
     if (rootId === sessionId) {
-      this.track(session, params);
+      this.track(session, params, raw);
     }
     this.deliver(session, raw);
     const child = announcedChild(params);
@@ -626,11 +839,14 @@ export class AcpRelay {
     }
   }
 
-  /** Follow the mode and config option updates a session reports. */
-  private track(session: SessionState, params: unknown): void {
+  /** Follow the mode, config option and status updates a session reports. */
+  private track(session: SessionState, params: unknown, raw: string): void {
     const update = updateOf(params);
     if (!update) {
       return;
+    }
+    if (reportsStatus(update)) {
+      session.statusLine = raw;
     }
     if (update.sessionUpdate === 'current_mode_update' && isRecord(session.modes)) {
       session.modes = {

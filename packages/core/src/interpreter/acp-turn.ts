@@ -2,8 +2,10 @@ import type {
   AcpContentBlock,
   AcpSession,
   AcpTurnResult,
+  AcpTurnSteer,
   Context,
   ContextData,
+  ContextLayer,
   LLMResponse,
   RoundUsage,
   StepAcpAgent,
@@ -21,10 +23,12 @@ import {
 } from '@noetic-tools/types';
 import { ContextImpl } from '../runtime/context-impl';
 import { TURN_CUT_ABORT } from '../runtime/durable/parking';
+import { holdSteers } from '../runtime/steer-inbox';
 import { isRpcError, RpcFailure } from '../util/error-message';
 import { isHarnessClosing } from '../util/harness-internals';
 import { modelOf } from './acp-activity';
 import type { AcpEventBridge } from './acp-events';
+import { AcpSteers } from './acp-steers';
 import type { AcpToolRunner } from './acp-tools';
 import { mergeBridgedItems } from './acp-tools';
 import { trackUsage } from './message-helpers';
@@ -240,6 +244,23 @@ export interface TurnError {
 /** Why a shared session's prompt ends with its turn, whatever ended the turn. */
 const SHARED_TURN_STOPPED = 'the turn on the shared session ended';
 
+/**
+ * Hold the turn's steers while `run` does an ACP step: from before the agent can
+ * call a tool until its last call is over, so a model or an agent one of them runs
+ * takes none. `takesSteers` is false when a call further out has them.
+ */
+export async function holdingSteers<T>(
+  ctx: Context<ContextData>,
+  run: (takesSteers: boolean) => Promise<T>,
+): Promise<T> {
+  const hold = holdSteers(ctx, true);
+  try {
+    return await run(hold?.mayTake === true);
+  } finally {
+    hold?.release();
+  }
+}
+
 /** Announce the turn, able to name the step's tools and to stop the agent's subagents. */
 function beginTurn(
   bridge: AcpEventBridge,
@@ -300,6 +321,9 @@ export async function runTurn<TContext, I, O>(params: {
   /** Whether an earlier host started the agent. */
   isReattached: boolean;
   collectRequired: boolean;
+  layers: ContextLayer[] | undefined;
+  /** Whether the messages sent into the turn are this step's to take. */
+  takesSteers: boolean;
   bridge: AcpEventBridge;
   tools: AcpToolRunner | undefined;
   turnError: TurnError;
@@ -313,6 +337,15 @@ export async function runTurn<TContext, I, O>(params: {
 }): Promise<AcpTurnResult> {
   const { step, baseCtx, session, bridge, tools, turnError } = params;
   beginTurn(bridge, session, tools);
+  const steers = params.takesSteers
+    ? AcpSteers.open({
+        ctx: baseCtx,
+        layers: params.layers,
+        session,
+        bridge,
+      })
+    : undefined;
+  const onStart = (steer: AcpTurnSteer) => steers?.start(steer);
   let result: AcpTurnResult;
   let sent = false;
   try {
@@ -328,6 +361,7 @@ export async function runTurn<TContext, I, O>(params: {
         ? await session.resumeTurn({
             signal,
             promptId: params.collectId,
+            onStart,
           })
         : undefined;
     if (collected) {
@@ -357,9 +391,12 @@ export async function runTurn<TContext, I, O>(params: {
         content: params.content,
         promptId: params.promptId,
         signal,
+        onStart,
       });
     }
+    await steers?.finish();
   } catch (e) {
+    steers?.stop();
     bridge.withdrawChildStops();
     const failure = (sent ? sendFailure : setupFailure)({
       step,

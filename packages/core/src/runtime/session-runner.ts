@@ -474,6 +474,28 @@ export class SessionRunner {
     this.failBeforeStart(crypto.randomUUID(), err);
   }
 
+  /**
+   * The host set the messages aside (the thread's turn is parked or stuck, or
+   * another host has them): no turn starts, and once none is queued behind them,
+   * whoever is waiting gets what the last one came to.
+   */
+  private setAside(): void {
+    this.turnAbort = undefined;
+    this.status = {
+      kind: 'idle',
+    };
+    if (this.queue.size > 0) {
+      return;
+    }
+    if (this.lastError) {
+      this.rejectWaiters(this.lastError);
+      return;
+    }
+    if (this.lastResponse) {
+      this.resolveWaiters(this.lastResponse);
+    }
+  }
+
   private async runOneTurn(messages: QueuedMessage[], cassetteTaint = false): Promise<void> {
     const turnId = crypto.randomUUID();
     const startedAt = Date.now();
@@ -503,15 +525,7 @@ export class SessionRunner {
           : undefined,
       );
       if (prepared === undefined) {
-        // The host set these messages aside (the thread's turn is parked or stuck):
-        // no turn starts, and whoever is waiting keeps the answer they had.
-        this.turnAbort = undefined;
-        this.status = {
-          kind: 'idle',
-        };
-        if (this.lastResponse) {
-          this.resolveWaiters(this.lastResponse);
-        }
+        this.setAside();
         return;
       }
     } catch (err: unknown) {

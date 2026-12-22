@@ -164,6 +164,8 @@ export const StepLedgerEntrySchema = z.object({
       }),
     )
     .optional(),
+  /** Message ids of the steers the step, or one beneath it, took off the thread's queue. */
+  steers: z.array(z.string()).optional(),
   completedAt: z.string(),
   /**
    * The lease term of the harness that wrote the entry (spec 23 § One writer per
@@ -656,6 +658,8 @@ export class StepLedger {
   private readonly live = new LiveEntries();
   /** Connections used at each path this run, attached to the entry recorded there or above. */
   private readonly connectionNotes = new Map<string, StepLedgerConnectionUse[]>();
+  /** Steers taken at each path this run, attached likewise. */
+  private readonly steerNotes = new Map<string, Set<string>>();
   /** Sequence number the next recorded entry takes. */
   private seq: number;
   private readonly store?: StepLedgerStore;
@@ -999,6 +1003,15 @@ export class StepLedger {
     return this.replayable.values();
   }
 
+  /** Steers that the steps available to replay had taken. */
+  appliedSteers(): Set<string> {
+    return new Set(
+      [
+        ...this.replayable.values(),
+      ].flatMap((entry) => entry.steers ?? []),
+    );
+  }
+
   /** Receipts already admitted to named histories before the restart. */
   acceptedHistory(): Iterable<
     [
@@ -1111,7 +1124,10 @@ export class StepLedger {
       return false;
     }
     this.held?.assert();
-    const entry = this.withConnections(this.stamped(recorded, position), position);
+    const entry = this.withSteers(
+      this.withConnections(this.stamped(recorded, position), position),
+      position,
+    );
     const retain = this.hasUncarriedHistory(entry.path, entry);
     const place = this.resultPlaceOf(position, entry.stepId);
     if (place !== undefined) {
@@ -1398,6 +1414,32 @@ export class StepLedger {
     this.connectionNotes.set(path, notes);
   }
 
+  /** Notes that the step at `path` took a steer; carried as {@link noteConnection}'s are. */
+  noteSteer(path: string, messageId: string): void {
+    const notes = this.steerNotes.get(path) ?? new Set();
+    this.steerNotes.set(path, notes.add(messageId));
+  }
+
+  /** Takes back every {@link noteSteer} of a steer that is queued again. */
+  forgetSteer(messageId: string): void {
+    for (const notes of this.steerNotes.values()) {
+      notes.delete(messageId);
+    }
+  }
+
+  /** Every steer this run applied or dropped, those of replayed steps included. */
+  takenSteers(): string[] {
+    return [
+      ...new Set(
+        [
+          ...this.steerNotes.values(),
+        ].flatMap((ids) => [
+          ...ids,
+        ]),
+      ),
+    ];
+  }
+
   /** Every replayable entry that used a connection, in recording order. */
   connectionUses(): StepLedgerConnectionUses[] {
     const found: StepLedgerConnectionUses[] = [];
@@ -1472,6 +1514,27 @@ export class StepLedger {
       ...entry,
       connections: uses,
     };
+  }
+
+  /** `entry` naming every steer taken at its path or beneath it. */
+  private withSteers(entry: StepLedgerEntry, position: string): StepLedgerEntry {
+    const steers = [
+      ...this.steerNotes,
+    ].flatMap(([path, ids]) =>
+      path === entry.path || path === position || isBeneath(path, position)
+        ? [
+            ...ids,
+          ]
+        : [],
+    );
+    return steers.length === 0
+      ? entry
+      : {
+          ...entry,
+          steers: [
+            ...new Set(steers),
+          ],
+        };
   }
 
   private hasUncarriedHistory(path: string, cover?: StepLedgerEntry): boolean {

@@ -18,6 +18,8 @@ import type * as OpenRouterAgent from '@openrouter/agent';
 import type { OpenRouter } from '@openrouter/agent';
 import { extractOutputItems, itemsToInput } from '../adapters/openrouter';
 import { drainsOf } from '../runtime/drain';
+import type { SteerInbox } from '../runtime/steer-inbox';
+import { holdSteers, openSteerInbox } from '../runtime/steer-inbox';
 import type { CallSpanCollector } from './call-span-collector';
 import type { CallSpend } from './call-spend';
 import type { ModelItemEvents } from './model-item-events';
@@ -31,8 +33,6 @@ import { dispatchRound } from './model-stream';
 import { hasFunctionCalls, replayOutput, runToolRound } from './model-tool-round';
 import { RoundCassette } from './round-cassette';
 import type { Spend } from './spend';
-import type { SteerInbox } from './steer-inbox';
-import { openSteerInbox } from './steer-inbox';
 
 //#region Types
 
@@ -146,7 +146,8 @@ export class ModelLoop {
   private readonly conversationInput: ConversationInput;
   private readonly allItems: Item[] = [];
   private readonly journal: ReturnType<typeof openRoundJournal>;
-  private readonly steers: SteerInbox | undefined;
+  /** Undefined when the turn's steers are not this call's to take. */
+  private steers: SteerInbox | undefined;
   private readonly cassette: RoundCassette | undefined;
   /** In a named context, the ids of replayed items already shown on the item stream. */
   private readonly restaged: Set<string> | undefined;
@@ -191,6 +192,18 @@ export class ModelLoop {
   }
 
   async run(): Promise<LLMResponse> {
+    const hold = holdSteers(this.opts.request.ctx);
+    if (!hold?.mayTake) {
+      this.steers = undefined;
+    }
+    try {
+      return await this.runRounds();
+    } finally {
+      hold?.release();
+    }
+  }
+
+  private async runRounds(): Promise<LLMResponse> {
     const { request, roundLedger, itemSchemas, spend } = this.opts;
     while (!request.signal?.aborted) {
       const replayed = roundLedger?.take(this.round, itemSchemas);

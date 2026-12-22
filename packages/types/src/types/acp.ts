@@ -545,6 +545,38 @@ export interface AcpPromptOptions {
   signal?: AbortSignal;
   /** The keeper's identity for this prompt when a host may need to collect it later. */
   promptId?: string;
+  /**
+   * Called when the prompt has been sent, after any turn queued before it, with
+   * a `steer` for this turn alone. On a session several callers prompt,
+   * {@link AcpSession.steer} reaches whichever turn is running.
+   */
+  onStart?: (steer: AcpTurnSteer) => void;
+}
+
+/** @public {@link AcpSession.steer} for one turn; once that turn is over it sends nothing. */
+export type AcpTurnSteer = (opts: AcpSteerOptions) => Promise<AcpSteerResult>;
+
+/** @public Input for {@link AcpSession.steer}. */
+export interface AcpSteerOptions {
+  /** Content blocks, held to the same `promptCapabilities` as {@link AcpPromptOptions.content}. */
+  content: ReadonlyArray<acp.ContentBlock>;
+  /**
+   * The keeper's identity for this message. On a reattached session, call
+   * `resumeTurn()` and steer again with it, during that turn or after it, to
+   * learn what became of the message an earlier host sent; one its turn took
+   * is not sent twice.
+   */
+  steerId?: string;
+}
+
+/** @public What became of a message given to {@link AcpSession.steer}. */
+export interface AcpSteerResult {
+  /**
+   * `true`: the running turn took the message, and the `prompt()` that runs it
+   * collects what follows. `false`: no turn took it, and none is running on it;
+   * send it with `prompt()`.
+   */
+  taken: boolean;
 }
 
 /**
@@ -632,6 +664,18 @@ export interface AcpSession {
   readonly availableCommands: ReadonlyArray<acp.AvailableCommand>;
   /** Run one prompt turn to completion. */
   prompt(opts: AcpPromptOptions): Promise<AcpTurnResult>;
+  /** Whether the agent advertised, on `initialize`, that a running turn can be steered. */
+  readonly steerable?: boolean;
+  /**
+   * Put a message into the turn that is running, at once: it does not wait
+   * behind queued prompts. The `prompt()` (or `resumeTurn()`) in flight stays
+   * the one request that collects the turn. Resolves `taken: false`, and the
+   * message is the caller's to send as a prompt, when the agent cannot be
+   * steered, no turn is in flight, or the turn ended first. Rejects on a
+   * transport or agent error, when the agent may have received the message.
+   * Absent where the session has no way to steer.
+   */
+  steer?(opts: AcpSteerOptions): Promise<AcpSteerResult>;
   /** Send `session/cancel` for an in-flight turn. */
   cancel(): Promise<void>;
   /**
@@ -733,6 +777,12 @@ export interface AcpResumeTurnOptions {
   signal?: AbortSignal;
   /** Collect this prompt only. Returning no result certifies it was never accepted. */
   promptId?: string;
+  /**
+   * As {@link AcpPromptOptions.onStart}. With the turn already over, its `steer`
+   * sends nothing new: it says what became of an earlier host's messages. Not
+   * called when there was no turn to collect.
+   */
+  onStart?: (steer: AcpTurnSteer) => void;
 }
 
 /** @public Options handed to {@link AcpAgent.connect}. */

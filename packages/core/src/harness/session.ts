@@ -11,6 +11,7 @@ import { PARK_REASON } from '../runtime/durable/parking';
 import type { HeldCalls } from '../runtime/held-calls';
 import type { ParkResult } from '../runtime/session-runner';
 import { SessionRunner } from '../runtime/session-runner';
+import { bindSessionQueue, steerInConversation, steerItems } from '../runtime/steer-inbox';
 import type { ConnectionGate } from './connection-gate';
 import type {
   CassetteManager,
@@ -43,11 +44,10 @@ import type {
 } from './deps/types';
 import { savedItemIds } from './model-rounds';
 import type { ParkWatchers } from './park-watchers';
-import { bindSessionQueue, steerInConversation, steerItems } from './steer-inbox';
 import type { StoredFlows, TurnFlow } from './stored-flows';
 import { isRebuildFailure } from './stored-flows';
 import type { StoredTurnRecord, ThreadRecord } from './thread-record';
-import { isSameDelivery } from './thread-record';
+import { isSameDelivery, takenSteersOf } from './thread-record';
 import type { TurnCuts } from './turn-cuts';
 
 //#region Session types and queue
@@ -331,7 +331,7 @@ async function openTurn({
     const resumeId = delivered[0]?.resumeId;
     // Kept messages leave storage under a guard, so they are only checked where it can guard.
     const checked = !delivered[0]?.kept || host.leaseOptions?.storage.swapGuarded !== undefined;
-    const messages =
+    const fresh =
       record && lease && checked && resumeId === undefined
         ? await freshDelivery({
             session,
@@ -340,6 +340,7 @@ async function openTurn({
             agentName: host.agentName,
           })
         : delivered;
+    const messages = await withoutOthersSteers(session, fresh);
     if (messages.length === 0) {
       return undefined;
     }
@@ -570,6 +571,72 @@ export async function answerRecorded({
   );
 }
 
+/**
+ * `messages` without the stored steers that are no longer this delivery's to run,
+ * which are taken off the queue behind it as well. One gone from the record was
+ * applied, by a harness that replaced this one (spec 23 § Cut turns). One the turn
+ * on record had taken stays with that turn, as does one delivered here while a
+ * replaced harness's turn is unfinished: resuming it puts them back.
+ */
+async function withoutOthersSteers(
+  session: Session,
+  messages: readonly QueuedMessage[],
+): Promise<readonly QueuedMessage[]> {
+  const { record, lease } = session;
+  const { queue } = session.runner;
+  const waiting = queue.peekAll().filter((message) => message.stored);
+  if (!record || (waiting.length === 0 && !messages.some((message) => message.stored))) {
+    return messages;
+  }
+  const saved = await record.stored();
+  if (!saved) {
+    return messages;
+  }
+  // The turn that takes one back from the record runs it with its own options.
+  const leave = (message: QueuedMessage) => {
+    if (saved.steers?.some((steer) => steer.id === message.id)) {
+      session.keptOptions.set(message.id, message.options);
+    }
+  };
+  for (const message of waiting) {
+    if (await isLeftToRecord(message, saved)) {
+      queue.take((queued) => queued === message);
+      leave(message);
+    }
+  }
+  const isCutShort = lease !== undefined && isUnfinished(saved.turn);
+  const ours: QueuedMessage[] = [];
+  for (const message of messages) {
+    if (await isLeftToRecord(message, saved, isCutShort)) {
+      leave(message);
+      continue;
+    }
+    ours.push(message);
+  }
+  return ours;
+}
+
+/** A thread's record as read. */
+type SavedSession = NonNullable<Awaited<ReturnType<ThreadRecord['stored']>>>;
+
+/** Whether a turn on record was cut off, with nothing to say it stopped or waits. */
+function isUnfinished(turn: StoredTurnRecord | undefined): boolean {
+  return turn !== undefined && !turn.stopped && !turn.parked && !turn.stuck;
+}
+
+/** Whether storage took `message` and it is gone from there, or stays with the turn there. */
+async function isLeftToRecord(
+  message: QueuedMessage,
+  { steers, turn }: SavedSession,
+  isWithTurn = false,
+): Promise<boolean> {
+  if (!(await message.stored)) {
+    return false;
+  }
+  const isKept = steers?.some((steer) => steer.id === message.id) === true;
+  return !isKept || isWithTurn || turn?.takenSteers?.includes(message.id) === true;
+}
+
 /** A queued retry may have finished elsewhere while this runner waited for its lease. */
 async function freshDelivery({
   session,
@@ -632,11 +699,18 @@ async function keepHistory({
   answer?: string;
 }): Promise<void> {
   const { record } = session;
-  const { threadId } = session.runner;
+  const { threadId, queue } = session.runner;
+  // A resumed turn re-queues the steers its last run kept. One a replayed step
+  // applied is in the conversation, and must not run again as the next turn.
+  const applied = new Set(ctx.itemLog.items.map((item) => ('id' in item ? item.id : undefined)));
+  queue.take(
+    (message) =>
+      isSteer(message) && steerInConversation(steerItems(message), (id) => applied.has(id)),
+  );
   if (record) {
     await record.end(ctx, {
       history: ctx.itemLog.items,
-      queuedIds: session.runner.queue.peekAll().map((message) => message.id),
+      queuedIds: queue.peekAll().map((message) => message.id),
       answer,
     });
     host.cuts?.forget(threadId);
@@ -1245,7 +1319,7 @@ async function closeCancelledTurn(
   ctx: Context,
 ): Promise<void> {
   await host.connections.release(ctx.id);
-  await session.record?.dropCancelledRun(ctx.id);
+  await session.record?.dropCancelledRun(ctx.id, takenSteersOf(ctx));
   await wakeKept(session, {
     cancelled: ctx,
     options: session.turnOptions,
@@ -1513,14 +1587,16 @@ async function beginStoredTurn({
   }
   for (const message of kept) {
     session.keptOptions.delete(message.id);
-    if (!session.runner.queue.peekAll().some((queued) => queued.id === message.id)) {
-      session.runner.queue.enqueue(message);
-    }
   }
+  session.runner.queue.requeue(kept);
   const saved = removed.length > 0 && ctx instanceof ContextImpl ? savedItemIds(ctx) : undefined;
+  const applied = ctx instanceof ContextImpl ? ctx.ledger?.appliedSteers() : undefined;
   // Told only once the record no longer holds them.
   for (const steer of removed) {
-    if (saved && steerInConversation(steerItems(steer), (id) => saved.has(id))) {
+    if (
+      applied?.has(steer.id) ||
+      (saved && steerInConversation(steerItems(steer), (id) => saved.has(id)))
+    ) {
       continue;
     }
     tellSteerDropped(session, host.agentName, steer.id);
@@ -1580,6 +1656,7 @@ async function splitKeptMessages({
     }
     kept.push({
       ...steer,
+      stored: Promise.resolve(true),
       options: options ?? steer.options,
     });
   }

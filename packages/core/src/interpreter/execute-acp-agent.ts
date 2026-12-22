@@ -64,7 +64,7 @@ import {
   prepareTranscript,
   selectTranscript,
 } from './acp-transcript';
-import { mayMove, neverSent, stepFailure } from './acp-turn';
+import { holdingSteers, mayMove, neverSent, stepFailure } from './acp-turn';
 import { AcpTurnHost } from './acp-turn-host';
 import { resolveLazy } from './action-tools';
 import { appendUserInput } from './context-assembly';
@@ -189,18 +189,21 @@ export async function executeAcpAgent<TContext, I, O>(
   // taking it and before the agent got it is not asked again (spec 27
   // § Questions the agent asks). A step cut off with its host never gets here.
   try {
-    const output = await runAcpStep({
-      step,
-      input,
-      ctx: acpCtx,
-      agent,
-      questions,
-      scope: {
-        ...scope,
-        stepCtx: acpCtx,
-      },
-      resolved,
-    });
+    const output = await holdingSteers(baseCtx, (takesSteers) =>
+      runAcpStep({
+        step,
+        input,
+        ctx: acpCtx,
+        agent,
+        questions,
+        takesSteers,
+        scope: {
+          ...scope,
+          stepCtx: acpCtx,
+        },
+        resolved,
+      }),
+    );
     recording?.settle();
     await questions.release().catch(() => undefined);
     recording?.save(output);
@@ -221,6 +224,7 @@ interface AcpStepRun<TContext, I, O> {
   ctx: Context<TContext>;
   agent: AcpAgent;
   questions: QuestionAsker;
+  takesSteers: boolean;
   scope: StepKindScope<TContext>;
   /** The step's settings, when a cassette needed them before the run. */
   resolved?: ResolvedAcpRequest;
@@ -432,7 +436,7 @@ function callsOf(
 
 /** Take the step's turns on one session: a kept one, one an earlier host left, or a new one. */
 async function runOnSession<TContext, I, O>(
-  { step, ctx, agent, questions, scope }: AcpStepRun<TContext, I, O>,
+  { step, ctx, agent, questions, takesSteers, scope }: AcpStepRun<TContext, I, O>,
   prepared: Awaited<ReturnType<typeof prepareAcpStep<TContext, I, O>>>,
   progress: PromptProgress,
   recorded: AcpSessionRecord | undefined,
@@ -582,6 +586,7 @@ async function runOnSession<TContext, I, O>(
     step,
     baseCtx,
     layers,
+    takesSteers,
     bridge,
     resolution,
     turnHost,

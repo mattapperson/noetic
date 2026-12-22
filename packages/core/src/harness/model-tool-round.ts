@@ -48,6 +48,7 @@ import {
   noticeHeld,
   waitOnHeldCalls,
 } from '../runtime/held-calls';
+import type { SteerInbox } from '../runtime/steer-inbox';
 import { createToolResultItem, executeToolCall } from '../runtime/tool-call';
 import type { ApprovalOutcome, ToolCallResult } from '../runtime/tool-call-result';
 import { emitToolUi } from '../runtime/tool-ui';
@@ -55,7 +56,6 @@ import { findTool } from '../util/tool-name';
 import type { CallSpanCollector } from './call-span-collector';
 import type { PreparedModelRequest } from './model-request';
 import type { CallLedger } from './model-rounds';
-import type { SteerInbox } from './steer-inbox';
 
 //#region Types
 

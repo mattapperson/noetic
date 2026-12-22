@@ -12,10 +12,10 @@ import { inParallel } from '../../src/builders/control-flow-builders';
 import { callModel, runCode } from '../../src/builders/step-builders';
 import { tool } from '../../src/builders/tool-builder';
 import { AgentHarness } from '../../src/harness/agent-harness';
-import { bindSessionQueue } from '../../src/harness/steer-inbox';
 import { createStepLedgerStore } from '../../src/runtime/durable/step-ledger';
 import { createInMemoryStorage } from '../../src/runtime/in-memory-storage';
 import { MessageQueue } from '../../src/runtime/message-queue';
+import { bindSessionQueue } from '../../src/runtime/steer-inbox';
 import type { FakeOpenRouter } from '../_helpers';
 import { assistantMessage, sleep, startFakeOpenRouter } from '../_helpers';
 

@@ -7,7 +7,7 @@
 
 import { describe, expect, it } from 'bun:test';
 import { spawn } from 'node:child_process';
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -16,6 +16,7 @@ import { createLocalSubprocessAdapter } from '../../platform-node/src/local-subp
 import { customAcpAgent } from '../src/agents';
 import { LineSplitter } from '../src/keeper/protocol';
 import { fileStorage } from './fixtures/file-storage';
+import { threadHarness } from './fixtures/thread-harness';
 
 const POSIX = process.platform !== 'win32';
 const HOST = fileURLToPath(new URL('./fixtures/keeper-durable-host.ts', import.meta.url));
@@ -118,6 +119,70 @@ describe.skipIf(!POSIX)('a durable run whose host dies mid-turn', () => {
         force: true,
       });
       rmSync(`${dir}.pids`, {
+        force: true,
+      });
+    }
+  }, 30e3);
+});
+
+describe.skipIf(!POSIX)('a thread whose host dies after its agent took a message', () => {
+  it('goes on with the message in that turn, and never sends it again', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'noetic-kept-steer-'));
+    const log = `${dir}.log`;
+    const received = () => (existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n') : []);
+    const first = spawn(
+      process.execPath,
+      [
+        fileURLToPath(new URL('./fixtures/keeper-thread-host.ts', import.meta.url)),
+        dir,
+      ],
+      {
+        stdio: 'inherit',
+      },
+    );
+    try {
+      for (let i = 0; i < 400 && !received().includes('steer LEFT'); i += 1) {
+        await Bun.sleep(25);
+      }
+      expect(received()).toEqual([
+        'prompt',
+        'steer LEFT',
+      ]);
+      // The answer reaches the host; the thread's record still holds the message.
+      await Bun.sleep(300);
+      const exited = new Promise((resolve) => first.once('exit', resolve));
+      first.kill('SIGKILL');
+      await exited;
+
+      const harness = threadHarness(dir, async () => ({
+        decision: 'allow',
+      }));
+      await harness.execute('go', {
+        threadId: 't',
+        messageId: 'go',
+      });
+      const answer = await harness.getAgentResponse({
+        threadId: 't',
+      });
+      expect(answer.text).toBe('one LEFTtwo');
+      const said = JSON.stringify(
+        answer.items.filter((item) => 'role' in item && item.role === 'user'),
+      );
+      expect(said.split('LEFT').length - 1).toBe(1);
+      // Nothing more runs: the message is not the thread's next turn.
+      await Bun.sleep(200);
+      expect(received()).toEqual([
+        'prompt',
+        'steer LEFT',
+      ]);
+      await harness.close();
+    } finally {
+      first.kill('SIGKILL');
+      rmSync(dir, {
+        recursive: true,
+        force: true,
+      });
+      rmSync(log, {
         force: true,
       });
     }

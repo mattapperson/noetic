@@ -26,6 +26,7 @@ import type { LedgerFence } from '../runtime/durable/step-ledger';
 import { uncancelledGuard } from '../runtime/durable/turn-lease';
 import type { ParkResult, TurnUsage } from '../runtime/session-runner';
 import type { QueuedMessage, TurnRestoreOptions } from './deps/runtime';
+import { isSteer } from './deps/runtime';
 
 //#region Types
 
@@ -94,6 +95,8 @@ export class ThreadRecord {
   private queue: Promise<unknown> = Promise.resolve();
   /** The lease the turn in flight runs under, when storage can compare-and-set. */
   private fence: LedgerFence | undefined;
+  /** Kept steers this harness has seen. Another harness may keep more meanwhile. */
+  private readonly seenSteers = new Set<string>();
 
   constructor(
     private readonly host: ThreadRecordHost,
@@ -128,8 +131,8 @@ export class ThreadRecord {
   }
 
   /** Replace the stored history (`seedSessionHistory`). */
-  seed(items: ReadonlyArray<Item>): Promise<void> {
-    return this.run(() =>
+  async seed(items: ReadonlyArray<Item>): Promise<void> {
+    await this.run(() =>
       this.write((record) =>
         isPeer(record)
           ? undefined
@@ -210,6 +213,7 @@ export class ThreadRecord {
       if (executionId === undefined) {
         await this.dropTurn(turn.executionId, {
           fence: this.fence,
+          taken: [],
         });
       }
       return undefined;
@@ -230,17 +234,22 @@ export class ThreadRecord {
       this.dropTurn(executionId, {
         fence,
         parked: true,
+        taken: [],
       }),
     );
   }
 
-  /** Remove the exact run whose durable cancellation the runner found on wake. */
-  dropCancelledRun(executionId: string): Promise<void> {
+  /**
+   * Remove the exact run whose durable cancellation the runner found on wake, and
+   * the steers it had `taken`: they were for that run.
+   */
+  dropCancelledRun(executionId: string, taken: ReadonlyArray<string> = []): Promise<void> {
     const fence = this.fence;
     return this.run(() =>
       this.dropTurn(executionId, {
         fence,
         guard: fence?.writeGuard?.(executionId, true),
+        taken,
       }),
     );
   }
@@ -251,10 +260,13 @@ export class ThreadRecord {
       fence,
       parked,
       guard,
+      taken,
     }: {
       fence?: LedgerFence;
       parked?: boolean;
       guard?: StorageGuard;
+      /** The run is given up, with these steers and those its record says it took. */
+      taken?: ReadonlyArray<string>;
     },
   ): Promise<void> {
     await fence?.verify();
@@ -270,6 +282,9 @@ export class ThreadRecord {
       }
       return {
         ...withoutTurn(current),
+        ...(taken && {
+          steers: steersWithout(current, taken),
+        }),
         ...finishInvocation(current, 'withdrawn'),
         ...(fence && {
           term: fence.term,
@@ -288,12 +303,22 @@ export class ThreadRecord {
     }
   }
 
-  /** Keep a steer sent into the running turn, so a resumed turn still applies it. */
-  async keepSteer(message: QueuedMessage): Promise<void> {
-    if (message.deliveryMode !== 'between-rounds' && message.deliveryMode !== 'next-item') {
-      return;
+  /**
+   * Keep a steer sent into the running turn, so a resumed turn still applies it.
+   * Resolves whether storage took it.
+   */
+  async keepSteer(message: QueuedMessage): Promise<boolean> {
+    if (!isSteer(message)) {
+      return false;
     }
-    await this.keepQueued(message);
+    this.seenSteers.add(message.id);
+    return this.run(() =>
+      this.write((record) =>
+        withQueued(record, [
+          message,
+        ]),
+      ),
+    );
   }
 
   /**
@@ -305,6 +330,8 @@ export class ThreadRecord {
     if (message.deliveryMode === 'interrupt') {
       return false;
     }
+    // Out of this harness's hands until a turn reads it back.
+    this.seenSteers.delete(message.id);
     const keep = (record: SessionRecord): SessionRecord =>
       withQueued(record, [
         message,
@@ -332,7 +359,11 @@ export class ThreadRecord {
       if (idle && (record?.turn || isPeer(record))) {
         return [];
       }
-      return (record?.steers ?? []).map((steer) => ({
+      const kept = record?.steers ?? [];
+      for (const { id } of idle ? [] : kept) {
+        this.seenSteers.add(id);
+      }
+      return kept.map((steer) => ({
         id: steer.id,
         input: this.parseInput(steer.input),
         deliveryMode: steer.deliveryMode,
@@ -429,6 +460,7 @@ export class ThreadRecord {
             ...record,
             turn: {
               ...record.turn,
+              ...takenBy(ctx, record.turn),
               stuck,
             },
           }
@@ -482,6 +514,7 @@ export class ThreadRecord {
         ? {
             ...withoutTurn(record),
             ...finishInvocation(record, 'withdrawn'),
+            steers: steersWithout(record, []),
           }
         : undefined;
     });
@@ -505,6 +538,9 @@ export class ThreadRecord {
       isAnswered: boolean;
     },
   ): Promise<void> {
+    for (const { id } of queued) {
+      this.seenSteers.delete(id);
+    }
     return this.updateHeld(
       ctx,
       (record) => {
@@ -519,6 +555,7 @@ export class ThreadRecord {
           ...updateInvocation(record, usageOf(ctx)),
           turn: {
             ...withoutCut(record.turn),
+            ...takenBy(ctx, record.turn),
             ...(isAnswered
               ? {
                   answerReady: true,
@@ -560,6 +597,7 @@ export class ThreadRecord {
             ...updateInvocation(record, usageOf(ctx)),
             turn: {
               ...record.turn,
+              ...takenBy(ctx, record.turn),
               cut,
             },
           }
@@ -578,6 +616,7 @@ export class ThreadRecord {
             ...record,
             turn: {
               ...withoutCut(record.turn),
+              ...takenBy(ctx, record.turn),
               stopped: {
                 at,
                 reason,
@@ -680,7 +719,8 @@ export class ThreadRecord {
 
   /**
    * The turn on `ctx` finished: store the history it left and drop its checkpoint.
-   * Only steers still queued are kept; the rest were applied or dropped.
+   * Only steers still queued are kept; the rest were applied or dropped. So is one
+   * a replaced harness kept meanwhile, which this one never saw.
    */
   async end(
     ctx: Context,
@@ -730,7 +770,9 @@ export class ThreadRecord {
             ...(namespaceItems && {
               namespaceItems,
             }),
-            steers: record.steers?.filter((steer) => queuedIds.includes(steer.id)),
+            steers: record.steers?.filter(
+              ({ id }) => queuedIds.includes(id) || !this.seenSteers.has(id),
+            ),
             items: [
               ...history,
             ],
@@ -880,8 +922,8 @@ export class ThreadRecord {
     return this.run(async () => (await this.load())?.usage ?? EMPTY_USAGE);
   }
 
-  private update(change: (record: SessionRecord) => SessionRecord): Promise<void> {
-    return this.run(() => this.write(change));
+  private async update(change: (record: SessionRecord) => SessionRecord): Promise<void> {
+    await this.run(() => this.write(change));
   }
 
   /**
@@ -950,19 +992,23 @@ export class ThreadRecord {
     });
   }
 
-  /** Read-modify-write the stored record, best-effort. Call only from inside `run`. */
+  /**
+   * Read-modify-write the stored record, best-effort. Resolves whether it was
+   * written. Call only from inside `run`.
+   */
   private async write(
     change: (record: SessionRecord) => SessionRecord | undefined,
     opts?: CommitOptions,
-  ): Promise<void> {
+  ): Promise<boolean> {
     try {
-      await this.commit(change, opts);
+      return await this.commit(change, opts);
     } catch (error) {
       // Same rule as checkpoints: losing the record costs resumability, not the turn.
       console.warn(
         `AgentHarness: failed to persist session "${this.threadId}":`,
         error instanceof Error ? error.message : String(error),
       );
+      return false;
     }
   }
 
@@ -1147,8 +1193,10 @@ function begunTurn(
 ): NonNullable<SessionRecord['turn']> {
   const same = prior?.executionId === ctx.id ? prior : undefined;
   // Kept until the turn ends, even when it resumes under a new execution (its
-  // checkpoint was not written): how often it was cut counts toward giving up.
-  const cut = same || (prior && isSameList(prior.messageIds, messageIds)) ? prior?.cut : undefined;
+  // checkpoint was not written): how often it was cut counts toward giving up, and
+  // the steers it had taken go with it then.
+  const { cut, takenSteers } =
+    same || (prior && isSameList(prior.messageIds, messageIds)) ? (prior ?? {}) : {};
   return {
     executionId: ctx.id,
     invocationId: same?.invocationId,
@@ -1178,6 +1226,9 @@ function begunTurn(
       : {
           cut,
         }),
+    ...(takenSteers && {
+      takenSteers,
+    }),
     // Kept until the turn ends: a host that dies part way through going on
     // must not find the same step stuck again.
     ...(same?.accept === undefined
@@ -1223,6 +1274,37 @@ function withoutTurn(record: SessionRecord): SessionRecord {
   const { turn, ...rest } = record;
   void turn;
   return rest;
+}
+
+/** The steers the turn on `ctx` has taken, in this run or an earlier one, for its record. */
+function takenBy(
+  ctx: Context,
+  turn: NonNullable<SessionRecord['turn']>,
+): Pick<NonNullable<SessionRecord['turn']>, 'takenSteers'> {
+  const takenSteers = [
+    ...new Set([
+      ...(turn.takenSteers ?? []),
+      ...takenSteersOf(ctx),
+    ]),
+  ];
+  return takenSteers.length === 0
+    ? {}
+    : {
+        takenSteers,
+      };
+}
+
+/** @internal Ids of the steers the turn on `ctx` applied or dropped. */
+export function takenSteersOf(ctx: Context): string[] {
+  return ctx instanceof ContextImpl ? (ctx.ledger?.takenSteers() ?? []) : [];
+}
+
+/** The kept steers, without those the turn on record had taken: it is being given up. */
+function steersWithout(
+  { steers, turn }: SessionRecord,
+  taken: ReadonlyArray<string>,
+): SessionRecord['steers'] {
+  return steers?.filter(({ id }) => !taken.includes(id) && !turn?.takenSteers?.includes(id));
 }
 
 function withQueued(record: SessionRecord, messages: readonly QueuedMessage[]): SessionRecord {

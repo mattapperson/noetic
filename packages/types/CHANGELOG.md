@@ -1,3 +1,7 @@
+## @noetic-tools/types-v3.19.0-next.34 (2026-12-22)
+
+* fix: keep kept ACP sessions, redelivered messages and left-behind agents right after an abort or cra ([ab907f7](https://github.com/mattapperson/noetic/commit/ab907f7)), closes [#215](https://github.com/mattapperson/noetic/issues/215) [#211](https://github.com/mattapperson/noetic/issues/211) [#213](https://github.com/mattapperson/noetic/issues/213) [#211](https://github.com/mattapperson/noetic/issues/211) [#213](https://github.com/mattapperson/noetic/issues/213)
+
 ## @noetic-tools/types-v3.19.0-next.33 (2026-12-22)
 
 * feat(core): keep a parallel task graph open while its failed paths wait for a decision (#212) ([612f90b](https://github.com/mattapperson/noetic/commit/612f90b)), closes [#212](https://github.com/mattapperson/noetic/issues/212) [#197](https://github.com/mattapperson/noetic/issues/197)

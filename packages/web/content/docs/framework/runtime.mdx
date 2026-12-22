@@ -346,7 +346,7 @@ A model call offers queued steers at four points: when the stream finishes an ou
 
 To change when a steer lands, give a context layer an `onSteer` hook. It can apply a steer sooner (before a tool call, skipping the rest of the round), hold it longer, rewrite it, or drop it. See [Custom Layers](/docs/framework/context-layers/custom-layers#steering-a-running-turn-with-onsteer).
 
-Steers reach model calls on the session's own context. A `spawn` child takes them only with `steers: 'forward'`. With durability on, a turn resumed on a new harness still applies the steers it had been sent; see [Durability](/docs/framework/durability#sessions).
+A running [ACP step](/docs/framework/acp-agents#messages-while-the-agent-works) takes steers too: they go into the agent's own turn. Steers reach model calls on the session's own context. A `spawn` child takes them only with `steers: 'forward'`. With durability on, a turn resumed on a new harness still applies the steers it had been sent; see [Durability](/docs/framework/durability#sessions).
 
 ### HarnessResponse
 
@@ -381,7 +381,8 @@ Framework events emitted during execution:
 | `{name}:steer_pending` | A steer is waiting for the round's tool calls to finish. Emitted once per steer. Data: `{ messageId, waitingOn }`. |
 | `{name}:flow_rebuild_failed` | A stored turn began on this harness's flow because the [JSON workflow it began under](/docs/framework/durability#stored-workflows) could not be rebuilt. Data: `{ threadId, executionId, version, reason, message }`. |
 | `{name}:steer_dropped` | A layer dropped a steer, or a turn started with `keptSteers: 'drop'` removed an unapplied steer from its stored record. The record event follows a successful write. Data: `{ messageId, point }` from a layer, `{ messageId, reason: 'kept_steers' }` from the record. |
-| `{name}:inbox_injected` | Steers were added before a model call. Data: `{ round, count, messageIds }`. |
+| `{name}:steer_not_taken` | A running ACP agent did not take a steer. The message stays queued: a later step of the turn may take it, and it runs as the next turn otherwise. Data: `{ stepId, messageId, error? }`. |
+| `{name}:inbox_injected` | Steers were added before a model call, or taken by a running ACP agent (then without `round`). Data: `{ round, count, messageIds }`. |
 | `{name}:model_call_steered` | A steer stopped the round's stream at an item boundary. Data: `{ round, itemCount }`. |
 | `{name}:step_started` | Before each step executes. |
 | `{name}:step_completed` | After each step completes. |

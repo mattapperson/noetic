@@ -21,6 +21,8 @@ export interface QueuedMessage {
   readonly deliveryMode: DeliveryMode;
   readonly options: ExecuteOptions;
   readonly enqueuedAt: number;
+  /** For a steer sent into a durable turn: whether the thread's record holds it. */
+  readonly stored?: Promise<boolean>;
 }
 
 /** @internal Context field that lets a model call find its session's steers. */
@@ -103,6 +105,17 @@ export class MessageQueue {
 
   prepend(message: QueuedMessage): void {
     this.items.unshift(message);
+    this.notify();
+  }
+
+  /** Queue messages kept in storage: ahead of those sent since, behind an interrupt. */
+  requeue(messages: ReadonlyArray<QueuedMessage>): void {
+    const missing = messages.filter(({ id }) => !this.items.some((queued) => queued.id === id));
+    if (missing.length === 0) {
+      return;
+    }
+    const start = this.items.findIndex(({ deliveryMode }) => deliveryMode !== 'interrupt');
+    this.items.splice(start === -1 ? this.items.length : start, 0, ...missing);
     this.notify();
   }
 
