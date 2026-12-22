@@ -472,7 +472,7 @@ tool<I, O>({
   inputJsonSchema?: Record<string, unknown>;  // explicit fallback/override after Zod and StandardJSONSchemaV1
   execute: (args: I, toolCtx: ToolExecutionContext) => Promise<O>;
   needsApproval?: boolean;                // harness approveToolCall decides each call (see Tool approval)
-  toModelOutput?: (result: O, args: I) => string | ReadonlyArray<InputContentPart>; // what the model gets instead of the JSON text, e.g. an input_image
+  toModelOutput?: (result: O, args: I) => ToolModelOutput; // what the model gets instead of the JSON text, e.g. an input_image
   context?: ToolContextDeclaration;
   ui?: ToolUiDeclaration<I, O>;           // call/progress/result/error render fns (generative UI)
   itemSchemas?: ItemSchemaExtensions;     // { items?, developerMessages?, toolCalls?, toolResults? }
