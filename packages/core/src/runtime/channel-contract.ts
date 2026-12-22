@@ -65,6 +65,10 @@ export interface DurableChannelOptions<T, R = unknown> {
   leaseMs: number;
   maxAttempts: number;
   maxPayloadBytes: number;
+  /**
+   * The most receipts kept at once. A message sent with a `ctx` keeps its receipt until
+   * that execution closes, so allow for all that open executions can send.
+   */
   maxReceipts: number;
   requests?: ChannelRequests<R>;
 }

@@ -24,12 +24,9 @@ type LedgeredCaller = ContextImpl & {
   readonly ledger: StepLedger;
 };
 
-/** A durable root execution inside a step that runs its own code or a model. */
-type NativeCaller = LedgeredCaller;
-
 /** What `ask` works with once the caller has been checked. */
 interface AcceptedAsk<R> {
-  caller: NativeCaller;
+  caller: LedgeredCaller;
   harness: HoldHost;
   requests: ChannelRequests<R>;
   threadId: string;
@@ -270,7 +267,7 @@ export class NativeRequests<T, R> {
 
   /** Let the recipient see a request once its hold is on record. */
   private async publishReady(
-    caller: NativeCaller,
+    caller: LedgeredCaller,
     id: string,
     writer: StorageGuard,
   ): Promise<void> {
@@ -571,7 +568,8 @@ function isLedgered(ctx: ContextImpl): ctx is LedgeredCaller {
   return ctx.ledger?.writerTerm !== undefined;
 }
 
-function isNativeCaller(ctx: Context): ctx is NativeCaller {
+/** True for a durable root execution inside a step that runs its own code or a model. */
+function isNativeCaller(ctx: Context): ctx is LedgeredCaller {
   if (!(ctx instanceof ContextImpl) || !ctx.ledger || ctx.parent) {
     return false;
   }

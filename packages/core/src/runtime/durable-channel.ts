@@ -62,7 +62,8 @@ export class DurableChannel<T, R = unknown> {
    * With `mode`, for a caller that keeps its own call open and asks again (a tool call
    * served to a coding agent): nothing is held, and it resolves at once. `poll` admits
    * the request the first time and then reads how it stands. `cancel` ends it, or keeps
-   * it from being admitted later.
+   * it from being admitted later. A cancel that returns an error (a mailbox at
+   * `maxReceipts` refuses it as `full`) has not taken effect.
    */
   ask(ctx: Context, input: ChannelAsk): Promise<Result<ChannelReply<R>, ChannelError>>;
   ask(
@@ -86,7 +87,8 @@ export class DurableChannel<T, R = unknown> {
 
   /**
    * True while a sweep has something left to do: a message to hand over, or a request
-   * whose outcome its caller has not been given.
+   * whose outcome is not delivered yet. A polled request counts until its caller's
+   * execution has closed.
    */
   hasWork(): Promise<Result<boolean, ChannelError>> {
     return this.mailbox.hasWork();

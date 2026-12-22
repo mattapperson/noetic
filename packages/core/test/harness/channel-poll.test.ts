@@ -45,7 +45,7 @@ function textOf(item: Item | undefined): string {
     : '';
 }
 
-function setup({ maxOutstanding = 4, capacity = 8 } = {}) {
+function setup({ maxOutstanding = 4, capacity = 8, maxReceipts = 20 } = {}) {
   const adapter = createInMemoryStorage({
     swap: true,
   });
@@ -94,7 +94,7 @@ function setup({ maxOutstanding = 4, capacity = 8 } = {}) {
       leaseMs: 100,
       maxAttempts: 2,
       maxPayloadBytes: 100,
-      maxReceipts: 20,
+      maxReceipts,
       requests: {
         reply: z.string(),
         maxOutstanding,
@@ -233,6 +233,39 @@ test('cancelling before the request was admitted keeps it from ever running', as
     expect((await mailbox.ask(ctx, ask, poll)).unwrap().status).toBe('cancelled');
     expect((await deliver())?.id).toContain('other');
     expect(await deliver()).toBeUndefined();
+  });
+});
+
+test.each([
+  [
+    'one receipt left',
+    3,
+    'cancelled',
+  ],
+  [
+    'no receipt left',
+    2,
+    'full',
+  ],
+])('a cancel before admission needs a receipt: %s', async (_name, maxReceipts, outcome) => {
+  const { mailbox, inTurn } = setup({
+    maxReceipts,
+  });
+  await mailbox.publish(route);
+  await inTurn(async (ctx) => {
+    for (const callId of [
+      'a',
+      'b',
+    ]) {
+      const ask = askFrom(ctx, {
+        callId,
+      });
+      (await mailbox.ask(ctx, ask, poll)).unwrap();
+    }
+    const cancelled = await mailbox.ask(ctx, askFrom(ctx), cancel);
+    expect<string>(cancelled.isErr() ? cancelled.error.reason : cancelled.value.status).toBe(
+      outcome,
+    );
   });
 });
 
