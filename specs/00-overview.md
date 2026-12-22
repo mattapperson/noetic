@@ -25,7 +25,7 @@ The insight: six patterns (ReAct, Ralph Wiggum, Task Trees, A2A, Recursive LLMs,
 @noetic-tools/core  ←  @noetic-tools/eval
       ↑
       ├── @noetic-tools/platform-node  →  @noetic-tools/acp
-      ├── @noetic/platform-browser
+      ├── @noetic-tools/platform-browser
       └── @noetic-tools/platform-cloudflare-worker
 
 @noetic-tools/mcp  →  @noetic-tools/types  ←  @noetic-tools/profile-*
@@ -45,7 +45,7 @@ The insight: six patterns (ReAct, Ralph Wiggum, Task Trees, A2A, Recursive LLMs,
 
 - **`@noetic-tools/platform-node`** — Node.js ≥ 20 concrete adapter implementations: local filesystem, local shell, the local subprocess adapter (steps, commands, and processes whose stdio the caller holds, such as an ACP agent), subprocess adapters that reach a remote runner by WebSocket or by a command's stdio, durable IPC, agent-ipc server/client, step bootstrap. Depends on `@noetic-tools/core` and `@noetic-tools/acp`. Consumed by `@noetic-tools/cli`, `@noetic-tools/code-agent`, and any Node-target user code. See `25-platform-packages`.
 
-- **`@noetic/platform-browser`** — Browser / edge-runtime glue: runtime-neutral adapter re-exports. Contains no `node:*` imports. See `25-platform-packages`.
+- **`@noetic-tools/platform-browser`** — Browser / edge-runtime glue: runtime-neutral adapter re-exports. Contains no `node:*` imports. See `25-platform-packages`.
 
 - **`@noetic-tools/platform-cloudflare-worker`** — Cloudflare Workers: storage with `swap` over D1 and a Durable Object's SQLite, an event endpoint, two presets that wake parked turns (a Durable Object alarm, a Cloudflare Workflow per turn), and subprocess adapters that reach a remote runner over a WebSocket (one a Durable Object accepted, or one a Worker dials), and Cron Trigger ticks as a turn of a Durable Object's harness or as a scan. Contains no `node:*` imports and imports no Cloudflare package. See `25-platform-packages`.
 

@@ -1,4 +1,4 @@
-import type { HeldCall } from '@noetic-tools/types';
+import type { HeldCall, SteeringDecision } from '@noetic-tools/types';
 
 /** How the approval stage settled a call, as recorded on its `tool.call` span. */
 export const ApprovalOutcome = {
@@ -33,4 +33,36 @@ export interface ToolCallResult {
    * result is on record; until then a resumed run treats the call as started.
    */
   armed?: boolean;
+}
+
+/** @internal How an approval was settled, and the decision that settled it. */
+export interface ToolApproval {
+  outcome: ApprovalOutcome;
+  decision: SteeringDecision;
+}
+
+/**
+ * @internal What an earlier run of a call means for this one, whatever the approval
+ * rule says now: ask for approval (a held record may already carry the answer), or
+ * refuse as the person did.
+ */
+export type EarlierApproval =
+  | {
+      kind: 'ask';
+      /** The held record is for this call as it is now, so its answer applies. */
+      matched: boolean;
+    }
+  | {
+      kind: 'refused';
+      approval: ToolApproval;
+    };
+
+/** @internal What a tool's body needs to ask for approval as its call did before. */
+export interface ToolCallHold {
+  /** The id the call's held record is under. */
+  readonly recordId: string;
+  /** The held record is for this very call, so its answer applies. */
+  readonly matched: boolean;
+  /** What the body's own ask left, when it was the body that asked. */
+  readonly earlier?: EarlierApproval;
 }

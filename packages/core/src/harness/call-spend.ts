@@ -81,6 +81,7 @@ export class CallSpend {
         inputTokens: usage.inputTokens,
         outputTokens: usage.outputTokens,
         cachedTokens: usage.cachedTokens,
+        reasoningTokens: usage.reasoningTokens,
       },
       rounds: bills.map((bill) => bill.usage),
       cost: cost > 0 ? cost : undefined,
@@ -122,10 +123,10 @@ function sum(values: number[]): number {
 }
 
 /**
- * Add rounds' usage. A cache figure stays `undefined` when no round reported one, so
+ * Add rounds' usage. An optional figure stays `undefined` when no round reported one, so
  * callers can tell "this provider says nothing about caching" from "nothing was cached".
  */
-function sumUsage(rounds: RoundUsage[]): RoundUsage {
+export function sumUsage(rounds: RoundUsage[]): RoundUsage {
   const [only] = rounds;
   if (rounds.length === 1 && only) {
     return only;
@@ -135,6 +136,7 @@ function sumUsage(rounds: RoundUsage[]): RoundUsage {
     outputTokens: sum(rounds.map((r) => r.outputTokens)),
     cachedTokens: sumReported(rounds.map((r) => r.cachedTokens)),
     cacheWriteTokens: sumReported(rounds.map((r) => r.cacheWriteTokens)),
+    reasoningTokens: sumReported(rounds.map((r) => r.reasoningTokens)),
   };
 }
 

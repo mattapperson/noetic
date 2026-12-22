@@ -112,6 +112,7 @@ describe('recordUsage', () => {
       inputTokens: 3,
       outputTokens: 2,
       cachedTokens: 1,
+      reasoningTokens: 1,
       cost: 0.5,
     });
 
@@ -125,6 +126,7 @@ describe('recordUsage', () => {
         output: 2,
         total: 5,
         cached: 1,
+        reasoning: 1,
       });
       expect(ctx.cost).toBe(0.5);
     }

@@ -48,6 +48,39 @@ describe('assembleView', () => {
     expect(view[2].role).toBe('user');
   });
 
+  it('keeps the history before a long recording: media is not priced by its base64', () => {
+    const recording: Item = {
+      id: 'recording',
+      type: 'message',
+      role: 'user',
+      status: 'completed',
+      content: [
+        {
+          type: 'input_audio',
+          inputAudio: {
+            data: 'A'.repeat(1e6),
+            format: 'wav',
+          },
+        },
+      ],
+    };
+    const history = [
+      makeMessage('user', 'before'),
+      recording,
+    ];
+    const view = assembleView({
+      systemPromptItems: [],
+      layerOutputItems: [],
+      historyItems: history,
+      policy: {
+        tokenBudget: 8e3,
+        responseReserve: 0,
+        overflow: 'truncate',
+      },
+    });
+    expect(view).toEqual(history);
+  });
+
   it('applies sliding_window policy', () => {
     const history = Array.from(
       {

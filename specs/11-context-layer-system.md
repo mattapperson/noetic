@@ -946,6 +946,8 @@ Given a `ProjectionPolicy`, `assembleView` holds the assembled view to a hard bu
 6. **History takes the remainder, keeping the most recent turns.** Older items are dropped first; an optional `windowSize` caps item count before the token pass (sliding-window overflow).
 7. **Orphan tool calls are stripped** at the slice boundary — any dangling `function_call` / `function_call_output` left after trimming history is removed.
 
+An item is priced by its serialized length, about 4 characters a token. An image, file, audio or video part costs 4,096 tokens at most: inline media is base64 the model never reads as text, and priced by its length one recording would push the whole history out.
+
 Without a `policy`, the inputs are concatenated as-is (optionally sliding the history window by `windowSize`).
 
 ### Conversation History is Not a Context Layer

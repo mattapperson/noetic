@@ -1,3 +1,7 @@
+## @noetic-tools/types-v3.19.0-next.29 (2026-12-22)
+
+* feat: audio input parts (#205) ([b08b89c](https://github.com/mattapperson/noetic/commit/b08b89c)), closes [#205](https://github.com/mattapperson/noetic/issues/205)
+
 ## @noetic-tools/types-v3.19.0-next.28 (2026-12-22)
 
 * refactor: clean up the code the structural gate flags (#198) ([40b2b4c](https://github.com/mattapperson/noetic/commit/40b2b4c)), closes [#198](https://github.com/mattapperson/noetic/issues/198) [#197](https://github.com/mattapperson/noetic/issues/197)

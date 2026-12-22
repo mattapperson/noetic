@@ -405,7 +405,7 @@ describe('extractUsage', () => {
         cachedTokens: 2,
       },
       outputTokensDetails: {
-        reasoningTokens: 0,
+        reasoningTokens: 30,
       },
       totalTokens: 150,
       cost: 0.003,
@@ -414,12 +414,14 @@ describe('extractUsage', () => {
     expect(usage.inputTokens).toBe(100);
     expect(usage.outputTokens).toBe(50);
     expect(usage.cachedTokens).toBe(2);
+    expect(usage.reasoningTokens).toBe(30);
   });
 
   it('handles missing usage gracefully', () => {
     const usage = extractUsage(undefined);
     expect(usage.inputTokens).toBe(0);
     expect(usage.outputTokens).toBe(0);
+    expect(usage.reasoningTokens).toBeUndefined();
   });
 });
 

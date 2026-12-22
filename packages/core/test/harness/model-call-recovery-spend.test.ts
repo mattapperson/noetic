@@ -107,6 +107,22 @@ const cachedGood = (): unknown => {
   };
 };
 
+/** `answer` with `reasoningTokens` of its output tokens spent on reasoning. */
+const reasoned = (answer: unknown, reasoningTokens: number): unknown => {
+  const { usage, ...rest } = frameworkCast<{
+    usage: Record<string, unknown>;
+  }>(answer);
+  return {
+    ...rest,
+    usage: {
+      ...usage,
+      outputTokensDetails: {
+        reasoningTokens,
+      },
+    },
+  };
+};
+
 /** The provider refused the round outright, so it billed nothing. */
 const refused = (): Error =>
   Object.assign(new Error('upstream down'), {
@@ -299,6 +315,69 @@ describe('callModel recovery spend', () => {
     expect(response.rounds).toHaveLength(1);
     expect(response.rounds?.[0]?.cachedTokens).toBe(8);
     expect(response.cost).toBeCloseTo(GOOD_COST);
+  });
+
+  it('counts the reasoning tokens of every round, across a resume and into the session', async () => {
+    const storage = createInMemoryStorage();
+    const first = harnessWith(
+      new ScriptedClient([
+        reasoned(failed(), 1),
+        reasoned(toolCall(), 2),
+        refused(),
+      ]),
+      storage,
+    );
+    const ctx = first.createContext();
+    await expect(first.run(agent, 'go', ctx)).rejects.toThrow('upstream down');
+    expect(ctx.tokens.reasoning).toBe(3);
+
+    const next = harnessWith(
+      new ScriptedClient([
+        reasoned(good(), 4),
+      ]),
+      storage,
+    );
+    const resumed = await next.restore(ctx.id);
+    assert(resumed);
+    expect(await next.run(agent, 'go', resumed)).toBe('ok');
+    expect(resumed.tokens.reasoning).toBe(7);
+    expect(resumed.lastStepMeta?.usage?.reasoningTokens).toBe(7);
+  });
+
+  it("keeps a stored thread's reasoning tokens for the next host", async () => {
+    const storage = createInMemoryStorage();
+    const hostWith = (answer: unknown): AgentHarness<Record<string, never>> => {
+      const harness = new AgentHarness({
+        name: 'recovery-spend',
+        params: {},
+        agentGraph: agent,
+        environment: {
+          storage: {
+            adapter: storage,
+          },
+        },
+      });
+      frameworkCast<{
+        llm: {
+          client: unknown;
+        };
+      }>(harness).llm.client = new ScriptedClient([
+        answer,
+      ]);
+      return harness;
+    };
+    const scope = {
+      threadId: 'thread-1',
+    };
+
+    const first = hostWith(reasoned(good(), 2));
+    await first.execute('one', scope);
+    await first.getAgentResponse(scope);
+
+    const second = hostWith(reasoned(good(), 3));
+    await second.execute('two', scope);
+    await second.getAgentResponse(scope);
+    expect(second.getUsage(scope).reasoningTokens).toBe(5);
   });
 
   it('charges a failed run with its recorded rounds, and a retry in place does not charge them again', async () => {

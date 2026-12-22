@@ -1,3 +1,8 @@
+## @noetic-tools/core-v5.22.0-next.32 (2026-12-22)
+
+* feat: audio input parts (#205) ([b08b89c](https://github.com/mattapperson/noetic/commit/b08b89c)), closes [#205](https://github.com/mattapperson/noetic/issues/205)
+* fix(core): apply a held call's recorded answer after its approval rule is relaxed (#202) ([a9bda48](https://github.com/mattapperson/noetic/commit/a9bda48)), closes [#202](https://github.com/mattapperson/noetic/issues/202)
+
 ## @noetic-tools/core-v5.22.0-next.31 (2026-12-22)
 
 * fix(core): keep connections private to the harness, and fill a replayed race's slots (#200) ([1f452bc](https://github.com/mattapperson/noetic/commit/1f452bc)), closes [#200](https://github.com/mattapperson/noetic/issues/200) [#197](https://github.com/mattapperson/noetic/issues/197) [#198](https://github.com/mattapperson/noetic/issues/198) [#197](https://github.com/mattapperson/noetic/issues/197) [#198](https://github.com/mattapperson/noetic/issues/198)

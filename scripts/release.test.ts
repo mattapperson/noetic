@@ -171,6 +171,11 @@ test('every package has a public build and uses this workflow for trusted publis
   }
 });
 
+test('jobs publish through the trusted publisher only, with no token to fall back to', () => {
+  const source = readFileSync(new URL('.github/workflows/release-packages.yml', root), 'utf8');
+  expect(source).not.toMatch(/secrets\.NPM_TOKEN|NODE_AUTH_TOKEN|registry-url:/);
+});
+
 test('no other workflow publishes npm packages', () => {
   for (const file of readdirSync(new URL('.github/workflows/', root))) {
     if (file === 'release-packages.yml') {
@@ -235,7 +240,13 @@ function taggedRepo(): {
     join(bin, 'npm'),
     `#!/usr/bin/env bash
 if [[ $1 == view ]]; then echo '{"error":{"code":"E404"}}'; exit 1; fi
-echo "npm $* | $(cat "$2/src.txt")" >> "${log}"
+while (($#)) && [[ $1 != --logs-dir ]]; do args+=("$1"); shift; done
+echo "npm \${args[*]} | $(cat "\${args[1]}/src.txt")" >> "${log}"
+if [[ -n \${NPM_STUB_FAILS:-} ]]; then
+  mkdir -p "$2"
+  printf '%s\\n' '12 verbose oidc Failed token exchange request with body message: refused' '13 http fetch secret-url' > "$2/debug-0.log"
+  exit 7
+fi
 `,
   );
   writeFileSync(
@@ -314,6 +325,38 @@ test('publish-missing rebuilds a moved-on checkout from the tag, dependencies fi
     expect(lines).toHaveLength(3);
     // The temporary checkout is removed.
     expect(sh(repo, 'git worktree list').trim().split('\n')).toHaveLength(1);
+  } finally {
+    rmSync(join(repo, '..'), {
+      recursive: true,
+      force: true,
+    });
+  }
+});
+
+test('publish-missing prints why npm refused the trusted publisher, and still fails', () => {
+  const { repo, env } = taggedRepo();
+  try {
+    const result = spawnSync(
+      'bash',
+      [
+        PUBLISH_MISSING,
+        'packages/app',
+      ],
+      {
+        cwd: repo,
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          ...env,
+          NPM_STUB_FAILS: '1',
+        },
+      },
+    );
+    expect(result.status).toBe(7);
+    expect(result.stderr).toContain(
+      'oidc Failed token exchange request with body message: refused',
+    );
+    expect(result.stderr).not.toContain('secret-url');
   } finally {
     rmSync(join(repo, '..'), {
       recursive: true,
