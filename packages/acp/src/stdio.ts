@@ -18,11 +18,12 @@ import type {
   ToolBridgeAddress,
 } from '@noetic-tools/types';
 import { AcpConnectError, frameworkCast } from '@noetic-tools/types';
-import type { KeeperLink } from './keeper/client';
+import type { KeeperEntry, KeeperLink } from './keeper/client';
 import { attachKeeper, keeperHandleOf, startKeeper } from './keeper/client';
 import { serverEnv } from './server-env';
 import { stopProcessTree, stopWithHost } from './stdio-process';
 
+export type { KeeperEntry } from './keeper/client';
 export type { StopProcessTreeOptions } from './stdio-process';
 export { stopProcessTree, TERM_GRACE_MS } from './stdio-process';
 
@@ -76,8 +77,11 @@ export interface LocalLinkOptions {
    * host can reattach to it (`AcpTransport.reattach`). Default `true`. Without
    * one — or where no keeper script is on disk, as in a single-file bundle —
    * the agent is a child process that ends with its host.
+   *
+   * A single-file executable passes `{ args }`: the arguments that make it run
+   * as the keeper, by importing `@noetic-tools/acp/keeper` and nothing else.
    */
-  keeper?: boolean;
+  keeper?: boolean | KeeperEntry;
   /**
    * How long a kept agent may run with no host attached before its keeper
    * stops it. Default `0`: no limit — it runs until a host reattaches and
@@ -169,6 +173,7 @@ export async function openLocalLink(
   let keeper: Promise<KeeperLink | undefined> | undefined;
   const keeperOptions = {
     whenHostExits,
+    entry: typeof options.keeper === 'object' ? options.keeper : undefined,
     detachedTimeoutMs: options.detachedTimeoutMs ?? 0,
   };
   const withStderr = (link: KeeperLink | undefined): KeeperLink | undefined => {

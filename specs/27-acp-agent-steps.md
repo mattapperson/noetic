@@ -412,6 +412,12 @@ token. It also owns the loopback port the agent reaches the tool bridge on
 valid when a later host serves the bridge. The agent's stderr reaches the
 attached host's stderr, and the keeper's log while none is attached.
 
+A host built into a single-file executable has no `keeper/main` on disk to run.
+It is its own keeper instead: `keeper: { args }` names the arguments that make
+the host's executable (`process.execPath`) import `@noetic-tools/acp/keeper`,
+whose import runs the keeper, and nothing else. Without it such a host starts
+agents as plain child processes, which end with it.
+
 **What the keeper relays.** Between the agent and the attached host it is an
 ACP relay: it rewrites every host request id to its own, so an answer meant
 for a host that went away is never delivered to the next one; answers

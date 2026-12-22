@@ -121,7 +121,18 @@ const harness = new AgentHarness({
 });
 ```
 
-With `killAgentsOnExit: true`, a kept agent stops as soon as its host's connection drops, whatever ended the host. A kept agent runs until a host reattaches and closes it, or it exits; set `createLocalSubprocessAdapter({ detachedTimeoutMs })` to stop one no host has reattached to after a while. `createLocalSubprocessAdapter({ keeper: false })` starts the agent as a plain child process that ends with your host. Closing a session, or a step whose session closes with it, always stops the agent.
+With `killAgentsOnExit: true`, a kept agent stops as soon as its host's connection drops, whatever ended the host. A kept agent runs until a host reattaches and closes it, or it exits; set `createLocalSubprocessAdapter({ detachedTimeoutMs })` to stop one no host has reattached to after a while. `createLocalSubprocessAdapter({ keeper: false })` starts the agent as a plain child process that ends with your host. A host compiled into a single file (`bun build --compile`, a Node single executable) has no keeper script to run, so it does the same unless you let it start itself as the keeper:
+
+```ts validate=none
+// main.ts, before anything else runs
+if (process.argv[2] === '--acp-keeper') {
+  await import('@noetic-tools/acp/keeper'); // importing it runs the keeper
+} else {
+  await startHost(createLocalSubprocessAdapter({ keeper: { args: ['--acp-keeper'] } }));
+}
+```
+
+Closing a session, or a step whose session closes with it, always stops the agent.
 
 This is checked against the real Claude Code and Codex bridges by an opt-in test in the repository (`ACP_LIVE_AGENT=1 bun test test/live-reattach.test.ts` in `packages/acp`). The test kills the first host, reattaches a new one, and has the agent call a noetic tool on it. The agent's MCP client reconnects to the bridge the new host serves.
 

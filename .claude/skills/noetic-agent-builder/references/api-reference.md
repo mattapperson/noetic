@@ -2116,7 +2116,8 @@ function createLocalSubprocessAdapter(opts?: {
   activity?: LiveHandles;
   storage?: StorageAdapter;
   signaller?: ProcessSignaller;
-  keeper?: boolean;                 // default true: recoverable agents can outlive this host
+  keeper?: boolean | { args: string[] }; // default true: recoverable agents can outlive this host.
+                                    // { args }: a single-file executable runs itself with these as the keeper
   detachedTimeoutMs?: number;
   wrap?: (command, info) => SpawnCommand | Promise<SpawnCommand>;
   onStderr?: (chunk: string) => void;

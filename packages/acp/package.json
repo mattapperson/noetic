@@ -45,6 +45,11 @@
       "types": "./dist/remote.d.ts",
       "default": "./dist/remote.js"
     },
+    "./keeper": {
+      "bun": "./src/keeper/main.ts",
+      "types": "./dist/keeper/main.d.ts",
+      "default": "./dist/keeper/main.js"
+    },
     "./package.json": "./package.json"
   },
   "files": [

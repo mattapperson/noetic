@@ -24,8 +24,16 @@ import { isControlLine, KeeperLineSchema, LineSplitter } from './protocol';
 
 //#region Types
 
+/** @public How a host that has no keeper script on disk runs as its own keeper. */
+export interface KeeperEntry {
+  /** What to pass this process's own executable (`process.execPath`). */
+  args: readonly string[];
+}
+
 /** @public Options for starting a keeper. */
 export interface KeeperStartOptions {
+  /** Run this in place of the keeper script beside this module. */
+  entry?: KeeperEntry;
   whenHostExits: AcpWhenHostExits;
   /** How long the agent may run with no host attached; 0 = no limit. */
   detachedTimeoutMs: number;
@@ -89,6 +97,16 @@ export function keeperScript(): string | undefined {
     }
   }
   return undefined;
+}
+
+/** What makes this process's executable run the keeper script, when there is one. */
+function scriptArgs(): readonly string[] | undefined {
+  const script = keeperScript();
+  return script
+    ? [
+        script,
+      ]
+    : undefined;
 }
 
 /** Where this user's keepers listen and log (POSIX). */
@@ -445,8 +463,8 @@ export async function startKeeper(
   agentId: string,
   opts: KeeperStartOptions,
 ): Promise<KeeperLink | undefined> {
-  const script = keeperScript();
-  if (!script) {
+  const args = opts.entry?.args ?? scriptArgs();
+  if (!args) {
     return undefined;
   }
   const { address, log } = newAddress();
@@ -467,7 +485,7 @@ export async function startKeeper(
   const child = spawn(
     process.execPath,
     [
-      script,
+      ...args,
     ],
     {
       detached: true,
