@@ -175,7 +175,7 @@ vary by model.
 - **`view: 'layers'`** keeps layer recall and drops history.
 - **`view: 'none'`** sends only the input, `instructions`, and the `context` selector.
 
-The view is budgeted with `DECISION_PROJECTION` (8,000 tokens, `overflow: 'truncate'`) unless you pass `projection`. Decision models get worse on long state, so a decision sees a tighter window than a chat turn. Images in the view pass through as image state; a text-only model rejects them.
+The view is budgeted with `DECISION_PROJECTION` (8,000 tokens, `overflow: 'truncate'`) unless you pass `projection`. Decision models get worse on long state, so a decision sees a tighter window than a chat turn. Images, video, audio and files in the view pass through as state of the same kind; a text-only model rejects them.
 
 ### The `context` selector
 

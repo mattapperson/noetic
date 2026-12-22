@@ -116,7 +116,7 @@ export interface ModelParams {
   serviceTier?: ServiceTier;
 }
 
-/** @public Aggregate token counts for an execution (input, output, total, cached). */
+/** @public Aggregate token counts for an execution (input, output, total, cached, reasoning). */
 export interface TokenUsage {
   input: number;
   output: number;
@@ -128,6 +128,11 @@ export interface TokenUsage {
    * cached" and "this provider says nothing about caching".
    */
   cached?: number;
+  /**
+   * Output tokens the models spent on reasoning, already counted in `output`.
+   * `undefined`, not `0`, while no call has reported a figure.
+   */
+  reasoning?: number;
 }
 
 /**
@@ -145,6 +150,11 @@ export interface RoundUsage {
   cachedTokens?: number;
   /** Prompt tokens written into the provider's cache (a cache *write*). */
   cacheWriteTokens?: number;
+  /**
+   * Output tokens spent on reasoning, already counted in `outputTokens`.
+   * `undefined` when the provider reports no figure.
+   */
+  reasoningTokens?: number;
 }
 
 /** @public Metadata captured from the most recent step execution. */

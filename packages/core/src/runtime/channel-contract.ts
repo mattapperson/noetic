@@ -65,6 +65,10 @@ export interface DurableChannelOptions<T, R = unknown> {
   leaseMs: number;
   maxAttempts: number;
   maxPayloadBytes: number;
+  /**
+   * The most receipts kept at once. A message sent with a `ctx` keeps its receipt until
+   * that execution closes, so allow for all that open executions can send.
+   */
   maxReceipts: number;
   requests?: ChannelRequests<R>;
 }
@@ -82,6 +86,21 @@ export type ChannelReply<R> =
     }
   | {
       status: 'expired' | 'cancelled' | 'failed' | 'revoked';
+    };
+
+/**
+ * @public How a caller that keeps its own call open asks: `poll` admits the request, or
+ * reads how it stands; `cancel` ends it, or keeps it from ever being admitted.
+ */
+export interface ChannelAskOptions {
+  mode: 'poll' | 'cancel';
+}
+
+/** @public Where a polled ask stands. */
+export type ChannelPoll<R> =
+  | ChannelReply<R>
+  | {
+      status: 'pending';
     };
 
 /** @public Host policy for native request and reply on a durable mailbox. */

@@ -2,6 +2,10 @@
  * The keeper's entry point: read its config from stdin, listen, say `ready`
  * on stdout, then let go of both — the host that started it may go away
  * while the keeper runs on.
+ *
+ * Importing this module (`@noetic-tools/acp/keeper`) runs the keeper: it is for
+ * a host built into one file, which starts itself again to be its own keeper
+ * (`keeper: { args }`).
  */
 
 import { stdin, stdout } from 'node:process';

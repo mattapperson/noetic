@@ -387,6 +387,8 @@ export interface SessionUsage {
   readonly outputTokens: number;
   /** Undefined when no turn reported a cache figure, so callers can tell "provider says nothing about caching" from "nothing was cached". */
   readonly cachedTokens?: number;
+  /** Output tokens spent on reasoning, already in `outputTokens`. Undefined when no turn reported a figure. */
+  readonly reasoningTokens?: number;
   /**
    * Undefined when the accumulated cost is zero. Unlike `cachedTokens` this
    * cannot distinguish "no provider reported a cost" from "the work was free" —

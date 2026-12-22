@@ -235,7 +235,7 @@ const result = await execute(analyze, codeSnippet, ctx);
 // result is { bugs: Bug[], severity: Severity }
 
 // Metadata on ctx.lastStepMeta:
-// { toolCalls: FunctionCallItem[], usage: { inputTokens, outputTokens, cachedTokens }, cost, serviceTier?, responseItems: Item[] }
+// { toolCalls: FunctionCallItem[], usage: { inputTokens, outputTokens, cachedTokens, reasoningTokens }, cost, serviceTier?, responseItems: Item[] }
 ```
 
 ### What the LLM Actually Sees: The View
@@ -255,7 +255,7 @@ The `instructions` field on `CallModelOpts` is therefore never an item in the Vi
 ```typescript
 interface StepMeta {
   toolCalls?: FunctionCallItem[];
-  usage?: { inputTokens: number; outputTokens: number; cachedTokens?: number };
+  usage?: { inputTokens: number; outputTokens: number; cachedTokens?: number; reasoningTokens?: number };
   cost?: number;
   serviceTier?: string;   // tier the provider served a callModel step on; undefined if unreported
   responseItems?: ReadonlyArray<Item>;
@@ -313,7 +313,7 @@ interface Tool<I extends StandardSchemaV1 = StandardSchemaV1, O extends Standard
   presentation?: ToolPresentationDeclaration<I, O>;  // how a call presents to a host; see below
 }
 
-type ToolModelOutput = string | ReadonlyArray<InputContentPart>;  // text, or text, image and file parts
+type ToolModelOutput = string | ReadonlyArray<InputTextPart | InputImagePart | InputFilePart>;  // text, or text, image and file parts
 ```
 
 `execute` receives a `ToolExecutionContext` (`{ ctx, harness, fs, shell, context, assembledView, lastStepMeta, turnContext? }`), not the bare `Context` — the step's `Context` is `toolCtx.ctx`. See `04-spawn` ("Context in Tools") for how tools that spawn sub-agents use it. The base `Tool` in `@noetic-tools/types` types the second argument as `unknown` to stay a dependency leaf; `tool()` and the `Tool` re-exported from `@noetic-tools/core` type it as `ToolExecutionContext`. An async-generator `execute` (built with `toolWithGenerator`) yields streaming events (typed by `event`) and returns the result.

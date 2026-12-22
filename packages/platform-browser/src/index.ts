@@ -1,5 +1,5 @@
 /**
- * `@noetic/platform-browser` — browser / edge-runtime adapter glue.
+ * `@noetic-tools/platform-browser` — browser / edge-runtime adapter glue.
  *
  * Core ships only contracts + in-memory adapters. This package
  * re-exports those for ergonomic imports in browser-targeting code.

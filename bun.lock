@@ -88,7 +88,7 @@
     },
     "packages/context": {
       "name": "@noetic-tools/context",
-      "version": "2.0.0-next.7",
+      "version": "2.0.0-next.9",
       "dependencies": {
         "@noetic-tools/types": "workspace:*",
         "zod": "^4.0.0",
@@ -102,7 +102,7 @@
     },
     "packages/core": {
       "name": "@noetic-tools/core",
-      "version": "5.22.0-next.29",
+      "version": "5.22.0-next.31",
       "dependencies": {
         "@noetic-tools/context": "workspace:*",
         "@noetic-tools/types": "workspace:*",
@@ -128,7 +128,7 @@
     },
     "packages/eval": {
       "name": "@noetic-tools/eval",
-      "version": "1.4.0-next.2",
+      "version": "1.4.0-next.3",
       "bin": {
         "noetic-eval": "./dist/cli/cli.js",
       },
@@ -193,7 +193,7 @@
     },
     "packages/openui": {
       "name": "@noetic-tools/openui",
-      "version": "2.2.2-next.1",
+      "version": "2.2.2-next.2",
       "dependencies": {
         "@noetic-tools/context": "workspace:*",
         "@noetic-tools/types": "workspace:*",
@@ -207,8 +207,8 @@
       },
     },
     "packages/platform-browser": {
-      "name": "@noetic/platform-browser",
-      "version": "1.0.0-next.1",
+      "name": "@noetic-tools/platform-browser",
+      "version": "0.1.0",
       "dependencies": {
         "@noetic-tools/core": "workspace:*",
         "zod": "^4.0.0",
@@ -331,7 +331,7 @@
     },
     "packages/types": {
       "name": "@noetic-tools/types",
-      "version": "3.19.0-next.27",
+      "version": "3.19.0-next.28",
       "dependencies": {
         "@agentclientprotocol/sdk": "1.9.0",
         "@openrouter/agent": "^0.11.0",
@@ -607,6 +607,8 @@
 
     "@noetic-tools/openui": ["@noetic-tools/openui@workspace:packages/openui"],
 
+    "@noetic-tools/platform-browser": ["@noetic-tools/platform-browser@workspace:packages/platform-browser"],
+
     "@noetic-tools/platform-cloudflare-worker": ["@noetic-tools/platform-cloudflare-worker@workspace:packages/platform-cloudflare-worker"],
 
     "@noetic-tools/platform-node": ["@noetic-tools/platform-node@workspace:packages/platform-node"],
@@ -628,8 +630,6 @@
     "@noetic-tools/verify": ["@noetic-tools/verify@workspace:packages/verify"],
 
     "@noetic/inspector": ["@noetic/inspector@workspace:packages/inspector"],
-
-    "@noetic/platform-browser": ["@noetic/platform-browser@workspace:packages/platform-browser"],
 
     "@noetic/web": ["@noetic/web@workspace:packages/web"],
 
@@ -1510,6 +1510,8 @@
     "@noetic-tools/core/bun-types": ["bun-types@1.4.4", "", { "dependencies": { "@types/node": "*", "undici-types": "*" } }, "sha512-yjrJh5oGX7mMPKGd19YXyIjmEuj4G4zNC30bs7PM9Az7NQ3ndF3j6hbeRdvJTRQEhJ/FYQwW0a2moweEi2hMxQ=="],
 
     "@noetic-tools/mcp/bun-types": ["bun-types@1.4.4", "", { "dependencies": { "@types/node": "*", "undici-types": "*" } }, "sha512-yjrJh5oGX7mMPKGd19YXyIjmEuj4G4zNC30bs7PM9Az7NQ3ndF3j6hbeRdvJTRQEhJ/FYQwW0a2moweEi2hMxQ=="],
+
+    "@noetic-tools/platform-browser/bun-types": ["bun-types@1.5.0", "", { "dependencies": { "@types/node": "*", "undici-types": "*" } }, "sha512-HRxf3tNMrtEtkN0nxmBQYyMGxXufB67mFDxuDqxjvBsPsl7w1sdegPZbB7m8I57YhK+wMCNQt3yaKI4NFATr6w=="],
 
     "@noetic-tools/platform-cloudflare-worker/bun-types": ["bun-types@1.4.5", "", { "dependencies": { "@types/node": "*", "undici-types": "*" } }, "sha512-ECHn+9dhL3wv0G6u0+7dQvrnaimXiRDxxerYBmhTaLyJEEuvTPWk2Fye3XIf5Y++JIIiHKfQw4Z7V5D8KuiXbg=="],
 

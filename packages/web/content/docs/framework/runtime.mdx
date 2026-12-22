@@ -353,7 +353,7 @@ Steers reach model calls on the session's own context. A `spawn` child takes the
 ```ts validate=none
 interface HarnessResponse {
   readonly items: ReadonlyArray<Item>;
-  readonly usage: { inputTokens: number; outputTokens: number; cachedTokens?: number };
+  readonly usage: { inputTokens: number; outputTokens: number; cachedTokens?: number; reasoningTokens?: number };
   readonly cost?: number;
   readonly text: string;
   readonly lastLayerUsage?: LastLayerUsage;
