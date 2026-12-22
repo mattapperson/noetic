@@ -170,8 +170,8 @@ workspaces from one process requires the factory form.
 
 1. **Convert.** The `ContentBlock[]` prompt becomes one user
    `InputMessageItem` — text blocks to `input_text` parts, images to
-   `input_image` parts, and resource links / embedded context rendered as
-   text through the same `contentBlockText` the client direction uses, so
+   `input_image` parts, audio to `input_audio` parts, and resource links /
+   embedded context rendered as text through the same `contentBlockText` the client direction uses, so
    nothing the client sent disappears from the transcript.
 2. **Attach, then execute.** A `getFullStream({ threadId: sessionId })`
    iterator is bound **before** `execute()` — `turn_started` is emitted
@@ -423,7 +423,7 @@ history: {
 `session/load` loads the stored items, installs them with
 `seedSessionHistory(sessionId, items)`, and replays them to the client as
 `session/update` notifications — in item order, tool calls and their outputs
-included — before responding, as the protocol requires. Loading a session
+included, a message's text and each of its media parts as a content block of its own — before responding, as the protocol requires. Loading a session
 that is already live is refused (`invalidParams`): its pumps are running
 against the existing entry.
 

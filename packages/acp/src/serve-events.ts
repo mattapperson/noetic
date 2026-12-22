@@ -246,6 +246,13 @@ const ContentPartSchema = z.discriminatedUnion('type', [
   }),
 ]);
 
+/** Any part that carries text: the user's, the model's, a refusal's. */
+const TextPartSchema = z.object({
+  text: z.string(),
+  /** Set on an embedded resource, which is a block of its own. */
+  uri: z.undefined().optional(),
+});
+
 /** Every part an editor can show has a schema: a part added to `ToolContent` fails to compile here. */
 type CoveredContent = z.infer<typeof ContentPartSchema>['type'];
 /** @internal */
@@ -395,14 +402,48 @@ const BLOCKS: BlockMappers = {
   }),
 };
 
+/** One piece of content that is a block on the wire, as that block. */
+function toBlock(content: Exclude<ShownContent, ContentOf<'diff'>>): WireBlock {
+  // The registry is keyed by the union's own tags, so its mapper takes this part.
+  return frameworkCast<(part: ShownContent) => WireBlock>(BLOCKS[content.type])(content);
+}
+
+/**
+ * A stored message's content, as the blocks a client is shown: text that sits
+ * together as one block, media as its own. A part the wire cannot show is left out.
+ */
+export function messageBlocks(content: unknown): WireBlock[] {
+  const blocks: WireBlock[] = [];
+  for (const part of Array.isArray(content) ? content : []) {
+    const text = TextPartSchema.safeParse(part);
+    const last = blocks.at(-1);
+    if (text.success && last?.type === 'text') {
+      blocks[blocks.length - 1] = {
+        type: 'text',
+        text: last.text + text.data.text,
+      };
+      continue;
+    }
+    if (text.success) {
+      blocks.push({
+        type: 'text',
+        text: text.data.text,
+      });
+      continue;
+    }
+    const shown = ContentPartSchema.safeParse(part);
+    if (shown.success && shown.data.type !== 'diff') {
+      blocks.push(toBlock(shown.data));
+    }
+  }
+  return blocks.filter((block) => block.type !== 'text' || block.text.length > 0);
+}
+
 /** One piece of structured content, as the wire's tool-call content. */
 function wireContent(content: ShownContent): AcpToolCallContent {
   if (content.type === 'diff') {
     return content;
   }
-
-  // The registry is keyed by the union's own tags, so its mapper takes this part.
-  const toBlock = frameworkCast<(part: ShownContent) => WireBlock>(BLOCKS[content.type]);
   return {
     type: 'content',
     content: toBlock(content),

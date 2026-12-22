@@ -926,6 +926,74 @@ describe('toAcpAgent over loopback', () => {
     await rig.close();
   });
 
+  it('replays the media of a stored message, and a turn that was only spoken', async () => {
+    const message = (id: string, content: unknown[]): Item =>
+      frameworkCast<Item>({
+        id,
+        type: 'message',
+        role: 'user',
+        status: 'completed',
+        content,
+      });
+    const audio = {
+      type: 'input_audio',
+      inputAudio: {
+        data: 'AAAA',
+        format: 'm4a',
+      },
+    };
+    const text = (value: string) => ({
+      type: 'input_text',
+      text: value,
+    });
+    const rig = await createServeRig({
+      script: {},
+      serve: {
+        history: {
+          load: async () => [
+            message('m1', [
+              audio,
+            ]),
+            message('m2', [
+              text('one '),
+              text('two'),
+              audio,
+              text(''),
+            ]),
+          ],
+          save: async () => undefined,
+        },
+      },
+    });
+    await rig.connection.loadSession({
+      sessionId: 'spoken',
+      cwd: '/workspace',
+    });
+    const block = {
+      type: 'audio',
+      data: 'AAAA',
+      mimeType: 'audio/mp4',
+    };
+    const replayed = rig.updates.flatMap((update) => {
+      const record = frameworkCast<Record<string, unknown>>(update);
+      const inner = frameworkCast<Record<string, unknown>>(record.update ?? record);
+      return inner.sessionUpdate === 'user_message_chunk'
+        ? [
+            inner.content,
+          ]
+        : [];
+    });
+    expect(replayed).toEqual([
+      block,
+      {
+        type: 'text',
+        text: 'one two',
+      },
+      block,
+    ]);
+    await rig.close();
+  });
+
   it('rejects a relative session cwd with invalid params', async () => {
     const rig = await createServeRig({
       script: {},
@@ -1451,6 +1519,22 @@ describe('session surface edges', () => {
     [
       'audio/ogg; codecs=opus',
       'ogg',
+    ],
+    [
+      'audio/vnd.wave',
+      'wav',
+    ],
+    [
+      'Audio/Wave',
+      'wav',
+    ],
+    [
+      'audio/mp4',
+      'm4a',
+    ],
+    [
+      'audio/constructor',
+      'constructor',
     ],
   ])('an audio prompt of type %s becomes one input_audio item of format %s', async (mimeType, format) => {
     const rig = await createServeRig({

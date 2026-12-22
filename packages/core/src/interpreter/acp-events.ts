@@ -98,8 +98,7 @@ function inputMessage(content: ReadonlyArray<AcpContentBlock>): InputMessageItem
       return part.type === 'input_text' ||
         part.type === 'input_image' ||
         part.type === 'input_file' ||
-        part.type === 'input_video' ||
-        part.type === 'input_audio'
+        part.type === 'input_video'
         ? part
         : {
             type: 'input_text',
