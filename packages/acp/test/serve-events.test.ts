@@ -568,6 +568,13 @@ describe('pumpTurnEvents — a call presents as its events say', () => {
             fileData: 'data:audio/wav;base64,BB',
           },
           {
+            type: 'input_audio',
+            inputAudio: {
+              data: 'BC',
+              format: 'mp3',
+            },
+          },
+          {
             type: 'input_file',
             fileData: 'data:application/pdf;base64,CC',
             filename: 'r.pdf',
@@ -631,6 +638,11 @@ describe('pumpTurnEvents — a call presents as its events say', () => {
           type: 'audio',
           mimeType: 'audio/wav',
           data: 'BB',
+        },
+        {
+          type: 'audio',
+          mimeType: 'audio/mpeg',
+          data: 'BC',
         },
         {
           type: 'resource',

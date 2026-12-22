@@ -733,6 +733,13 @@ export interface AcpConnectOptions {
    * {@link AcpConnectError} when that agent is gone.
    */
   reattach?: AcpReattachHandle;
+  /**
+   * The session of an earlier completed turn that
+   * {@link AcpAgentConnection.loadCompletedSession} may be asked to restore on
+   * this connection. An adapter whose agent starts on a clean disk puts that
+   * session's transcript in place before it starts the agent.
+   */
+  completedSessionId?: string;
   /** See {@link AcpWhenHostExits}. Default `'keep'`. */
   whenHostExits?: AcpWhenHostExits;
   /**

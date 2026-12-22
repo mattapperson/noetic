@@ -86,6 +86,7 @@ Each preset is only a launch recipe (which binary, which flags) and accepts `com
 | `@noetic-tools/acp` | Protocol client, permission resolver, terminal registry, agent presets, loopback transport, and `loopbackLink` (an in-process agent as an adapter's `open`, for tests). No `node:*` import. |
 | `@noetic-tools/acp/stdio` | The Node stdio transport and `openLocalLink`, which opens a link to this machine through the keeper (`node:child_process`). `createLocalSubprocessAdapter()` in `@noetic-tools/platform-node` is built on it. |
 | `@noetic-tools/acp/remote` | The remote runner's server (`listenAcpRunner`, `serveAcpRunner`), as the `noetic-acp serve` bin uses it. Hosts reach a runner with the adapters in `@noetic-tools/platform-node` and `@noetic-tools/platform-cloudflare-worker`. |
+| `@noetic-tools/acp/keeper` | Importing it runs the keeper, for a host compiled into a single file that starts itself as one (`keeper: { args }`). |
 | `@noetic-tools/acp/server` | Serving a harness as an ACP agent over stdio (`serveAcp`). |
 
 ## Testing

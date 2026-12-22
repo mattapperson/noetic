@@ -124,6 +124,7 @@ callModel step spans follow OpenTelemetry GenAI semantic conventions:
 | `gen_ai.usage.output_tokens` | number | Output token count |
 | `gen_ai.usage.cached_input_tokens` | number | Prompt tokens served from the provider's cache |
 | `gen_ai.usage.cache_write_tokens` | number | Prompt tokens written into the provider's cache |
+| `gen_ai.usage.reasoning.output_tokens` | number | Output tokens spent on reasoning, already in the output count; absent when unreported |
 | `gen_ai.cost` | number | USD cost |
 
 The two cache attributes are **absent, not zero**, when the provider reports no figures — a consumer must be able to tell "nothing was cached" from "this provider does not say", since the runtime steers re-anchoring on that distinction (spec 11).

@@ -302,8 +302,16 @@ export async function openSession<TContext, I, O>(opts: {
         sessionId: opts.resumeId,
       });
     }
+    const completed = opts.completed;
+    // The adapter may stage the transcript as it connects, so check first.
+    await completed?.check();
     const connection = holdingConnections(
-      await opts.agent.connect(connectOptions),
+      await opts.agent.connect({
+        ...connectOptions,
+        ...(completed && {
+          completedSessionId: completed.sessionId,
+        }),
+      }),
       opts.baseCtx,
       keepAlive,
     );
@@ -318,10 +326,8 @@ export async function openSession<TContext, I, O>(opts: {
         ...opts.settings,
       };
       const loadId = opts.step.session?.load;
-      const completed = opts.completed;
-      if (completed) {
-        await completed.check();
-      }
+      // Checked again: the policy may have changed while the agent started.
+      await completed?.check();
       const warm =
         completed && connection.reattach && connection.detach
           ? await connection.loadCompletedSession?.({

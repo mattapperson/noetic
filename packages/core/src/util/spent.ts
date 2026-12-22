@@ -75,6 +75,11 @@ function addCharges(a: UsageCharge, b: UsageCharge): UsageCharge {
           cachedTokens: (a.cachedTokens ?? 0) + (b.cachedTokens ?? 0),
         }
       : {}),
+    ...(a.reasoningTokens !== undefined || b.reasoningTokens !== undefined
+      ? {
+          reasoningTokens: (a.reasoningTokens ?? 0) + (b.reasoningTokens ?? 0),
+        }
+      : {}),
     cost: (a.cost ?? 0) + (b.cost ?? 0),
     billedCost: (a.billedCost ?? a.cost ?? 0) + (b.billedCost ?? b.cost ?? 0),
   };

@@ -1,12 +1,13 @@
 import type {
   Context,
   EpochUsage,
+  Item,
   LastLayerUsage,
   LayerUsageEntry,
   RecallLayerOutput,
   Tool,
 } from '@noetic-tools/types';
-import { estimateTokens } from '@noetic-tools/types';
+import { estimateItemTokens, estimateTokens } from '@noetic-tools/types';
 
 /**
  * Duck-type check for a Context whose `lastLayerUsage` property is writable.
@@ -64,6 +65,15 @@ interface ComputeLayerUsageParams {
 
 //#region Helpers
 
+/** An item that cannot be serialized counts for nothing: usage is a report, never a failure. */
+function estimateHistoryItemTokens(item: Item): number {
+  try {
+    return estimateItemTokens(item);
+  } catch {
+    return 0;
+  }
+}
+
 function estimateJsonTokens(value: unknown): number {
   try {
     return estimateTokens(JSON.stringify(value));
@@ -96,7 +106,7 @@ export function computeLayerUsage({
 
   let historyTokens = 0;
   for (const item of ctx.itemLog.items) {
-    historyTokens += estimateJsonTokens(item);
+    historyTokens += estimateHistoryItemTokens(item);
   }
 
   const systemPromptTokens = instructions ? estimateTokens(instructions) : 0;

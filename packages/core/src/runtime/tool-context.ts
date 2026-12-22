@@ -6,6 +6,7 @@ import type {
   ToolExecutionContext,
 } from '@noetic-tools/types';
 import { ContextImpl, rootIdOf } from './context-impl';
+import type { ToolCallHold } from './tool-call-result';
 
 function buildToolContext(harness: AgentHarnessContract, ctx: Context): ToolContext {
   const stateId = layerStateId(ctx);
@@ -54,6 +55,14 @@ export function keyScopeOf(toolCtx: ToolExecutionContext): string | undefined {
   return keyScopes.get(toolCtx);
 }
 
+/** What each tool context's call was held as, for those built by a tool pipeline. */
+const callHolds = new WeakMap<ToolExecutionContext, ToolCallHold>();
+
+/** @internal How the call `toolCtx` belongs to is held, when a pipeline can hold it. */
+export function callHoldOf(toolCtx: ToolExecutionContext): ToolCallHold | undefined {
+  return callHolds.get(toolCtx);
+}
+
 export function buildToolExecutionContext(
   ctx: Context,
   harness: AgentHarnessContract,
@@ -65,6 +74,8 @@ export function buildToolExecutionContext(
         recordId?: string;
         /** Where in the run the call was made (see `toolIdempotencyKey`). */
         keyScope?: string;
+        /** What a body that asks for approval itself is to go by. */
+        hold?: ToolCallHold;
       },
 ): ToolExecutionContext {
   const callId = typeof call === 'string' ? call : call?.callId;
@@ -94,6 +105,9 @@ export function buildToolExecutionContext(
   };
   if (keyScope !== undefined) {
     keyScopes.set(built, keyScope);
+  }
+  if (typeof call === 'object' && call.hold) {
+    callHolds.set(built, call.hold);
   }
   return built;
 }

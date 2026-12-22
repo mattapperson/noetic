@@ -265,6 +265,7 @@ export interface ContextHarness extends HarnessJudgmentContract, HarnessPlatform
     readonly inputTokens: number;
     readonly outputTokens: number;
     readonly cachedTokens?: number;
+    readonly reasoningTokens?: number;
     readonly cost?: number;
   };
   seedSessionHistory(threadId: string, items: ReadonlyArray<Item>): void;

@@ -24,6 +24,8 @@ import { workflow } from '../../src/builders/workflow-step';
 import { AgentHarness } from '../../src/harness/agent-harness';
 import { execute } from '../../src/interpreter/execute';
 import { isMutableContext } from '../../src/interpreter/typeguards';
+import { GenAI } from '../../src/observability/genai-attributes';
+import { SpanImpl } from '../../src/observability/span-impl';
 import { EventBroadcaster } from '../../src/runtime/event-broadcaster';
 
 //#region Helpers
@@ -163,6 +165,45 @@ describe('executeDecide', () => {
       source: 'native',
       refused: [],
     });
+  });
+
+  it('charges cached and reasoning tokens to the run, and stamps them on the span', async () => {
+    const { harness } = harnessWith({
+      respond: async () =>
+        answered({
+          usage: {
+            inputTokens: 40,
+            outputTokens: 5,
+            cachedTokens: 30,
+            reasoningTokens: 3,
+          },
+        }),
+    });
+    const spans: SpanImpl[] = [];
+    const createSpan = harness.createSpan.bind(harness);
+    harness.createSpan = (name, parent) => {
+      const span = createSpan(name, parent);
+      assert(span instanceof SpanImpl);
+      spans.push(span);
+      return span;
+    };
+    const ctx = harness.createContext();
+    await harness.run(
+      decide({
+        id: 'triage',
+        model: 'typesafe/jev-1.14',
+        questions: QUESTIONS,
+      }),
+      'refund please',
+      ctx,
+    );
+    expect(ctx.tokens).toMatchObject({
+      cached: 30,
+      reasoning: 3,
+    });
+    const stamped = spans.find((span) => span.attributes.has(GenAI.USAGE_REASONING_TOKENS));
+    expect(stamped?.attributes.get(GenAI.USAGE_REASONING_TOKENS)).toBe(3);
+    expect(stamped?.attributes.get(GenAI.USAGE_CACHED_INPUT_TOKENS)).toBe(30);
   });
 
   it('passes a step’s headers on the request, and none when it has none', async () => {

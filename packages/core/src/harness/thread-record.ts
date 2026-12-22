@@ -15,10 +15,11 @@ import type {
   Item,
   SessionUsage,
   StorageGuard,
+  TokenUsage,
 } from '@noetic-tools/types';
 import { NoeticErrorImpl } from '@noetic-tools/types';
 import { ContextImpl } from '../runtime/context-impl';
-import { finishInvocation, isPeer } from '../runtime/durable/invocations';
+import { finishInvocation, isPeer, updateInvocation } from '../runtime/durable/invocations';
 import type { SessionRecord, SessionStore } from '../runtime/durable/session-store';
 import type { LedgerFence } from '../runtime/durable/step-ledger';
 import { uncancelledGuard } from '../runtime/durable/turn-lease';
@@ -487,6 +488,7 @@ export class ThreadRecord {
         }
         return {
           ...withQueued(record, queued),
+          ...updateInvocation(record, usageOf(ctx)),
           turn: {
             ...withoutCut(record.turn),
             parked:
@@ -522,6 +524,7 @@ export class ThreadRecord {
       record.turn?.executionId === ctx.id
         ? {
             ...record,
+            ...updateInvocation(record, usageOf(ctx)),
             turn: {
               ...record.turn,
               cut,
@@ -677,16 +680,15 @@ export class ThreadRecord {
           const completedAt = this.host.now();
           return {
             ...withoutTurn(record),
-            ...finishInvocation(
-              record,
-              answer === undefined ? 'withdrawn' : 'completed',
-              answer === undefined
-                ? undefined
+            ...finishInvocation(record, answer === undefined ? 'withdrawn' : 'completed', {
+              ...(answer === undefined
+                ? {}
                 : {
                     text: answer,
                     completedAt,
-                  },
-            ),
+                  }),
+              ...usageOf(ctx),
+            }),
             ...this.withLayers(record),
             ...(ctx instanceof ContextImpl && {
               responseItems: ctx.responseHistory(),
@@ -750,7 +752,11 @@ export class ThreadRecord {
   }
 
   /** Store a terminal failure without copying the handler's private error into its receipt. */
-  rejectInvocation(executionId: string, owns: () => boolean): Promise<boolean> {
+  rejectInvocation(
+    executionId: string,
+    failure: string | undefined,
+    owns: () => boolean,
+  ): Promise<boolean> {
     const guard = this.fence?.writeGuard?.(executionId);
     if (!guard) {
       return Promise.resolve(false);
@@ -761,7 +767,9 @@ export class ThreadRecord {
           record.turn?.executionId === executionId && record.turn.invocationId
             ? {
                 ...withoutTurn(record),
-                ...finishInvocation(record, 'failed'),
+                ...finishInvocation(record, 'failed', {
+                  failure,
+                }),
               }
             : undefined,
         {
@@ -776,8 +784,11 @@ export class ThreadRecord {
     );
   }
 
-  /** Store a terminal failure without copying the handler's private error into its receipt. */
-  async endFailedInvocation(ctx: Context): Promise<boolean> {
+  /**
+   * Store a terminal failure. Only the error's kind or code goes into the receipt: its
+   * message is the handler's own and may be private.
+   */
+  async endFailedInvocation(ctx: Context, failure: string | undefined): Promise<boolean> {
     const turn = await this.turn();
     if (!turn?.invocationId || turn.executionId !== ctx.id) {
       return false;
@@ -788,7 +799,14 @@ export class ThreadRecord {
         record.turn?.executionId === ctx.id
           ? {
               ...withoutTurn(record),
-              ...finishInvocation(record, ctx.aborted ? 'withdrawn' : 'failed'),
+              ...finishInvocation(record, ctx.aborted ? 'withdrawn' : 'failed', {
+                ...usageOf(ctx),
+                ...(ctx.aborted
+                  ? {}
+                  : {
+                      failure,
+                    }),
+              }),
             }
           : record,
       {
@@ -1146,6 +1164,17 @@ function rebuildOf(
     : {};
 }
 
+/** What a run has spent, for its receipt. */
+function usageOf(ctx: Context): {
+  usage: TokenUsage;
+} {
+  return {
+    usage: {
+      ...ctx.tokens,
+    },
+  };
+}
+
 function withoutCut(turn: NonNullable<SessionRecord['turn']>): NonNullable<SessionRecord['turn']> {
   const { cut, ...rest } = turn;
   void cut;
@@ -1208,12 +1237,21 @@ function addUsage(total: SessionUsage, spent: TurnUsage): SessionUsage {
     spent.cachedTokens === undefined
       ? total.cachedTokens
       : (total.cachedTokens ?? 0) + spent.cachedTokens;
+  const reasoningTokens =
+    spent.reasoningTokens === undefined
+      ? total.reasoningTokens
+      : (total.reasoningTokens ?? 0) + spent.reasoningTokens;
   return {
     inputTokens: total.inputTokens + spent.inputTokens,
     outputTokens: total.outputTokens + spent.outputTokens,
     ...(cachedTokens !== undefined
       ? {
           cachedTokens,
+        }
+      : {}),
+    ...(reasoningTokens !== undefined
+      ? {
+          reasoningTokens,
         }
       : {}),
     ...(cost > 0

@@ -27,7 +27,7 @@ import {
   holdAndWait,
   mayWriteHolds,
 } from '../runtime/held-calls';
-import { awaitApproval } from '../runtime/tool-approval';
+import { awaitApproval, earlierStepApproval } from '../runtime/tool-approval';
 import { isToolHold } from '../runtime/tool-call';
 import { emitToolUi } from '../runtime/tool-ui';
 import { buildToolExecutionContext, emitFrameworkEvent, getBroadcaster } from './action-deps';
@@ -239,7 +239,8 @@ async function runInvokeTool<TContext, I, O>(
   // The body already ran, and left its result for a person to give: the turn
   // parked on it, or was cut off, and this is the step coming back. Running the
   // body again would ask the question a second time.
-  const left = await holds.load(holdScope, holdId);
+  const prior = await holds.prior(holdScope, holdId);
+  const left = prior.record;
   if (left?.reason === 'result' && left.argsHash === held.argsHash) {
     const result = await heldResult(
       {
@@ -271,7 +272,21 @@ async function runInvokeTool<TContext, I, O>(
       heldArgsHash(step.tool.name, parsedArgs),
     ));
 
-  if (step.tool.needsApproval && !wasCutOff) {
+  // A step held for approval keeps its answer, even if its tool stopped needing one.
+  const earlier = earlierStepApproval(
+    prior,
+    {
+      ctx: baseCtx,
+      holdId,
+      toolName: held.name,
+      argsHash: held.argsHash,
+    },
+    holds.now(),
+  );
+  if (!step.tool.needsApproval && earlier?.kind === 'refused') {
+    refuse(earlier.approval.decision);
+  }
+  if ((step.tool.needsApproval || earlier) && !wasCutOff) {
     const approval = await awaitApproval({
       harness,
       toolName: step.tool.name,
