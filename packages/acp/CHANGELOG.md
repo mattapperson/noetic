@@ -1,3 +1,8 @@
+## @noetic-tools/acp-v2.0.0-next.16 (2026-12-22)
+
+* feat(acp): let a single-file host run as its own keeper (#207) ([35e517e](https://github.com/mattapperson/noetic/commit/35e517e)), closes [#207](https://github.com/mattapperson/noetic/issues/207)
+* feat(core): report reasoning tokens in usage (#206) ([e98c663](https://github.com/mattapperson/noetic/commit/e98c663)), closes [#206](https://github.com/mattapperson/noetic/issues/206)
+
 ## @noetic-tools/acp-v2.0.0-next.15 (2026-12-22)
 
 * feat: audio input parts (#205) ([b08b89c](https://github.com/mattapperson/noetic/commit/b08b89c)), closes [#205](https://github.com/mattapperson/noetic/issues/205)
