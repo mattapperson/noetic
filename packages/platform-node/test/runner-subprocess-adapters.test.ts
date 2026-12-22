@@ -6,6 +6,7 @@
 
 import { afterAll, beforeAll, describe, expect, it } from 'bun:test';
 import assert from 'node:assert';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { createServer } from 'node:net';
@@ -235,4 +236,40 @@ describe('createWebSocketSubprocessAdapter', () => {
       await listener.close();
     }
   });
+});
+
+describe('a runner that has stopped answering', () => {
+  it('holds up closing its WebSocket for seconds, and keeps no connection', async () => {
+    const dropped = Promise.withResolvers<void>();
+    // Takes the upgrade, then says nothing more, not even to a close.
+    const silent = createServer((socket) => {
+      socket.once('data', (request) => {
+        const key = /sec-websocket-key: (.+)\r\n/i.exec(request.toString())?.[1];
+        const accept = createHash('sha1')
+          .update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+          .digest('base64');
+        socket.write(
+          `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`,
+        );
+      });
+      socket.on('error', () => undefined);
+      socket.on('close', () => dropped.resolve());
+    });
+    await new Promise<void>((resolve) => silent.listen(0, '127.0.0.1', resolve));
+    const address = silent.address();
+    assert(address && typeof address === 'object');
+    try {
+      const link = await createWebSocketSubprocessAdapter({
+        url: `ws://127.0.0.1:${address.port}`,
+        token: TOKEN,
+      }).open?.({});
+      assert(link);
+      const started = Date.now();
+      await link.close();
+      expect(Date.now() - started).toBeLessThan(4e3);
+      await dropped.promise;
+    } finally {
+      silent.close();
+    }
+  }, 10e3);
 });

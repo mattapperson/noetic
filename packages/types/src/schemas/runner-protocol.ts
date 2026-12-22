@@ -161,8 +161,19 @@ export interface FrameLink {
   close(): Promise<void>;
 }
 
-/** How long closing a {@link lineFrameLink} waits for its last frames to be written. */
-const FLUSH_WAIT_MS = 2e3;
+/** How long closing a link waits for its last frames to be written, or for the far end to agree. */
+const CLOSE_WAIT_MS = 2e3;
+
+/** Wait for `done`, but not for a far end that has gone silent. */
+async function settledInTime(done: Promise<unknown>): Promise<void> {
+  const waited = Promise.withResolvers<void>();
+  const timer = setTimeout(waited.resolve, CLOSE_WAIT_MS);
+  await Promise.race([
+    done,
+    waited.promise,
+  ]);
+  clearTimeout(timer);
+}
 
 /**
  * Frames over a byte stream, one JSON object per line.
@@ -215,13 +226,7 @@ export function lineFrameLink(
     async close() {
       finish();
       // Bounded: a far end that has stopped reading would hold the last frames for good.
-      const waited = Promise.withResolvers<void>();
-      const timer = setTimeout(waited.resolve, FLUSH_WAIT_MS);
-      await Promise.race([
-        writer.close().catch(() => undefined),
-        waited.promise,
-      ]);
-      clearTimeout(timer);
+      await settledInTime(writer.close().catch(() => undefined));
       await close();
     },
   };
@@ -236,6 +241,8 @@ export interface WebSocketLike {
   readonly readyState: number;
   send(data: string): void;
   close(): void;
+  /** Drop the connection at once, where the socket can (`ws`). */
+  terminate?(): void;
   addEventListener(type: 'message', listener: (event: { data: unknown }) => void): void;
   addEventListener(type: 'close', listener: () => void): void;
   addEventListener(type: 'error', listener: (event: { error?: unknown }) => void): void;
@@ -252,14 +259,22 @@ const SOCKET_CLOSED = 3;
 export function webSocketFrameLink(socket: WebSocketLike): FrameLink {
   const closeListeners: Array<(reason?: Error) => void> = [];
   let failure: Error | undefined;
-  socket.addEventListener('error', (event) => {
-    failure = event.error instanceof Error ? event.error : new Error('The WebSocket failed.');
-  });
-  socket.addEventListener('close', () => {
+  const closed = Promise.withResolvers<void>();
+  let isClosed = false;
+  const finish = (): void => {
+    if (isClosed) {
+      return;
+    }
+    isClosed = true;
+    closed.resolve();
     for (const listener of closeListeners) {
       listener(failure);
     }
+  };
+  socket.addEventListener('error', (event) => {
+    failure = event.error instanceof Error ? event.error : new Error('The WebSocket failed.');
   });
+  socket.addEventListener('close', finish);
   return {
     send(frame) {
       if (socket.readyState === SOCKET_OPEN) {
@@ -281,10 +296,12 @@ export function webSocketFrameLink(socket: WebSocketLike): FrameLink {
       if (socket.readyState === SOCKET_CLOSED) {
         return;
       }
-      await new Promise<void>((resolve) => {
-        socket.addEventListener('close', () => resolve());
-        socket.close();
-      });
+      socket.close();
+      await settledInTime(closed.promise);
+      if (!isClosed) {
+        socket.terminate?.();
+        finish();
+      }
     },
   };
 }
