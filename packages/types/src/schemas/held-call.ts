@@ -16,6 +16,7 @@ const HeldReasonSchema = z.enum([
   'result',
   'outcome',
   'question',
+  'path',
 ]);
 
 /** A nested agent (`AgentScope`). */
@@ -30,6 +31,31 @@ const HeldQuestionSchema = z.object({
   message: z.string(),
   schema: z.record(z.string(), z.unknown()).optional(),
   url: z.string().optional(),
+});
+
+/** A held path of an `inParallel` (`ParallelPath`). */
+const ParallelPathSchema = z.object({
+  id: z.string(),
+  callId: z.string(),
+  parallel: z.string(),
+  dependsOn: z.array(z.string()),
+  status: z.enum([
+    'pending',
+    'running',
+    'held',
+    'blocked',
+    'done',
+    'failed',
+    'withdrawn',
+    'skipped',
+  ]),
+  blockedBy: z.string().optional(),
+  error: z
+    .object({
+      kind: z.string(),
+      message: z.string(),
+    })
+    .optional(),
 });
 
 /** @public The data of a `{name}:tool_call_held` event. */
@@ -49,6 +75,8 @@ export const HeldCallSchema = z.object({
   request: z.unknown().optional(),
   /** The question, on a call held with `reason: 'question'`. */
   question: HeldQuestionSchema.optional(),
+  /** The path, on one held with `reason: 'path'`. */
+  path: ParallelPathSchema.optional(),
   /** The nested agent that asked, when not the step's own. */
   scope: AgentScopeSchema.optional(),
   /** A coding agent's call: `callId` is the agent's id, and this the id a decision names. */

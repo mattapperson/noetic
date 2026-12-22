@@ -498,6 +498,48 @@ describe('resume', () => {
     await running.catch(() => undefined);
   });
 
+  it('goes on when storage cannot say, without a lease, which paths had started', async () => {
+    const storage = createInMemoryStorage();
+    const log: string[] = [];
+    const never = gate();
+    const flow = (hold?: Promise<void>) => ({
+      ...settle([
+        path('a', log),
+        after(
+          'b',
+          [
+            'a',
+          ],
+          log,
+        ),
+        path('c', log, hold),
+      ]),
+      concurrency: 1,
+    });
+    const harness = durableHarness(storage);
+    const ctx = harness.createContext();
+    const running = runThenCrash(harness, flow(never.promise), 'go', ctx);
+    await eventually(() => log.includes('c'));
+
+    let failures = 0;
+    const next = durableHarness({
+      ...storage,
+      list: async (prefix) => {
+        if (failures === 0 && prefix.includes(':pending:')) {
+          failures += 1;
+          throw new Error('storage failed');
+        }
+        return storage.list(prefix);
+      },
+    });
+    const restored = await next.restore(ctx.id);
+    assert(restored);
+    expect(await next.run(flow(), 'go', restored)).toBe('a:fulfilled b:fulfilled c:fulfilled');
+    expect(failures).toBe(1);
+    never.open();
+    await running.catch(() => undefined);
+  });
+
   it('keeps a failed path failed on resume', async () => {
     const storage = createInMemoryStorage();
     const log: string[] = [];

@@ -2891,6 +2891,10 @@
               "type": "integer",
               "exclusiveMinimum": 0,
               "maximum": 9007199254740991
+            },
+            "onFailure": {
+              "type": "string",
+              "const": "hold"
             }
           },
           "required": [
@@ -4915,8 +4919,7 @@
           "required": [
             "kind",
             "id",
-            "event",
-            "timeoutMs"
+            "event"
           ],
           "additionalProperties": false
         },

@@ -108,6 +108,8 @@ By default, the local adapter runs an agent through a small *keeper* process tha
 
 On a [durable](/docs/framework/durability) run with a saved reattach handle, resuming the run reattaches. The resumed step reaches the same agent, gets its live session back (modes and config options included), and collects the turn that was running. Every update of that turn streams again as the step's output, from the first, and requests the agent is still waiting on are answered by the new host's policy and handlers. The step's result is that turn's result. The keeper also keeps the answer after delivering it, so a host that dies before saving the step leaves the answer for the next attachment. The step prompts only when the keeper confirms the session is idle. A leased turn whose recoverable link drops returns `cut.reason: 'acp_link_lost'` and wakes to collect the same prompt.
 
+When a thread's cut-off turn is dropped instead of resumed, the host that drops it stops the agent the turn left running. That covers a different message, an `interrupt`, an `abort()`, a decision to `abandon` or `restart` a stuck turn, and `forget({ threadId })`. It runs in the background and is best-effort: a new turn never waits for it, and an agent that cannot be reached is given up. Agents shared under `session.reuse` have no stored handle, so they are not found this way.
+
 ```ts
 import { AgentHarness } from '@noetic-tools/core';
 import { createLocalSubprocessAdapter } from '@noetic-tools/platform-node';
@@ -121,7 +123,7 @@ const harness = new AgentHarness({
 });
 ```
 
-With `killAgentsOnExit: true`, a kept agent stops as soon as its host's connection drops, whatever ended the host. A kept agent runs until a host reattaches and closes it, or it exits; set `createLocalSubprocessAdapter({ detachedTimeoutMs })` to stop one no host has reattached to after a while. `createLocalSubprocessAdapter({ keeper: false })` starts the agent as a plain child process that ends with your host. A host compiled into a single file (`bun build --compile`, a Node single executable) has no keeper script to run, so it does the same unless you let it start itself as the keeper:
+With `killAgentsOnExit: true`, a kept agent stops as soon as its host's connection drops, whatever ended the host. A kept agent runs until a host reattaches and closes it, its turn is dropped, or it exits; set `createLocalSubprocessAdapter({ detachedTimeoutMs })` to stop one no host has reattached to after a while. `createLocalSubprocessAdapter({ keeper: false })` starts the agent as a plain child process that ends with your host. A host compiled into a single file (`bun build --compile`, a Node single executable) has no keeper script to run, so it does the same unless you let it start itself as the keeper:
 
 ```ts validate=none
 // main.ts, before anything else runs. Built with:
@@ -552,6 +554,10 @@ try {
 }
 ```
 
+An abort or an interrupt cancels the running turn only. The next message runs in the same live session, with its history. An abort while the agent is still starting stops the launch.
+
+If the agent has died, or does not answer the cancel within 5 seconds, the harness closes that connection. The next message then starts a new agent and gives it the thread's history. A turn from another thread that was still queued on that session moves to the new agent too. `harness.close()` does not move it: a turn waiting on a shared session then fails, and its message can be delivered again.
+
 Close a connection kept across runs with `harness.close()` in a `finally` block. Otherwise its agent process can keep the host from exiting.
 
 Two more things to know about sharing a session:
@@ -607,7 +613,7 @@ A tool call that is held, because it needs approval and no approver is set, or b
 | `refusal` | Throws a `NoeticError` of kind `model_refused` |
 | `cancelled` | Throws a `NoeticError` of kind `cancelled` |
 
-Aborting the step's context sends `session/cancel`. Per the specification the agent still answers the original prompt with the `cancelled` stop reason, which becomes the typed error.
+Aborting the step's context sends `session/cancel`. Per the specification the agent still answers the original prompt with the `cancelled` stop reason, which becomes the typed error. If the agent does not answer within 5 seconds, the runtime closes its connection, so an abort always ends.
 
 ## Streaming
 

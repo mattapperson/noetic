@@ -1026,7 +1026,7 @@ for (const live of await harness.subprocess.listLive()) {
 - Recovery is two primitives: `harness.subprocess.listLive()` rediscovers children from the persisted manifest, and `harness.restore(executionId)` rebuilds each context from its checkpoint or, failing that, its step ledger (returning `null` when neither exists). A rehydrated handle's `metadata` carries `executionId` (the child), `parentExecutionId` (the context that spawned it — the one to restore to rejoin the parent), and the caller's `metadata` tags from the original request. The Noetic CLI ships a `reattachLiveChildren` convenience wrapper over exactly this loop, but it lives in a separate repository — any host can call the two primitives directly.
 - Subprocess manifests and checkpoint snapshots live at distinct roots (`~/.noetic/subprocess` vs `~/.noetic/checkpoints`). Override both via `NOETIC_HOME=/some/dir` if needed.
 - `checkpoint()` is a no-op without storage — with `environment.storage.adapter` set, the checkpoint store defaults to one over it (the harness option `durability: false` turns it off); `listLive()` returns the empty set when the subprocess adapter has no storage. Durability follows storage and degrades gracefully.
-- A restored context stands where the interrupted run began. Resume by running the same step on the same input: finished steps (and finished model-loop rounds) replay with their history, and the run continues live. `execute()` sessions resume a cut-off turn when its messages are re-delivered with the same `messageId`s.
+- A restored context stands where the interrupted run began. Resume by running the same step on the same input: finished steps (and finished model-loop rounds) replay with their history, and the run continues live. `execute()` sessions resume a cut-off turn when its messages are re-delivered with the same `messageId`s. Different messages abandon it; one of its messages delivered again after that runs as a new turn.
 - The default in-memory adapter also accepts a `storage` option for tests that want manifest round-trip behaviour without launching real OS children.
 
 ## Pattern: Tasks That Need Each Other
@@ -1048,8 +1048,9 @@ const tasks = inParallel<ContextData, string, string>({
     task('c'),
     task('e'),
     {
+      id: 'd', // the path's own id: it stays when the step is renamed or gets others beside it
       step: runCode<ContextData, DependentPathInput<string, string>, string>({
-        id: 'd',
+        id: 'run-d',
         execute: async ({ input, outputs }) => run('d', `${input}\n${outputs.c}`),
       }),
       dependsOn: ['c'],
@@ -1064,6 +1065,16 @@ const tasks = inParallel<ContextData, string, string>({
 - `d` starts when `c` completes, even while `e` is running. A `sequence` of `inParallel` layers would hold it until the whole layer ends.
 - If `a` fails, `d` still runs. If `c` fails, `d` is `skipped` with `failedDependency: 'c'`.
 - Use mode `all` for fail-fast.
+- To let people repair a failure, add `onFailure: 'hold'`. `c` failing then holds `c` and blocks `d`, and the turn parks until a decision arrives, from any process:
+
+```typescript
+const paths = (await harness.getStoredThread(threadId))?.paths ?? []; // d: { status: 'blocked', blockedBy: 'c' }
+await harness.execute({ type: 'noetic:decision', callId: 'c', action: 'allow' }, { threadId });    // run c again
+await harness.execute({ type: 'noetic:decision', callId: 'c', output: 'fixed' }, { threadId });    // or complete it by hand
+await harness.execute({ type: 'noetic:decision', callId: 'd', action: 'deny' }, { threadId });     // d will never start
+```
+
+  Give such a graph its own thread: a `next-turn` message waits until it ends.
 - In JSON, put `"dependsOn": ["c"]` on the path's node and use `"merge": "results"`.
 
 ## Pattern: Concurrent Workers with Content-Keyed Replay
@@ -1693,7 +1704,7 @@ const approval = step.wait<ContextData, { thread: Ref<'chat.thread'> }>({
 const gate = [ask, approval];   // runs in sequence; the wait's input is the post's output
 ```
 
-If no matching event arrives within `timeoutMs` the wait fails with `step_failed`; an event stream that ends fails it with `connection_unavailable`. Here the wait starts listening only after the post, which is fine for a human reply; wrap the post in `around` when the event can follow the action immediately. A bot that answers every message belongs on `@noetic-tools/chat-sdk`; chat connections are for agents that start conversations or wait on people.
+If no matching event arrives within `timeoutMs` the wait fails with `step_failed` (leave `timeoutMs` out to wait as long as it takes); an event stream that ends fails it with `connection_unavailable`. Here the wait starts listening only after the post, which is fine for a human reply; wrap the post in `around` when the event can follow the action immediately. A bot that answers every message belongs on `@noetic-tools/chat-sdk`; chat connections are for agents that start conversations or wait on people.
 
 ## Pattern: Event-Driven Agent (Triggers + Sources)
 

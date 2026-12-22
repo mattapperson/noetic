@@ -28,11 +28,12 @@ import { StepIntent } from '../runtime/durable/step-intent';
 import type { StepLedger, StepLedgerEntry } from '../runtime/durable/step-ledger';
 import { hashStepInput } from '../runtime/durable/step-ledger';
 import type { ToolCallResult } from '../runtime/tool-call-result';
-import { pendingEntryKey, runRootOf } from './connection-steps';
+import { keepPosition, pendingEntryKey, positionOfKeyed, runRootOf } from './connection-steps';
 
 //#region Types
 
-const AcpSessionRecordSchema = z.object({
+/** What a step stores of the agent session it opened. */
+export const AcpSessionRecordSchema = z.object({
   sessionId: z.string(),
   agentId: z.string(),
   contextNamespace: z.string().optional(),
@@ -71,6 +72,8 @@ export interface AcpSessionRecords {
   load(): Promise<AcpSessionRecord | undefined>;
   write(record: AcpSessionRecord): Promise<void>;
   clear(): Promise<void>;
+  /** Note that the agent answered the prompt, and that the step failed on the answer. */
+  fail(): Promise<void>;
   decide(
     promptId: string,
     run: () => Promise<SteeringDecision | undefined>,
@@ -157,7 +160,9 @@ interface HarnessWithStorage {
 }
 
 function storageOf(ctx: Context<ContextData>): StorageAdapter | undefined {
-  return frameworkCast<HarnessWithStorage>(ctx.harness).config?.storage;
+  const storage = frameworkCast<HarnessWithStorage>(ctx.harness).config?.storage;
+  const ledger = ctx instanceof ContextImpl ? ctx.ledger : undefined;
+  return storage && (ledger?.over(storage) ?? storage);
 }
 
 //#endregion
@@ -185,7 +190,7 @@ export async function acpRecovery({
     blocks: ReadonlyArray<AcpContentBlock> | undefined;
   };
 }) {
-  const sessions = acpSessionRecords(ctx, ledgerKey);
+  const sessions = acpSessionRecords(ctx, stepId, ledgerKey);
   const recorded = await sessions?.load();
   const impl = ctx instanceof ContextImpl ? ctx : undefined;
   const position = impl?.currentPath();
@@ -238,6 +243,7 @@ export function wasCut(ctx: Context<ContextData>): boolean {
  */
 export function acpSessionRecords(
   ctx: Context<ContextData>,
+  stepId: string,
   path: string | undefined,
 ): AcpSessionRecords | undefined {
   const storage = storageOf(ctx);
@@ -257,9 +263,25 @@ export function acpSessionRecords(
     ledger,
     guard,
   );
+  let latest: AcpSessionRecord | undefined;
+  const write = async (
+    record: AcpSessionRecord & {
+      failed?: true;
+    },
+  ): Promise<void> => {
+    latest = record;
+    await intent.write({
+      ...record,
+      contextNamespace: ctx.contextNamespace,
+      namespaceOwner,
+      stepId,
+      position: positionOfKeyed(ctx, path),
+    });
+  };
   return {
     async load() {
       const prior = await intent.read();
+      await keepPosition(intent, prior, positionOfKeyed(ctx, path));
       if (prior === null && positional !== undefined && positional !== path) {
         const local = new StepIntent(
           storage,
@@ -271,7 +293,7 @@ export function acpSessionRecords(
         ) {
           throw new NoeticErrorImpl({
             kind: 'acp_outcome_unknown',
-            stepId: path,
+            stepId,
           });
         }
       }
@@ -284,10 +306,11 @@ export function acpSessionRecords(
       ) {
         throw new NoeticErrorImpl({
           kind: 'acp_outcome_unknown',
-          stepId: path,
+          stepId,
         });
       }
-      return parsed.success ? parsed.data : undefined;
+      latest = parsed.success ? parsed.data : undefined;
+      return latest;
     },
     decide: (promptId, run) =>
       decideOnce({
@@ -297,18 +320,21 @@ export function acpSessionRecords(
           ledger,
           guard,
         ),
-        stepId: path,
+        stepId,
         run,
       }),
     async clear() {
       await intent.clear().catch(() => undefined);
     },
-    async write(record) {
-      await intent.write({
-        ...record,
-        contextNamespace: ctx.contextNamespace,
-        namespaceOwner,
-      });
+    write,
+    async fail() {
+      if (latest) {
+        // Unwritten, the outcome only counts as unknown.
+        await write({
+          ...latest,
+          failed: true,
+        }).catch(() => undefined);
+      }
     },
   };
 }

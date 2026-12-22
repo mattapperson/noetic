@@ -97,6 +97,15 @@ export const closeWriteSpent = () => {
   closePc = 2;
 };
 
+/** `forgetDenials()`: a person lets the path the call is in run again, so it is asked about anew. */
+export const forgetDenial = () => {
+  if (stored !== 'spent') {
+    return;
+  }
+  stored = 'absent';
+  ghostAnswer = 'none';
+};
+
 export const invAnswerNeverLost = () => {
   if (ghostAnswer === 'allow') {
     return stored === 'answered_allow';

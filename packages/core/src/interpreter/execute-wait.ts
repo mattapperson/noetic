@@ -241,8 +241,15 @@ function waitOutput<TContext, I>(
 /** Consumes the stream until an event the filter accepts arrives, or the stream ends. */
 async function listenForMatch<TContext, I>(
   listen: ListenContext<TContext, I>,
-  rejected: ConnectionEvent | undefined,
-  save: (event: ConnectionEvent) => boolean,
+  {
+    rejected,
+    save,
+    turnedDown,
+  }: {
+    rejected: ConnectionEvent | undefined;
+    save(event: ConnectionEvent): boolean;
+    turnedDown(event: ConnectionEvent): void | Promise<void>;
+  },
 ): Promise<ListenOutcome> {
   const { stream } = listen;
   // The registry's stream emits `connection_event` and `stream_changed` (once each).
@@ -258,6 +265,7 @@ async function listenForMatch<TContext, I>(
     }
     const event = message.event;
     if (event.id === rejected?.id || !(await acceptsEvent(listen, event))) {
+      await turnedDown(event);
       continue;
     }
     if (!save(event)) {
@@ -364,7 +372,8 @@ async function awaitOutcome({
   stop,
 }: {
   matched: Promise<ListenOutcome>;
-  remainingMs: number;
+  /** Absent: it waits as long as it takes. */
+  remainingMs: number | undefined;
   signal: AbortSignal;
   stop: () => void;
 }): Promise<ListenOutcome | undefined> {
@@ -379,6 +388,13 @@ async function awaitOutcome({
   }
 }
 
+/** When a wait that starts now runs out, or `undefined` for one with no `timeoutMs`. */
+function deadlineOf<TContext, I>({ step, ctx }: ListenContext<TContext, I>): number | undefined {
+  return step.timeoutMs === undefined
+    ? undefined
+    : nowOf(frameworkCast<Context>(ctx)) + step.timeoutMs;
+}
+
 /** Records the pending entry once the server confirms the subscription. */
 async function recordListening<TContext, I>(
   listen: ListenContext<TContext, I>,
@@ -386,15 +402,19 @@ async function recordListening<TContext, I>(
 ): Promise<PendingEntry> {
   const { step, connection, stream } = listen;
   const { cursor } = await stream.ready;
-  const deadline = prior?.deadline ?? nowOf(frameworkCast<Context>(listen.ctx)) + step.timeoutMs;
+  const deadline = prior?.deadline ?? deadlineOf(listen);
   const entry: PendingEntry = {
     stepId: step.id,
     kind: 'wait',
     connection: connection.resolved.name,
     key: prior?.key ?? connection.idempotencyKey,
     identity: connection.resolved.identity(),
-    cursor: prior?.cursor === undefined ? cursor : prior.cursor,
-    deadline,
+    cursor: prior?.cursor === undefined ? cursor : upToDate(listen, prior.cursor),
+    ...(deadline === undefined
+      ? {}
+      : {
+          deadline,
+        }),
     around: aroundDispatch(listen),
     event: step.event,
     durable: replaysFromCursor(listen),
@@ -408,6 +428,23 @@ async function recordListening<TContext, I>(
   return entry;
 }
 
+/**
+ * `cursor`, or one for now when nothing has come since it. A schedule may give up on a cursor
+ * that is far behind and count from now, which would put its next event off on every wake.
+ */
+function upToDate<TContext, I>(
+  listen: ListenContext<TContext, I>,
+  cursor: string | null,
+): string | null {
+  const { schedule } = listen.connection.resolved;
+  if (!schedule) {
+    return cursor;
+  }
+  const now = nowOf(frameworkCast<Context>(listen.ctx));
+  const next = schedule.next(cursor, now);
+  return next !== undefined && next > now ? schedule.begin(now) : cursor;
+}
+
 /** Listens, runs `around`, then waits for the outcome and turns it into the step's output. */
 async function waitOnStream<TContext, I>(opts: {
   listen: ListenContext<TContext, I>;
@@ -418,21 +455,52 @@ async function waitOnStream<TContext, I>(opts: {
 }): Promise<StepWaitOutput> {
   const { listen, prior, executeStep, runSignal } = opts;
   const { step, ctx } = listen;
-  const entry = await recordListening(listen, prior);
-  const deadline = entry.deadline ?? nowOf(frameworkCast<Context>(ctx));
+  let entry = await recordListening(listen, prior);
+  const deadline = entry.deadline ?? Number.POSITIVE_INFINITY;
   let saved: Promise<void> | undefined;
   let accepting = true;
+  let stopWaiting = (): void => {};
   const baseCtx = frameworkCast<Context>(ctx);
-  const matched = listenForMatch(listen, opts.rejected, (event) => {
-    if (!accepting || runSignal.aborted || nowOf(baseCtx) > deadline) {
-      return false;
-    }
-    saved = listen.connection.pending?.write({
+  const parking = ctx instanceof ContextImpl ? ctx.ledger?.parking : undefined;
+  let isOnlyWaiting = false;
+  let passing: Promise<void> | undefined;
+  /** Past its time, an event is left where a wait that is given more time finds it. */
+  const mayTake = (): boolean => accepting && !runSignal.aborted && nowOf(baseCtx) <= deadline;
+  /** Goes on from `event`, so that the next event is what the turn is due for. */
+  const passOver = async ({ cursor }: ConnectionEvent): Promise<void> => {
+    stopWaiting();
+    entry = {
       ...entry,
-      matched: event,
-    });
-    void saved?.catch(() => undefined);
-    return true;
+      cursor,
+    };
+    await listen.connection.pending?.write(entry);
+    if (isOnlyWaiting && accepting) {
+      // `around` may have ended during the write, which marked the wait.
+      stopWaiting();
+      stopWaiting = markWaiting(listen, entry, deadline);
+    }
+  };
+  const matched = listenForMatch(listen, {
+    rejected: opts.rejected,
+    turnedDown: (event) => {
+      parking?.hear(entry.key, event);
+      passing =
+        mayTake() && isScheduled(listen) && event.cursor !== null ? passOver(event) : undefined;
+      return passing;
+    },
+    save: (event) => {
+      if (!mayTake()) {
+        return false;
+      }
+      // What it waited for has come: the turn must not park while that is being stored.
+      stopWaiting();
+      saved = listen.connection.pending?.write({
+        ...entry,
+        matched: event,
+      });
+      void saved?.catch(() => undefined);
+      return true;
+    },
   });
   // A listener that fails while `around` runs is reported after it.
   matched.catch(() => undefined);
@@ -441,11 +509,15 @@ async function waitOnStream<TContext, I>(opts: {
       step.around === undefined
         ? undefined
         : await runAround(listen, entry, prior !== undefined, executeStep);
-    const stopWaiting = typeof entry.cursor !== 'string' ? () => {} : markWaiting(listen, deadline);
+    isOnlyWaiting = typeof entry.cursor === 'string' && saved === undefined;
+    if (isOnlyWaiting) {
+      stopWaiting();
+      stopWaiting = markWaiting(listen, entry, deadline);
+    }
     try {
       const outcome = await awaitOutcome({
         matched,
-        remainingMs: deadline - nowOf(baseCtx),
+        remainingMs: Number.isFinite(deadline) ? deadline - nowOf(baseCtx) : undefined,
         signal: runSignal,
         stop: () => {
           accepting = false;
@@ -457,6 +529,8 @@ async function waitOnStream<TContext, I>(opts: {
     }
   } finally {
     accepting = false;
+    // No write of this attempt may land on what the next one records.
+    await passing?.catch(() => undefined);
     // A cut in `around` must leave any already accepted event for the next owner.
     await saved;
   }
@@ -467,14 +541,21 @@ function replaysFromCursor<TContext, I>(listen: WaitContext<TContext, I>): boole
   return listen.connection.resolved.manifest.events[listen.step.event]?.replay === 'durable';
 }
 
+/** True when the connection can tell in advance when the event comes, as `cron()` can. */
+function isScheduled<TContext, I>(listen: WaitContext<TContext, I>): boolean {
+  return listen.connection.resolved.schedule !== undefined && replaysFromCursor(listen);
+}
+
 /**
  * Tells the turn's parking that this step is now only waiting, when the wait can be
  * picked up again without loss: the event replays from a cursor, so a turn that
  * parks here and wakes later still sees an event that arrived in between
- * (spec 23 § Parked turns). Returns what to call when the wait ends.
+ * (spec 23 § Parked turns). A wait on a scheduled source is due when its next event is.
+ * Returns what to call when the wait ends.
  */
 function markWaiting<TContext, I>(
   listen: ListenContext<TContext, I>,
+  { key, cursor }: PendingEntry,
   deadline: number,
 ): () => void {
   const { ctx } = listen;
@@ -484,11 +565,15 @@ function markWaiting<TContext, I>(
   if (!replaysFromCursor(listen)) {
     return () => {};
   }
+  const now = nowOf(frameworkCast<Context>(ctx));
   // A wait whose time is already up is about to fail, not to wait.
-  if (deadline <= nowOf(frameworkCast<Context>(ctx))) {
+  if (deadline <= now) {
     return () => {};
   }
-  return ctx.ledger.parking.wait(ctx.currentDispatch()?.path, deadline);
+  return ctx.ledger.parking.wait(ctx.currentDispatch()?.path, deadline, {
+    key,
+    due: listen.connection.resolved.schedule?.next(cursor ?? null, now),
+  });
 }
 
 /**

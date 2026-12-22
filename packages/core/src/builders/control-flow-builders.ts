@@ -3,6 +3,7 @@ import type {
   Context,
   DependentPath,
   ExecuteStepFn,
+  NamedPath,
   Step,
   StepConditional,
   StepInParallel,
@@ -13,7 +14,7 @@ import type {
 } from '@noetic-tools/types';
 import { frameworkCast, NoeticConfigError, pathDependencyProblem } from '@noetic-tools/types';
 import { getDefaultRegistrar } from '../types/step-registrar';
-import { toStep } from './sequence';
+import { toNamedStep, toStep } from './sequence';
 
 //#region Types
 
@@ -27,15 +28,16 @@ export type InParallelOpts<TContext = ContextData, I = unknown, O = unknown> =
   | InParallelAllOpts<TContext, I, O>
   | InParallelSettleOpts<TContext, I, O>;
 
-/** Each parallel path is a step, or an array of steps run in sequence. */
-type PathList<TContext, I, O> = ReadonlyArray<Steps<TContext, I, O>>;
+/** Each parallel path is a step, or an array of steps run in sequence, with or without an id of its own. */
+type PathEntry<TContext, I, O> = Steps<TContext, I, O> | NamedPath<TContext, I, O>;
+type PathList<TContext, I, O> = ReadonlyArray<PathEntry<TContext, I, O>>;
 type PathFactory<TContext, I, O> = (
   input: I,
   ctx: Context<TContext>,
-) => Array<Steps<TContext, I, O>>;
+) => Array<PathEntry<TContext, I, O>>;
 /** A fixed list of paths may hold entries that wait for other paths (spec 03 § Path dependencies). */
 type OrderedPathList<TContext, I, O> = ReadonlyArray<
-  Steps<TContext, I, O> | DependentPath<TContext, I, O>
+  PathEntry<TContext, I, O> | DependentPath<TContext, I, O>
 >;
 
 type InParallelRaceOpts<TContext, I, O> = Omit<
@@ -74,12 +76,43 @@ export type ConditionalOpts<TContext = ContextData, I = unknown, O = unknown> = 
 
 //#endregion
 
-//#region Path Dependencies
+//#region Paths
 
-function isDependentPath<TContext, I, O>(
-  entry: Steps<TContext, I, O> | DependentPath<TContext, I, O>,
-): entry is DependentPath<TContext, I, O> {
-  return 'dependsOn' in entry && !('kind' in entry);
+function isPathObject<TContext, I, O>(
+  entry: OrderedPathList<TContext, I, O>[number],
+): entry is NamedPath<TContext, I, O> | DependentPath<TContext, I, O> {
+  return !Array.isArray(entry) && !('kind' in entry);
+}
+
+function invalidDependency(parallelId: string, problem: string): NoeticConfigError {
+  return new NoeticConfigError({
+    code: 'INVALID_PATH_DEPENDENCY',
+    message: `inParallel() '${parallelId}': ${problem}`,
+    hint: "Each 'dependsOn' lists ids of other paths of the same inParallel, without a cycle, in mode 'all' or 'settle'.",
+  });
+}
+
+/** The step a path runs, which has the path's id. */
+function pathStep<TContext, I, O>(
+  parallelId: string,
+  entry: OrderedPathList<TContext, I, O>[number],
+): Step<TContext, I, O> {
+  if (!isPathObject(entry)) {
+    return toStep<TContext, I, O>(entry);
+  }
+  // The interpreter gives a dependent path's step the `DependentPathInput` it takes.
+  const steps = frameworkCast<Steps<TContext, I, O>>(entry.step);
+  if (entry.id === undefined) {
+    return toStep(steps);
+  }
+  if (entry.id.trim() === '') {
+    throw new NoeticConfigError({
+      code: 'EMPTY_STEP_ID',
+      message: `inParallel() '${parallelId}' has a path with an empty id.`,
+      hint: "Give the path an id that no other path has, or leave 'id' out to use its step's.",
+    });
+  }
+  return toNamedStep(entry.id, steps);
 }
 
 /**
@@ -99,19 +132,11 @@ function readPathList<TContext, I, O>(
   dependsOn?: Array<number[] | undefined>;
 } {
   const paths = entries.map((entry) => {
-    if (!isDependentPath(entry)) {
-      const step = toStep<TContext, I, O>(entry);
-      return {
-        id: step.id,
-        step,
-      };
-    }
-    // The interpreter gives a dependent path's step the `DependentPathInput` it takes.
-    const step = frameworkCast<Step<TContext, I, O>>(toStep(entry.step));
+    const step = pathStep(opts.id, entry);
     return {
       id: step.id,
       step,
-      dependsOn: entry.dependsOn,
+      dependsOn: isPathObject(entry) ? entry.dependsOn : undefined,
     };
   });
   const steps = paths.map((path) => path.step);
@@ -125,11 +150,7 @@ function readPathList<TContext, I, O>(
       ? "A 'race' takes the first path to finish, so its paths cannot depend on each other."
       : pathDependencyProblem(paths)?.message;
   if (problem) {
-    throw new NoeticConfigError({
-      code: 'INVALID_PATH_DEPENDENCY',
-      message: `inParallel() '${opts.id}': ${problem}`,
-      hint: "Each 'dependsOn' lists ids of other paths of the same inParallel, without a cycle, in mode 'all' or 'settle'.",
-    });
+    throw invalidDependency(opts.id, problem);
   }
   const indexOf = new Map(
     paths.map((path, index) => [
@@ -161,7 +182,16 @@ function pathFields<TContext, I, O>(
   const paths = opts.paths;
   if (typeof paths === 'function') {
     return {
-      paths: (input, ctx) => paths(input, ctx).map((path) => toStep(path)),
+      paths: (input, ctx) =>
+        paths(input, ctx).map((path) => {
+          if (isPathObject(path) && path.dependsOn !== undefined) {
+            throw invalidDependency(
+              opts.id,
+              "Paths given by a function cannot depend on each other: list them in an array to use 'dependsOn'.",
+            );
+          }
+          return pathStep(opts.id, path);
+        }),
     };
   }
   const { steps, dependsOn } = readPathList(opts, paths);
@@ -181,10 +211,11 @@ function pathFields<TContext, I, O>(
  * @public
  * @param opts.id - Unique step identifier used in traces and error messages.
  * @param opts.mode - Must be `'race'`: first path to resolve wins, others are cancelled.
- * @param opts.paths - The paths: an array, or a factory `(input, ctx) => Step[]`.
+ * @param opts.paths - The paths: an array, or a factory `(input, ctx) => Step[]`. An entry
+ *   `{ id, step }` gives its path an id that stays when the step is renamed.
  * @param opts.concurrency - Optional maximum number of paths to run simultaneously.
  * @returns A `StepInParallelRace` step.
- * @throws `NoeticConfigError` with code `EMPTY_STEP_ID` if `id` is empty.
+ * @throws `NoeticConfigError` with code `EMPTY_STEP_ID` if `id` or the id of a path is empty.
  */
 export function inParallel<TContext = ContextData, I = unknown, O = unknown>(
   opts: InParallelRaceOpts<TContext, I, O>,
@@ -196,13 +227,14 @@ export function inParallel<TContext = ContextData, I = unknown, O = unknown>(
  * @public
  * @param opts.id - Unique step identifier used in traces and error messages.
  * @param opts.mode - Must be `'all'`: waits for every path; fails on any error.
- * @param opts.paths - The paths: an array, or a factory `(input, ctx) => Step[]`. In an array, an
- *   entry `{ step, dependsOn }` starts once the paths named in `dependsOn` have completed, and its
- *   step takes `{ input, outputs }`.
+ * @param opts.paths - The paths: an array, or a factory `(input, ctx) => Step[]`. An entry
+ *   `{ id, step }` gives its path an id that stays when the step is renamed. In an array, an
+ *   entry `{ step, dependsOn }` starts once the paths named in `dependsOn` have completed, and
+ *   its step takes `{ input, outputs }`.
  * @param opts.merge - Combines all path results into a single output value.
  * @param opts.concurrency - Optional maximum number of paths to run simultaneously.
  * @returns A `StepInParallelAll` step.
- * @throws `NoeticConfigError` with code `EMPTY_STEP_ID` if `id` is empty.
+ * @throws `NoeticConfigError` with code `EMPTY_STEP_ID` if `id` or the id of a path is empty.
  * @throws `NoeticConfigError` with code `MISSING_MERGE_FUNCTION` if `merge` is not provided.
  * @throws `NoeticConfigError` with code `INVALID_PATH_DEPENDENCY` if a `dependsOn` names an unknown
  *   path or its own, path ids repeat, or the dependencies form a cycle.
@@ -218,13 +250,14 @@ export function inParallel<TContext = ContextData, I = unknown, O = unknown>(
  * @public
  * @param opts.id - Unique step identifier used in traces and error messages.
  * @param opts.mode - Must be `'settle'`: waits for every path; errors are captured, not thrown.
- * @param opts.paths - The paths: an array, or a factory `(input, ctx) => Step[]`. In an array, an
- *   entry `{ step, dependsOn }` starts once the paths named in `dependsOn` have completed, and its
- *   step takes `{ input, outputs }`.
+ * @param opts.paths - The paths: an array, or a factory `(input, ctx) => Step[]`. An entry
+ *   `{ id, step }` gives its path an id that stays when the step is renamed. In an array, an
+ *   entry `{ step, dependsOn }` starts once the paths named in `dependsOn` have completed, and
+ *   its step takes `{ input, outputs }`.
  * @param opts.merge - Combines settled results (successes and failures) into a single output.
  * @param opts.concurrency - Optional maximum number of paths to run simultaneously.
  * @returns A `StepInParallelSettle` step.
- * @throws `NoeticConfigError` with code `EMPTY_STEP_ID` if `id` is empty.
+ * @throws `NoeticConfigError` with code `EMPTY_STEP_ID` if `id` or the id of a path is empty.
  * @throws `NoeticConfigError` with code `MISSING_MERGE_FUNCTION` if `merge` is not provided.
  * @throws `NoeticConfigError` with code `INVALID_PATH_DEPENDENCY` if a `dependsOn` names an unknown
  *   path or its own, path ids repeat, or the dependencies form a cycle.

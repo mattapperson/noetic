@@ -4,6 +4,7 @@ import { isConnectionEntry, isConnectionPick, isServerToolSpec } from '@noetic-t
 import { OptimizeScope } from '../types/eval';
 import type { OptimizableField } from '../types/optimizer';
 import { FieldKind } from '../types/optimizer';
+import { sequencePrefix } from './step-paths';
 
 //#region Types
 
@@ -143,11 +144,9 @@ function walkStep(step: Step, prefix: string, fields: OptimizableField[]): void 
     case 'schedule':
       walkStep(step.step, `${path}.`, fields);
       return;
-    // An array of steps is transparent: its children keep the paths they would
-    // have as siblings, so wrapping steps in an array never renames a field.
     case 'sequence':
       for (const s of step.steps) {
-        walkStep(s, prefix, fields);
+        walkStep(s, sequencePrefix(step, prefix), fields);
       }
       return;
     case 'conditional':

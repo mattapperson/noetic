@@ -37,6 +37,7 @@ import { emitFrameworkEvent, getBroadcaster } from '../runtime/broadcaster-utils
 import { ContextImpl } from '../runtime/context-impl';
 import { StepIntent } from '../runtime/durable/step-intent';
 import type { StepLedger } from '../runtime/durable/step-ledger';
+import { REPLAY_KEY_PREFIX } from '../runtime/durable/step-ledger';
 import { harnessInternal } from '../util/harness-internals';
 import { someStep } from './step-walk';
 
@@ -87,7 +88,13 @@ const PendingEntrySchema = z.object({
   op: z.string().optional(),
   argsHash: z.string().optional(),
   effect: z.boolean().optional(),
+  /** On a `call`: the same key again does nothing twice, so it can be sent again unasked. */
+  once: z.literal(true).optional(),
   taskId: z.string().optional(),
+  /** The step may act anew: its long operation failed, or a person said so. */
+  failed: z.literal(true).optional(),
+  /** Where the step sits, on an entry whose key is the step's `replayKey`. */
+  position: z.string().optional(),
   leaseId: z.string().optional(),
   cursor: z.string().nullish(),
   deadline: z.number().optional(),
@@ -542,11 +549,15 @@ export class PendingEntries {
   private readonly intent: StepIntent;
   unreadable = false;
 
+  private readonly storage: StorageAdapter;
+
   constructor(
-    private readonly storage: StorageAdapter,
+    storage: StorageAdapter,
     private readonly key: string,
     ledger?: StepLedger,
+    private readonly position?: string,
   ) {
+    this.storage = ledger?.over(storage) ?? storage;
     this.intent = new StepIntent(storage, key, ledger);
   }
 
@@ -557,13 +568,21 @@ export class PendingEntries {
     if (raw === null) {
       return undefined;
     }
+    await keepPosition(this.intent, raw, this.position);
     const parsed = PendingEntrySchema.safeParse(raw);
     this.unreadable = !parsed.success;
     return parsed.success ? parsed.data : undefined;
   }
 
   write(entry: PendingEntry): Promise<void> {
-    return this.intent.write(entry, entry.matched !== undefined);
+    const placed =
+      this.position === undefined
+        ? entry
+        : {
+            ...entry,
+            position: this.position,
+          };
+    return this.intent.write(placed, entry.matched !== undefined);
   }
 
   clear(): Promise<void> {
@@ -603,12 +622,14 @@ export async function resumableWaitsOf(
   executionId: string,
 ): Promise<
   Array<{
+    key: string;
     connection: string;
     event: string;
     cursor: string | null;
   }>
 > {
   const waits: Array<{
+    key: string;
     connection: string;
     event: string;
     cursor: string | null;
@@ -621,6 +642,7 @@ export async function resumableWaitsOf(
       continue;
     }
     waits.push({
+      key: parsed.data.key,
       connection: parsed.data.connection,
       event: parsed.data.event,
       cursor: parsed.data.cursor ?? null,
@@ -659,6 +681,11 @@ export async function pendingTasksOf(
   return tasks;
 }
 
+/** The entry of a `call` or `wait` in what is stored under a pending key, when it is one. */
+export function pendingEntryOf(raw: unknown): PendingEntry | undefined {
+  return PendingEntrySchema.safeParse(raw).data;
+}
+
 /** The storage key of a step's pending entry. */
 export function pendingEntryKey(executionId: string, ledgerKey: string): string {
   return `execution:${executionId}:pending:${ledgerKey}`;
@@ -676,6 +703,33 @@ export async function clearPendingEntries(
   await Promise.all(keys.map((key) => storage.delete(key)));
 }
 
+/**
+ * Notes where a step found an entry it had left under its `replayKey`, when a newer flow
+ * moved the step: the entry is of the path the step is in now.
+ */
+export async function keepPosition(
+  intent: StepIntent,
+  raw: unknown,
+  position: string | undefined,
+): Promise<void> {
+  if (position === undefined || typeof raw !== 'object' || raw === null) {
+    return;
+  }
+  if (Reflect.get(raw, 'position') !== position) {
+    await intent.write({
+      ...raw,
+      position,
+    });
+  }
+}
+
+/** Where a step sits, for a pending entry whose key is the step's `replayKey`, which does not say. */
+export function positionOfKeyed(ctx: Context, ledgerKey: string): string | undefined {
+  return ctx instanceof ContextImpl && ledgerKey.startsWith(REPLAY_KEY_PREFIX)
+    ? ctx.currentDispatch()?.path
+    : undefined;
+}
+
 /** Pending entries apply only to a durable run: one with a ledger, a ledger key and storage. */
 function pendingEntriesFor(
   ctx: Context,
@@ -687,7 +741,12 @@ function pendingEntriesFor(
     return undefined;
   }
   const ledger = ctx.ledger;
-  return new PendingEntries(storage, pendingEntryKey(runRootOf(ctx).id, ledgerKey), ledger);
+  return new PendingEntries(
+    storage,
+    pendingEntryKey(runRootOf(ctx).id, ledgerKey),
+    ledger,
+    positionOfKeyed(ctx, ledgerKey),
+  );
 }
 
 /**
@@ -755,7 +814,7 @@ export async function reconcilePending(
  * that replays from a cursor, or a `call` whose long operation has an id the server
  * keeps. Neither depends on the connection instance it began on.
  */
-function resumesFromCursor(entry: PendingEntry): boolean {
+export function resumesFromCursor(entry: PendingEntry): boolean {
   if (entry.kind === 'call') {
     return entry.taskId !== undefined;
   }
@@ -850,24 +909,35 @@ export async function reconcileResumedConnections(opts: {
       }
     }
   }
-  await dropReplacedPending(ctx.id, storage, decide);
+  await dropReplacedPending({
+    executionId: ctx.id,
+    storage: storage && (ledger?.over(storage) ?? storage),
+    ledger,
+    decide,
+  });
   if (discardFrom === undefined || !ledger) {
     return 0;
   }
   return ledger.discardFrom(discardFrom);
 }
 
-async function dropReplacedPending(
-  executionId: string,
-  storage: StorageAdapter | undefined,
-  decide: (name: string, recorded: ConnectionIdentity) => Promise<ResumeDecision>,
-): Promise<void> {
+async function dropReplacedPending({
+  executionId,
+  storage,
+  ledger,
+  decide,
+}: {
+  executionId: string;
+  storage: StorageAdapter | undefined;
+  ledger: StepLedger | undefined;
+  decide(name: string, recorded: ConnectionIdentity): Promise<ResumeDecision>;
+}): Promise<void> {
   if (!storage) {
     return;
   }
   const keys = await storage.list(`execution:${executionId}:pending:`);
   for (const key of keys) {
-    const intent = new StepIntent(storage, key);
+    const intent = new StepIntent(storage, key, ledger);
     const parsed = PendingEntrySchema.safeParse(await intent.read());
     if (!parsed.success) {
       continue;

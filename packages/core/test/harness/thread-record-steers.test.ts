@@ -20,6 +20,7 @@ function makeRecord(storage = createInMemoryStorage()): ThreadRecord {
       store: createSessionStore(storage),
       restore: async () => null,
       clearCheckpoint: async () => {},
+      dropExecution: async () => {},
       parseItems: (raw) => frameworkCast<Item[]>(raw),
       now: Date.now,
     },

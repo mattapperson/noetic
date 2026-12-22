@@ -1,3 +1,7 @@
+## @noetic-tools/acp-v2.0.0-next.17 (2026-12-22)
+
+* fix: keep kept ACP sessions, redelivered messages and left-behind agents right after an abort or cra ([ab907f7](https://github.com/mattapperson/noetic/commit/ab907f7)), closes [#215](https://github.com/mattapperson/noetic/issues/215) [#211](https://github.com/mattapperson/noetic/issues/211) [#213](https://github.com/mattapperson/noetic/issues/213) [#211](https://github.com/mattapperson/noetic/issues/211) [#213](https://github.com/mattapperson/noetic/issues/213)
+
 ## @noetic-tools/acp-v2.0.0-next.16 (2026-12-22)
 
 * feat(acp): let a single-file host run as its own keeper (#207) ([35e517e](https://github.com/mattapperson/noetic/commit/35e517e)), closes [#207](https://github.com/mattapperson/noetic/issues/207)

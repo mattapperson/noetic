@@ -40,6 +40,17 @@ export interface PromptAttempt {
   scopedCalls?: true;
 }
 
+/** How far a step got with its prompts, kept when another session takes over. */
+export interface PromptProgress {
+  prompt: PromptAttempt;
+  /** The session the step is on. */
+  session?: SessionResolution;
+  /** Sessions the step opened itself. */
+  opened: number;
+  /** What the step added to the conversation before the guidance it is on. */
+  answered: readonly Item[];
+}
+
 /** Prompt the agent until the layers accept its answer, and return the step's output. */
 export async function promptAgent<TContext, I, O>(params: {
   step: StepAcpAgent<TContext, I, O>;
@@ -52,7 +63,11 @@ export async function promptAgent<TContext, I, O>(params: {
   tools: AcpToolRunner | undefined;
   beforePrompt(prompt: PromptAttempt): Promise<void>;
   beforeCollect(): Promise<void> | undefined;
-  prompt: PromptAttempt;
+  /** Called once the agent has answered a prompt. */
+  onAnswered(): void;
+  progress: PromptProgress;
+  /** How long the conversation was before the step added to it. */
+  startedAt: number;
   bridgePath: string | undefined;
   keepPromptId: boolean;
   sessions?: AcpSessionRecords;
@@ -83,23 +98,23 @@ export async function promptAgent<TContext, I, O>(params: {
     selectedModel,
   } = params;
   let { bridge, rerenderRequests } = params;
-  // History seeds only a freshly opened session; a reused one already owns
-  // its conversation on the agent side.
+  // History seeds only a session no turn has prompted yet; any other already
+  // owns its conversation on the agent side.
   // A reloaded session has its conversation too, and the work it had done.
-  const { prompt } = params;
-  let turnPrompt =
-    prompt.guidance ??
-    (resolution.reattached
-      ? `${ACP_RESUME_NOTICE}\n\n${promptText}`
-      : resolution.fresh
-        ? withHistoryPrompt({
-            prompt: promptText,
-            history: priorHistory,
-          })
-        : promptText);
+  const { progress } = params;
+  const { prompt } = progress;
+  let turnPrompt = firstPrompt({
+    resolution,
+    prompt,
+    promptText,
+    history: [
+      ...priorHistory,
+      ...progress.answered,
+    ],
+  });
   let turnBlocks = prompt.guidance === undefined ? blocks : undefined;
   let collect = resolution.reattached;
-  let freshPrompt = false;
+  let freshPrompt = takesOverGuidance(prompt, resolution);
   let rendered = params.rendered;
   for (;;) {
     // Recall runs before every turn, as before every model call; its output
@@ -155,6 +170,7 @@ export async function promptAgent<TContext, I, O>(params: {
         blocks: turnBlocks,
       }),
       onPrompt: (content) => {
+        resolution.live.prompted = true;
         observation?.request({
           target: 'acp',
           content,
@@ -171,6 +187,7 @@ export async function promptAgent<TContext, I, O>(params: {
       },
     }).finally(() => observation?.end());
     collect = false;
+    params.onAnswered();
     applyTurnResult(baseCtx, result);
     try {
       assertTurnSucceeded(step.id, result, baseCtx);
@@ -202,6 +219,7 @@ export async function promptAgent<TContext, I, O>(params: {
     // first answer in its own history, so it stays in the log as well.
     if (decision?.action === SteeringAction.Guide && prompt.steering < MAX_STEERING_RETRIES) {
       const guidance = decision.guidance ?? 'Please adjust your response.';
+      progress.answered = baseCtx.itemLog.items.slice(params.startedAt);
       baseCtx.itemLog.append(createMessage(guidance, 'developer'));
       turnPrompt = guidance;
       turnBlocks = undefined;
@@ -223,6 +241,35 @@ export async function promptAgent<TContext, I, O>(params: {
     }
     return output;
   }
+}
+
+/** Whether the session starts on guidance the one before it never got. */
+function takesOverGuidance(prompt: PromptAttempt, { reattached }: SessionResolution): boolean {
+  return prompt.guidance !== undefined && !reattached;
+}
+
+/** The text a session's first turn sends: with the conversation, unless the agent has it. */
+function firstPrompt({
+  resolution,
+  prompt,
+  promptText,
+  history,
+}: {
+  resolution: SessionResolution;
+  prompt: PromptAttempt;
+  promptText: string;
+  history: readonly Item[];
+}): string {
+  if (resolution.reattached) {
+    return prompt.guidance ?? `${ACP_RESUME_NOTICE}\n\n${promptText}`;
+  }
+  const text = prompt.guidance ?? promptText;
+  return resolution.live.prompted
+    ? text
+    : withHistoryPrompt({
+        prompt: text,
+        history,
+      });
 }
 
 /** A keeper-confirmed unsent legacy guidance prompt can start with its own records. */

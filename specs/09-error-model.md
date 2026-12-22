@@ -194,7 +194,7 @@ Durable execution (`23-durable-execution`) adds two `NoeticError` kinds, raised 
 | `acp_outcome_unknown` | `stepId`, optional `sessionId` | A prompt may have run and its result cannot be recovered. |
 | `subprocess_outcome_unknown` | `stepId`, optional `cause` | A subprocess launch may have run and its result cannot be recovered. |
 | `connection_outcome_unknown` | `connection`, `op`, `key`, optional `retry: 'same-key' or 'task'` | A provider write may have run. The optional retry names a safe way to recover the result. |
-| `ledger_write_failed` | `executionId`, `path`, `cause: Error` | A step-ledger entry or the thread record could not be written, so the turn stopped. `path` is the ledger path, `session:<threadId>`, or `spend:<id>` for a spend record `forget` could not settle (`23-durable-execution` § Forgetting). |
+| `ledger_write_failed` | `executionId`, `path`, `cause: Error` | A step-ledger entry or the thread record could not be written, or, under a turn lease, a step's pending record or held call could not be read, so the turn stopped. Within a path of an open graph, an entry that storage refuses holds the path instead (`23a-step-level-resume`). `path` is the ledger path, `session:<threadId>`, or `spend:<id>` for a spend record `forget` could not settle (`23-durable-execution` § Forgetting). |
 
 ## Held Call Errors
 

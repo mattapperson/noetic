@@ -273,7 +273,8 @@ budget. A generic rejection leaves acceptance uncertain, so the runtime
 does not resubmit the launch. A durable `runCode` step dispatched by a
 custom adapter or a JSON command keeps its launch intent until the step
 ledger records its completion. An unresolved intent reports `subprocess_outcome_unknown`
-on redelivery.
+on redelivery. The intent notes that what was launched ended and the step failed, so that a path
+of an open graph can run it again (`03-control-flow` § Open Graphs).
 
 An adapter does each of its three jobs where it can:
 
@@ -1228,6 +1229,8 @@ interface StoredThread {
   readonly hasHistory: boolean;
   /** The turn in flight, cut off or parked, as `turnOptions` sees it. */
   readonly turn?: StoredTurn;
+  /** The paths of the turn's open graphs (`03-control-flow` § Open Graphs), when it has any. */
+  readonly paths?: ReadonlyArray<ParallelPath>;
 }
 
 interface SessionScope {
@@ -1346,10 +1349,11 @@ A tool call can be left open for a person. Nothing is written to the conversatio
 - A tool returns `hold({ request?, dueAt?, onDue? })` in place of a result. The tool has done its part; the answer becomes its result.
 - A `durable: true` tool was running when the host died (`23a-step-level-resume` § Tool calls in a round). Its reason is `outcome`: nobody knows whether its effect landed.
 - Something asks a person a question: a long task's `input_required` (`35-connections`), or a coding agent's `elicitation/create` (`27-acp-agent-steps` § Questions the agent asks). Its reason is `question`, and the call carries `question: { message, schema?, url? }` — `schema` a JSON Schema object the answer must match, `url` a page the person is sent to.
+- A path of an `inParallel` with `onFailure: 'hold'` failed (`03-control-flow` § Open Graphs). Its reason is `path`, its `name` is the path's id, its `args` are `null`, and it carries `path: ParallelPath`.
 
 `hold` is the approver's answer only. From a `beforeToolCall` layer it is a denial.
 
-**The record.** A held call is one record under `execution:<root id>:held:<callId>`: the tool name, the validated arguments, a hash of both, why it is held (`approval`, `result` or `outcome`), the deadline, and once it has one, its answer. The harness always has storage, so this is the same in memory and on disk.
+**The record.** A held call is one record under `execution:<root id>:held:<callId>`: the tool name, the validated arguments, a hash of both, why it is held (`approval`, `result` or `outcome`), the deadline, and once it has one, its answer. The harness always has storage, so this is the same in memory and on disk. A path of an open graph has its record from the moment its graph starts, under `execution:<root id>:path:<callId>`.
 
 **In the round.** The round's other calls run and record as usual (`23a-step-level-resume` § Tool calls in a round). The held call gets no output item. The harness emits `{name}:tool_call_held` with the fields `pending()` returns, then waits. When something changes it walks the held calls again: an answered one is settled, and the round goes back to the model once none is held.
 
@@ -1379,6 +1383,7 @@ The decisions in one list are all read before any is acted on, so a list with a 
 - `allow` runs the tool. `deny` and `guide` give the refusal an approver's would. An `output` becomes the call's result; the tool body does not run again.
 - A `question` takes an `output` — the person's answer — or `deny`, which declines it. An `output` that does not match the question's `schema` is refused (`hold_refused`), and the question stays held. `allow` and `guide` are the wrong kind. Settled any other way (a deadline, a skip, a cancelled turn), it was not answered.
 - A call held as `outcome` takes either kind: an `output` says it landed, `allow` runs it again with the same idempotency key, and `deny` or `guide` refuses it.
+- A path held as `path` takes an `output`, which completes it, `allow`, which runs it again, or `deny`, which leaves it failed. `guide` is the wrong kind. A path of an open graph also takes decisions while it is not held (`03-control-flow` § Open Graphs).
 - The first answer wins, by `swap` where storage has it. The same answer again is a no-op; a different one is refused.
 - `argsHash` is the hash the call was shown with. An answer for other arguments is refused, so an approval never applies to an action other than the one a person saw. A record whose arguments no longer match its call is void, and the call is asked about again.
 - Each refusal of an answer is `NoeticError` `hold_refused` with `callId` and `reason`: the call is not held, the arguments differ, the answer is the wrong kind for the hold, it was already answered differently, or its `output` is not a JSON value (`undefined`, a function, a cycle), which no record could hold.
@@ -1445,7 +1450,7 @@ interface HeldCallSettled {
   readonly callId: string;
   readonly name: string;
   readonly argsHash: string;
-  readonly reason: 'approval' | 'result' | 'outcome';
+  readonly reason: 'approval' | 'result' | 'outcome' | 'question' | 'path';
   /**
    * `answer`: a decision settled it. `due`: its deadline passed with `onDue: 'deny'`.
    * `skipped`: a steer applied at the `held` point skipped it. `cancelled`: its turn was
@@ -1467,7 +1472,7 @@ const harness = new AgentHarness({
 
 - **When it is called.** Once per question per process: when a call is first announced held here (`tool_call_held`), whichever path held it — a model's round, an `invokeTool` step, `harness.approve()`, or a coding agent's tool. A call announced again (a turn that parked and woke in this process, a round that walks its calls again) is not asked again while its first handler is still waiting. A call held for a new question (approved, then left its result open with `hold()`) is a new question.
 - **Answering.** Return a `HeldResolution`. It is taken exactly as a `DecisionItem` passed to `execute()` is: by the record, under `argsHash` the call was shown with, and the turn goes on, woken when it parked. It goes to the execution that held the call, never to a later turn on the same thread. Return `undefined` to leave the call held for an answer that comes another way. A resolution returned after `signal` aborted is dropped: the call was settled first, and nothing is refused or thrown. A resolution that fails to record is tried twice more, after 250 ms and 1 s; one still not recorded (storage down, or `hold_refused`, say, an `output` for an approval) leaves the call held and goes to `onHeldFailed`.
-- **The reason sets the question.** `call.reason` is `approval` for a call that has not run, `result` for a tool that left its result open (answer with `{ output }`), `outcome` for a `durable` tool cut off with its effect unknown (`{ output }` says it landed, `allow` runs it again, `deny` refuses it), and `question` for a question put to a person (`{ output }` matching `call.question.schema` answers it, `deny` declines it; a field's listed choices are suggestions, so an answer the person typed themselves matches too). One handler covers all four.
+- **The reason sets the question.** `call.reason` is `approval` for a call that has not run, `result` for a tool that left its result open (answer with `{ output }`), `outcome` for a `durable` tool cut off with its effect unknown (`{ output }` says it landed, `allow` runs it again, `deny` refuses it), and `question` for a question put to a person (`{ output }` matching `call.question.schema` answers it, `deny` declines it; a field's listed choices are suggestions, so an answer the person typed themselves matches too), and `path` for a path of an open graph that failed, with the error in `call.path` (`{ output }` completes it, `allow` runs it again, `deny` leaves it failed). One handler covers all five.
 - **It never blocks the turn.** The harness does not wait on the handler: the call waits on its record, as it would for any answer, and a turn may park meanwhile. A handler that throws is not asked again by itself: the call stays held, and the failure goes to `onHeldFailed`.
 - **When it fails.** `AgentHarnessOpts.onHeldFailed(call, failure, held)` is told when a held call could not be answered: `failure.stage` is `handler` (the handler threw) or `answer` (its answer was still not recorded after the tries above), with the `error`. The call stays held with no deadline of its own, so a host can say so to the person and offer to try again: `failure.retry()` runs the failed stage again — asks the handler again, or records the same answer again. A retry that fails is reported again; one that lands settles the call as any answer does. `held` is the handler's context, its `signal` aborting once the call settles any way, and nothing is reported after it aborts. Without `onHeldFailed`, the failure is logged.
 - **The signal.** It aborts when the call is settled any way: a decision passed to `execute()`, a deadline, a steer applied at the `held` point, a cancelled or interrupted turn, an agent that stopped waiting, or `harness.close()`. On storage with `swap`, another harness may settle the call and finish its turn: while any call is watched, the harness reads their records again every two seconds, and settles as `answer` each one that is gone, answered, or held now for another question: another harness settled it, and this one cannot tell how, so a turn the other harness cancelled reads as answered too. Each emits `{name}:tool_call_settled` on the stream the call was announced on, except `close()`, which only aborts. An answer the handler itself returns settles the call the same way.
@@ -1475,7 +1480,7 @@ const harness = new AgentHarness({
 
 A held call raised by a nested agent carries `scope` (`AgentScope`, § Nested agents): the run still holds it and any host answers it, and the scope says who is waiting.
 
-`HeldCall`, `HeldCallSettled`, `HeldCallHandler`, `HeldCallContext`, `HeldCallFailure`, `HeldFailureHandler` and `HeldQuestion` are exported from `@noetic-tools/core` and `@noetic-tools/types`. `readHeldCallEvent(event)` reads a stream event as `{ type: 'held', call: HeldCall }` or `{ type: 'settled', settled: HeldCallSettled }`, validated — every reason, a question's `question` included — and `undefined` for any other event, so a host that follows the stream rather than `onHeld` never parses the data by hand.
+`HeldCall`, `HeldCallSettled`, `HeldCallHandler`, `HeldCallContext`, `HeldCallFailure`, `HeldFailureHandler`, `HeldQuestion` and `ParallelPath` are exported from `@noetic-tools/core` and `@noetic-tools/types`. `readHeldCallEvent(event)` reads a stream event as `{ type: 'held', call: HeldCall }` or `{ type: 'settled', settled: HeldCallSettled }`, validated — every reason, a question's `question` included — and `undefined` for any other event, so a host that follows the stream rather than `onHeld` never parses the data by hand.
 
 ### Item schema registry (extension-item validation)
 

@@ -73,6 +73,40 @@ function requireSteps(list: ReadonlyArray<unknown>): ReadonlyArray<Step<never, n
   return frameworkCast<ReadonlyArray<Step<never, never, unknown>>>(list);
 }
 
+/** The steps of an array, at least one, each checked to be a step. */
+function readList(steps: ReadonlyArray<unknown>): [
+  Step<never, never, unknown>,
+  ...Step<never, never, unknown>[],
+] {
+  const [first, ...rest] = requireSteps(steps);
+  if (!first) {
+    throw new NoeticConfigError({
+      code: 'EMPTY_STEP_ARRAY',
+      message: 'An array of steps must contain at least one step.',
+      hint: 'Pass the steps to run in sequence, or a single step.',
+    });
+  }
+  return [
+    first,
+    ...rest,
+  ];
+}
+
+function sequenceOf<TContext, I, O>(
+  id: string,
+  list: ReadonlyArray<Step<never, never, unknown>>,
+): StepSequence<TContext, I, O> {
+  return {
+    kind: 'sequence',
+    id,
+    steps: Object.freeze(
+      frameworkCast<Array<Step<TContext, I, O>>>([
+        ...list,
+      ]),
+    ),
+  };
+}
+
 //#endregion
 
 //#region Public API
@@ -95,28 +129,43 @@ export function toStep<TContext = ContextData, I = unknown, O = unknown>(
   if (!isStepList(steps)) {
     return frameworkCast<Step<TContext, I, O>>(steps);
   }
-  const list = requireSteps(steps);
-  const [first] = list;
-  if (!first) {
-    throw new NoeticConfigError({
-      code: 'EMPTY_STEP_ARRAY',
-      message: 'An array of steps must contain at least one step.',
-      hint: 'Pass the steps to run in sequence, or a single step.',
-    });
-  }
+  const list = readList(steps);
   if (list.length === 1) {
-    return frameworkCast<Step<TContext, I, O>>(first);
+    return frameworkCast<Step<TContext, I, O>>(list[0]);
   }
-  const children = Object.freeze(
-    frameworkCast<Array<Step<TContext, I, O>>>([
-      ...list,
-    ]),
+  return sequenceOf(list.map((child) => child.id).join(' > '), list);
+}
+
+/**
+ * The step or steps as one `sequence` with the given id. Also one step is wrapped: a
+ * recorded result counts for a step of the same id and kind only, and both have to stay
+ * when the step is replaced or gets others beside it.
+ *
+ * @throws `NoeticConfigError` as `toStep` does, also for a single value that is not a step.
+ */
+export function toNamedStep<TContext = ContextData, I = unknown, O = unknown>(
+  id: string,
+  steps: Steps<TContext, I, O>,
+): StepSequence<TContext, I, O> {
+  const list = readList(
+    isStepList(steps)
+      ? steps
+      : [
+          steps,
+        ],
   );
-  return {
-    kind: 'sequence',
-    id: children.map((child) => child.id).join(' > '),
-    steps: children,
-  } satisfies StepSequence<TContext, I, O>;
+  const named = sequenceOf<TContext, I, O>(id, list);
+  const [only, second] = list;
+  // What a step on its own is not recorded for, its path is not either.
+  const isUnrecorded = !second && (only.execution?.durable ?? only.durable) === false;
+  return isUnrecorded
+    ? {
+        ...named,
+        execution: {
+          durable: false,
+        },
+      }
+    : named;
 }
 
 //#endregion

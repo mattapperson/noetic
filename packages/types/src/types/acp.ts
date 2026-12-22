@@ -329,7 +329,11 @@ export interface AcpClientHost {
   readonly shell: ShellAdapter;
   /** Conversation thread id, for hosts that scope state per thread. */
   readonly threadId: string;
-  /** Abort signal for the surrounding execution. */
+  /**
+   * Aborting it ends the connection. It follows the execution that opens the
+   * connection, and for a session kept past its run only until that session is
+   * open: from then on each turn is cancelled by its own signal.
+   */
   readonly signal?: AbortSignal;
   /**
    * Capability advertisement overrides. Connection-level: ACP negotiates the
@@ -528,7 +532,11 @@ export interface AcpPromptOptions {
    * content types to what the agent accepts.
    */
   content: ReadonlyArray<acp.ContentBlock>;
-  /** Aborting this signal issues `session/cancel` and awaits the `cancelled` stop reason. */
+  /**
+   * Aborting this signal issues `session/cancel` and awaits the `cancelled`
+   * stop reason. An agent that does not answer the cancel in a few seconds has
+   * its connection given up, so the turn always ends.
+   */
   signal?: AbortSignal;
   /** The keeper's identity for this prompt when a host may need to collect it later. */
   promptId?: string;
@@ -735,6 +743,12 @@ export interface AcpAgentConnection {
    * pass it as {@link AcpConnectOptions.reattach} to reach the same agent.
    */
   readonly reattach?: AcpReattachHandle;
+  /**
+   * True once no request can be answered on this connection any more: it was
+   * closed, its agent's stream ended, or the agent never answered a cancel. A
+   * kept session on such a connection is replaced, never given to a later turn.
+   */
+  readonly closed?: boolean;
   /**
    * The live session `sessionId` on a reattached connection, with the modes
    * and config options the agent last advertised — no `session/new` or
@@ -1080,18 +1094,25 @@ export class AcpConnectError extends Error {
    * Recovery reports an unknown outcome if the original prompt may have run.
    */
   readonly gone: boolean;
+  /**
+   * The connection ended before the prompt was sent on it, so the agent never
+   * saw the prompt and another session can take it.
+   */
+  readonly unsent: boolean;
 
   constructor(opts: {
     agentId: string;
     message: string;
     cause?: unknown;
     gone?: boolean;
+    unsent?: boolean;
   }) {
     super(opts.message);
     this.name = 'AcpConnectError';
     this.agentId = opts.agentId;
     this.connectCause = opts.cause;
     this.gone = opts.gone === true;
+    this.unsent = opts.unsent === true;
   }
 }
 

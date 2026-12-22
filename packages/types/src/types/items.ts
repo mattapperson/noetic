@@ -251,6 +251,9 @@ export const DECISION_ITEM_TYPE = 'noetic:decision';
  *   `guidance`.
  * - With `callId` and an `output`, it supplies that call's result: what a person
  *   answered, or what a write turned out to have done.
+ * - A `callId` may also name a path of an open `inParallel` (`onFailure: 'hold'`) by its
+ *   id: an `output` completes it, `allow` runs a failed one again, and `deny` leaves a
+ *   failed one failed or withdraws one that has not started.
  * - With neither, it settles the thread's stuck turn
  *   (`harness.listStuckRuns()`): `continue`, `restart` or `abandon`.
  *

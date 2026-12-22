@@ -13,7 +13,6 @@ import { awaitApproval } from '../runtime/tool-approval';
 import type { AcpEventBridge } from './acp-events';
 import type { QuestionAsker } from './acp-questions';
 import { AcpToolRunner } from './acp-tools';
-import { abortSignalOf } from './typeguards';
 
 //#region Permissions
 
@@ -170,6 +169,8 @@ export function buildHost<TContext, I, O>(
   opts: HostBindingOptions<TContext, I, O> & {
     cwd: string;
     subprocess: string;
+    /** Ends the connection the host is opened with. */
+    signal: AbortSignal;
   },
 ): AcpClientHost {
   const host: AcpClientHost = {
@@ -178,7 +179,7 @@ export function buildHost<TContext, I, O>(
     shell: opts.ctx.adapters.shell.get(opts.step.shell),
     subprocesses: opts.ctx.adapters.subprocess.get(opts.subprocess).activity,
     threadId: opts.ctx.threadId,
-    signal: abortSignalOf(opts.ctx),
+    signal: opts.signal,
     // Connection-level: ACP negotiates the capability set once, in `initialize`.
     capabilities: opts.step.clientCapabilities,
     onSessionUpdate: opts.onUpdate,

@@ -3,7 +3,7 @@
  * says "one ", then — by the prompt's text — asks permission (`ask`) or
  * waits a moment (`slow`), and says "two" before it ends the turn. On
  * `steer` it waits to be steered, says what it was steered with, and with
- * `confirm` then asks permission.
+ * `confirm` then asks permission. On `hold` it works until it is cancelled.
  */
 
 import { appendFileSync } from 'node:fs';
@@ -70,6 +70,8 @@ function textOf(prompt: unknown): string {
   return blocks.map((block) => (block.type === 'text' ? block.text : '')).join('');
 }
 
+let onCancel: () => void = () => undefined;
+
 new AgentSideConnection(
   (conn) => ({
     async initialize() {
@@ -102,7 +104,9 @@ new AgentSideConnection(
       };
     },
     async authenticate() {},
-    async cancel() {},
+    async cancel() {
+      onCancel();
+    },
     async setSessionMode() {
       return {};
     },
@@ -125,6 +129,14 @@ new AgentSideConnection(
       const text = textOf(params.prompt);
       log('prompt');
       await say(conn, params.sessionId, 'one ');
+      if (text.includes('hold')) {
+        await new Promise<void>((resolve) => {
+          onCancel = resolve;
+        });
+        return {
+          stopReason: 'cancelled',
+        };
+      }
       if (text.includes('ask')) {
         await ask(conn, params.sessionId);
       }
