@@ -1,3 +1,7 @@
+## @noetic-tools/types-v3.19.0-next.31 (2026-12-22)
+
+* feat(core): name the completed ACP session before the agent starts (#208) ([7f2afbe](https://github.com/mattapperson/noetic/commit/7f2afbe)), closes [#208](https://github.com/mattapperson/noetic/issues/208)
+
 ## @noetic-tools/types-v3.19.0-next.30 (2026-12-22)
 
 * feat(core): report reasoning tokens in usage (#206) ([e98c663](https://github.com/mattapperson/noetic/commit/e98c663)), closes [#206](https://github.com/mattapperson/noetic/issues/206)
