@@ -171,7 +171,7 @@ other outcome. Content the agent did not advertise is refused with
 
 **A turn no prompt asked for.** Every request carries
 `_meta.steering.idleBehavior: 'promptRequired'`, which asks the agent not to
-start a turn when none is running. An agent that ignores it (codex-acp) starts
+start a turn when none is running. An agent that ignores it (codex-acp 2.2.2) starts
 one and answers `startedNewTurn` when the turn ended as the message arrived.
 That turn has no `session/prompt` to collect it or to say when it ends, so:
 

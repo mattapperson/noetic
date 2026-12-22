@@ -4,10 +4,11 @@
  * `_session/steering` is an extension Claude Code's and Codex's bridges both
  * implement and advertise as `InitializeResponse._meta.steering.supported`.
  * The agent answers `injected` when the running turn took the message. When no
- * turn was running it answers `promptRequired` if asked to (Claude Code), or
- * starts a turn for the message and answers `startedNewTurn` (Codex, which
- * ignores the option). No `session/prompt` waits on that turn, so nothing would
- * collect it or tell when it ends: it is cancelled here, and
+ * turn was running it answers `promptRequired` if asked to (Claude Code, and
+ * codex-acp 2.16.1), or starts a turn for the message and answers
+ * `startedNewTurn` (codex-acp 2.2.2, which ignores the option). No
+ * `session/prompt` waits on that turn, so nothing would collect it or tell when
+ * it ends: it is cancelled here, and
  * {@link SessionSteering.clear} holds the session's next turn until it stops.
  */
 
