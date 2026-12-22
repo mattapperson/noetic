@@ -526,12 +526,13 @@ describe('ServePermissionBroker', () => {
 });
 
 describe('toAcpAgent over loopback', () => {
-  it('negotiates capabilities: no loadSession without history, image prompts on', async () => {
+  it('negotiates capabilities: no loadSession without history, image and audio prompts on', async () => {
     const rig = await createServeRig({
       script: {},
     });
     expect(rig.connection.agentCapabilities.loadSession).toBe(false);
     expect(rig.connection.agentCapabilities.promptCapabilities?.image).toBe(true);
+    expect(rig.connection.agentCapabilities.promptCapabilities?.audio).toBe(true);
     await rig.close();
   });
 
@@ -1431,6 +1432,56 @@ describe('session surface edges', () => {
     const secondPart = inputs[1]?.[0]?.content[0];
     assert(secondPart);
     expect(secondPart.imageUrl).toBe('https://example.com/x.png');
+    await rig.close();
+  });
+
+  it.each([
+    [
+      'audio/wav',
+      'wav',
+    ],
+    [
+      'audio/x-wav',
+      'wav',
+    ],
+    [
+      'audio/mpeg',
+      'mp3',
+    ],
+    [
+      'audio/ogg; codecs=opus',
+      'ogg',
+    ],
+  ])('an audio prompt of type %s becomes one input_audio item of format %s', async (mimeType, format) => {
+    const rig = await createServeRig({
+      script: {},
+    });
+    const session = await rig.connection.newSession({
+      cwd: '/workspace',
+    });
+    await session.prompt({
+      content: [
+        {
+          type: 'audio',
+          data: 'AAAA',
+          mimeType,
+        },
+      ],
+    });
+    const input = frameworkCast<
+      Array<{
+        content: unknown[];
+      }>
+    >(rig.mock.executed[0]?.input);
+    expect(input[0]?.content).toEqual([
+      {
+        type: 'input_audio',
+        inputAudio: {
+          data: 'AAAA',
+          format,
+        },
+      },
+    ]);
     await rig.close();
   });
 

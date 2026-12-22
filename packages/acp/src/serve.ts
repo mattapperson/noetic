@@ -29,6 +29,7 @@ import {
   presentToolCall,
   sameToolName,
 } from '@noetic-tools/types';
+import { audioFormatOf } from './audio-format';
 import { clientFsAdapter, clientShellAdapter } from './client-adapters';
 import { contentBlockText } from './items';
 import { isAbsolutePath } from './paths';
@@ -145,6 +146,16 @@ function contentBlocksToItems(prompt: ReadonlyArray<AcpContentBlock>): Item[] {
       parts.push({
         type: 'input_image',
         imageUrl: block.uri ?? `data:${block.mimeType};base64,${block.data}`,
+      });
+      continue;
+    }
+    if (block.type === 'audio') {
+      parts.push({
+        type: 'input_audio',
+        inputAudio: {
+          data: block.data,
+          format: audioFormatOf(block.mimeType),
+        },
       });
       continue;
     }
@@ -321,6 +332,7 @@ class ServeAgent implements acp.Agent {
         loadSession: this.options.history !== undefined,
         promptCapabilities: {
           image: true,
+          audio: true,
           embeddedContext: true,
         },
       },

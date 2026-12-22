@@ -16,6 +16,7 @@ import type {
 } from '@noetic-tools/types';
 import { frameworkCast, parseDataUrl } from '@noetic-tools/types';
 import { z } from 'zod';
+import { audioMimeTypeOf } from './audio-format';
 
 //#region Types
 
@@ -217,6 +218,13 @@ const ContentPartSchema = z.discriminatedUnion('type', [
     videoUrl: z.string(),
   }),
   z.object({
+    type: z.literal('input_audio'),
+    inputAudio: z.object({
+      data: z.string(),
+      format: z.string(),
+    }),
+  }),
+  z.object({
     type: z.literal('resource_link'),
     uri: z.string(),
     name: z.string(),
@@ -364,6 +372,11 @@ const BLOCKS: BlockMappers = {
   input_image: (content) => mediaBlock('image', content.imageUrl) ?? linkBlock(content.imageUrl),
   input_file: fileBlock,
   input_video: (content) => videoBlock(content.videoUrl),
+  input_audio: ({ inputAudio }) => ({
+    type: 'audio',
+    data: inputAudio.data,
+    mimeType: audioMimeTypeOf(inputAudio.format),
+  }),
   resource_link: (content) => content,
   resource: ({ uri, mimeType, text, blob }) => ({
     type: 'resource',
