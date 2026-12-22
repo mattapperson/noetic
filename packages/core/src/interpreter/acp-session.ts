@@ -22,6 +22,7 @@ import {
   NoeticConfigError,
   NoeticErrorImpl,
 } from '@noetic-tools/types';
+import { stepPathOf } from '../connections/durability';
 import { runtimeOf } from '../connections/model-tools';
 import type {
   AcpAdapterNames,
@@ -212,6 +213,8 @@ export interface SessionResolution {
    */
   reattached: boolean;
   loaded?: boolean;
+  /** Give up the step's place on a shared session, once however often it is called. */
+  leavePlace?: () => void;
 }
 
 //#endregion
@@ -246,8 +249,6 @@ export async function openSession<TContext, I, O>(opts: {
    * cancels a turn, and the connection is the harness's.
    */
   opening: FollowingSignal;
-  /** Per-turn host binding, reapplied when an existing session is reused. */
-  rebind(host: AcpClientHost): void;
   tools?: AcpToolRunner;
   /** The session an earlier attempt of this step opened, to reload when the agent can. */
   resumeId?: string;
@@ -432,8 +433,6 @@ export async function openSession<TContext, I, O>(opts: {
       });
     }
     assertCapabilitiesCompatible(opts.step, live);
-    // Point the existing connection at THIS step before it takes a turn.
-    opts.rebind(live.host);
   }
 
   const resolution: SessionResolution = {
@@ -637,8 +636,57 @@ export async function detachSession(
  */
 export function leaveSession(resolution: SessionResolution): boolean {
   const { turns } = resolution.live;
+  resolution.leavePlace?.();
   turns.delete(resolution);
   return turns.size === 0;
+}
+
+/** Whether `ctx` runs a step that the step of `holder` started, as one of its tools can. */
+function isWithin(ctx: Context<ContextData>, holder: Context<ContextData>): boolean {
+  const path = stepPathOf(holder);
+  return (
+    path !== undefined &&
+    rootContextId(ctx) === rootContextId(holder) &&
+    stepPathOf(ctx)?.startsWith(`${path}/`) === true
+  );
+}
+
+/**
+ * Wait for the step's place on a shared session, which has one turn at a time: what the
+ * agent asks or says is for the turn whose place it is. The step has it until it leaves
+ * the session.
+ */
+export async function takePlace(
+  step: {
+    id: string;
+  },
+  resolution: SessionResolution,
+  ctx: Context<ContextData>,
+): Promise<void> {
+  const { live } = resolution;
+  if (live.holder && isWithin(ctx, live.holder)) {
+    leaveSession(resolution);
+    throw new NoeticConfigError({
+      code: 'ACP_REUSE_NESTED',
+      message: `step.acpAgent(${JSON.stringify(step.id)}) runs inside a step that has the same shared session, and each would wait for the other.`,
+      hint: 'Give the inner step its own session, or another `session.reuse` key.',
+    });
+  }
+  const place = Promise.withResolvers<void>();
+  const before = live.lastPlace ?? Promise.resolve();
+  live.lastPlace = before.then(() => place.promise);
+  resolution.leavePlace = () => {
+    if (live.holder === ctx) {
+      live.holder = undefined;
+    }
+    place.resolve();
+  };
+  if (await answeredBeforeAbort(before, abortSignalOf(ctx), 0)) {
+    live.holder = ctx;
+    return;
+  }
+  await discardIfFresh(resolution, ctx);
+  throw new Error('The step was aborted while another turn had the shared session.');
 }
 
 /** Close what this step opened after setup failed. Leave shared connections intact. */
@@ -656,8 +704,8 @@ export async function discardIfFresh(
 /**
  * Wait for the agent to take a setting. One that still has not answered some
  * time after the turn was aborted has its connection closed, whoever opened
- * it: a later turn would only wait on it too. While another turn is on the
- * session, the agent may only be busy: just this wait ends.
+ * it: a turn that waits for its place would only wait on it too, and gets a new
+ * agent instead.
  */
 async function selectOrGiveUp(
   resolution: SessionResolution,
@@ -668,10 +716,10 @@ async function selectOrGiveUp(
   if (answered) {
     return;
   }
-  if (leaveSession(resolution)) {
-    sessionStore(baseCtx).forget(resolution.key, resolution.live);
-    await resolution.live.connection.close().catch(() => undefined);
-  }
+  // Closed before the place is given up, so the next turn finds it closed.
+  sessionStore(baseCtx).forget(resolution.key, resolution.live);
+  await resolution.live.connection.close().catch(() => undefined);
+  leaveSession(resolution);
   throw new NoeticErrorImpl({
     kind: 'cancelled',
     reason: baseCtx.abortReason ?? 'context aborted',

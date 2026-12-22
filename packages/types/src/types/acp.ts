@@ -877,7 +877,8 @@ export interface AcpSessionPolicy {
    * Share one live connection + session under this id, so later steps take
    * their turns against the same agent. Requires {@link keepAlive} `'run'` or
    * `'harness'` — a connection closed at the end of its step has nothing left
-   * to share.
+   * to share. The steps take the session one at a time, each until it ends, so a
+   * tool must not run a step on the session of the step that called it.
    */
   reuse?: string;
   /**

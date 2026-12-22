@@ -829,6 +829,12 @@ The invocation is pinned to another compiled entry revision. Select the matching
 
 **Fix:** Use `keepAlive: 'run'` to share the connection within a run. Without adapter activity, `keepAlive: 'harness'` keeps it across runs until `harness.close()`. Activity-enabled adapters cap both at the run.
 
+#### ACP_REUSE_NESTED
+
+**Cause:** A tool of a step that has a shared session (`session.reuse`) runs another step on the same session. The session has one turn at a time, so each would wait for the other.
+
+**Fix:** Give the inner step its own session, or another `session.reuse` key.
+
 #### ACP_SESSION_AGENT_CONFLICT
 
 **Cause:** A step reuses a session key that another step opened with a different agent.

@@ -7,7 +7,14 @@
  * protocol library or agent SDK enters its dependency graph.
  */
 
-import type { AcpAgent, Context, ContextData, Item, StepAcpAgent } from '@noetic-tools/types';
+import type {
+  AcpAgent,
+  AcpReattachHandle,
+  Context,
+  ContextData,
+  Item,
+  StepAcpAgent,
+} from '@noetic-tools/types';
 import {
   frameworkCast,
   isAcpConnectError,
@@ -49,6 +56,7 @@ import {
   leaveSession,
   openingSignal,
   openSession,
+  takePlace,
 } from './acp-session';
 import {
   bindTranscript,
@@ -363,6 +371,66 @@ async function prepareAcpStep<TContext, I, O>(params: AcpStepRun<TContext, I, O>
   };
 }
 
+/** How a later host reaches the agent. A shared session's last answer may belong to another step. */
+function recoveryHandleOf<TContext, I, O>(
+  step: StepAcpAgent<TContext, I, O>,
+  { live }: SessionResolution,
+): AcpReattachHandle | undefined {
+  return step.session?.reuse || live.host.subprocesses ? undefined : live.connection.reattach;
+}
+
+/** Whether a new connection of the step loads a session, whose history the agent then replays. */
+function loadsSession<TContext, I, O>(
+  step: StepAcpAgent<TContext, I, O>,
+  transcript: Awaited<ReturnType<typeof prepareTranscript>>,
+): boolean {
+  return step.session?.load !== undefined || transcript.completed !== undefined;
+}
+
+/**
+ * Make the session the step's: on a shared one, wait for the step's place and bind its
+ * handlers; then select its mode and model. Returns the model it selected.
+ */
+async function makeOwn<TContext, I, O>({
+  step,
+  ctx,
+  baseCtx,
+  resolution,
+  selection,
+  bind,
+}: {
+  step: StepAcpAgent<TContext, I, O>;
+  ctx: Context<TContext>;
+  baseCtx: Context<ContextData>;
+  resolution: SessionResolution;
+  selection: Parameters<typeof applySessionSelection>[4];
+  bind: () => void;
+}): Promise<string | undefined> {
+  if (step.session?.reuse !== undefined) {
+    await takePlace(step, resolution, baseCtx);
+    bind();
+  }
+  // A live turn already has the mode and model under which it started.
+  return resolution.reattached
+    ? undefined
+    : await applySessionSelection(step, ctx, resolution, baseCtx, selection);
+}
+
+/** Which calls on record the session's tool calls may be answered from. */
+function callsOf(
+  recorded: AcpSessionRecord | undefined,
+  reattaching: boolean,
+  scoped: boolean,
+): 'attach' | 'fresh' | 'resume' | 'legacy' {
+  if (!reattaching) {
+    return 'fresh';
+  }
+  if (scoped) {
+    return 'attach';
+  }
+  return recorded?.stableCalls ? 'resume' : 'legacy';
+}
+
 /** Take the step's turns on one session: a kept one, one an earlier host left, or a new one. */
 async function runOnSession<TContext, I, O>(
   { step, ctx, agent, questions, scope }: AcpStepRun<TContext, I, O>,
@@ -374,7 +442,6 @@ async function runOnSession<TContext, I, O>(
   const { sessions, ledger, position, bridgePath, promptHash } = prepared.recovery;
   const attempt = progress.prompt;
   const resumeId = recorded?.sessionId;
-  const fingerprint = recorded?.fingerprint;
 
   const turnHost = new AcpTurnHost({
     step,
@@ -400,9 +467,7 @@ async function runOnSession<TContext, I, O>(
   });
   const reattach = host.subprocesses ? undefined : recorded?.reattach;
 
-  turnHost.reloading =
-    resumeId === undefined &&
-    (step.session?.load !== undefined || transcript.completed !== undefined);
+  turnHost.reloading = resumeId === undefined && loadsSession(step, transcript);
   if (reattach) {
     await ledger?.verifyHeld();
   }
@@ -411,13 +476,7 @@ async function runOnSession<TContext, I, O>(
   // The bridge starts accepting calls during the connection handshake.
   tools?.recordCallsAt(
     bridgePath,
-    scoped
-      ? 'attach'
-      : reattach === undefined
-        ? 'fresh'
-        : recorded?.stableCalls
-          ? 'resume'
-          : 'legacy',
+    callsOf(recorded, reattach !== undefined, scoped),
     attempt.scopedCalls ? attempt.steering : undefined,
   );
   const resolution = await openSession({
@@ -427,11 +486,10 @@ async function runOnSession<TContext, I, O>(
     cwd,
     host,
     opening,
-    rebind: (host) => turnHost.bind(host, bridge),
     tools,
     resumeId,
     reattach,
-    fingerprint,
+    fingerprint: recorded?.fingerprint,
     completed: transcript.completed,
     settings,
     adapters,
@@ -452,19 +510,26 @@ async function runOnSession<TContext, I, O>(
   if (resolution.fresh) {
     progress.opened += 1;
   }
-  // A live turn already has the mode and model under which it started.
-  const selectedModel = resolution.reattached
-    ? undefined
-    : await applySessionSelection(step, ctx, resolution, baseCtx, prepared.selection).catch(
-        (cause: unknown) => {
-          throw stepFailure(step, cause, baseCtx);
-        },
-      );
-  turnHost.turnError.cancel = () => resolution.live.session.cancel();
+  const selectedModel = await makeOwn({
+    step,
+    ctx,
+    baseCtx,
+    resolution,
+    selection: prepared.selection,
+    bind: () => turnHost.bind(resolution.live.host, bridge),
+  }).catch((cause: unknown) => {
+    throw stepFailure(step, cause, baseCtx);
+  });
+  turnHost.turnError.cancel = async () => {
+    // Once the step has left, the prompt that runs is another one's.
+    if (resolution.live.turns.has(resolution)) {
+      await resolution.live.session.cancel();
+    }
+  };
   const { connection, session } = resolution.live;
-  // A shared session's last answer may belong to another step.
-  const recoveryHandle =
-    step.session?.reuse || resolution.live.host.subprocesses ? undefined : connection.reattach;
+  const recoveryHandle = recoveryHandleOf(step, resolution);
+  /** Whether a later host can take the agent over. */
+  const isReachable = recoveryHandle !== undefined && connection.detach !== undefined;
   ledger?.noteEffect(position);
   let onRecord = recorded !== undefined;
   let isAnswered = false;
@@ -479,7 +544,7 @@ async function runOnSession<TContext, I, O>(
         sessions,
         resolution,
         bridgePath,
-        recoverable: onRecord && recoveryHandle !== undefined && connection.detach !== undefined,
+        recoverable: onRecord && isReachable,
       },
       stored,
     );
@@ -539,11 +604,7 @@ async function runOnSession<TContext, I, O>(
     bridgePath,
     sessions,
     keepPromptId: sessions !== undefined && (recoveryHandle ?? reattach) !== undefined,
-    recovery: sessions
-      ? recoveryHandle && connection.detach
-        ? 'reattach'
-        : 'unavailable'
-      : undefined,
+    recovery: sessions && (isReachable ? 'reattach' : 'unavailable'),
     collectRequired: transcript.collectRequired,
     promptText: prepared.promptText,
     priorHistory: transcript.history(resolution.loaded),

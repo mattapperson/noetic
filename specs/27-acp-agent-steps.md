@@ -1101,6 +1101,22 @@ session: { reuse: 'bugfix', keepAlive: 'run' }
 session: { reuse: 'assistant', keepAlive: 'harness' }
 ```
 
+**A shared session has one turn at a time.** A step that joins a `session.reuse`
+session while another step has it waits for its place, first come first
+served. Only when it has the place is the session made its own: its handlers and tools
+are bound (Per-turn state, below), its `mode` and `model` are selected, and its prompt is
+stored as sent and sent. It keeps the place until it ends: through the tools the agent
+left running, and each prompt a layer's guidance adds, which is about the answer just
+given. So a permission request, a
+tool call or an update always reaches the turn whose prompt caused it, and a turn's mode
+never changes under it. The mode and model stay on the session: a step that names none
+runs in those the step before it left. A step run by a tool of the step that has the
+session would wait for itself, and fails with `ACP_REUSE_NESTED`. One started on another
+run (a layer hook or a tool calling `harness.execute()`) cannot be told apart from any
+other turn: it waits until one of the two is aborted. A turn aborted while it waits leaves at once, and the agent
+never hears of it. An agent that does not answer a mode or model selection holds up the
+turns behind it until that turn is aborted.
+
 **An abort ends a turn, not a kept session.** A connection kept with
 `'harness'` follows the turn that opens it only until it is open: an abort or
 an interrupt during the open stops the launch and leaves no process, and from
@@ -1231,7 +1247,8 @@ the turn releases its entries when it ends.
 
 **Per-turn state follows the current step.** The client host carries the
 permission policy, the steering hook, the async handler, and the event sink, and
-the runtime rebinds it before every turn. A session shared by several steps
+the runtime binds it to a step when that step has its place on the session (§ Session
+reuse and lifetime), never while another turn's prompt is out. A session shared by several steps
 answers each step with *that step's* configuration and streams its output to
 *that step's* event bridge — not the ones belonging to whichever step happened
 to open the connection. The host is held by reference the whole way down; the

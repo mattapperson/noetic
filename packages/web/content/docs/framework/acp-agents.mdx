@@ -544,8 +544,9 @@ If the agent has died, or does not answer the cancel within 5 seconds, the harne
 
 Close a connection kept across runs with `harness.close()` in a `finally` block. Otherwise its agent process can keep the host from exiting.
 
-Two more things to know about sharing a session:
+Three more things to know about sharing a session:
 
+- **One turn at a time.** A step that joins while another step has the session waits until that step ends. Its mode, model, handlers and tools apply only once its own turn comes, so a permission request or an update always reaches the turn that caused it. A mode or model stays on the session: a step that names none runs in the one the step before it left, so give every step a `mode` if any of them has one. A tool must not run a step on the session of the step that called it: that throws `ACP_REUSE_NESTED`.
 - **Each step gets its own policy.** The permission policy, steering hook, handler, and event stream are rebound before every turn, so the pattern above really works: `fix`'s broader permissions do apply, even though `investigate` opened the connection.
 - **The agent and `clientCapabilities` are fixed per connection.** ACP negotiates capabilities once, and a connection speaks to one agent. A step joining an existing session with a different agent or different `clientCapabilities` throws `ACP_SESSION_AGENT_CONFLICT` / `ACP_SESSION_CAPABILITY_CONFLICT` rather than silently getting something other than it asked for.
 
