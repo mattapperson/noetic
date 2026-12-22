@@ -6,7 +6,7 @@ import type {
   ToolExecutionContext,
 } from '@noetic-tools/types';
 import { ContextImpl, rootIdOf } from './context-impl';
-import type { EarlierApproval } from './tool-approval';
+import type { ToolCallHold } from './tool-call-result';
 
 function buildToolContext(harness: AgentHarnessContract, ctx: Context): ToolContext {
   const stateId = layerStateId(ctx);
@@ -53,16 +53,6 @@ const keyScopes = new WeakMap<ToolExecutionContext, string>();
 /** @internal The scope `toolCtx`'s idempotency key was made with, if it had one. */
 export function keyScopeOf(toolCtx: ToolExecutionContext): string | undefined {
   return keyScopes.get(toolCtx);
-}
-
-/** @internal What a tool's body needs to ask for approval as its call did before. */
-export interface ToolCallHold {
-  /** The id the call's held record is under. */
-  readonly recordId: string;
-  /** The held record is for this very call, so its answer applies. */
-  readonly matched: boolean;
-  /** What the body's own ask left, when it was the body that asked. */
-  readonly earlier?: EarlierApproval;
 }
 
 /** What each tool context's call was held as, for those built by a tool pipeline. */

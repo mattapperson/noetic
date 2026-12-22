@@ -30,8 +30,7 @@ import type {
 } from '@noetic-tools/types';
 import { SteeringAction } from '@noetic-tools/types';
 import { PARK_REASON, TURN_CUT_ABORT } from '../runtime/durable/parking';
-import type { EarlierApproval } from '../runtime/tool-approval';
-import type { ToolCallHold } from '../runtime/tool-context';
+import type { EarlierApproval, ToolCallHold } from '../runtime/tool-call-result';
 import { attachBlobs, checkBlobs } from './blobs';
 import { deniedError, failedError, inputRequiredError } from './errors';
 import { validateJsonSchema } from './json-schema';

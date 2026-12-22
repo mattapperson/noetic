@@ -24,7 +24,7 @@ import type {
   EventStream,
   FreshScope,
 } from '@noetic-tools/types';
-import type { ToolCallHold } from '../runtime/tool-context';
+import type { ToolCallHold } from '../runtime/tool-call-result';
 
 //#region Types
 

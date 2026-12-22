@@ -35,8 +35,8 @@ import { emitFrameworkEvent, getBroadcaster } from '../runtime/broadcaster-utils
 import { ContextImpl } from '../runtime/context-impl';
 import type { EventBroadcaster } from '../runtime/event-broadcaster';
 import { heldArgsHash, heldCallsOf, heldScopeOf, holdAndWait } from '../runtime/held-calls';
-import type { EarlierApproval } from '../runtime/tool-approval';
 import { askApproval, awaitApproval, earlierStepApproval } from '../runtime/tool-approval';
+import type { EarlierApproval } from '../runtime/tool-call-result';
 import type { GateHooks, GateRequest } from './gates';
 import { buildConnectionTools } from './model-tools';
 import type { ConnectionFrameworkEventRecord, ConnectionRuntime } from './registry';

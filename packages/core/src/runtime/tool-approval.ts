@@ -31,14 +31,10 @@ import {
   waitOnHeldCalls,
 } from './held-calls';
 
+import type { EarlierApproval, ToolApproval } from './tool-call-result';
 import { ApprovalOutcome } from './tool-call-result';
 
 //#region Types
-
-export interface ToolApproval {
-  outcome: ApprovalOutcome;
-  decision: SteeringDecision;
-}
 
 interface AskApprovalParams {
   harness: HoldHost;
@@ -57,22 +53,6 @@ interface AskApprovalParams {
    */
   matched?: boolean;
 }
-
-/**
- * @internal What an earlier run of a call means for this one, whatever the approval
- * rule says now: ask for approval (a held record may already carry the answer), or
- * refuse as the person did.
- */
-export type EarlierApproval =
-  | {
-      kind: 'ask';
-      /** The held record is for this call as it is now, so its answer applies. */
-      matched: boolean;
-    }
-  | {
-      kind: 'refused';
-      approval: ToolApproval;
-    };
 
 const warnedHeld = new WeakMap<HoldHost, Set<string>>();
 

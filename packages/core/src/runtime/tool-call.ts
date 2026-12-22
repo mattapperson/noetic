@@ -55,10 +55,14 @@ import {
   settledBy,
   toHeldCall,
 } from './held-calls';
-import type { EarlierApproval, ToolApproval } from './tool-approval';
 import { askApproval, earlierApproval } from './tool-approval';
-import type { ApprovalOutcome, ToolCallResult } from './tool-call-result';
-import type { ToolCallHold } from './tool-context';
+import type {
+  ApprovalOutcome,
+  EarlierApproval,
+  ToolApproval,
+  ToolCallHold,
+  ToolCallResult,
+} from './tool-call-result';
 import { buildToolExecutionContext } from './tool-context';
 import type { EmitToolUiParams } from './tool-ui';
 import { emitToolUi } from './tool-ui';
