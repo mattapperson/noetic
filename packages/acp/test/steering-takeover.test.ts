@@ -3,7 +3,7 @@
  * connections and agent on either side of the keeper's relay, in one process.
  */
 
-import { describe, expect, test } from 'bun:test';
+import { afterEach, describe, expect, test } from 'bun:test';
 import assert from 'node:assert';
 import { AgentSideConnection, ndJsonStream } from '@agentclientprotocol/sdk';
 import type {
@@ -18,6 +18,13 @@ import { AcpRelay } from '../src/keeper/relay';
 import { MemoryFs, RecordingShell, textChunk } from './_helpers';
 
 //#region Helpers
+
+/** Every connection a test opened: one left open goes on waiting for its agent. */
+const opened: AcpAgentConnection[] = [];
+
+afterEach(async () => {
+  await Promise.all(opened.splice(0).map((connection) => connection.close()));
+});
 
 /** A stream of the lines pushed into it. */
 function lines() {
@@ -202,6 +209,7 @@ function keptAgent(opts: KeptAgentOptions = {}) {
         },
       },
     });
+    opened.push(connection);
     return {
       connection,
       updates,
