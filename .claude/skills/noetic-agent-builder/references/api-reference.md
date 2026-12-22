@@ -3354,7 +3354,7 @@ With a list subject, write `act: (subject) => step.call({ id: 'open-' + subject,
       "act": [{ "ui.tap": { "element": "button \"Pay\"" } }] } ] } }
 ```
 
-Values: `{ "$expr" }` (with `$steps.<id>`, `$refId(x)`, `$item`), `{ "$literal" }`, `{ "$secret" }`, refs/blobs as returned; `$`-prefixed keys are reserved. An op written by name (`{ "ui.tap": {…} }`) in any step array is a `call` on the enclosing connection. `wait` filter expressions read `{ event, input }`. Fan-out: `inParallel` with `over: ["ios","android"]` and `"connection": { "$expr": "$item" }`.
+Values: `{ "$expr" }` (with `$steps.<id>`, `$refId(x)`, `$item`), `{ "$literal" }`, `{ "$secret" }`, refs/blobs as returned; `$`-prefixed keys are reserved. An op written by name (`{ "ui.tap": {…} }`) in any step array is a `call` on the enclosing connection. A server with no profile is declared `"tracker": {}`, and a `call` node names its operation as the server does (`"op": "create_issue"`). `wait` filter expressions read `{ event, input }`. Fan-out: `inParallel` with `over: ["ios","android"]` and `"connection": { "$expr": "$item" }`.
 
 ### Errors
 

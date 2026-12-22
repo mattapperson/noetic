@@ -88,7 +88,7 @@ function unknownConnection(
     hint:
       declared.length > 0
         ? `Use one of ${declared.join(', ')}, or add '${name}' to the document's "connections".`
-        : `Declare it in the document: "connections": { "${name}": { "profile": "<profile>@<range>" } }.`,
+        : `Declare it in the document: "connections": { "${name}": { "profile": "<profile>@<range>" } }, or { "${name}": {} } for a server with no profile.`,
   });
 }
 
