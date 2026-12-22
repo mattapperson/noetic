@@ -495,7 +495,9 @@ record (§ Resuming a step). With adapter `activity`, the harness requests
 agent while the turn may resume, until it is abandoned (Agents outlive the host, above). The host that drops the turn for good stops
 the agent: different messages abandon it, an `interrupt` replaces it, a wake or a
 delivery ends it after an `abort()`, a decision settles it with `abandon` or `restart`
-(which starts new agents), or the thread is forgotten. An `abort()` of a turn no host
+(which starts new agents), or the thread is forgotten. A turn that finishes stops the
+agents still on its record too, such as that of a path that lost a race before the host
+had reached it. An `abort()` of a turn no host
 holds stops the agent at once. The host reaches it with the stored handle, through the
 stored subprocess adapter's `open` and `attach`, and closes that stream.
 
@@ -1147,7 +1149,8 @@ winner, so the turn can end and hand its lease back before the loser's agent ans
 cancel. A `'harness'` session stays with the harness all the same, for a later turn to
 reuse and for `close()` to stop. The host lets go of the agent only when it lost the lease,
 or another harness took it before the turn could hand it back: the agent may then be
-another host's.
+another host's. The agent of a step whose result is stored never is, as another host
+replays that step: it is closed or kept as `keepAlive` says.
 
 **No turn is given a session it cannot use.** A kept connection is replaced
 when its agent's stream ended, when the agent answered neither a cancelled

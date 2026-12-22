@@ -377,7 +377,8 @@ async function reattachTo(
     });
     attached = transport;
     bridge = await openBridge(def, opts, {
-      reach: (address) => link.reach(address),
+      // The far end may never answer, and until it does nobody else ends the link.
+      reach: (address) => unlessAborted(def.agentId, link.reach(address), signal),
       reuse: bridgeOf(handle),
     });
     return await openAcpConnection({
@@ -400,6 +401,36 @@ async function reattachTo(
     await attached?.detach?.().catch(() => undefined);
     await close().catch(() => undefined);
     throw e;
+  }
+}
+
+/** `answer`, or a failure as soon as `signal` aborts. */
+async function unlessAborted<T>(
+  agentId: string,
+  answer: Promise<T>,
+  signal: AbortSignal | undefined,
+): Promise<T> {
+  const aborted = Promise.withResolvers<never>();
+  const onAbort = (): void =>
+    aborted.reject(
+      new AcpConnectError({
+        agentId,
+        message: `ACP agent '${agentId}' was let go of: its turn ended while the step reattached to it.`,
+      }),
+    );
+  if (signal?.aborted) {
+    onAbort();
+  }
+  signal?.addEventListener('abort', onAbort, {
+    once: true,
+  });
+  try {
+    return await Promise.race([
+      aborted.promise,
+      answer,
+    ]);
+  } finally {
+    signal?.removeEventListener('abort', onAbort);
   }
 }
 

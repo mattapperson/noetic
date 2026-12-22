@@ -51,6 +51,8 @@ interface Machine {
   reattaching?: Promise<void>;
   /** Set while no host can reach the machine. */
   unreachable?: boolean;
+  /** Set while a host's link only dials: it gives up when aborted, with nothing said to the agent. */
+  dialling?: boolean;
 }
 
 function adapterOn(machine: Machine): SubprocessAdapter {
@@ -123,7 +125,14 @@ function agentOn(machine: Machine, prompted?: () => void): AcpAgent {
   return {
     specificationVersion: 'acp-v1',
     agentId: 'left',
-    async connect({ reattach }) {
+    async connect({ reattach, signal }) {
+      if (reattach && machine.dialling) {
+        await new Promise((resolve) => signal?.addEventListener('abort', resolve));
+        throw new AcpConnectError({
+          agentId: 'left',
+          message: 'aborted before it opened',
+        });
+      }
       if (reattach) {
         if (machine.unreachable) {
           throw new AcpConnectError({
@@ -686,6 +695,71 @@ describe('the agent a crashed turn left running', () => {
     expect(machine.launched).toEqual([
       'closed',
     ]);
+  });
+
+  it('is stopped when its path loses the race before the host has reached it', async () => {
+    const won = Promise.withResolvers<string>();
+    const storage = createInMemoryStorage({
+      swap: true,
+    });
+    const prompted = Promise.withResolvers<void>();
+    const dying = hostOn(storage, newMachine(), {
+      prompted: prompted.resolve,
+      rival: () => won.promise,
+    });
+    await send(dying, 'go');
+    await prompted.promise;
+    const machine = newMachine();
+    machine.dialling = true;
+    const host = hostOn(await copyOf(storage), machine, {
+      rival: async () => {
+        await sleep(50);
+        return 'won';
+      },
+    });
+    await send(host, 'go');
+    expect((await host.getAgentResponse(scope)).text).toBe('won');
+    await host.close();
+    expect(machine.stopped).toEqual([
+      HANDLE,
+    ]);
+  });
+
+  it('is stopped when another host takes the turn once its result is stored', async () => {
+    const storage = createInMemoryStorage({
+      swap: true,
+    });
+    const taken = Promise.withResolvers<void>();
+    const watched: StorageAdapter = Object.assign(Object.create(storage), {
+      swap: async (key: string, prev: unknown, next: unknown) => {
+        const swapped = await storage.swap?.(key, prev, next);
+        if (key.includes(':ledger:')) {
+          const lease = await storage.get<{
+            term: number;
+          }>(leaseKey(scope.threadId));
+          assert(lease);
+          await storage.set(leaseKey(scope.threadId), {
+            ...lease,
+            id: 'other',
+            term: lease.term + 1,
+            holder: 'other',
+            heldUntil: Date.now() + 6e4,
+          });
+          taken.resolve();
+        }
+        return swapped;
+      },
+    });
+    const machine = newMachine();
+    const host = hostOn(watched, machine);
+    await send(host, 'go');
+    await taken.promise;
+    await host.getAgentResponse(scope).catch(() => undefined);
+    // The other host replays the step, and never attaches to its agent.
+    expect(machine.launched).toEqual([
+      'closed',
+    ]);
+    await host.close();
   });
 
   /** Each way a turn can end while its step reattaches, and what becomes of the agent. */

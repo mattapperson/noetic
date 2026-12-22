@@ -38,10 +38,9 @@ export interface ThreadRecordHost {
   /** The flow version this harness runs, when it names one. */
   readonly version?: string;
   restore(executionId: string, opts: TurnRestoreOptions): Promise<Context | null>;
-  clearCheckpoint(executionId: string): Promise<void>;
   /**
-   * `clearCheckpoint` for a turn just dropped from the record, which also stops the
-   * agents it left running. `fence` is the lease it was dropped under, if any.
+   * Discard what a turn just taken off the record stored to resume from, and stop the
+   * agents it left running. `fence` is the lease it was taken off under, if any.
    */
   dropExecution(executionId: string, fence: LedgerFence | undefined): Promise<void>;
   parseItems(raw: unknown[]): Item[];
@@ -760,13 +759,9 @@ export class ThreadRecord {
     }
     // History and the receipt are already committed. A failed cleanup cannot
     // turn that answer into a cut. The execution is still listed for forget().
-    // A turn that ended unanswered was interrupted: its steps may have left agents
-    // running that it had not got back to.
-    const cleared =
-      answer === undefined
-        ? this.host.dropExecution(ctx.id, fence)
-        : this.host.clearCheckpoint(ctx.id);
-    await cleared.catch((error: unknown) => {
+    // An interrupted turn, or a path that lost a race, may have left agents running that
+    // it had not got back to: they are stopped.
+    await this.host.dropExecution(ctx.id, fence).catch((error: unknown) => {
       console.warn(`[noetic] could not clear the finished turn '${ctx.id}':`, error);
     });
   }

@@ -410,7 +410,6 @@ export class AgentHarness<
         version: () => this.version,
         ownsTurn: (turn) => this.#flows.ownsTurn(turn),
         restore: (id, opts) => this.restore(id, opts),
-        clearCheckpoint: (id) => this.clearCheckpoint(id),
         dropExecution: (id, isOurs) => this.stored.drop(id, isOurs),
         parseItems: (raw) => this.itemSchemas.parseMany(raw),
         layerIds: () => this.layers.ids(),

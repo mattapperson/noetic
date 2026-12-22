@@ -116,7 +116,8 @@ async function releaseSession(
 ): Promise<void> {
   // A path that lost a race may end after its turn, which has handed its lease back by then.
   const isLost = await ledger?.isLeaseLost();
-  if (sessions && recoverable && (isLost || (!stored && (!ctx.aborted || wasCut(ctx))))) {
+  // Nobody attaches to the agent of a step whose result is stored: a next host replays it.
+  if (!stored && sessions && recoverable && (isLost || !ctx.aborted || wasCut(ctx))) {
     await detachSession(resolution, ctx);
     return;
   }
@@ -127,7 +128,7 @@ async function releaseSession(
     return;
   }
   await finalizeSession(resolution, ctx);
-  if (stored) {
+  if (stored && !isLost) {
     if (bridgePath?.startsWith('acp-tools:')) {
       await ledger?.dropWithin(bridgePath);
     }
