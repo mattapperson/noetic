@@ -622,7 +622,7 @@ A tool call that is held, because it needs approval and no approver is set, or b
 | `refusal` | Throws a `NoeticError` of kind `model_refused` |
 | `cancelled` | Throws a `NoeticError` of kind `cancelled` |
 
-Aborting the step's context sends `session/cancel`. Per the specification the agent still answers the original prompt with the `cancelled` stop reason, which becomes the typed error. If the agent does not answer within 5 seconds, the runtime closes its connection, so an abort always ends. The same limit holds for a message sent into the turn that the agent has not answered.
+Aborting the step's context sends `session/cancel`. Per the specification the agent still answers the original prompt with the `cancelled` stop reason, which becomes the typed error. Permission requests the turn was still waiting on are answered `cancelled`, and an approver's later answer has no effect. If the agent does not answer within 5 seconds, the runtime closes its connection, so an abort always ends. The same limit holds for a message sent into the turn that the agent has not answered.
 
 That stops the agent too, on this machine or on a remote runner. A host that only loses the turn is different: when its [turn lease](/docs/framework/durability#one-writer-per-turn) goes to another host, or the turn is cut to be resumed, it lets go of the agent and leaves it working for the host that takes the turn over. It does not wait for a Noetic tool the agent called that is still running, unless the agent has already answered and no other host can reattach to it. A session shared with `session.reuse` cannot be taken over, so its prompt is cancelled, and its agent is stopped if this step started it.
 

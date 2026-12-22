@@ -312,6 +312,7 @@ class AcpSessionImpl implements AcpSession {
       sessionId,
       request: async (method, params) => await agent.extMethod?.(method, params),
       cancel: async () => {
+        this.withdrawPermissions();
         await agent.cancel({
           sessionId,
         });
@@ -324,6 +325,14 @@ class AcpSessionImpl implements AcpSession {
   /** Whether a turn no prompt asked for is being stopped, so its output is nobody's. */
   get isStoppingStray(): boolean {
     return this.steering.isStoppingStray;
+  }
+
+  /** Whether what runs was cancelled: the prompt's turn, or one a steer started. */
+  get isCancelled(): boolean {
+    return (
+      this.isStoppingStray ||
+      (this.activeTurn !== undefined && this.cancelledTurn === this.activeTurn)
+    );
   }
 
   get modes(): acp.SessionModeState | undefined {
@@ -1247,6 +1256,11 @@ class AcpAgentConnectionImpl implements AcpAgentConnection {
     );
   }
 
+  /** Whether `sessionId`, or the session its subagent works for, has a cancelled turn running. */
+  isCancelled(sessionId: string): boolean {
+    return this.sessions.get(this.rootOf(sessionId) ?? sessionId)?.isCancelled === true;
+  }
+
   /** The sink the client hands every `session/update` notification. */
   get sink(): NotificationSink {
     return (notification) => {
@@ -1555,6 +1569,7 @@ export async function openAcpConnection(
     host,
     permitsBridged: opts.tools?.permits,
     terminalLineage: (owner) => connection?.terminalLineage(owner),
+    isCancelled: (sessionId) => connection?.isCancelled(sessionId) === true,
     onNotify: (notification) => notify(notification),
   });
   // The protocol library never rejects pending responses when the stream ends,
