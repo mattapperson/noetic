@@ -416,6 +416,8 @@ export class AgentHarness<
         connections: () => this.#connections,
         wake: (opts) => this.wake(opts),
         now: () => this.now(),
+        answered: async (executionId) =>
+          (await heldCallsOf(this).list(executionId)).some((call) => call.resolution !== undefined),
       },
       {
         now: opts.now,

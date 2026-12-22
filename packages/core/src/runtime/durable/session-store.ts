@@ -48,7 +48,7 @@ const InvocationSchema = z.object({
     'withdrawn',
   ]),
   text: z.string().optional(),
-  /** What the run spent, once it ended. */
+  /** What the run spent, as of when it last parked, was cut off or ended. */
   usage: z
     .object({
       input: z.number(),
@@ -58,7 +58,7 @@ const InvocationSchema = z.object({
       reasoning: z.number().optional(),
     })
     .optional(),
-  /** The kind of the `NoeticError` that failed the run, when one did. */
+  /** The kind of the `NoeticError`, or the code of the `NoeticConfigError`, that failed the run. */
   failure: z.string().optional(),
 });
 

@@ -68,6 +68,8 @@ interface SessionStoreHost {
   connections(): ConnectionGate;
   wake(opts: { threadId: string; options?: ExecuteOptions }): Promise<string[]>;
   now(): number;
+  /** Whether a call the execution holds was answered. */
+  answered(executionId: string): Promise<boolean>;
 }
 
 export class SessionStoreOps {
@@ -101,9 +103,32 @@ export class SessionStoreOps {
   }
 
   contextInvocations(ensureWake: EnsureContextWake): ContextInvocations {
-    return new ContextInvocations(this.leaseOptions ? this.store : undefined, ensureWake, () =>
-      this.#host.now(),
+    return new ContextInvocations(
+      this.leaseOptions ? this.store : undefined,
+      ensureWake,
+      () => this.#host.now(),
+      (threadId, turn) => this.rests(threadId, turn),
     );
+  }
+
+  /** Whether waking `turn` now would achieve nothing, or run a cut turn before its back-off. */
+  private async rests(threadId: string, turn: StoredTurnRecord): Promise<boolean> {
+    // The wake that finds a cancelled turn is what ends it.
+    if (await this.wasCancelled(threadId, turn.executionId)) {
+      return false;
+    }
+    if (turn.stuck) {
+      return true;
+    }
+    const now = this.#host.now();
+    if (!turn.parked) {
+      return this.isBackingOff(this.cuts?.markOf(threadId, turn), now);
+    }
+    return !isParkDue(turn, now) && !(await this.#host.answered(turn.executionId));
+  }
+
+  private isBackingOff(cut: StoredTurn['cut'], now: number): boolean {
+    return cut !== undefined && this.cuts !== undefined && this.cuts.dueAt(cut) > now;
   }
 
   cancelSpawn(threadId: string, executionId: string): Promise<void> | undefined {
@@ -372,7 +397,7 @@ export class SessionStoreOps {
       }
       return true;
     }
-    return Boolean(turn.stopped || (cut && this.cuts && this.cuts.dueAt(cut) > now));
+    return turn.stopped !== undefined || this.isBackingOff(cut, now);
   }
 
   /** The stored record for `threadId`, when durability is on. */

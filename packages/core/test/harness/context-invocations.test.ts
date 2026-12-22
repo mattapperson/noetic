@@ -1,7 +1,9 @@
 import { expect, test } from 'bun:test';
 import assert from 'node:assert';
+import { frameworkCast } from '@noetic-tools/types';
 import { z } from 'zod';
-import type { Context, ContextData, Step, StorageAdapter } from '../../src/index';
+import type { SessionStoreOps } from '../../src/harness/session-store-ops';
+import type { Context, ContextData, Step, StorageAdapter, TurnLeaseConfig } from '../../src/index';
 import {
   AgentHarness,
   callModel,
@@ -12,11 +14,14 @@ import {
   createMessage,
   DurableChannel,
   invokeTool,
+  NoeticErrorImpl,
   runCode,
   spawn,
   tool,
 } from '../../src/index';
 import { rootIdOf } from '../../src/runtime/context-impl';
+import { isParkDue } from '../../src/runtime/durable/invocations';
+import { heldCallsOf } from '../../src/runtime/held-calls';
 import { makeLLMResponse } from '../_helpers';
 
 const revision = 'r1';
@@ -1025,7 +1030,12 @@ function peerRoute(harness: AgentHarness, storage: StorageAdapter, from: string)
 function hostOver(
   storage: StorageAdapter,
   agentGraph: Step<ContextData, string, string>,
-  opts: Partial<ConstructorParameters<typeof AgentHarness>[0]> = {},
+  {
+    lease,
+    ...opts
+  }: Partial<ConstructorParameters<typeof AgentHarness>[0]> & {
+    lease?: TurnLeaseConfig;
+  } = {},
 ) {
   const harness = new AgentHarness({
     name: 'context',
@@ -1036,6 +1046,7 @@ function hostOver(
     environment: {
       storage: {
         adapter: storage,
+        lease,
         park: {
           graceMs: 0,
           autoWake: false,
@@ -1243,5 +1254,258 @@ test('a receipt keeps what the run spent and the kind of error that ended it, un
     expect(pruned.usage).toBeUndefined();
     expect(pruned.failure).toBeUndefined();
   }
+  await harness.close();
+});
+
+/** A refund that needs approval, one call after the other. */
+function refunds(count: number) {
+  const refund = tool({
+    name: 'refund',
+    description: 'Refund.',
+    input: z.string(),
+    output: z.string(),
+    needsApproval: true,
+    execute: async () => 'refunded',
+  });
+  return sequence(
+    Array.from(
+      {
+        length: count,
+      },
+      (_, index) =>
+        invokeTool({
+          id: `refund-${index}`,
+          tool: refund,
+        }),
+    ),
+  );
+}
+
+function sequence(steps: ReadonlyArray<Step<ContextData, string, string>>) {
+  return runCode<ContextData, string, string>({
+    id: 'sequence',
+    execute: async (input: string, ctx) => {
+      let last = input;
+      for (const next of steps) {
+        last = await ctx.harness.run(next, last, ctx);
+      }
+      return last;
+    },
+  });
+}
+
+test('a run whose held call was answered is not waiting, though nobody woke it', async () => {
+  const { harness, journal } = hostOver(
+    createInMemoryStorage({
+      swap: true,
+    }),
+    refunds(2),
+  );
+  const { executionId } = await queue(journal, 'refund');
+  const sweep = async () => {
+    await harness.wake({
+      threadId,
+      executionId,
+    });
+    await harness.waitForIdle();
+    return (await journal.next(threadId))?.waiting;
+  };
+  const answer = async () => {
+    const [held] = await harness.pending({
+      threadId,
+    });
+    assert(held);
+    // The host died after recording the answer, before it could wake the turn.
+    await heldCallsOf(harness).resolve(executionId, {
+      callId: held.callId,
+      resolution: {
+        action: 'allow',
+      },
+    });
+  };
+  expect(await sweep()).toBe(true);
+  await answer();
+  expect((await journal.next(threadId))?.waiting).toBeUndefined();
+  // It goes on to ask its second question, and waits for that one.
+  expect(await sweep()).toBe(true);
+  await answer();
+  expect(await sweep()).toBeUndefined();
+  expect(await journal.next(threadId)).toBeUndefined();
+  await harness.close();
+});
+
+test('a cancelled run that is parked is not waiting: the wake that finds it ends it', async () => {
+  const { harness, journal } = hostOver(
+    createInMemoryStorage({
+      swap: true,
+    }),
+    sequence([
+      callModel<ContextData, string, string>({
+        id: 'agent',
+        model: 'test/model',
+      }),
+      refunds(1),
+    ]),
+    {
+      _testCallModel: async () =>
+        makeLLMResponse('go', {
+          usage: {
+            inputTokens: 10,
+            outputTokens: 5,
+          },
+        }),
+    },
+  );
+  const { executionId } = await queue(journal, 'refund');
+  const wake = async () => {
+    await harness.wake({
+      threadId,
+      executionId,
+    });
+    await harness.waitForIdle();
+  };
+  await wake();
+  expect((await journal.next(threadId))?.waiting).toBe(true);
+  await frameworkCast<{
+    storedSessions: SessionStoreOps;
+  }>(harness).storedSessions.cancelSpawn(threadId, executionId);
+  expect((await journal.next(threadId))?.waiting).toBeUndefined();
+  await wake();
+  const receipt = (
+    await journal.receipt({
+      threadId,
+      id: 'refund',
+    })
+  ).unwrap();
+  expect(receipt).toMatchObject({
+    status: 'withdrawn',
+    usage: {
+      input: 10,
+      output: 5,
+    },
+  });
+  await harness.close();
+});
+
+test('a run that was cut off is waiting until its back-off is over', async () => {
+  let now = 1e6;
+  let cuts = 1;
+  const { harness, journal } = hostOver(
+    createInMemoryStorage({
+      swap: true,
+    }),
+    runCode({
+      id: 'flaky',
+      execute: async () => {
+        if (cuts > 0) {
+          cuts -= 1;
+          throw new NoeticErrorImpl({
+            kind: 'acp_link_lost',
+            stepId: 'flaky',
+            cause: new Error('gone'),
+          });
+        }
+        return 'done';
+      },
+    }),
+    {
+      now: () => now,
+      lease: {
+        cut: {
+          delayMs: 1e3,
+        },
+      },
+    },
+  );
+  const { executionId } = await queue(journal, 'flaky');
+  await harness.wake({
+    threadId,
+    executionId,
+  });
+  await harness.waitForIdle();
+  const cutAt = now;
+  const waiting: Array<true | undefined> = [];
+  for (const after of [
+    999,
+    1000,
+    1001,
+  ]) {
+    now = cutAt + after;
+    waiting.push((await journal.next(threadId))?.waiting);
+  }
+  expect(waiting).toEqual([
+    true,
+    undefined,
+    undefined,
+  ]);
+  await harness.close();
+});
+
+test('a parked turn is due from its deadline on, or once an answer came', () => {
+  const parked = (until: number | undefined, answerReady?: true) => ({
+    executionId: 'e',
+    messageIds: [],
+    parked: {
+      until,
+    },
+    answerReady,
+  });
+  expect(
+    [
+      999,
+      1000,
+      1001,
+    ].map((now) => isParkDue(parked(1e3), now)),
+  ).toEqual([
+    false,
+    true,
+    true,
+  ]);
+  expect(isParkDue(parked(undefined), 1e9)).toBe(false);
+  expect(isParkDue(parked(undefined, true), 0)).toBe(true);
+});
+
+test('an invocation whose setup can never succeed says which setting refused it', async () => {
+  const { harness, journal } = hostOver(
+    createInMemoryStorage({
+      swap: true,
+    }),
+    runCode({
+      id: 'work',
+      execute: async (input: string) => input,
+    }),
+    {
+      turnOptions: () => ({
+        contextLayers: [
+          {
+            id: 'broken',
+            slot: 100,
+            scope: 'thread',
+            budget: {
+              min: 10,
+              max: 1,
+            },
+            hooks: {},
+          },
+        ],
+      }),
+    },
+  );
+  await queue(journal, 'refused');
+  await harness.wake({
+    threadId,
+  });
+  await harness.waitForIdle();
+  expect(
+    (
+      await journal.receipt({
+        threadId,
+        id: 'refused',
+      })
+    ).unwrap(),
+  ).toMatchObject({
+    status: 'failed',
+    failure: 'INVALID_BUDGET_INPUT',
+  });
   await harness.close();
 });
