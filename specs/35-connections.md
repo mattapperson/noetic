@@ -820,7 +820,8 @@ A document lists the connections it needs, each with a version range:
 
 - **The manifest.** Each entry names a `profile` with a range, `extensions`
   with ranges, or for a source the `events` it needs; plus `from`, `fresh` and
-  `setup` for pooled connections. Every operation and event a node uses must
+  `setup` for pooled connections. An entry for a server with no profile names
+  none of them: `"tracker": {}`. Every operation and event a node uses must
   come from what its entry declares; anything else fails validation. The
   optional operations a document uses are worked out from its nodes, so they
   are never listed twice.

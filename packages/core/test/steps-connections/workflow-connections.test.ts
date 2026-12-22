@@ -1043,6 +1043,7 @@ describe('dynamicWorkflow with connections', () => {
     const prompt = JSON.stringify(planner);
     expect(prompt).toContain('ui.find args:');
     expect(prompt).toContain('profiles: ui');
+    expect(prompt).toContain('for an operation whose name has a dot');
     expect(prompt).not.toContain('ui.tap args:');
     await harness.close();
   });

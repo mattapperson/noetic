@@ -25,6 +25,7 @@ import type { RunOutcome, Verifier, VerifyOutput, VerifySpec } from '@noetic-too
 import { VERIFICATION_RUN_ITEM_TYPE, VerifyConfigErrorCode } from '@noetic-tools/types/verify';
 import type { VerifyEachOutput } from '../builders/verify-builder';
 import type { ResolvedConnection } from '../connections/registry-types';
+import { ownValue } from '../connections/values';
 import { emitFrameworkEvent, getBroadcaster } from '../runtime/broadcaster-utils';
 import { ContextImpl } from '../runtime/context-impl';
 import {
@@ -207,9 +208,8 @@ function checkAct(opts: {
     }
     const name = staticName(frameworkCast<StepConnectionTarget<unknown, unknown>>(s.connection));
     const witness = witnesses.find((w) => w.name === name);
-    const info = (witness ?? (name === subject.name ? subject : undefined))?.manifest.operations[
-      s.op
-    ];
+    const target = witness ?? (name === subject.name ? subject : undefined);
+    const info = target && ownValue(target.manifest.operations, s.op);
     if (witness && (info === undefined || info.effects === true)) {
       throw verifyInvalid(
         step.id,

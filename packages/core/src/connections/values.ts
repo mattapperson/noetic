@@ -83,6 +83,14 @@ function mapAt(node: VisitedNode, mapper: NodeMapper, depth: number): unknown {
 
 //#region Public API
 
+/**
+ * What `record` itself holds under `key`. A manifest is keyed by names a server
+ * chose, so a plain index would answer `constructor` from `Object.prototype`.
+ */
+export function ownValue<T>(record: Readonly<Record<string, T>>, key: string): T | undefined {
+  return Object.hasOwn(record, key) ? record[key] : undefined;
+}
+
 /** Copies `value`, replacing every node `mapper` returns a replacement for. Class instances are kept as they are. */
 export function mapDeep(value: unknown, mapper: NodeMapper): unknown {
   return mapAt(

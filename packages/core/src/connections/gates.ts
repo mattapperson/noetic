@@ -38,6 +38,7 @@ import type { RefScope, RefSealer } from './refs';
 import type { ConnectionCaller, GatedCallOptions } from './registry-types';
 import type { SecretScrubber } from './secrets';
 import { checkSecrets, fillSecrets } from './secrets';
+import { ownValue } from './values';
 
 //#region Types
 
@@ -110,7 +111,7 @@ function operationInfo(
   op: string,
   opts: GatedCallOptions,
 ): ConnectionOperationInfo {
-  const info = gc.connection.manifest.operations[op];
+  const info = ownValue(gc.connection.manifest.operations, op);
   if (!info) {
     throw deniedError(`operation '${op}' is not offered by connection '${gc.name}'`);
   }
@@ -353,7 +354,7 @@ export async function gatedAwaitTask(
   });
   return outputOf(gc, {
     op,
-    info: gc.connection.manifest.operations[op],
+    info: ownValue(gc.connection.manifest.operations, op),
     outcome,
     stepId: opts.stepId,
   });

@@ -35,6 +35,7 @@ import type {
   ListenRequest,
   SenseDescriptor,
 } from '@noetic-tools/types';
+import { ownValue } from './values';
 
 //#region Types
 
@@ -551,7 +552,7 @@ async function callOperation(
 ): Promise<CallResult> {
   state.calls.push(record);
   const { op: opName, args, options: callOptions } = record;
-  const op = state.operations[opName];
+  const op = ownValue(state.operations, opName);
   if (!op) {
     return errorResult('undeclared', `'${opName}' is not an operation of this connection`);
   }

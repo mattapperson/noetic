@@ -9,6 +9,7 @@ import type { ConnectionOperationInfo, Context, StepCall } from '@noetic-tools/t
 import { frameworkCast, isNoeticError, NoeticErrorImpl } from '@noetic-tools/types';
 import { sameInstance } from '../connections/durability';
 import type { ConnectionCaller, GatedCallOptions } from '../connections/registry-types';
+import { ownValue } from '../connections/values';
 import { ContextImpl } from '../runtime/context-impl';
 import { hashStepInput } from '../runtime/durable/step-ledger';
 import type { PendingEntry, StepConnection } from './connection-steps';
@@ -316,7 +317,7 @@ export async function executeCall<TContext, I, O>(
     ledgerKey: options.ledgerKey,
   });
   refuseWitnessAct(baseCtx, connection.resolved, step.op);
-  const info = connection.resolved.manifest.operations[step.op];
+  const info = ownValue(connection.resolved.manifest.operations, step.op);
   noteLastingEffect(baseCtx, info);
   const signal = signalOf(baseCtx);
   const request: CallRequest = {

@@ -16,6 +16,7 @@ import type {
   ExtensionRange,
 } from '@noetic-tools/types';
 import { ConnectionUnsatisfiedError, satisfiesRange } from '@noetic-tools/types';
+import { ownValue } from './values';
 
 //#region Types
 
@@ -115,7 +116,7 @@ function checkParts(
   requirement: ConnectionRequirement,
 ): void {
   for (const op of requirement.operations ?? []) {
-    if (!manifest.operations[op]) {
+    if (!ownValue(manifest.operations, op)) {
       throw new ConnectionUnsatisfiedError({
         connection: name,
         missing: {
@@ -126,7 +127,7 @@ function checkParts(
     }
   }
   for (const event of requirement.events ?? []) {
-    if (!manifest.events[event]) {
+    if (!ownValue(manifest.events, event)) {
       throw new ConnectionUnsatisfiedError({
         connection: name,
         missing: {

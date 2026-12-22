@@ -6,7 +6,7 @@
 
 import { describe, expect, test } from 'bun:test';
 import assert from 'node:assert';
-import type { ContextData, Step, StepWaitOutput } from '@noetic-tools/types';
+import type { ConnectionHandle, ContextData, Step, StepWaitOutput } from '@noetic-tools/types';
 import {
   frameworkCast,
   isNoeticConfigError,
@@ -14,6 +14,7 @@ import {
   SteeringAction,
 } from '@noetic-tools/types';
 import { inParallel } from '../../src/builders/control-flow-builders';
+import { parseAndRunWorkflow } from '../../src/builders/dynamic-workflow';
 import { loop } from '../../src/builders/loop-builder';
 import { runCode, step } from '../../src/builders/step-builders';
 import { connection } from '../../src/connections/handle';
@@ -142,6 +143,84 @@ describe('harness ↔ connection steps', () => {
       'tracker_create_issue',
       'tracker_create_issue',
     ]);
+    await harness.close();
+  });
+
+  test('a document reaches a plain harness connection with an empty entry', async () => {
+    const harness = new AgentHarness({
+      name: 'agent',
+      params: {},
+      connections: {
+        tracker: createInMemoryConnection({
+          operations: {
+            create_issue: {
+              run: () => 'created',
+            },
+          },
+        }),
+      },
+    });
+    const run = (op: string) =>
+      parseAndRunWorkflow({
+        json: {
+          version: 1,
+          connections: {
+            tracker: {},
+          },
+          root: {
+            kind: 'call',
+            id: 'create',
+            op,
+          },
+        },
+        harness,
+        ctx: harness.createContext(),
+        tools: [],
+        connections: {
+          tracker: {
+            ops: [
+              '*_issue',
+            ],
+          },
+        },
+      });
+    expect(await run('create_issue')).toBe('created');
+    const missing = await rejected(run('close_issue'));
+    expect(isNoeticConfigError(missing) && missing.code).toBe('CONNECTION_UNSATISFIED');
+    await harness.close();
+  });
+
+  test.each([
+    'constructor',
+    'toString',
+    '__proto__',
+  ])("an operation named '%s' is not found on Object.prototype", async (op) => {
+    const harness = new AgentHarness({
+      name: 'agent',
+      params: {},
+      connections: {
+        phone: phone(),
+      },
+    });
+    const call = (target: string | ConnectionHandle) =>
+      rejected(
+        harness.run(
+          step.call({
+            id: 'odd',
+            connection: target,
+            op,
+          }),
+          undefined,
+          harness.createContext(),
+        ),
+      );
+    for (const target of [
+      'phone',
+      connection('phone'),
+    ]) {
+      const refused = await call(target);
+      expect(isNoeticConfigError(refused) && refused.code).toBe('CONNECTION_UNSATISFIED');
+    }
     await harness.close();
   });
 

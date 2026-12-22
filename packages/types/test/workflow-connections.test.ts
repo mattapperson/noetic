@@ -118,12 +118,15 @@ describe('connections manifest', () => {
     ]);
   });
 
-  it('rejects an entry that names nothing', () => {
-    expect(
-      WorkflowConnectionRequirementSchema.safeParse({
+  it('takes an entry that names no profile, extension or event: it needs only the connection', () => {
+    for (const entry of [
+      {},
+      {
         from: 'browsers',
-      }).success,
-    ).toBe(false);
+      },
+    ]) {
+      expect(WorkflowConnectionRequirementSchema.safeParse(entry).success).toBe(true);
+    }
   });
 
   it('rejects a malformed profile requirement', () => {

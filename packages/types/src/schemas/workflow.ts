@@ -989,7 +989,8 @@ export interface VerifyWorkflowNode extends WorkflowNodeBase {
  * @public
  * A connection a document needs: a `profile` with a range, `extensions` with
  * ranges, or for a source the `events` it needs; plus `from`, `fresh` and
- * `setup` for pooled connections. Or one it brings: `{ "mcp": … }`, the
+ * `setup` for pooled connections. One that names none of these, `{}`, needs
+ * only the connection itself, such as a server with no profile. Or one it brings: `{ "mcp": … }`, the
  * entry a node's `tools` takes, attached when the document runs (spec 35
  * § JSON workflows).
  */
@@ -1890,17 +1891,6 @@ export const WorkflowConnectionRequirementSchema: z.ZodType<WorkflowConnectionRe
     setup: z.record(z.string(), z.unknown()).optional(),
   })
   .strict()
-  .refine(
-    (entry) =>
-      entry.mcp !== undefined ||
-      entry.profile !== undefined ||
-      entry.extensions !== undefined ||
-      entry.events !== undefined,
-    {
-      message:
-        "A connection entry names an 'mcp' server, a 'profile', 'extensions', or the 'events' a source must offer.",
-    },
-  )
   .refine(
     (entry) =>
       entry.mcp === undefined ||

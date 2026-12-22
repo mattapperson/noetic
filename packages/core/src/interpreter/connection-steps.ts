@@ -32,6 +32,7 @@ import type {
   ConnectionScope,
   ResolvedConnection,
 } from '../connections/registry-types';
+import { ownValue } from '../connections/values';
 import { emitFrameworkEvent, getBroadcaster } from '../runtime/broadcaster-utils';
 import { ContextImpl } from '../runtime/context-impl';
 import { StepIntent } from '../runtime/durable/step-intent';
@@ -517,7 +518,7 @@ export function refuseWitnessAct(ctx: Context, resolved: ResolvedConnection, op:
   if (!isGuardedWitness(ctx, resolved.name)) {
     return;
   }
-  const info = resolved.manifest.operations[op];
+  const info = ownValue(resolved.manifest.operations, op);
   if (info !== undefined && info.effects !== true) {
     return;
   }
