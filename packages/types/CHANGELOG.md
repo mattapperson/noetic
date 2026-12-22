@@ -1,3 +1,8 @@
+## @noetic-tools/types-v3.19.0-next.28 (2026-12-22)
+
+* refactor: clean up the code the structural gate flags (#198) ([40b2b4c](https://github.com/mattapperson/noetic/commit/40b2b4c)), closes [#198](https://github.com/mattapperson/noetic/issues/198) [#197](https://github.com/mattapperson/noetic/issues/197)
+* feat: let inParallel paths depend on each other (#197) ([8f364d9](https://github.com/mattapperson/noetic/commit/8f364d9)), closes [#197](https://github.com/mattapperson/noetic/issues/197)
+
 ## @noetic-tools/types-v3.19.0-next.27 (2026-12-14)
 
 * feat(core): start turns from connections that report no events (#196) ([0ff330b](https://github.com/mattapperson/noetic/commit/0ff330b)), closes [#196](https://github.com/mattapperson/noetic/issues/196)
