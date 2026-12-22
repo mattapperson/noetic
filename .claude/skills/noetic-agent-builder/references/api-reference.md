@@ -559,6 +559,8 @@ The interpreter mirrors `executeCallModel`: it appends the prompt as a user item
 
 **Loaded sessions.** `session.load` (and resume) keep the `modes` and `configOptions` the `session/load` answer advertised, so a follow-up `mode` works on a loaded session. History the agent replays while loading never reaches the event stream. `model` selects the agent's `model` config option (`session/set_config_option`); `AcpSession.configOptions` lists what the agent advertises. An agent's JSON-RPC rejection fails the step as `step_failed` with its message, `data` detail and code (`Internal error: Authentication required (-32603)`).
 
+**Steering (a connection you hold yourself, not a step).** `session.steer?.({ content })` (`AcpSteerOptions`) puts a message into the running turn at once, outside the `prompt()` queue; `session.steerable` says whether the agent advertised it. `{ taken: true }`: the running `prompt()` collects what follows. `{ taken: false }`: send it with `prompt()` (not steerable, no turn in flight, or the turn ended first). Transport and agent errors reject, since the agent may have received it.
+
 **Resume.** A durable ACP step saves its intent before prompting and keeps it until its result is in the ledger. A lost agent or machine can leave `acp_outcome_unknown`. The harness only resumes a known original execution. Bridge calls use the step ledger and tools marked `durable: true` have their own outcome holds.
 
 **Client capabilities.** ACP inverts control: the agent asks the client to read/write files and run terminals. Noetic serves those from `ctx.fs` and `ctx.shell`, so a sub-agent's file and shell access is sandboxed and audited like a first-party step. `clientCapabilities` withdraws one — the agent is then told the method does not exist:

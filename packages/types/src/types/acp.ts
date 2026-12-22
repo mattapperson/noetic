@@ -534,6 +534,22 @@ export interface AcpPromptOptions {
   promptId?: string;
 }
 
+/** @public Input for {@link AcpSession.steer}. */
+export interface AcpSteerOptions {
+  /** Content blocks, held to the same `promptCapabilities` as {@link AcpPromptOptions.content}. */
+  content: ReadonlyArray<acp.ContentBlock>;
+}
+
+/** @public What became of a message given to {@link AcpSession.steer}. */
+export interface AcpSteerResult {
+  /**
+   * `true`: the running turn took the message, and the `prompt()` that runs it
+   * collects what follows. `false`: no turn took it, and none is running on it;
+   * send it with `prompt()`.
+   */
+  taken: boolean;
+}
+
 /**
  * Result of a completed turn. The interpreter appends `items` to the item log,
  * charges `usage`/`cost`, records `stopReason`, and returns `text` (or parses it
@@ -619,6 +635,18 @@ export interface AcpSession {
   readonly availableCommands: ReadonlyArray<acp.AvailableCommand>;
   /** Run one prompt turn to completion. */
   prompt(opts: AcpPromptOptions): Promise<AcpTurnResult>;
+  /** Whether the agent advertised, on `initialize`, that a running turn can be steered. */
+  readonly steerable?: boolean;
+  /**
+   * Put a message into the turn that is running, at once: it does not wait
+   * behind queued prompts. The `prompt()` (or `resumeTurn()`) in flight stays
+   * the one request that collects the turn. Resolves `taken: false`, and the
+   * message is the caller's to send as a prompt, when the agent cannot be
+   * steered, no turn is in flight, or the turn ended first. Rejects on a
+   * transport or agent error, when the agent may have received the message.
+   * Absent where the session has no way to steer.
+   */
+  steer?(opts: AcpSteerOptions): Promise<AcpSteerResult>;
   /** Send `session/cancel` for an in-flight turn. */
   cancel(): Promise<void>;
   /**

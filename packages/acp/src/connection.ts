@@ -11,6 +11,7 @@
  *    (loading a session, switching mode, sending image/audio content),
  *  - route `session/update` notifications to the turn accumulator *and* the
  *    host, so both the result and the live event stream see every update,
+ *  - put a message into a running turn (`steering.ts`),
  *  - translate an aborted turn into `session/cancel` plus the `cancelled`
  *    stop reason the specification requires.
  */
@@ -35,6 +36,8 @@ import type {
   AcpResumeTurnOptions,
   AcpSession,
   AcpSessionNotification,
+  AcpSteerOptions,
+  AcpSteerResult,
   AcpTransport,
   AcpTurnResult,
   LiveHandles,
@@ -43,9 +46,10 @@ import type {
 import { AcpCapabilityError, AcpConnectError } from '@noetic-tools/types';
 import { z } from 'zod';
 import { clientCapabilitiesFor, NoeticAcpClient } from './client';
-import { KEEPER_METHODS, KEEPER_PROMPT_ID } from './keeper/relay';
+import { isTurnOutput, KEEPER_METHODS, KEEPER_PROMPT_ID } from './keeper/relay';
 import type { WatchedTransport } from './liveness';
 import { watchTransport } from './liveness';
+import { advertisesSteering, SessionSteering } from './steering';
 import type { ToolBridge } from './tool-bridge';
 import { AcpTurnAccumulator } from './turn';
 import type { TurnUsageOf } from './turn-usage';
@@ -147,6 +151,7 @@ const KeeperSessionSchema = z.object({
   known: z.boolean(),
   modes: z.custom<acp.SessionModeState>((value) => isRecord(value)).optional(),
   configOptions: z.custom<acp.SessionConfigOption[]>((value) => Array.isArray(value)).optional(),
+  steersLeft: z.boolean().optional(),
 });
 
 const StopReasonSchema = z.enum([
@@ -263,6 +268,11 @@ class AcpSessionImpl implements AcpSession {
   private queue: Promise<unknown> = Promise.resolve();
   /** Set by the connection: how the agent's answer says what a turn cost. */
   usageOf: TurnUsageOf | undefined;
+  /** Set by the connection: whether the agent advertised steering. */
+  steerable = false;
+  private readonly steering: SessionSteering;
+  /** The turn a `session/cancel` was sent for: it takes no more messages. */
+  private cancelledTurn?: AcpTurnAccumulator;
   /** Set by the connection: whether `child` is a subagent below this session the agent lets a client stop. */
   stoppable: (child: string) => boolean = () => false;
 
@@ -279,7 +289,24 @@ class AcpSessionImpl implements AcpSession {
     private readonly promptCapabilities: acp.PromptCapabilities | undefined,
     /** What the session was opened with; undefined on a reattached session. */
     readonly fingerprint?: string,
-  ) {}
+  ) {
+    this.steering = new SessionSteering({
+      agentId,
+      sessionId,
+      request: async (method, params) => await agent.extMethod?.(method, params),
+      cancel: async () => {
+        await agent.cancel({
+          sessionId,
+        });
+      },
+      death,
+    });
+  }
+
+  /** Whether a turn no prompt asked for is being stopped, so its output is nobody's. */
+  get isStoppingStray(): boolean {
+    return this.steering.isStoppingStray;
+  }
 
   get modes(): acp.SessionModeState | undefined {
     return this.modeState;
@@ -324,7 +351,22 @@ class AcpSessionImpl implements AcpSession {
     if (update.sessionUpdate === 'config_option_update') {
       this.options = update.configOptions;
     }
+    this.steering.observe(update);
     this.activeTurn?.push(notification);
+  }
+
+  async steer(opts: AcpSteerOptions): Promise<AcpSteerResult> {
+    assertPromptContentSupported(this.agentId, opts.content, this.promptCapabilities);
+    const turn = this.activeTurn;
+    if (!turn || !this.steerable) {
+      return {
+        taken: false,
+      };
+    }
+    return await this.steering.steer(
+      opts.content,
+      () => this.activeTurn === turn && this.cancelledTurn !== turn,
+    );
   }
 
   async prompt(opts: AcpPromptOptions): Promise<AcpTurnResult> {
@@ -345,6 +387,11 @@ class AcpSessionImpl implements AcpSession {
   }
 
   private async runTurn(opts: AcpPromptOptions): Promise<AcpTurnResult> {
+    // A steer still unanswered may yet start a turn of its own, and updates
+    // carry no turn id: this turn starts once nothing else can be running.
+    if (!this.steering.isClear) {
+      await this.steering.clear(opts.signal);
+    }
     const result = await this.collectTurn(opts.signal, async () =>
       this.agent.prompt({
         sessionId: this.sessionId,
@@ -368,13 +415,17 @@ class AcpSessionImpl implements AcpSession {
 
   /**
    * Make this a reattached session: {@link resumeTurn} collects the turn the
-   * previous host left running through the keeper.
+   * previous host left running through the keeper, and the steers it left are
+   * settled before anything is sent.
    */
-  enableResume(): void {
+  enableResume(steersLeft: boolean): void {
+    if (steersLeft) {
+      this.steering.takeOver();
+    }
     this.resumeTurn = async (opts: AcpResumeTurnOptions) => {
       const ours = this.queue.then(
-        () => this.collectTurn(opts.signal, () => this.keeperTurn(opts.promptId)),
-        () => this.collectTurn(opts.signal, () => this.keeperTurn(opts.promptId)),
+        () => this.collectKept(opts),
+        () => this.collectKept(opts),
       );
       this.queue = ours.catch(() => undefined);
       const result = await ours;
@@ -385,6 +436,18 @@ class AcpSessionImpl implements AcpSession {
         }
       );
     };
+  }
+
+  private async collectKept(opts: AcpResumeTurnOptions): Promise<AcpTurnResult | undefined> {
+    await this.steering.quiesce(opts.signal);
+    const result = await this.collectTurn(opts.signal, () => this.keeperTurn(opts.promptId));
+    // Now, not at the next prompt: a turn an earlier host's steer started may
+    // follow this one, and its output is nobody's. The next prompt settles
+    // again, and reports a failure.
+    if (!this.steering.isClear) {
+      void this.steering.clear().catch(() => undefined);
+    }
+    return result;
   }
 
   /** Set on a reattached session; see `AcpSession.resumeTurn`. */
@@ -489,6 +552,7 @@ class AcpSessionImpl implements AcpSession {
   }
 
   async cancel(): Promise<void> {
+    this.cancelledTurn = this.activeTurn;
     await this.agent.cancel({
       sessionId: this.sessionId,
     });
@@ -643,6 +707,8 @@ class AcpAgentConnectionImpl implements AcpAgentConnection {
     sessionMeta?: Readonly<Record<string, unknown>>;
     usageOf?: TurnUsageOf;
     assumeHttpMcp?: boolean;
+    /** Whether the agent advertised steering. */
+    steerable?: boolean;
     /** What `initialize` advertised. */
     capabilities?: acp.ClientCapabilities;
     /**
@@ -718,7 +784,7 @@ class AcpAgentConnectionImpl implements AcpAgentConnection {
       this.watch.death,
       this.agentCapabilities.promptCapabilities,
     );
-    session.enableResume();
+    session.enableResume(info.steersLeft === true);
     return this.track(session);
   }
 
@@ -1081,6 +1147,13 @@ class AcpAgentConnectionImpl implements AcpAgentConnection {
     }
   }
 
+  /** Whether an update is output of a turn no prompt asked for, which is being stopped. */
+  isStrayOutput({ sessionId, update }: AcpSessionNotification): boolean {
+    return (
+      this.sessions.get(sessionId)?.isStoppingStray === true && isTurnOutput(update.sessionUpdate)
+    );
+  }
+
   /** The sink the client hands every `session/update` notification. */
   get sink(): NotificationSink {
     return (notification) => {
@@ -1212,6 +1285,7 @@ class AcpAgentConnectionImpl implements AcpAgentConnection {
       });
     }
     session.usageOf = this.settings.usageOf;
+    session.steerable = this.settings.steerable === true;
     session.stoppable = (child) =>
       this.children.has(child) &&
       this.childInfo.get(child)?.cancellable === true &&
@@ -1444,10 +1518,14 @@ export async function openAcpConnection(
     sessionMeta: opts.sessionMeta,
     usageOf: opts.usageOf,
     assumeHttpMcp: opts.assumeHttpMcp,
+    steerable: advertisesSteering(initialized),
     capabilities: clientCapabilitiesFor(host),
     setup: setupOf(host, opts.tools),
     deliver: (notification) => {
       sink?.(notification);
+      if (connection?.isStrayOutput(notification)) {
+        return;
+      }
       host.onSessionUpdate(notification);
     },
     // Read at call time: the runtime rebinds it for every turn.

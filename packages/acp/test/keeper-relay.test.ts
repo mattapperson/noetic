@@ -142,6 +142,88 @@ describe('AcpRelay', () => {
     expect(r.toHost).toEqual([]);
   });
 
+  it('cancels a turn a steer started for a host that went away', () => {
+    const r = rig();
+    openSession(r);
+    const steer = () =>
+      r.host({
+        jsonrpc: '2.0',
+        id: 'steer',
+        method: '_session/steering',
+        params: {
+          sessionId: 's1',
+          prompt: [],
+        },
+      });
+    const answer = (outcome: string) =>
+      r.agent({
+        jsonrpc: '2.0',
+        id: r.toAgent.at(-1)?.id,
+        result: {
+          outcome,
+        },
+      });
+
+    steer();
+    r.relay.detach();
+    answer('injected');
+    expect(r.toAgent.at(-1)).toMatchObject({
+      method: '_session/steering',
+    });
+
+    r.relay.attach();
+    steer();
+    r.relay.detach();
+    answer('startedNewTurn');
+    expect(r.toAgent.at(-1)).toEqual({
+      jsonrpc: '2.0',
+      method: 'session/cancel',
+      params: {
+        sessionId: 's1',
+      },
+    });
+  });
+
+  it('cancels again when a host goes away before the turn its steer started is known to be over', () => {
+    const r = rig();
+    openSession(r);
+    const send = (method: string) => {
+      r.host({
+        jsonrpc: '2.0',
+        id: method,
+        method,
+        params: {
+          sessionId: 's1',
+          prompt: [],
+        },
+      });
+      return r.toAgent.at(-1)?.id;
+    };
+    r.agent({
+      jsonrpc: '2.0',
+      id: send('_session/steering'),
+      result: {
+        outcome: 'startedNewTurn',
+      },
+    });
+    // The host that asked is here: cancelling is its job.
+    expect(r.toAgent.at(-1)).toMatchObject({
+      method: '_session/steering',
+    });
+    r.relay.detach();
+    expect(r.toAgent.at(-1)).toMatchObject({
+      method: 'session/cancel',
+    });
+
+    // The next prompt follows only once that turn is over.
+    r.relay.attach();
+    send('session/prompt');
+    r.relay.detach();
+    expect(r.toAgent.at(-1)).toMatchObject({
+      method: 'session/prompt',
+    });
+  });
+
   it('reports what it knows of a session, and tracks mode and config updates', () => {
     const r = rig();
     openSession(r);

@@ -232,6 +232,15 @@ export interface FakeAgentScript {
   /** Capabilities the agent advertises during `initialize`. */
   capabilities?: acp.AgentCapabilities;
   authMethods?: acp.AuthMethod[];
+  /** The `_meta` of the `initialize` answer. */
+  initializeMeta?: Record<string, unknown>;
+  /** Answers `_session/steering`; without it the agent does not know the method. */
+  onSteer?: (
+    conn: AgentSideConnection,
+    params: Record<string, unknown>,
+  ) => Promise<Record<string, unknown>>;
+  /** Runs when the agent is sent `session/cancel`. */
+  onCancel?: (conn: AgentSideConnection, params: acp.CancelNotification) => Promise<void>;
   /** Mode state returned from `session/new`. */
   modes?: acp.SessionModeState;
   /** Config options returned from `session/new` (model, effort, …). */
@@ -273,6 +282,8 @@ export interface FakeAgentCalls {
   setConfigOption: acp.SetSessionConfigOptionRequest[];
   /** Draft `session/set_model` requests, as sent. */
   setModel: Record<string, unknown>[];
+  /** `_session/steering` requests, as sent. */
+  steer: Record<string, unknown>[];
   authenticate: acp.AuthenticateRequest[];
 }
 
@@ -286,6 +297,7 @@ function emptyCalls(): FakeAgentCalls {
     setMode: [],
     setConfigOption: [],
     setModel: [],
+    steer: [],
     authenticate: [],
   };
 }
@@ -351,6 +363,11 @@ export async function createAcpTestRig(opts: AcpTestRigOptions = {}): Promise<Ac
           protocolVersion: params.protocolVersion,
           agentCapabilities: script.capabilities ?? {},
           authMethods: script.authMethods ?? [],
+          ...(script.initializeMeta
+            ? {
+                _meta: script.initializeMeta,
+              }
+            : {}),
         };
       },
       async newSession(params) {
@@ -383,6 +400,10 @@ export async function createAcpTestRig(opts: AcpTestRigOptions = {}): Promise<Ac
         if (method === 'session/set_model' && script.acceptsSetModel) {
           calls.setModel.push(params);
           return {};
+        }
+        if (method === '_session/steering' && script.onSteer) {
+          calls.steer.push(params);
+          return await script.onSteer(conn, params);
         }
         throw RequestError.methodNotFound(method);
       },
@@ -421,6 +442,7 @@ export async function createAcpTestRig(opts: AcpTestRigOptions = {}): Promise<Ac
       },
       async cancel(params) {
         calls.cancel.push(params);
+        await script.onCancel?.(conn, params);
       },
     }),
     ndJsonStream(pair.agent.writable, pair.agent.readable),

@@ -100,6 +100,9 @@ interface AcpSession {
   readonly configOptions?: ReadonlyArray<AcpSessionConfigOption>;
   readonly availableCommands: ReadonlyArray<AcpAvailableCommand>;
   prompt(opts: AcpPromptOptions): Promise<AcpTurnResult>;
+  /** Whether the agent advertised steering; see § Steering a running turn. */
+  readonly steerable?: boolean;
+  steer?(opts: AcpSteerOptions): Promise<AcpSteerResult>;
   cancel(): Promise<void>;
   setMode(modeId: string): Promise<void>;
   setModel(modelId: string): Promise<void>;
@@ -141,6 +144,70 @@ the rejection's `code` and `data`, with the original rejection as its own
 `cause`, so a caller can still branch on a code such as auth-required. An
 abort (a `DOMException`) is not a protocol error, and a step aborted while its
 session opens fails with `cancelled`.
+
+### Steering a running turn
+
+`prompt()` queues turns. `steer({ content })` instead puts a message into the
+turn that is running, at once, through the extension request
+`_session/steering`. An agent that takes it advertises
+`_meta.steering.supported: true` on its `initialize` answer, which is
+`session.steerable` on every session: new, loaded, or attached through the
+keeper, which answers `initialize` from its cache. The `prompt()` or
+`resumeTurn()` in flight stays the one request that collects the turn.
+
+`AcpSteerResult.taken` has two meanings:
+
+- `true`: the running turn took the message (`injected`).
+- `false`: no turn took it and none is running on it; the caller sends it as a
+  prompt. The agent is not steerable, no turn is in flight here (a reattached
+  session has none until `resumeTurn()`), the turn is being cancelled, or the
+  agent found it over (`promptRequired`, `startedNewTurn`). In all but the last
+  case nothing was sent.
+
+Everything else rejects, because the agent may have received the message: a
+transport failure, the agent's death, its JSON-RPC error, and an answer with any
+other outcome. Content the agent did not advertise is refused with
+`AcpCapabilityError` before anything is sent, as `prompt()` refuses it.
+
+**A turn no prompt asked for.** Every request carries
+`_meta.steering.idleBehavior: 'promptRequired'`, which asks the agent not to
+start a turn when none is running. An agent that ignores it (codex-acp) starts
+one and answers `startedNewTurn` when the turn ended as the message arrived.
+That turn has no `session/prompt` to collect it or to say when it ends, so:
+
+- the session cancels it, and `steer()` resolves `taken: false` only once it has
+  stopped: no update for half a second, and the agent's thread not reported as
+  `active` (`_meta.codex.threadStatus`, which codex-acp puts on
+  `session_info_update`). An agent that reports no status is judged by the
+  silence alone;
+- the session's next prompt is not sent while a steer is unanswered or such a
+  turn is running, since updates name no turn. With no steer, turns queue as they
+  always do. Aborting that prompt's signal ends its wait, and it is never sent;
+- its output from then on reaches neither a turn's result nor
+  `onSessionUpdate`. Updates of the session's state still do;
+- one that has not stopped after 30 seconds rejects the steer, and the next
+  prompt cancels it and waits again, rejecting if it still runs;
+- the keeper cancels it when the host that sent the steer is gone, and marks the
+  session `steersLeft` in its `_noetic/keeper/session` answer, as it does while a
+  steer of an earlier host is unanswered. Once the next host has collected the
+  turn, or when it first steers or prompts, it asks `_noetic/keeper/steers`,
+  which answers once every such steer is, with whether one started a turn
+  (`strayed`) and, before that, the agent's last reported status. That host
+  cancels the turn and waits for it to stop as if the steer were its own. The
+  keeper drops what the turn said while no host held the session. A steer may be
+  unanswered until the first host's turn ends, and that turn may wait on a host,
+  so `resumeTurn()` does not wait for steers, and with one left, a prompt that
+  skips `resumeTurn()` while that turn runs is rejected, unsent.
+
+A steer takes the session for the host that sends it, as a prompt does, so that
+host follows a turn it starts even when the keeper had no turn to hand over.
+
+Steers of one session go one at a time, in order. A second one sent behind a
+steer that started a turn would be `injected` into that turn, not the caller's.
+
+The agent keeps what the cancelled turn was sent in its history, so the message
+appears there twice once the caller prompts with it, and work the turn did
+before it was cancelled is not undone.
 
 ## Transport
 
