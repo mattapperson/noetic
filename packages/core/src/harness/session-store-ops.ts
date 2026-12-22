@@ -10,6 +10,7 @@ import {
 import { DEFAULT_PARK_GRACE_MS } from '../runtime/durable/parking';
 import type { SessionStore } from '../runtime/durable/session-store';
 import { createSessionStore } from '../runtime/durable/session-store';
+import type { LedgerFence } from '../runtime/durable/step-ledger';
 import type { ConnectionGate } from './connection-gate';
 import type { TurnLeaseOptions, TurnRestoreOptions } from './deps/runtime';
 import {
@@ -18,6 +19,7 @@ import {
   createInMemoryStorage,
   DEFAULT_LEASE_TTL_MS,
   heldElsewhere,
+  holdsLease,
   storedCancellation,
   TurnLease,
 } from './deps/runtime';
@@ -62,6 +64,8 @@ interface SessionStoreHost {
   ownsTurn(turn: StoredTurnRecord): boolean;
   restore(id: string, opts?: TurnRestoreOptions): Promise<Context | null>;
   clearCheckpoint(id: string): Promise<void>;
+  /** `clearCheckpoint`, and stop the agents the turn left running once `isOurs`. */
+  dropExecution(id: string, isOurs: () => Promise<boolean>): Promise<void>;
   parseItems(raw: unknown[]): Item[];
   layerIds(): string[];
   start(): Promise<void>;
@@ -144,6 +148,14 @@ export class SessionStoreOps {
   async wasCancelled(threadId: string, executionId: string): Promise<boolean> {
     const opts = this.leaseOptions;
     return opts !== undefined && storedCancellation(opts, threadId, executionId);
+  }
+
+  /** Whether no other harness holds the thread: checked through `fence`, the lease held here, if any. */
+  async isOurs(threadId: string, fence?: LedgerFence): Promise<boolean> {
+    if (fence) {
+      return holdsLease(fence);
+    }
+    return !this.leaseOptions || !(await heldElsewhere(this.leaseOptions, threadId));
   }
 
   /** Order cancellation against another runner waking the same parked turn. */
@@ -419,6 +431,8 @@ export class SessionStoreOps {
         version: this.#host.version(),
         restore: (executionId, opts) => this.#host.restore(executionId, opts),
         clearCheckpoint: (executionId) => this.#host.clearCheckpoint(executionId),
+        dropExecution: (executionId, fence) =>
+          this.#host.dropExecution(executionId, () => this.isOurs(threadId, fence)),
         parseItems: (raw) => this.#host.parseItems(raw),
         now: () => this.#host.now(),
         layerIds: () => this.#host.layerIds(),

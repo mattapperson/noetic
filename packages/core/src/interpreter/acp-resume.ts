@@ -32,7 +32,8 @@ import { keepPosition, pendingEntryKey, positionOfKeyed, runRootOf } from './con
 
 //#region Types
 
-const AcpSessionRecordSchema = z.object({
+/** What a step stores of the agent session it opened. */
+export const AcpSessionRecordSchema = z.object({
   sessionId: z.string(),
   agentId: z.string(),
   contextNamespace: z.string().optional(),

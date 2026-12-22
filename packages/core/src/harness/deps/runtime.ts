@@ -73,6 +73,7 @@ export {
   DEFAULT_LEASE_TTL_MS,
   heldElsewhere,
   heldElsewhereUntil,
+  holdsLease,
   storedCancellation,
   TurnLease,
 } from '../../runtime/durable/turn-lease';

@@ -625,6 +625,8 @@ A key under `execution:` is read as the execution its part's suffix names (`:sna
 
 **Children spawned out of process.** A spawn run in process records its steps under its run's root, so forgetting the run covers it. A `spawn` or `harness.detachedSpawn` a subprocess adapter runs elsewhere is an execution of its own, under its own id. Before dispatching it, a durable run writes a link, `execution:<rootId>:child:<childId>`, naming the step and where its adapter came from — the harness's `environment.subprocess` (`harness`), the step's own `subprocess` (`step`), or the adapter a `detachedSpawn` call passed (`call`) — and marks the link `settled` once the child has finished, however it ended. An adapter that runs steps in the calling process — core's in-memory adapter — gets no link.
 
+A thread's forget also stops the ACP agents its unfinished turns left running (`27-acp-agent-steps` § A local agent outlives its host).
+
 A forget follows the links, transitively, and forgets each child as part of its run. Before it settles or deletes anything it stops every one still running, so none spends or writes again under what is deleted:
 
 1. A child whose link is not `settled` is asked of the adapter that ran it: the one this harness dispatched it through, when it did; else, by the link, the harness's `environment.subprocess` or the step's own `subprocess`, found by step id among the steps built in this process. The adapters the host passes in `subprocesses` are asked too.

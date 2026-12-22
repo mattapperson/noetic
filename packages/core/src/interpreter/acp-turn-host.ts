@@ -58,6 +58,7 @@ export class AcpTurnHost<TContext, I, O> {
     opts: {
       cwd: string;
       subprocess: string;
+      signal: AbortSignal;
     },
   ): AcpClientHost {
     return buildHost({

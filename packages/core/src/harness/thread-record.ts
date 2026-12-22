@@ -38,6 +38,11 @@ export interface ThreadRecordHost {
   readonly version?: string;
   restore(executionId: string, opts: TurnRestoreOptions): Promise<Context | null>;
   clearCheckpoint(executionId: string): Promise<void>;
+  /**
+   * `clearCheckpoint` for a turn just dropped from the record, which also stops the
+   * agents it left running. `fence` is the lease it was dropped under, if any.
+   */
+  dropExecution(executionId: string, fence: LedgerFence | undefined): Promise<void>;
   parseItems(raw: unknown[]): Item[];
   now(): number;
   /** Ids of the context layers this harness keeps durable state for. */
@@ -279,7 +284,7 @@ export class ThreadRecord {
       skipRefusedGuard: true,
     });
     if (dropped && saved !== false) {
-      await this.host.clearCheckpoint(executionId);
+      await this.host.dropExecution(executionId, fence);
     }
   }
 
@@ -444,32 +449,43 @@ export class ThreadRecord {
         return undefined;
       }
       const { stuck, stopped: _stopped, version: _version, ...rest } = turn;
-      await this.write((record) =>
-        action === 'abandon'
-          ? {
-              ...withoutTurn(record),
-              ...finishInvocation(record, 'withdrawn'),
-            }
-          : {
-              ...record,
-              turn: {
-                ...rest,
-                // The host's choice moves the turn onto this harness's flow.
-                ...(this.host.version === undefined
-                  ? {}
-                  : {
-                      version: this.host.version,
-                    }),
-                ...(action === 'continue'
-                  ? {
-                      accept: stuck.path,
-                    }
-                  : {}),
-              },
-            },
-      );
+      if (action === 'abandon') {
+        return (await this.abandonStuck(turn.executionId)) ? turn : undefined;
+      }
+      await this.write((record) => ({
+        ...record,
+        turn: {
+          ...rest,
+          // The host's choice moves the turn onto this harness's flow.
+          ...(this.host.version === undefined
+            ? {}
+            : {
+                version: this.host.version,
+              }),
+          ...(action === 'continue'
+            ? {
+                accept: stuck.path,
+              }
+            : {}),
+        },
+      }));
       return turn;
     });
+  }
+
+  /** Drop the stuck turn, unless another host settled it first. Call only from inside `run`. */
+  private async abandonStuck(executionId: string): Promise<boolean> {
+    let stuck = true;
+    await this.write((record) => {
+      stuck = record.turn?.executionId === executionId && record.turn.stuck !== undefined;
+      return stuck
+        ? {
+            ...withoutTurn(record),
+            ...finishInvocation(record, 'withdrawn'),
+          }
+        : undefined;
+    });
+    return stuck;
   }
 
   /**
@@ -680,6 +696,7 @@ export class ThreadRecord {
   ): Promise<void> {
     const peer = ctx instanceof ContextImpl && ctx.invocationId !== undefined;
     const namespaceItems = namedItemsOf(ctx);
+    const { fence } = this;
     const guard =
       peer || namespaceItems
         ? this.fence?.writeGuard?.(ctx.id, answer === undefined && ctx.aborted)
@@ -742,7 +759,13 @@ export class ThreadRecord {
     }
     // History and the receipt are already committed. A failed cleanup cannot
     // turn that answer into a cut. The execution is still listed for forget().
-    await this.host.clearCheckpoint(ctx.id).catch((error: unknown) => {
+    // A turn that ended unanswered was interrupted: its steps may have left agents
+    // running that it had not got back to.
+    const cleared =
+      answer === undefined
+        ? this.host.dropExecution(ctx.id, fence)
+        : this.host.clearCheckpoint(ctx.id);
+    await cleared.catch((error: unknown) => {
       console.warn(`[noetic] could not clear the finished turn '${ctx.id}':`, error);
     });
   }
@@ -832,7 +855,7 @@ export class ThreadRecord {
         skipRefusedGuard: true,
       },
     );
-    await this.host.clearCheckpoint(ctx.id).catch(() => undefined);
+    await this.host.dropExecution(ctx.id, this.fence).catch(() => undefined);
     return true;
   }
 
@@ -1239,7 +1262,10 @@ function withQueued(record: SessionRecord, messages: readonly QueuedMessage[]): 
  * True when `delivered` is the turn's own messages coming round again. Some of them
  * is enough: a queue redelivers one at a time, and a wake hands them back together.
  */
-function isSameDelivery(turn: ReadonlyArray<string>, delivered: ReadonlyArray<string>): boolean {
+export function isSameDelivery(
+  turn: ReadonlyArray<string>,
+  delivered: ReadonlyArray<string>,
+): boolean {
   return delivered.length > 0 && delivered.every((id) => turn.includes(id));
 }
 

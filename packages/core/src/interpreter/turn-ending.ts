@@ -6,7 +6,7 @@
  */
 
 import type { Context, NoeticError, TurnCutReason } from '@noetic-tools/types';
-import { isNoeticError, NoeticErrorImpl } from '@noetic-tools/types';
+import { isAcpConnectError, isNoeticError, NoeticErrorImpl } from '@noetic-tools/types';
 import { TURN_CUT_ABORT } from '../runtime/durable/parking';
 import { RefusedEntry } from '../runtime/durable/step-ledger';
 import { harnessInternal } from '../util/harness-internals';
@@ -38,10 +38,14 @@ type ErrorTest = (error: NoeticError) => boolean;
 
 const endsTurn: ErrorTest = (error) => TURN_ENDING_KINDS.has(error.kind);
 
-/** The connection was gone, or went away while the provider served the request. */
+/**
+ * The connection was gone, or went away while the provider served the request, or an
+ * agent's connection ended before it was sent the step's prompt.
+ */
 const lostConnection: ErrorTest = (error) =>
   error.kind === 'connection_unavailable' ||
-  (error.kind === 'connection_failed' && error.error.code === 'unavailable');
+  (error.kind === 'connection_failed' && error.error.code === 'unavailable') ||
+  (error.kind === 'step_failed' && isAcpConnectError(error.cause) && error.cause.unsent);
 
 /** `error`, or the first error it wraps, that passes `test`. */
 function findWrapped(error: NoeticError, test: ErrorTest): NoeticError | undefined {

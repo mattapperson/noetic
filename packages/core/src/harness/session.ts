@@ -47,6 +47,7 @@ import { bindSessionQueue, steerInConversation, steerItems } from './steer-inbox
 import type { StoredFlows, TurnFlow } from './stored-flows';
 import { isRebuildFailure } from './stored-flows';
 import type { StoredTurnRecord, ThreadRecord } from './thread-record';
+import { isSameDelivery } from './thread-record';
 import type { TurnCuts } from './turn-cuts';
 
 //#region Session types and queue
@@ -326,8 +327,10 @@ async function openTurn({
       return undefined;
     }
     const resumeId = delivered[0]?.resumeId;
+    // Kept messages leave storage under a guard, so they are only checked where it can guard.
+    const checked = !delivered[0]?.kept || host.leaseOptions?.storage.swapGuarded !== undefined;
     const messages =
-      record && lease && host.leaseOptions?.storage.swapGuarded && resumeId === undefined
+      record && lease && checked && resumeId === undefined
         ? await freshDelivery({
             session,
             record,
@@ -437,6 +440,14 @@ async function keptStillQueued(
   }
   const queued = new Set((await record?.steers('idle'))?.map((message) => message.id));
   return messages.every((message) => queued.has(message.id));
+}
+
+/** Whether `turn`, as recorded, is the turn `runner` is running, or resumes with the delivery it is starting. */
+export function isTurnOf(runner: SessionRunner, turn: StoredTurnRecord): boolean {
+  if (runner.context) {
+    return runner.context.id === turn.executionId;
+  }
+  return runner.delivery !== undefined && isSameDelivery(turn.messageIds, runner.delivery.ids);
 }
 
 async function pinnedTurn(session: Session, messages: readonly QueuedMessage[], resumeId?: string) {

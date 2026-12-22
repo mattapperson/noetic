@@ -1,7 +1,8 @@
 /**
  * Child-process fixture: an ACP agent for the keeper tests. On a prompt it
  * says "one ", then — by the prompt's text — asks permission (`ask`) or
- * waits a moment (`slow`), and says "two" before it ends the turn.
+ * waits a moment (`slow`), and says "two" before it ends the turn. On `hold`
+ * it works until it is cancelled.
  */
 
 import { appendFileSync } from 'node:fs';
@@ -26,6 +27,8 @@ function say(conn: AgentSideConnection, sessionId: string, text: string): Promis
     },
   });
 }
+
+let onCancel: () => void = () => undefined;
 
 new AgentSideConnection(
   (conn) => ({
@@ -54,13 +57,23 @@ new AgentSideConnection(
       };
     },
     async authenticate() {},
-    async cancel() {},
+    async cancel() {
+      onCancel();
+    },
     async setSessionMode() {
       return {};
     },
     async prompt(params) {
       const text = params.prompt.map((block) => (block.type === 'text' ? block.text : '')).join('');
       await say(conn, params.sessionId, 'one ');
+      if (text.includes('hold')) {
+        await new Promise<void>((resolve) => {
+          onCancel = resolve;
+        });
+        return {
+          stopReason: 'cancelled',
+        };
+      }
       if (text.includes('ask')) {
         const answer = await conn.requestPermission({
           sessionId: params.sessionId,
