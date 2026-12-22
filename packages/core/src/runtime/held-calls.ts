@@ -76,6 +76,8 @@ const HeldRecordSchema = z.object({
   /** Passed back by a tool's `hold()`, for whoever answers. */
   request: z.unknown().optional(),
   private: z.literal(true).optional(),
+  /** An approval the tool's body asked for. The body reads its answer when it runs again. */
+  askedInBody: z.literal(true).optional(),
   /** The question, on a call held with `reason: 'question'`. */
   question: z
     .object({

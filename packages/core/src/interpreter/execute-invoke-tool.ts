@@ -271,7 +271,9 @@ async function runInvokeTool<TContext, I, O>(
       heldArgsHash(step.tool.name, parsedArgs),
     ));
 
-  if (step.tool.needsApproval && !wasCutOff) {
+  // A step held for approval keeps its answer, even if its tool stopped needing one.
+  const wasHeld = left?.reason === 'approval' && left.argsHash === held.argsHash;
+  if ((step.tool.needsApproval || wasHeld) && !wasCutOff) {
     const approval = await awaitApproval({
       harness,
       toolName: step.tool.name,

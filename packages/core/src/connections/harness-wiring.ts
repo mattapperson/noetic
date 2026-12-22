@@ -34,7 +34,7 @@ import {
 import { emitFrameworkEvent, getBroadcaster } from '../runtime/broadcaster-utils';
 import { ContextImpl } from '../runtime/context-impl';
 import type { EventBroadcaster } from '../runtime/event-broadcaster';
-import { heldArgsHash, holdAndWait } from '../runtime/held-calls';
+import { heldArgsHash, heldCallsOf, heldScopeOf, holdAndWait } from '../runtime/held-calls';
 import { askApproval, awaitApproval } from '../runtime/tool-approval';
 import type { GateHooks, GateRequest } from './gates';
 import { buildConnectionTools } from './model-tools';
@@ -107,6 +107,27 @@ function deny(guidance: string): SteeringDecision {
   };
 }
 
+/** Whether this call was held at the gate for a person's approval, in an earlier run of it. */
+async function gateHeld(
+  harness: WiredHarness,
+  { ctx, caller, callId, toolName, args }: GateRequest,
+): Promise<boolean> {
+  if (!ctx || callId === undefined) {
+    return false;
+  }
+  const isModel = caller === 'model';
+  const held = await heldCallsOf(harness).load(
+    heldScopeOf(ctx),
+    isModel ? callId : holdIdOf(ctx, callId),
+  );
+  if (held?.reason !== 'approval') {
+    return false;
+  }
+  // A model's record is under the tool it called, whose arguments its tool
+  // pipeline already matched.
+  return isModel ? held.askedInBody === true : held.argsHash === heldArgsHash(toolName, args);
+}
+
 function gateHooks(harness: WiredHarness): GateHooks {
   return {
     async beforeCall(request: GateRequest): Promise<SteeringDecision> {
@@ -162,6 +183,7 @@ function gateHooks(harness: WiredHarness): GateHooks {
           }
         : undefined;
     },
+    wasHeld: (request) => gateHeld(harness, request),
     async approve(request: GateRequest): Promise<SteeringDecision> {
       // A model's tool call can be held for a person: its tool pipeline writes the
       // record when this throws, and answers from it when the call is made again.

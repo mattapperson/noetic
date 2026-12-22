@@ -197,6 +197,7 @@ await harness.execute(
 - The answer is a decision item passed to `execute()` on the call's thread. It takes `allow`, `deny` or `guide` (with `guidance`), is never written to the conversation, and starts no turn of its own. The first answer wins; the same answer again is a no-op, and a different one fails with `hold_refused`.
 - `argsHash` ties the answer to the exact call the person saw. An answer for other arguments is refused.
 - A hold may carry `dueAt`: when it passes the call is denied, or stays held with `onDue: 'keep'`.
+- The answer stands even if the tool stopped needing approval while the call was held, because you redeployed it without `needsApproval` or relaxed a connection's `policy`. A call a person denied never runs.
 - The stream emits `{name}:tool_call_held` with the same fields as `pending()`, and `{name}:tool_call_settled` (`{ callId, name, argsHash, reason, by }`) once the call stops being held. `readHeldCallEvent(event)` reads either, validated.
 - On storage with [`park`](/docs/framework/durability#parked-turns) on, a turn whose only work left is a held call parks. Any harness on that storage can list it, answer it and finish the turn, and no finished call runs again.
 

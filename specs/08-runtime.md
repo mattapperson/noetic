@@ -1388,6 +1388,8 @@ The decisions in one list are all read before any is acted on, so a list with a 
 
 **One question at a time.** A call is held for one thing at a time. A tool that needs approval and then returns `hold()` is held for approval, runs once, and is then held for its result: the second hold replaces the first, and the approval's answer never passes for the result's. A `durable: true` tool that was approved and then cut off is held as `outcome`; it is not asked for approval again.
 
+**The answer stands.** A call held for approval waits for its answer and applies it, even if what asked for one stopped asking while it was held: a tool redeployed without `needsApproval`, or a connection `policy` that now allows the operation. A call a person denied never runs.
+
 **An approval is used once.** Its record is dropped as soon as it is acted on, in the process that saw the call held or in one that resumed and found it answered. The same step asking again, with the same arguments, asks a person again.
 
 **Ids.** A model's call is held under its call id. An `invokeTool` step's call is held under its dispatch path, or, on a run with no ledger, an id made from the step and the call's order in the run, so two calls of one step are two questions. The approver is still shown the step's id as `callId`. Every hold is announced with `{name}:tool_call_held`, whichever path made it.

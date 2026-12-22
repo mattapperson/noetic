@@ -253,7 +253,7 @@ export async function executeToolCall(params: ExecuteToolCallParams): Promise<To
     args: parsedArgs,
     recordId,
     rerun,
-    wasHeld,
+    held,
   });
   if (approval.kind === 'stop') {
     return approval.result;
@@ -342,13 +342,13 @@ async function approveCall(
     args,
     recordId,
     rerun,
-    wasHeld,
+    held,
   }: {
     tool: Tool;
     args: unknown;
     recordId: string | undefined;
     rerun: boolean;
-    wasHeld: boolean;
+    held: HeldRecord | undefined;
   },
 ): Promise<
   | {
@@ -362,9 +362,11 @@ async function approveCall(
 > {
   let approval: ToolApproval | undefined;
   try {
-    // A call a person just said to run again was approved the first time it ran.
+    // A call a person just said to run again was approved the first time it ran. One
+    // held for approval keeps its answer, even if the tool stopped needing one since.
+    const heldHere = held?.reason === 'approval' && held.askedInBody !== true;
     approval =
-      tool.needsApproval && !rerun
+      (tool.needsApproval || heldHere) && !rerun
         ? await askApproval({
             harness: params.harness,
             toolName: tool.name,
@@ -396,7 +398,7 @@ async function approveCall(
       result: {
         ...refusedResult(approval.decision),
         approval: approval.outcome,
-        settled: wasHeld,
+        settled: held !== undefined,
       },
     };
   }
@@ -495,6 +497,8 @@ async function holdCall(
     tool: Tool;
     args: unknown;
     reason: 'approval' | 'result' | 'outcome';
+    /** The tool's body asked, not its `needsApproval`. */
+    askedInBody?: true;
     due: HoldDue;
     request?: unknown;
   },
@@ -511,6 +515,11 @@ async function holdCall(
     args: call.args,
     argsHash: heldArgsHash(call.tool.name, call.args),
     reason: call.reason,
+    ...(call.askedInBody
+      ? {
+          askedInBody: true,
+        }
+      : {}),
     ...(params.scope === undefined
       ? {}
       : {
@@ -714,6 +723,7 @@ async function runToolBody(run: ToolRun, toolCtx: ToolExecutionContext): Promise
         tool,
         args,
         reason: 'approval',
+        askedInBody: true,
         due: e.due,
       });
       return {

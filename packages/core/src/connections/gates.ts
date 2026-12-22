@@ -62,6 +62,11 @@ export interface GateHooks {
   beforeCall?(request: GateRequest): Promise<SteeringDecision>;
   /** The harness approver. Without one, calls that need approval are refused. */
   approve?(request: GateRequest): Promise<SteeringDecision>;
+  /**
+   * Whether this call was held for approval before. Its answer still applies when the
+   * policy stopped asking for one while it was held.
+   */
+  wasHeld?(request: GateRequest): Promise<boolean>;
   /** Answers an `input_required` question; `undefined` when nobody can. */
   answerInput?(
     request: GateRequest & {
@@ -145,20 +150,23 @@ async function approve(gc: GateContext, request: GateRequest): Promise<void> {
   }
 }
 
+/** Resolves true when the call was approved, false when it needed no approval. */
 async function runHarnessGates(
   gc: GateContext,
   request: GateRequest,
   needsApproval: boolean,
-): Promise<void> {
+): Promise<boolean> {
   if (request.caller !== 'model' && gc.hooks.beforeCall) {
     const decision = await gc.hooks.beforeCall(request);
     if (decision.action !== SteeringAction.Allow) {
       refuse(decision, `operation '${request.op}' was refused by a steering layer`);
     }
   }
-  if (needsApproval) {
-    await approve(gc, request);
+  if (!needsApproval && !(await gc.hooks.wasHeld?.(request))) {
+    return false;
   }
+  await approve(gc, request);
+  return true;
 }
 
 /** Waits for a long operation, answering questions through the hooks when someone can. */
@@ -408,7 +416,7 @@ export async function gatedCall(
     ctx: opts.ctx,
     reason: verdict.needsApproval ? 'policy' : undefined,
   };
-  await runHarnessGates(gc, request, verdict.needsApproval);
+  const confirmed = await runHarnessGates(gc, request, verdict.needsApproval);
   const filled = await fillSecrets(args, {
     resolver: gc.secrets,
     scrubber: gc.scrubber,
@@ -418,7 +426,7 @@ export async function gatedCall(
     ...request,
     filled,
     opts,
-    confirmed: verdict.needsApproval,
+    confirmed,
     policyAllows: verdict.explicitlyAllowed,
   });
   return outputOf(gc, {
