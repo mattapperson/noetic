@@ -1,3 +1,16 @@
+## @noetic-tools/types-v3.19.0-next.33 (2026-12-22)
+
+* feat(core): keep a parallel task graph open while its failed paths wait for a decision (#212) ([612f90b](https://github.com/mattapperson/noetic/commit/612f90b)), closes [#212](https://github.com/mattapperson/noetic/issues/212) [#197](https://github.com/mattapperson/noetic/issues/197)
+
+### BREAKING CHANGE
+
+* what an inParallel without dependsOn records beneath
+its paths is keyed by the path's id instead of its index. A durable run
+in flight during the upgrade does not find what it had recorded there,
+so finished steps run again, side effects included, and waits, approvals
+and decisions start over. Let such runs finish before upgrading. No code
+has to change.
+
 ## @noetic-tools/types-v3.19.0-next.32 (2026-12-22)
 
 * feat(core): let a call step run a plain server's tool by its own name (#210) ([ff07f54](https://github.com/mattapperson/noetic/commit/ff07f54)), closes [#210](https://github.com/mattapperson/noetic/issues/210)
