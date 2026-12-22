@@ -1,3 +1,7 @@
+## @noetic-tools/mcp-v1.2.0-next.3 (2026-12-22)
+
+* feat(mcp): support hosts that render MCP Apps (#209) ([a578214](https://github.com/mattapperson/noetic/commit/a578214)), closes [#209](https://github.com/mattapperson/noetic/issues/209)
+
 ## @noetic-tools/mcp-v1.2.0-next.2 (2026-12-14)
 
 * feat(core): start turns from connections that report no events (#196) ([0ff330b](https://github.com/mattapperson/noetic/commit/0ff330b)), closes [#196](https://github.com/mattapperson/noetic/issues/196)
