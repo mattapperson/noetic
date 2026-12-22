@@ -15,6 +15,7 @@ import type {
   AcpConnectOptions,
   AcpPromptOptions,
   AcpSession,
+  AcpSessionPolicy,
   AcpToolHost,
   AcpTurnResult,
   AcpWhenHostExits,
@@ -1452,6 +1453,60 @@ describe('an ACP step that cannot safely reattach', () => {
   });
 });
 
+type TranscriptPolicy = NonNullable<AcpSessionPolicy['transcript']>;
+
+/** Run one accepted turn of a named context, and say how it ended. */
+async function namedTurn(opts: {
+  agent: AcpAgent;
+  storage: StorageAdapter;
+  transcript: TranscriptPolicy;
+  id: string;
+  text: string;
+  status?: 'completed' | 'failed';
+}): Promise<void> {
+  const harness = new AgentHarness({
+    name: 'reviewer',
+    params: {},
+    version: 'r1',
+    environment: {
+      storage: {
+        adapter: opts.storage,
+      },
+    },
+    agentGraph: {
+      ...coder(opts.agent),
+      session: {
+        transcript: opts.transcript,
+      },
+    },
+  });
+  const ticket = {
+    threadId: contextThread({
+      account: 'account',
+      workspace: 'workspace',
+      agent: 'agent',
+      conversation: 'chat',
+      key: 'reviewer',
+      generation: '1',
+    }),
+    id: opts.id,
+    fence: 1,
+  };
+  const journal = contextInvocations(harness, async () => true);
+  expect(
+    (
+      await journal.prepare(ticket, 'r1', [
+        makeMessage('user', opts.text),
+      ])
+    ).isOk(),
+  ).toBe(true);
+  expect((await journal.accept(ticket)).isOk()).toBe(true);
+  await harness.wake();
+  await harness.waitForIdle();
+  expect((await journal.receipt(ticket)).unwrap().status).toBe(opts.status ?? 'completed');
+  await harness.close();
+}
+
 it('loads only a completed, matching transcript and sends the unseen suffix', async () => {
   const storage = createInMemoryStorage({
     swap: true,
@@ -1468,54 +1523,18 @@ it('loads only a completed, matching transcript and sends the unseen suffix', as
       return allowLoad;
     },
   });
-  const threadId = contextThread({
-    account: 'account',
-    workspace: 'workspace',
-    agent: 'agent',
-    conversation: 'chat',
-    key: 'reviewer',
-    generation: '1',
-  });
-  const turn = async (id: string, text: string) => {
-    const harness = new AgentHarness({
-      name: 'reviewer',
-      params: {},
-      version: 'r1',
-      environment: {
-        storage: {
-          adapter: storage,
-        },
+  const turn = (id: string, text: string) =>
+    namedTurn({
+      agent,
+      storage,
+      transcript: {
+        binding: 'host-and-policy',
+        generation,
+        project: (items) => items,
       },
-      agentGraph: {
-        ...coder(agent),
-        session: {
-          transcript: {
-            binding: 'host-and-policy',
-            generation,
-            project: (items) => items,
-          },
-        },
-      },
-    });
-    const ticket = {
-      threadId,
       id,
-      fence: 1,
-    };
-    const journal = contextInvocations(harness, async () => true);
-    expect(
-      (
-        await journal.prepare(ticket, 'r1', [
-          makeMessage('user', text),
-        ])
-      ).isOk(),
-    ).toBe(true);
-    expect((await journal.accept(ticket)).isOk()).toBe(true);
-    await harness.wake();
-    await harness.waitForIdle();
-    expect((await journal.receipt(ticket)).unwrap().status).toBe('completed');
-    await harness.close();
-  };
+      text,
+    });
 
   await turn('first', 'first draft');
   await turn('second', 'new draft');
@@ -1543,6 +1562,83 @@ it('loads only a completed, matching transcript and sends the unseen suffix', as
   expect(loaded).toHaveLength(2);
   expect(log.newSessions).toBe(3);
   expect(log.prompts[3]).toContain('compacted draft');
+});
+
+it.each([
+  [
+    'before the agent starts',
+    0,
+  ],
+  [
+    'while the agent starts',
+    1,
+  ],
+] as const)('loads no transcript when its policy changes %s', async (when, started) => {
+  const disk = createInMemoryStorage({
+    swap: true,
+  });
+  const transcript: TranscriptPolicy = {
+    binding: 'host-and-policy',
+    generation: '1',
+    project: (items) => items,
+  };
+  const log = seen();
+  const loaded: string[] = [];
+  let armed = false;
+  let closes = 0;
+  const change = (): void => {
+    if (armed) {
+      transcript.generation = 'compacted';
+    }
+  };
+  const agent = keptAgent({
+    seen: log,
+    first: 'answered',
+    onClose: () => {
+      closes += 1;
+    },
+    onConnect: async () => change(),
+    loadCompleted: (id) => {
+      loaded.push(id);
+      return true;
+    },
+  });
+  // The turn takes the cursor out of the session record just before it connects.
+  const taken = z.object({
+    transcripts: z.array(z.unknown()).length(0),
+  });
+  const storage: StorageAdapter = {
+    ...disk,
+    async swapGuarded(write) {
+      const isSwapped = (await disk.swapGuarded?.(write)) ?? false;
+      if (when === 'before the agent starts' && taken.safeParse(write.next).success) {
+        change();
+      }
+      return isSwapped;
+    },
+  };
+  const turn = {
+    agent,
+    storage,
+    transcript,
+  };
+  await namedTurn({
+    ...turn,
+    id: 'first',
+    text: 'first draft',
+  });
+  const closedBefore = closes;
+  armed = true;
+  await namedTurn({
+    ...turn,
+    id: 'second',
+    text: 'new draft',
+    status: 'failed',
+  });
+  expect(log.connects).toHaveLength(1 + started);
+  expect(closes - closedBefore).toBe(started);
+  expect(loaded).toEqual([]);
+  expect(log.prompts).toHaveLength(1);
 });
 
 it('does not save a named ACP intent after its writer expires', async () => {
