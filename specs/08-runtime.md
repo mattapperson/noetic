@@ -749,7 +749,7 @@ A session's runner starts turns lazily whenever the queue goes non-empty while t
 ```typescript
 interface HarnessResponse {
   readonly items: ReadonlyArray<Item>;
-  readonly usage: { inputTokens: number; outputTokens: number; cachedTokens?: number };
+  readonly usage: { inputTokens: number; outputTokens: number; cachedTokens?: number; reasoningTokens?: number };
   readonly cost?: number;
   readonly text: string;
   readonly lastLayerUsage?: LastLayerUsage;

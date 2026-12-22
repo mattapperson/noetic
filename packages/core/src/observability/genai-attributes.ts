@@ -1,4 +1,5 @@
 import { LAYER_HOOK_EVENT, LayerHookAttr, SPAWN_SUMMARY_FAILED_EVENT } from '@noetic-tools/context';
+import type { RoundUsage, Span } from '@noetic-tools/types';
 
 // GenAI Semantic Convention attributes
 export const GenAI = {
@@ -10,8 +11,46 @@ export const GenAI = {
   USAGE_CACHED_INPUT_TOKENS: 'gen_ai.usage.cached_input_tokens',
   /** Prompt tokens written into the provider's cache. Absent if unreported. */
   USAGE_CACHE_WRITE_TOKENS: 'gen_ai.usage.cache_write_tokens',
+  /** Output tokens spent on reasoning, already in the output count. Absent if unreported. */
+  USAGE_REASONING_TOKENS: 'gen_ai.usage.reasoning.output_tokens',
   COST: 'gen_ai.cost',
 } as const;
+
+/** @internal Record a model call's usage on its span, leaving out what the provider did not report. */
+export function setUsageAttributes(span: Span, usage: RoundUsage): void {
+  const figures: Array<
+    [
+      string,
+      number | undefined,
+    ]
+  > = [
+    [
+      GenAI.USAGE_INPUT_TOKENS,
+      usage.inputTokens,
+    ],
+    [
+      GenAI.USAGE_OUTPUT_TOKENS,
+      usage.outputTokens,
+    ],
+    [
+      GenAI.USAGE_CACHED_INPUT_TOKENS,
+      usage.cachedTokens,
+    ],
+    [
+      GenAI.USAGE_CACHE_WRITE_TOKENS,
+      usage.cacheWriteTokens,
+    ],
+    [
+      GenAI.USAGE_REASONING_TOKENS,
+      usage.reasoningTokens,
+    ],
+  ];
+  for (const [name, value] of figures) {
+    if (value !== undefined) {
+      span.setAttribute(name, value);
+    }
+  }
+}
 
 export const ToolAttr = {
   NAME: 'tool.name',

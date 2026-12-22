@@ -235,7 +235,7 @@ const result = await execute(analyze, codeSnippet, ctx);
 // result is { bugs: Bug[], severity: Severity }
 
 // Metadata on ctx.lastStepMeta:
-// { toolCalls: FunctionCallItem[], usage: { inputTokens, outputTokens, cachedTokens }, cost, serviceTier?, responseItems: Item[] }
+// { toolCalls: FunctionCallItem[], usage: { inputTokens, outputTokens, cachedTokens, reasoningTokens }, cost, serviceTier?, responseItems: Item[] }
 ```
 
 ### What the LLM Actually Sees: The View
@@ -255,7 +255,7 @@ The `instructions` field on `CallModelOpts` is therefore never an item in the Vi
 ```typescript
 interface StepMeta {
   toolCalls?: FunctionCallItem[];
-  usage?: { inputTokens: number; outputTokens: number; cachedTokens?: number };
+  usage?: { inputTokens: number; outputTokens: number; cachedTokens?: number; reasoningTokens?: number };
   cost?: number;
   serviceTier?: string;   // tier the provider served a callModel step on; undefined if unreported
   responseItems?: ReadonlyArray<Item>;

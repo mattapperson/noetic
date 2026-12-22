@@ -328,6 +328,7 @@ export function extractUsage(
     outputTokens: usage.outputTokens,
     cachedTokens: usage.inputTokensDetails?.cachedTokens,
     cacheWriteTokens: cacheWriteTokensOf(usage.inputTokensDetails),
+    reasoningTokens: usage.outputTokensDetails?.reasoningTokens,
   };
 }
 

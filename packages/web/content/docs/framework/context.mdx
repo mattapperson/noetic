@@ -86,12 +86,15 @@ interface TokenUsage {
   output: number;
   total: number;
   cached?: number;
+  reasoning?: number;
 }
 ```
 
 `cached` accumulates the prompt tokens providers served from their cache across the execution. Per-round counts live on `ctx.lastStepMeta.usage`, which also carries `cacheWriteTokens` — the tokens written *into* the cache — whenever the provider reports it.
 
 Both cache fields are `undefined` — not `0` — when nothing was reported, and the two mean different things: absent is "the provider said nothing", zero is "the provider said nothing was cached". The re-anchor logic reads the distinction, so keep it if you write an adapter. Treat a missing `cacheWriteTokens` as no answer rather than no write: the streaming path used for ordinary calls does not surface writes today, so it is `undefined` there even on a turn that wrote the cache.
+
+`reasoning` accumulates the output tokens models spent on reasoning. They are already part of `output`, so do not add them to `total`. It is `undefined` until a provider reports a figure.
 
 ### Usage roll-up
 

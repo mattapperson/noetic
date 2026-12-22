@@ -1639,7 +1639,7 @@ function retargetCwdForSpawn(ctx: Context, nextCwd: string): () => void;
 
 ### Usage roll-up
 
-`ctx.tokens` / `ctx.cost` cover the context **and every descendant**. Each model call is charged to the calling context and then up its `usageParent` chain at spend time (`recordUsage` in `@noetic-tools/types`, called by `trackUsage`) — so spawn children (even ones that throw), `inParallel` paths in every mode (including failed paths and `race` losers whose call lands late), detached spawns, and `createContext({ parent })` / `restore({ parent })` children all bill their parent. There is no settle-time merge, so re-running a child context never double-counts. Opt out per context with `createContext({ parent, rollUpUsage: false })` (`usageParent` becomes `null`; abort cascade and cwd still follow `parent`). Charge non-model spend with `recordUsage(ctx, { inputTokens, outputTokens, cachedTokens?, cost? })`; a direct `ctx.cost` write stays local. Never sum child costs into the parent by hand. Subprocess-adapter detached steps run in their own root context and do not roll up.
+`ctx.tokens` / `ctx.cost` cover the context **and every descendant**. `ctx.tokens.cached` (part of `input`) and `ctx.tokens.reasoning` (part of `output`) stay `undefined` until a provider reports a figure; `HarnessResponse.usage` and `getUsage()` carry them as `cachedTokens` and `reasoningTokens`. Each model call is charged to the calling context and then up its `usageParent` chain at spend time (`recordUsage` in `@noetic-tools/types`, called by `trackUsage`) — so spawn children (even ones that throw), `inParallel` paths in every mode (including failed paths and `race` losers whose call lands late), detached spawns, and `createContext({ parent })` / `restore({ parent })` children all bill their parent. There is no settle-time merge, so re-running a child context never double-counts. Opt out per context with `createContext({ parent, rollUpUsage: false })` (`usageParent` becomes `null`; abort cascade and cwd still follow `parent`). Charge non-model spend with `recordUsage(ctx, { inputTokens, outputTokens, cachedTokens?, reasoningTokens?, cost? })`; a direct `ctx.cost` write stays local. Never sum child costs into the parent by hand. Subprocess-adapter detached steps run in their own root context and do not roll up.
 
 The mutation policy's `sessionCwd` is anchored to the launch cwd and does NOT follow agent `cd` — `cd` is a UX convenience, not a sandbox-widening mechanism.
 
@@ -1935,7 +1935,7 @@ interface DecideResponse {
   answers: Readonly<Record<string, DecideAnswer>>;
   source: 'native' | 'estimated';
   modelId: string;           // model that answered
-  usage: { inputTokens: number; outputTokens: number };
+  usage: RoundUsage;         // cache and reasoning counts only when the provider reports them
   cost?: number;
 }
 ```
