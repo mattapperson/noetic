@@ -5,7 +5,7 @@ description: Run any coding agent that speaks the Agent Client Protocol — Clau
 
 ## Completed transcripts for named contexts
 
-An adapter can opt in to `session.transcript` on a typed ACP step. Supply a policy binding and an ordered Item projection for the named context. Change the projection generation on compaction or redaction. The provider connection must offer `loadCompletedSession()` and a step-owned keeper. A compatible completed prefix lets the next prompt send the unseen suffix. Plain-text, tool-free turns without rendered recall are eligible.
+An adapter can opt in to `session.transcript` on a typed ACP step. Supply a policy binding and an ordered Item projection for the named context. Change the projection generation on compaction or redaction. The provider connection must offer `loadCompletedSession()` and a step-owned keeper. `connect()` receives the session it may be asked to load as `completedSessionId`, so an adapter that starts its agent on a clean disk can copy the transcript there first. A compatible completed prefix lets the next prompt send the unseen suffix. Plain-text, tool-free turns without rendered recall are eligible.
 
 Set the host and worktree identity and effective mode, model, instructions and grants in the binding. Keep transcript storage in an adapter-owned namespace with its own retention, separately from per-job credentials and scratch. The current built-in adapters use the cold path for this option until a host supplies that capability. Existing keeper reattach still collects interrupted prompts by ID and reports an unknown outcome when recovery cannot establish it.
 

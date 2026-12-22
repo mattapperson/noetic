@@ -1522,6 +1522,11 @@ it('loads only a completed, matching transcript and sends the unseen suffix', as
   expect(loaded).toEqual([
     'kept-session',
   ]);
+  // The adapter learns which transcript it will be asked for before it starts the agent.
+  expect(log.connects.map((connect) => connect.completedSessionId)).toEqual([
+    undefined,
+    'kept-session',
+  ]);
   expect(log.prompts[1]).toContain('new draft');
   expect(log.prompts[1]).not.toContain('first draft');
   expect(log.prompts[1]).not.toContain('original answer');
@@ -1530,6 +1535,7 @@ it('loads only a completed, matching transcript and sends the unseen suffix', as
   generation = 'compacted';
   await turn('third', 'compacted draft');
   expect(loaded).toHaveLength(1);
+  expect(log.connects[2]?.completedSessionId).toBeUndefined();
   expect(log.newSessions).toBe(2);
 
   allowLoad = false;
