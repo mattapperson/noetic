@@ -935,6 +935,8 @@ export type {
   AcpSessionModeState,
   AcpSessionNotification,
   AcpSessionPolicy,
+  AcpSteerOptions,
+  AcpSteerResult,
   AcpStopReason,
   AcpToolCallContent,
   AcpToolCallStatus,

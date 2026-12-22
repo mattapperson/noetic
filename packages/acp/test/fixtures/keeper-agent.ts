@@ -1,7 +1,8 @@
 /**
  * Child-process fixture: an ACP agent for the keeper tests. On a prompt it
  * says "one ", then — by the prompt's text — asks permission (`ask`) or
- * waits a moment (`slow`), and says "two" before it ends the turn. On `hold`
+ * waits a moment (`slow`), and says "two" before it ends the turn. On
+ * `steer` it waits to be steered, and says what it was steered with. On `hold`
  * it works until it is cancelled.
  */
 
@@ -28,6 +29,14 @@ function say(conn: AgentSideConnection, sessionId: string, text: string): Promis
   });
 }
 
+/** Set while a turn waits to be steered: takes the text it is steered with. */
+let steered: ((text: string) => void) | undefined;
+
+function textOf(prompt: unknown): string {
+  const blocks = Array.isArray(prompt) ? prompt : [];
+  return blocks.map((block) => (block.type === 'text' ? block.text : '')).join('');
+}
+
 let onCancel: () => void = () => undefined;
 
 new AgentSideConnection(
@@ -36,6 +45,11 @@ new AgentSideConnection(
       return {
         protocolVersion: 1,
         agentCapabilities: {},
+        _meta: {
+          steering: {
+            supported: true,
+          },
+        },
       };
     },
     async newSession() {
@@ -63,8 +77,22 @@ new AgentSideConnection(
     async setSessionMode() {
       return {};
     },
+    async extMethod(_method, params) {
+      const take = steered;
+      if (!take) {
+        return {
+          outcome: 'promptRequired',
+          reason: 'noRunningTurn',
+        };
+      }
+      steered = undefined;
+      take(textOf(params.prompt));
+      return {
+        outcome: 'injected',
+      };
+    },
     async prompt(params) {
-      const text = params.prompt.map((block) => (block.type === 'text' ? block.text : '')).join('');
+      const text = textOf(params.prompt);
       await say(conn, params.sessionId, 'one ');
       if (text.includes('hold')) {
         await new Promise<void>((resolve) => {
@@ -102,6 +130,12 @@ new AgentSideConnection(
       if (text.includes('slow')) {
         await new Promise((resolve) => setTimeout(resolve, 600));
         await say(conn, params.sessionId, 'two');
+      }
+      if (text.includes('steer')) {
+        const taken = await new Promise<string>((resolve) => {
+          steered = resolve;
+        });
+        await say(conn, params.sessionId, taken);
       }
       return {
         stopReason: 'end_turn',

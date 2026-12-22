@@ -176,6 +176,47 @@ describe.skipIf(!POSIX)('a kept agent and a host that dies', () => {
     expect(isAcpConnectError(gone)).toBe(true);
   }, 30e3);
 
+  it('steers the turn it took over', async () => {
+    const { host, handle, sessionId } = await firstHost('keep', 'steer');
+    await crash(host);
+
+    const updates: AcpSessionNotification[] = [];
+    const connection = await agent.connect({
+      host: secondHost(updates),
+      reattach: handle,
+      subprocess: local,
+    });
+    try {
+      assert(connection.attachSession);
+      const session = await connection.attachSession(sessionId);
+      // From the keeper's copy of the `initialize` answer.
+      expect(session.steerable).toBe(true);
+      const message = {
+        content: [
+          {
+            type: 'text' as const,
+            text: 'left',
+          },
+        ],
+      };
+      // Not until this host has taken the turn: no request here collects it.
+      expect(await session.steer?.(message)).toEqual({
+        taken: false,
+      });
+      assert(session.resumeTurn);
+      const turn = session.resumeTurn({});
+      while (updates.length === 0) {
+        await Bun.sleep(5);
+      }
+      expect(await session.steer?.(message)).toEqual({
+        taken: true,
+      });
+      expect((await turn)?.text).toBe('one left');
+    } finally {
+      await connection.close();
+    }
+  }, 30e3);
+
   it('hands over a turn that finished while no host was attached', async () => {
     const { host, handle, sessionId } = await firstHost('keep', 'slow');
     await crash(host);
