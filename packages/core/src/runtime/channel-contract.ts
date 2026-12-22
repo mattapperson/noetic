@@ -84,6 +84,21 @@ export type ChannelReply<R> =
       status: 'expired' | 'cancelled' | 'failed' | 'revoked';
     };
 
+/**
+ * @public How a caller that keeps its own call open asks: `poll` admits the request, or
+ * reads how it stands; `cancel` ends it, or keeps it from ever being admitted.
+ */
+export interface ChannelAskOptions {
+  mode: 'poll' | 'cancel';
+}
+
+/** @public Where a polled ask stands. */
+export type ChannelPoll<R> =
+  | ChannelReply<R>
+  | {
+      status: 'pending';
+    };
+
 /** @public Host policy for native request and reply on a durable mailbox. */
 export interface ChannelRequests<R> {
   reply: ZodType<R>;

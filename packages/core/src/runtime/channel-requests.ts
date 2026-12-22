@@ -3,7 +3,9 @@ import { frameworkCast, NoeticErrorImpl } from '@noetic-tools/types';
 import { Result } from 'better-result';
 import type {
   ChannelAsk,
+  ChannelAskOptions,
   ChannelError,
+  ChannelPoll,
   ChannelReceipt,
   ChannelReply,
   ChannelRequests,
@@ -12,15 +14,18 @@ import type {
 import { channelIO, channelRefused, intakeIO, jsonPayload } from './channel-contract';
 import type { ChannelMailbox, Entry, Request } from './channel-mailbox';
 import { awaitingIntake, replace, stored } from './channel-mailbox';
-import { ContextImpl } from './context-impl';
+import { ContextImpl, rootIdOf } from './context-impl';
 import type { StepLedger } from './durable/step-ledger';
 import type { HoldHost } from './held-calls';
 import { heldCallsOf, holdAndWait } from './held-calls';
 
-/** A durable root execution inside a step that runs its own code or a model. */
-type NativeCaller = ContextImpl & {
+/** An execution with a ledger. */
+type LedgeredCaller = ContextImpl & {
   readonly ledger: StepLedger;
 };
+
+/** A durable root execution inside a step that runs its own code or a model. */
+type NativeCaller = LedgeredCaller;
 
 /** What `ask` works with once the caller has been checked. */
 interface AcceptedAsk<R> {
@@ -99,15 +104,115 @@ export class NativeRequests<T, R> {
     if (!answer.resolution) {
       return channelRefused('stale');
     }
-    const box = await this.mailbox.read();
-    if (box.isErr()) {
-      return Result.err(box.error);
+    const entry = await this.mailbox.find(id);
+    if (entry.isErr()) {
+      return Result.err(entry.error);
     }
-    const entry = box.value.entries.find((row) => row.receipt.id === id);
-    const terminal = entry?.request?.terminal;
-    if (!entry || !terminal) {
+    const terminal = entry.value?.request?.terminal;
+    if (!entry.value || !terminal) {
       return channelRefused('stale');
     }
+    return this.readTerminal(caller, entry.value, terminal);
+  }
+
+  /**
+   * Admit a request, or read how it stands, for a caller that keeps its own call open
+   * elsewhere (an agent's tool call, say). Its call id is how it comes back, so there is
+   * no hold to install and the recipient may see the request at once.
+   */
+  async poll(
+    ctx: Context,
+    input: ChannelAsk,
+    { mode }: ChannelAskOptions,
+  ): Promise<Result<ChannelPoll<R>, ChannelError>> {
+    if (
+      !(ctx instanceof ContextImpl) ||
+      !isLedgered(ctx) ||
+      !this.host.requests ||
+      !this.host.storage.swapGuarded
+    ) {
+      return channelRefused('unsupported');
+    }
+    if (ctx.aborted || ctx.threadId !== input.route.from || rootIdOf(ctx) !== input.executionId) {
+      return channelRefused('denied');
+    }
+    await ctx.ledger.verifyHeld();
+    const admitted = await this.mailbox.admit(
+      input,
+      {
+        caller: {
+          threadId: ctx.threadId,
+          executionId: input.executionId,
+        },
+        deadline: input.deadline,
+        poll: true,
+        ready: true,
+        ...(mode === 'cancel'
+          ? {
+              terminal: {
+                status: 'cancelled',
+              },
+            }
+          : {}),
+      },
+      ctx.writerGuard(),
+    );
+    if (admitted.isErr()) {
+      return admitted.error.reason === 'stale' && input.deadline <= this.now()
+        ? Result.ok({
+            status: 'expired',
+          })
+        : Result.err(admitted.error);
+    }
+    return this.readPoll(ctx, admitted.value.id);
+  }
+
+  private async readPoll(
+    caller: LedgeredCaller,
+    id: string,
+  ): Promise<Result<ChannelPoll<R>, ChannelError>> {
+    const found = await this.mailbox.find(id);
+    if (found.isErr()) {
+      return Result.err(found.error);
+    }
+    let entry = found.value;
+    if (entry?.request && !entry.request.terminal && entry.request.deadline <= this.now()) {
+      const settled = await this.settled(id, {
+        status: 'expired',
+      });
+      if (settled.isErr()) {
+        return Result.err(settled.error);
+      }
+      entry = settled.value;
+    }
+    if (!entry?.request) {
+      return channelRefused('stale');
+    }
+    const { terminal } = entry.request;
+    return terminal
+      ? this.readTerminal(caller, entry, terminal)
+      : Result.ok({
+          status: 'pending',
+        });
+  }
+
+  /** Settle a request, and read the entry back: another outcome can have come first. */
+  private async settled(
+    id: string,
+    terminal: ChannelReply<R>,
+  ): Promise<Result<Entry<R> | undefined, ChannelError>> {
+    const settled = await this.mailbox.settle(id, terminal);
+    return settled.isErr() && settled.error.reason !== 'stale'
+      ? Result.err(settled.error)
+      : this.mailbox.find(id);
+  }
+
+  /** A terminal outcome as its caller may see it: access to a reply is checked at each read. */
+  private async readTerminal(
+    caller: LedgeredCaller,
+    entry: Entry<R>,
+    terminal: ChannelReply<R>,
+  ): Promise<Result<ChannelReply<R>, ChannelError>> {
     if (terminal.status !== 'reply') {
       return Result.ok(terminal);
     }
@@ -265,16 +370,20 @@ export class NativeRequests<T, R> {
     }
     let delivered = 0;
     let failure: ChannelError | undefined;
-    for (const row of box.value.entries) {
-      const request = row.request;
-      if (!request) {
+    for (const stale of box.value.entries) {
+      if (!stale.request) {
         continue;
       }
-      if (!request.terminal) {
-        const advanced = await this.advance(harness, row, request);
-        if (advanced.isErr()) {
-          failure ??= advanced.error;
-        }
+      const advanced = stale.request.terminal
+        ? Result.ok(stale)
+        : await this.advance(harness, stale, stale.request);
+      if (advanced.isErr()) {
+        failure ??= advanced.error;
+        continue;
+      }
+      const row = advanced.value;
+      const request = row?.request;
+      if (!row || !request?.terminal) {
         continue;
       }
       const stopped = await this.stopIntake(row, request.terminal);
@@ -340,7 +449,9 @@ export class NativeRequests<T, R> {
       const { id } = row.receipt;
       const { threadId, executionId } = request.caller;
       const closed = () => channelIO(() => requests.callerClosed(threadId, executionId));
-      const hold = yield* Result.await(channelIO(() => heldCallsOf(harness).load(executionId, id)));
+      const hold = request.poll
+        ? undefined
+        : yield* Result.await(channelIO(() => heldCallsOf(harness).load(executionId, id)));
       if (hold?.private && hold.argsHash === id) {
         if (!(yield* Result.await(channelIO(() => requests.ensureCallerWake(threadId))))) {
           return Result.ok(false);
@@ -382,19 +493,22 @@ export class NativeRequests<T, R> {
     }, this);
   }
 
-  /** A sweep can publish readiness from the held ledger even if the caller died. */
+  /**
+   * Move an open request on, and resolve its entry once that settled it. A sweep can
+   * publish readiness from the held ledger even if the caller died.
+   */
   private advance(
     harness: HoldHost,
     row: Entry<R>,
     { deadline, caller, ready }: Request<R>,
-  ): Promise<Result<unknown, ChannelError>> {
+  ): Promise<Result<Entry<R> | undefined, ChannelError>> {
     return Result.gen(async function* () {
       const {
         route,
         receipt: { id, status },
       } = row;
       if (deadline <= this.now()) {
-        return this.mailbox.settle(id, {
+        return this.settled(id, {
           status: 'expired',
         });
       }
@@ -405,7 +519,7 @@ export class NativeRequests<T, R> {
           channelIO(() => requests.callerClosed(caller.threadId, caller.executionId)),
         ))
       ) {
-        return this.mailbox.settle(id, {
+        return this.settled(id, {
           status: 'cancelled',
         });
       }
@@ -413,7 +527,7 @@ export class NativeRequests<T, R> {
         !(yield* Result.await(this.mailbox.enabled(route))) ||
         !(yield* Result.await(channelIO(() => this.host.allowed(route, 'intake'))))
       ) {
-        return this.mailbox.settle(id, {
+        return this.settled(id, {
           status: 'revoked',
         });
       }
@@ -422,7 +536,7 @@ export class NativeRequests<T, R> {
           channelIO(() => heldCallsOf(harness).load(caller.executionId, id)),
         );
         if (hold?.private && hold.argsHash === id) {
-          return this.mailbox.markReady(id);
+          yield* Result.await(this.mailbox.markReady(id));
         }
       } else if (status === 'accepted') {
         const child = await intakeIO(() =>
@@ -442,7 +556,7 @@ export class NativeRequests<T, R> {
             'withdrawn',
           ].includes(child.value.status)
         ) {
-          return this.mailbox.settle(id, {
+          return this.settled(id, {
             status: 'failed',
           });
         }
@@ -450,6 +564,11 @@ export class NativeRequests<T, R> {
       return Result.ok(undefined);
     }, this);
   }
+}
+
+/** True for a context whose ledger is written under a lease. */
+function isLedgered(ctx: ContextImpl): ctx is LedgeredCaller {
+  return ctx.ledger?.writerTerm !== undefined;
 }
 
 function isNativeCaller(ctx: Context): ctx is NativeCaller {

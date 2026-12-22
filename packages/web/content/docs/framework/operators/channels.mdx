@@ -9,7 +9,17 @@ description: Typed communication channels for inter-step and inter-process messa
 
 `send(entry, ctx)` admits a workflow message under the caller's current lease and cancellation fence. The mailbox owns delivery once it admits the message. For messages from a trusted external producer, call `send(entry)`. Use the original trusted issue time with the stable root execution and call IDs on replay. On each wake, read the destinations from the `destinations()` result and call `dispatch(destination)` to accept messages in order. A blocked receipt indicates that intake needs recovery. Use `revoke(route)` when authority changes. Prune only after the last authorized retry.
 
-To support native asks, also supply a reply schema and a resource check, and sweep `deliverReplies(harness)` on the caller owner. Keep routes that can wait for each other in the same mailbox. A caller uses `ask(ctx, input)` and the destination execution uses `reply(ctx, id, value)`. The caller can park while waiting. Expiry and cancellation still release the hold, and revoked reply access returns a redacted status. Pruning retains the terminal result until the caller's execution has irreversibly closed.
+To support native asks, also supply a reply schema and a resource check, and sweep `deliverReplies(harness)` on the caller owner. Keep routes that can wait for each other in the same mailbox. A caller uses `ask(ctx, input)` and the destination execution uses `reply(ctx, id, value)`. The caller can park while waiting. Expiry and cancellation still release the hold, and revoked reply access returns a redacted status. Pruning retains the terminal result, and any message sent with a `ctx`, until the caller's execution has irreversibly closed. `hasWork()` tells the sweep whether a message or an outcome is still to be handed over.
+
+Some callers already keep a call open somewhere else, such as a tool call a coding agent is waiting on. Poll from those, with the same `ask`:
+
+```ts validate=none
+const asked = await mailbox.ask(ctx, entry, { mode: 'poll' }); // admits it once, then reads it
+// Result of { status: 'pending' } | { status: 'reply', value } | { status: 'expired' | 'cancelled' | 'failed' | 'revoked' }
+await mailbox.ask(ctx, entry, { mode: 'cancel' }); // ends it, even if it was never admitted
+```
+
+A polled ask holds nothing, so the turn does not park. Keep `entry` the same on every call: its execution and call IDs name the request.
 
 ```ts
 import { z } from 'zod';

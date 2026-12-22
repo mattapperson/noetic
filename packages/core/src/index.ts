@@ -96,7 +96,13 @@ export type {
 /** @public */
 export { workflow } from './builders/workflow-step';
 /** @public */
-export type { ChannelAsk, ChannelReply, ChannelRequests } from './runtime/channel-contract';
+export type {
+  ChannelAsk,
+  ChannelAskOptions,
+  ChannelPoll,
+  ChannelReply,
+  ChannelRequests,
+} from './runtime/channel-contract';
 /** @public */
 export {
   type ChannelEnvelope,

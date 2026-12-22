@@ -2,7 +2,9 @@ import type { Channel, Context } from '@noetic-tools/types';
 import { Result } from 'better-result';
 import type {
   ChannelAsk,
+  ChannelAskOptions,
   ChannelError,
+  ChannelPoll,
   ChannelReceipt,
   ChannelReply,
   ChannelRoute,
@@ -54,14 +56,40 @@ export class DurableChannel<T, R = unknown> {
     return this.mailbox.admit(input, undefined, ctx.writerGuard());
   }
 
-  /** Reserve and hold a call until its designated receiver supplies a terminal result. */
-  ask(ctx: Context, input: ChannelAsk): Promise<Result<ChannelReply<R>, ChannelError>> {
-    return this.requests.ask(ctx, {
+  /**
+   * Reserve and hold a call until its designated receiver supplies a terminal result.
+   *
+   * With `mode`, for a caller that keeps its own call open and asks again (a tool call
+   * served to a coding agent): nothing is held, and it resolves at once. `poll` admits
+   * the request the first time and then reads how it stands. `cancel` ends it, or keeps
+   * it from being admitted later.
+   */
+  ask(ctx: Context, input: ChannelAsk): Promise<Result<ChannelReply<R>, ChannelError>>;
+  ask(
+    ctx: Context,
+    input: ChannelAsk,
+    options: ChannelAskOptions,
+  ): Promise<Result<ChannelPoll<R>, ChannelError>>;
+  ask(
+    ctx: Context,
+    input: ChannelAsk,
+    options?: ChannelAskOptions,
+  ): Promise<Result<ChannelPoll<R>, ChannelError>> {
+    const own = {
       ...input,
       route: {
         ...input.route,
       },
-    });
+    };
+    return options ? this.requests.poll(ctx, own, options) : this.requests.ask(ctx, own);
+  }
+
+  /**
+   * True while a sweep has something left to do: a message to hand over, or a request
+   * whose outcome its caller has not been given.
+   */
+  hasWork(): Promise<Result<boolean, ChannelError>> {
+    return this.mailbox.hasWork();
   }
 
   /** Settle a request as the authenticated destination execution. */
