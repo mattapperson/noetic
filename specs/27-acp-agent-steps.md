@@ -91,6 +91,8 @@ interface AcpAgentConnection {
   readonly reattach?: AcpReattachHandle;
   /** On a reattached connection: the live session, with no session/new or session/load. */
   attachSession?(sessionId: string): Promise<AcpSession>;
+  /** True once nothing can be asked on this connection any more. */
+  readonly closed?: boolean;
   close(): Promise<void>;
 }
 
@@ -988,7 +990,12 @@ understands what was already established. A reused session is not re-seeded.
 
 Aborting the step's context sends `session/cancel`; per the specification the
 agent still answers the original `session/prompt` with the `cancelled` stop
-reason, which the handler turns into the typed error.
+reason, which the handler turns into the typed error. The client answers the
+turn's open permission requests as `cancelled` first, so the agent waits on
+none of them. An agent that has not answered the prompt 5 seconds after
+`session/cancel` has its connection closed, so an abort always ends. A turn
+that waits for another turn to open their shared session stops waiting as
+soon as it is aborted, and the open goes on.
 
 ### Live subprocesses
 
@@ -1046,6 +1053,41 @@ session: { reuse: 'bugfix', keepAlive: 'run' }
 // Without adapter activity, the caller owns it: `await harness.close()` when done.
 session: { reuse: 'assistant', keepAlive: 'harness' }
 ```
+
+**An abort ends a turn, not a kept session.** A connection kept with
+`'harness'` follows the turn that opens it only until it is open: an abort or
+an interrupt during the open stops the launch and leaves no process, and from
+then on it sends `session/cancel` for the running turn alone. The next turn
+runs in the same live session, with its conversation. While another turn has
+the session, from taking it until its step ends, a turn aborted before its own
+prompt was sent neither cancels that turn nor closes the connection, also when
+the agent has not answered the aborted turn's mode or model selection. A
+`'step'` or `'run'` connection still closes at once when the turn that opened
+it is aborted.
+
+**No turn is given a session it cannot use.** A kept connection is replaced
+when its agent's stream ended, when the agent answered neither a cancelled
+prompt nor, with no other turn on the session, a cancelled mode or model
+selection within 5 seconds, or when its host let go of a prompt still running
+(a cut turn, a lost lease). The next turn that asks for the session closes what
+is left of the old connection and opens a new one, whose first prompt carries
+the thread's history. The turn the agent died in fails as § Resuming a step
+says.
+
+A turn still queued, or still selecting its mode or model, when its session's
+connection ends has not reached the agent. A queued `prompt` rejects with an
+`AcpConnectError` whose `unsent` is true. The step takes a session again and
+prompts there: its message, or the guidance it was on, with the conversation up
+to it. The stored session no longer counts the message as sent. A step opens at
+most two sessions this way and then fails with `step_failed`, which leaves the
+message free to be delivered again. `harness.close()` is the exception: a turn
+waiting on a session it closes is not moved to another one and fails with
+`step_failed`, which no step around it retries. A replacement still starting is
+stopped. `close()` waits 5 seconds at most for that, and one that comes up later
+is closed then. A step that can reattach to its agent does that instead
+(§ Resuming a step). A turn moved off a queued prompt emits a
+`response.completed` with `stopReason: 'error'` for the unsent attempt before
+the real answer.
 
 **A session is on one set of adapters.** A connection is one agent process,
 served by one filesystem and one shell, so the adapters a step resolves to —

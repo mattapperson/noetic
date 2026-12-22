@@ -534,6 +534,10 @@ try {
 }
 ```
 
+An abort or an interrupt cancels the running turn only. The next message runs in the same live session, with its history. An abort while the agent is still starting stops the launch.
+
+If the agent has died, or does not answer the cancel within 5 seconds, the harness closes that connection. The next message then starts a new agent and gives it the thread's history. A turn from another thread that was still queued on that session moves to the new agent too. `harness.close()` does not move it: a turn waiting on a shared session then fails, and its message can be delivered again.
+
 Close a connection kept across runs with `harness.close()` in a `finally` block. Otherwise its agent process can keep the host from exiting.
 
 Two more things to know about sharing a session:
@@ -589,7 +593,7 @@ A tool call that is held, because it needs approval and no approver is set, or b
 | `refusal` | Throws a `NoeticError` of kind `model_refused` |
 | `cancelled` | Throws a `NoeticError` of kind `cancelled` |
 
-Aborting the step's context sends `session/cancel`. Per the specification the agent still answers the original prompt with the `cancelled` stop reason, which becomes the typed error.
+Aborting the step's context sends `session/cancel`. Per the specification the agent still answers the original prompt with the `cancelled` stop reason, which becomes the typed error. If the agent does not answer within 5 seconds, the runtime closes its connection, so an abort always ends.
 
 ## Streaming
 

@@ -609,11 +609,11 @@ interface AcpSessionPolicy {
 }
 ```
 
-A connection owns a live agent process, so **keeping one is always an explicit opt-in**: `keepAlive` defaults to `'step'`. `'run'` keeps it for the rest of the root run and the harness collects it. `'harness'` keeps it until `await harness.close()` unless the selected subprocess adapter has `activity`, which caps it at `'run'`. Tracked agents request stop on host exit, never reattach, and close even on lease loss.
+A connection owns a live agent process, so **keeping one is always an explicit opt-in**: `keepAlive` defaults to `'step'`. `'run'` keeps it for the rest of the root run and the harness collects it. `'harness'` keeps it until `await harness.close()` unless the selected subprocess adapter has `activity`, which caps it at `'run'`. Tracked agents request stop on host exit, never reattach, and close even on lease loss. An abort or interrupt cancels only the running turn of a `'harness'` session: the next turn runs in the same live session. If its agent died, or does not answer the cancel in 5 seconds, the next turn gets a new agent seeded with the history, and so does a turn that was still queued on the session, unless `harness.close()` ended it.
 
 `reuse` requires `keepAlive: 'run'` or `'harness'` (a connection closed with its step has nothing to share); a reuse key without a scope throws `ACP_REUSE_WITHOUT_KEEPALIVE`. Per-turn state (`permissions`, `onPermissionRequest`, steering, the event stream) is rebound before every turn, so each step gets its own. `clientCapabilities` and the agent itself are connection-level: a step joining an existing session with different ones throws `ACP_SESSION_CAPABILITY_CONFLICT` / `ACP_SESSION_AGENT_CONFLICT`.
 
-**Stop reasons:** `end_turn`, `max_tokens`, and `max_turn_requests` return normally (the reason lands on `ctx.lastStepMeta`); `refusal` throws `model_refused`; `cancelled` throws `cancelled`. Aborting the context sends `session/cancel`.
+**Stop reasons:** `end_turn`, `max_tokens`, and `max_turn_requests` return normally (the reason lands on `ctx.lastStepMeta`); `refusal` throws `model_refused`; `cancelled` throws `cancelled`. Aborting the context sends `session/cancel`; an agent that does not answer it in 5 seconds has its connection closed.
 
 **Errors:** `EMPTY_STEP_ID` (empty `id`), `MISSING_ACP_AGENT` (no `agent`), `MISSING_PROMPT` (neither `prompt` nor `content`). Asking for a capability the agent did not advertise — `loadSession`, a mode, a model, image/audio/embedded content, an HTTP/SSE MCP server — throws `AcpCapabilityError` before anything reaches the wire; a failed handshake throws `AcpConnectError`.
 

@@ -27,7 +27,7 @@ import type { AcpToolRunner } from './acp-tools';
 import { mergeBridgedItems } from './acp-tools';
 import { trackUsage } from './message-helpers';
 import { parseStructuredOutput } from './structured-output';
-import { turnEndingIn } from './turn-ending';
+import { runStopIn, turnEndingIn } from './turn-ending';
 import { abortSignalOf, isFunctionCall, isMutableContext } from './typeguards';
 
 //#region Turn input and result
@@ -201,6 +201,24 @@ export function stepFailure(
   });
 }
 
+function isUnsent(cause: unknown): boolean {
+  return isAcpConnectError(cause) && cause.unsent;
+}
+
+/** Whether the step failed with its prompt never sent, so another session can take it. */
+export function neverSent(failure: unknown): boolean {
+  return (
+    isNoeticError(failure) &&
+    failure.noeticError.kind === 'step_failed' &&
+    isUnsent(failure.noeticError.cause)
+  );
+}
+
+/** Whether a prompt never sent may go to another session: not once the harness is closing. */
+export function mayMove(failure: unknown, ctx: Context<ContextData>): boolean {
+  return neverSent(failure) && runStopIn(failure, ctx) === undefined;
+}
+
 export interface TurnError {
   error?: unknown;
   cancel?: () => Promise<void>;
@@ -305,15 +323,13 @@ export async function runTurn<TContext, I, O>(params: {
     }
   } catch (e) {
     bridge.withdrawChildStops();
-    const failure = sent
-      ? promptFailure({
-          step,
-          ctx: baseCtx,
-          session,
-          cause: turnError.error ?? e,
-          recovery: params.recovery,
-        })
-      : stepFailure(step, turnError.error ?? e, baseCtx);
+    const failure = (sent ? sendFailure : setupFailure)({
+      step,
+      ctx: baseCtx,
+      session,
+      cause: turnError.error ?? e,
+      recovery: params.recovery,
+    });
     if (
       baseCtx.abortReason === TURN_CUT_ABORT ||
       (isNoeticError(failure) && failure.noeticError.kind === 'acp_link_lost')
@@ -353,14 +369,7 @@ export async function runTurn<TContext, I, O>(params: {
   return result;
 }
 
-/** A failure after dispatch leaves the agent's effects in doubt. */
-function promptFailure({
-  step,
-  ctx,
-  session,
-  cause,
-  recovery,
-}: {
+interface TurnFailure {
   step: {
     id: string;
   };
@@ -368,7 +377,31 @@ function promptFailure({
   session: AcpSession;
   cause: unknown;
   recovery?: 'reattach' | 'unavailable';
-}): NoeticErrorImpl | NoeticConfigError {
+}
+
+/** A failure before the prompt was handed to the session. */
+function setupFailure({ step, cause, ctx }: TurnFailure): NoeticErrorImpl | NoeticConfigError {
+  return stepFailure(step, cause, ctx);
+}
+
+/**
+ * A failure once it was. A prompt the session never sent can go to another one,
+ * unless a later attempt can reattach to the agent and prompt it there.
+ */
+function sendFailure(failure: TurnFailure): NoeticErrorImpl | NoeticConfigError {
+  return isUnsent(failure.cause) && failure.recovery !== 'reattach'
+    ? setupFailure(failure)
+    : promptFailure(failure);
+}
+
+/** A failure after dispatch leaves the agent's effects in doubt. */
+function promptFailure({
+  step,
+  ctx,
+  session,
+  cause,
+  recovery,
+}: TurnFailure): NoeticErrorImpl | NoeticConfigError {
   const failure = stepFailure(step, cause, ctx);
   const ending = turnEndingIn(failure);
   if (ending) {
