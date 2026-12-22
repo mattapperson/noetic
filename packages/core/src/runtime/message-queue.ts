@@ -23,9 +23,8 @@ export interface QueuedMessage {
   readonly enqueuedAt: number;
 }
 
-/** @internal Context fields that let a model call find its session's steers. */
+/** @internal Context field that lets a model call find its session's steers. */
 export interface SessionCtxExtension {
-  _sessionQueue?: MessageQueue;
   /** Set on a spawned child that takes its parent's steers. */
   _forwardSteers?: boolean;
 }

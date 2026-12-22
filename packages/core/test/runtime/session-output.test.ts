@@ -243,14 +243,20 @@ describe('an interactive harness', () => {
       storage,
       interactive: true,
     });
-    for (let i = 0; i < 3; i++) {
-      await h.run(agent, 'hi', h.createContext());
-    }
-    expect(
+    const broadcasterOf = (ctx: object): unknown =>
       frameworkCast<{
-        sessions: Map<string, unknown>;
-      }>(h).sessions.size,
-    ).toBe(0);
+        _broadcaster?: EventBroadcaster;
+      }>(ctx)._broadcaster;
+    for (let i = 0; i < 3; i++) {
+      const ctx = h.createContext();
+      await h.run(agent, 'hi', ctx);
+      assert(broadcasterOf(ctx));
+      // A thread still in memory would give its next context the broadcaster it had.
+      const next = h.createContext({
+        threadId: ctx.threadId,
+      });
+      expect(broadcasterOf(next)).not.toBe(broadcasterOf(ctx));
+    }
     expect(await storage.list('output:')).toHaveLength(3);
   });
 

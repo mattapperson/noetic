@@ -11,9 +11,9 @@ import { z } from 'zod';
 import { callModel } from '../../src/builders/step-builders';
 import { tool } from '../../src/builders/tool-builder';
 import { AgentHarness } from '../../src/harness/agent-harness';
+import { bindSessionQueue } from '../../src/harness/steer-inbox';
 import { createStepLedgerStore } from '../../src/runtime/durable/step-ledger';
 import { createInMemoryStorage } from '../../src/runtime/in-memory-storage';
-import type { SessionCtxExtension } from '../../src/runtime/message-queue';
 import { MessageQueue } from '../../src/runtime/message-queue';
 import type { FakeOpenRouter } from '../_helpers';
 import { assistantMessage, startFakeOpenRouter } from '../_helpers';
@@ -269,9 +269,8 @@ describe('durable model rounds', () => {
     server.dropAt.add(5);
     const storage = createInMemoryStorage();
     const first = harness(storage);
-    const ctx = Object.assign(first.createContext(), {
-      _sessionQueue: queue,
-    } satisfies SessionCtxExtension);
+    const ctx = first.createContext();
+    bindSessionQueue(ctx, queue);
     await expect(first.run(agent(), 'go', ctx)).rejects.toThrow();
 
     const next = harness(storage);

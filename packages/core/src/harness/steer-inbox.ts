@@ -12,6 +12,7 @@ import type {
 import { frameworkCast, SteerAction, SteerPoint } from '@noetic-tools/types';
 import type { MessageQueue, QueuedMessage, SessionCtxExtension } from '../runtime/message-queue';
 import { inputToItems, isSteer } from '../runtime/message-queue';
+import { laneBase } from './deps/runtime';
 
 //#region Types
 
@@ -241,13 +242,24 @@ export function steerItems(message: QueuedMessage): Item[] {
   ];
 }
 
+/**
+ * The queue each turn's context takes steers from. Kept off the context: a queued
+ * message holds the connections it attaches, which `ctx` must not lead to (spec 35 § Gates).
+ */
+const SESSION_QUEUES = new WeakMap<Context, MessageQueue>();
+
+/** @internal Lets the model calls of `ctx` take the steers its session queues. */
+export function bindSessionQueue(ctx: Context, queue: MessageQueue): void {
+  SESSION_QUEUES.set(laneBase(ctx), queue);
+}
+
 function findSessionQueue(ctx: Context): MessageQueue | undefined {
   for (let current: Context | null = ctx; current; current = current.parent) {
-    const ext = frameworkCast<Context & SessionCtxExtension>(current);
-    if (ext._sessionQueue) {
-      return ext._sessionQueue;
+    const queue = SESSION_QUEUES.get(laneBase(current));
+    if (queue) {
+      return queue;
     }
-    if (!ext._forwardSteers) {
+    if (!frameworkCast<SessionCtxExtension>(current)._forwardSteers) {
       return undefined;
     }
   }

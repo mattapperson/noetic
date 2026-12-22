@@ -78,7 +78,7 @@ export {
 } from '../../runtime/durable/turn-lease';
 export type { EventBroadcaster } from '../../runtime/event-broadcaster';
 export { createInMemoryStorage } from '../../runtime/in-memory-storage';
-export type { QueuedMessage, SessionCtxExtension } from '../../runtime/message-queue';
+export type { QueuedMessage } from '../../runtime/message-queue';
 export { INTERRUPT_REASON, inputToItems, isSteer } from '../../runtime/message-queue';
 export {
   buildItemStream,
