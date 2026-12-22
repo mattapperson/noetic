@@ -163,6 +163,14 @@ export async function heldElsewhere(opts: TurnLeaseOptions, threadId: string): P
   return record !== null && record.holder !== opts.holder && record.heldUntil > opts.now();
 }
 
+/** Whether the holder of `fence` still has its lease, read from storage. */
+export function holdsLease(fence: LedgerFence): Promise<boolean> {
+  return fence.verify().then(
+    () => true,
+    () => false,
+  );
+}
+
 /** Read a whole-turn stop without taking the writer's lease. */
 export async function storedCancellation(
   opts: TurnLeaseOptions,

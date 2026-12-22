@@ -1,4 +1,6 @@
 export { toStep } from '../../builders/sequence';
+export type { LeftAgent } from '../../interpreter/acp-left-agents';
+export { leftAgentsOf, stopLeftAgent } from '../../interpreter/acp-left-agents';
 export {
   checkPickNames,
   checkToolChoices,

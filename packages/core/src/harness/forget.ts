@@ -30,7 +30,7 @@ import type { SessionRecord, SessionStore } from '../runtime/durable/session-sto
 import { SESSION_PREFIX, sessionKey } from '../runtime/durable/session-store';
 import type { SpendRecord } from '../runtime/durable/spend-log';
 import type { TurnLeaseOptions } from '../runtime/durable/turn-lease';
-import { LEASE_PREFIX, leaseKey, TurnLease } from '../runtime/durable/turn-lease';
+import { holdsLease, LEASE_PREFIX, leaseKey, TurnLease } from '../runtime/durable/turn-lease';
 import { OUTPUT_PREFIX, outputKey } from '../runtime/output-store';
 import { lookupStep } from '../runtime/step-registry';
 import { executionsOf } from './thread-record';
@@ -57,6 +57,8 @@ export interface ForgetHost {
   ): Promise<SpendSettlement[]>;
   /** `clearCheckpoint`: the snapshot, ledger, held calls and pending entries. */
   clearCheckpoint(executionId: string): Promise<void>;
+  /** `clearCheckpoint`, and stop the agents the execution left running once `isOurs`. */
+  dropExecution(executionId: string, isOurs: () => Promise<boolean>): Promise<void>;
   /** Wait for the thread's queued display output to land, then drop it from memory. */
   settleOutput(threadId: string): Promise<void>;
   /** Drop what this harness holds in memory for the thread: its session and park watch. */
@@ -401,13 +403,19 @@ async function forgetExecutionState(
   under: {
     keepTrail: boolean;
     lease?: TurnLease;
+    /** Set for a thread, whose agents are stopped too: whether this harness still has the thread. */
+    isOurs?: () => Promise<boolean>;
   },
 ): Promise<void> {
   const storage = host.storage;
   for (const executionId of executionIds) {
     under.lease?.assert();
     await host.releaseConnections(executionId);
-    await host.clearCheckpoint(executionId);
+    if (under.isOurs) {
+      await host.dropExecution(executionId, under.isOurs);
+    } else {
+      await host.clearCheckpoint(executionId);
+    }
     if (!storage) {
       continue;
     }
@@ -594,6 +602,8 @@ async function forgetHeldThread(
   await forgetExecutionState(host, executionIds, {
     keepTrail: options.keepTrail === true,
     lease,
+    // Storage without `swap` leases nothing, so no other harness can hold the thread.
+    isOurs: async () => lease === undefined || holdsLease(lease),
   });
   await forgetLayerState(
     host,

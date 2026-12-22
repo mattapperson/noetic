@@ -108,6 +108,8 @@ By default, the local adapter runs an agent through a small *keeper* process tha
 
 On a [durable](/docs/framework/durability) run with a saved reattach handle, resuming the run reattaches. The resumed step reaches the same agent, gets its live session back (modes and config options included), and collects the turn that was running. Every update of that turn streams again as the step's output, from the first, and requests the agent is still waiting on are answered by the new host's policy and handlers. The step's result is that turn's result. The keeper also keeps the answer after delivering it, so a host that dies before saving the step leaves the answer for the next attachment. The step prompts only when the keeper confirms the session is idle. A leased turn whose recoverable link drops returns `cut.reason: 'acp_link_lost'` and wakes to collect the same prompt.
 
+When a thread's cut-off turn is dropped instead of resumed, the host that drops it stops the agent the turn left running. That covers a different message, an `interrupt`, an `abort()`, a decision to `abandon` or `restart` a stuck turn, and `forget({ threadId })`. It runs in the background and is best-effort: a new turn never waits for it, and an agent that cannot be reached is given up. Agents shared under `session.reuse` have no stored handle, so they are not found this way.
+
 ```ts
 import { AgentHarness } from '@noetic-tools/core';
 import { createLocalSubprocessAdapter } from '@noetic-tools/platform-node';
@@ -121,7 +123,7 @@ const harness = new AgentHarness({
 });
 ```
 
-With `killAgentsOnExit: true`, a kept agent stops as soon as its host's connection drops, whatever ended the host. A kept agent runs until a host reattaches and closes it, or it exits; set `createLocalSubprocessAdapter({ detachedTimeoutMs })` to stop one no host has reattached to after a while. `createLocalSubprocessAdapter({ keeper: false })` starts the agent as a plain child process that ends with your host. A host compiled into a single file (`bun build --compile`, a Node single executable) has no keeper script to run, so it does the same unless you let it start itself as the keeper:
+With `killAgentsOnExit: true`, a kept agent stops as soon as its host's connection drops, whatever ended the host. A kept agent runs until a host reattaches and closes it, its turn is dropped, or it exits; set `createLocalSubprocessAdapter({ detachedTimeoutMs })` to stop one no host has reattached to after a while. `createLocalSubprocessAdapter({ keeper: false })` starts the agent as a plain child process that ends with your host. A host compiled into a single file (`bun build --compile`, a Node single executable) has no keeper script to run, so it does the same unless you let it start itself as the keeper:
 
 ```ts validate=none
 // main.ts, before anything else runs. Built with:

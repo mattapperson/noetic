@@ -411,6 +411,7 @@ export class AgentHarness<
         ownsTurn: (turn) => this.#flows.ownsTurn(turn),
         restore: (id, opts) => this.restore(id, opts),
         clearCheckpoint: (id) => this.clearCheckpoint(id),
+        dropExecution: (id, isOurs) => this.stored.drop(id, isOurs),
         parseItems: (raw) => this.itemSchemas.parseMany(raw),
         layerIds: () => this.layers.ids(),
         start: () => this.start(),
@@ -653,6 +654,7 @@ export class AgentHarness<
         ...this.outputs.values(),
       ].map((output) => () => output.flush()),
       () => this.#connections.close(),
+      () => this.stored.agentsStopped(),
     ]);
     await this.cassetteManager?.verifyStrictClose();
   }
@@ -1066,7 +1068,7 @@ export class AgentHarness<
       if (turn?.parked) {
         await this.dropCancelledPark(threadId, turn.executionId);
       } else if (turn) {
-        await this.storedSessions.cancelSpawn(threadId, turn.executionId);
+        await this.abortStored(threadId, turn.executionId);
       }
       return undefined;
     }
@@ -1085,6 +1087,18 @@ export class AgentHarness<
         await this.abortLive(session, ctx, scope.reason);
       }
     });
+  }
+
+  /**
+   * Cancel a turn an earlier host left cut off. The next wake or delivery ends it; the
+   * agents it left running are stopped now, unless a host may still be running it.
+   */
+  private async abortStored(threadId: string, executionId: string): Promise<void> {
+    const { storedSessions } = this;
+    await storedSessions.cancelSpawn(threadId, executionId);
+    if (await storedSessions.wasCancelled(threadId, executionId)) {
+      await this.stored.stopLeftAgents(executionId, () => storedSessions.isOurs(threadId));
+    }
   }
 
   private async abortLive(session: Session, ctx: Context, reason?: string): Promise<void> {
@@ -1668,12 +1682,13 @@ export class AgentHarness<
     if (!turn) {
       return false;
     }
+    const isOurs = () => this.storedSessions.isOurs(threadId);
     if (action === 'abandon') {
-      await this.clearCheckpoint(turn.executionId);
+      await this.stored.drop(turn.executionId, isOurs);
       return true;
     }
     if (action === 'restart') {
-      await this.stored.restart(turn.executionId);
+      await this.stored.restart(turn.executionId, isOurs);
     }
     await this.wake({
       threadId,
@@ -1844,6 +1859,7 @@ export class AgentHarness<
       layerIds: () => this.layers.ids(),
       releaseConnections: (executionId) => this.#connections.registry.releaseRun(executionId),
       subprocess: this.subprocess,
+      subprocesses: this.adapters.subprocess,
       flows: this.#flows,
       harness: this,
     });

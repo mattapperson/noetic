@@ -461,6 +461,26 @@ record (§ Resuming a step). With adapter `activity`, the harness requests
 `whenHostExits: 'stop'`, neither stores nor uses a reattach handle, and reports
 `acp_outcome_unknown` on link loss after dispatch instead of scheduling recovery.
 
+**A dropped turn's agent is stopped.** A thread's turn that ended unfinished keeps its
+agent for as long as the turn may resume. The host that drops the turn for good stops
+the agent: different messages abandon it, an `interrupt` replaces it, a wake or a
+delivery ends it after an `abort()`, a decision settles it with `abandon` or `restart`
+(which starts new agents), or the thread is forgotten. An `abort()` of a turn no host
+holds stops the agent at once. The host reaches it with the stored handle, through the
+stored subprocess adapter's `open` and `attach`, and closes that stream.
+
+- It happens in the background. An agent that is gone, unreachable or silent for ten
+  seconds is given up; the next turn never waits for it, and `harness.close()` does.
+- The turn leaves the record first. The host then checks that it still holds the
+  thread's lease, or, where it took none, that no other host does; if not, it stops
+  nothing. So a host that was replaced never stops an agent the new holder attached to.
+- An agent whose session this harness holds open itself (`keepAlive: 'harness'`) is
+  left to its own lifetime.
+- Only an agent with a stored handle can be found. One shared under `session.reuse`,
+  one kept past a step that had already finished, and one the agent definition runs
+  through a transport of its own are not: `detachedTimeoutMs` bounds those.
+  `clearCheckpoint()` stops nothing.
+
 **`killAgentsOnExit`** on the harness asks every agent it starts for
 `whenHostExits: 'stop'`: a kept agent stops when its host's connection drops,
 and an agent started directly (a `transport`, or a local adapter without a
