@@ -1,3 +1,8 @@
+## @noetic-tools/core-v5.22.0-next.34 (2026-12-22)
+
+* feat(core): let a caller poll or cancel a durable channel ask (#204) ([148d394](https://github.com/mattapperson/noetic/commit/148d394)), closes [#204](https://github.com/mattapperson/noetic/issues/204)
+* feat(core): wake one named run, and report its state on its receipt (#203) ([82571e5](https://github.com/mattapperson/noetic/commit/82571e5)), closes [#203](https://github.com/mattapperson/noetic/issues/203)
+
 ## @noetic-tools/core-v5.22.0-next.33 (2026-12-22)
 
 * feat(core): name the completed ACP session before the agent starts (#208) ([7f2afbe](https://github.com/mattapperson/noetic/commit/7f2afbe)), closes [#208](https://github.com/mattapperson/noetic/issues/208)
