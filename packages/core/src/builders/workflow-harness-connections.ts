@@ -4,9 +4,10 @@
  * and what the planner may be shown of them.
  */
 
-import type { ConnectionAllowlist, Context } from '@noetic-tools/types';
+import type { ConnectionAllowlist, ConnectionOperationInfo, Context } from '@noetic-tools/types';
 import { NoeticConfigError } from '@noetic-tools/types';
 import { harnessInternal } from '../util/harness-internals';
+import { isForModel } from '../util/model-visibility';
 import { rootOf } from '../util/root-context';
 import { globMatches } from './workflow-connections';
 import type { ProfileVersions } from './workflow-document-check';
@@ -27,12 +28,7 @@ interface PlannerRegistry {
         readonly manifest: {
           readonly profiles: Readonly<Record<string, string>>;
           readonly operations: Readonly<
-            Record<
-              string,
-              {
-                readonly inputSchema: unknown;
-              }
-            >
+            Record<string, Pick<ConnectionOperationInfo, 'inputSchema' | 'ui'>>
           >;
         };
       }
@@ -105,7 +101,10 @@ export function plannerConnections(
       continue;
     }
     const operations = Object.entries(manifest.operations)
-      .filter(([op]) => (entry.ops ?? []).some((pattern) => globMatches(pattern, op)))
+      .filter(
+        ([op, info]) =>
+          isForModel(info) && (entry.ops ?? []).some((pattern) => globMatches(pattern, op)),
+      )
       .map(([op, info]) => ({
         name: op,
         inputSchema: info.inputSchema,

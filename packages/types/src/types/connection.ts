@@ -198,7 +198,8 @@ export interface ConnectionOperationUi {
   /**
    * Who may call the operation: the model, the server's own page (`'app'`), or
    * both. Absent means both. Without `'model'`, no model tool offers it and
-   * the gates refuse a model's call; steps and documents may still make one.
+   * the gates refuse a call from a model or a document. A `step.call` the
+   * host's code wrote may still make one.
    */
   readonly visibility?: ReadonlyArray<'model' | 'app'>;
 }
@@ -271,7 +272,10 @@ export interface CallOptions {
   readonly idempotencyKey: string;
   /** Set only by the harness after approval; sent as `_meta["tools.noetic/confirmed"]`. */
   readonly confirmed?: boolean;
-  /** The id of the model's tool call, when a model made the call. */
+  /**
+   * The id of the tool call this serves, when it came through a model's tool. A
+   * step that runs such a tool itself has no call, and gets an id of its own.
+   */
   readonly toolCallId?: string;
 }
 

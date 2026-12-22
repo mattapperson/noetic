@@ -1012,6 +1012,15 @@ describe('dynamicWorkflow with connections', () => {
               eager: true,
               run: () => 'tapped',
             },
+            'ui.find.more': {
+              profile: 'ui',
+              ui: {
+                visibility: [
+                  'app',
+                ],
+              },
+              run: () => 'more',
+            },
           },
         }),
       },
@@ -1028,7 +1037,7 @@ describe('dynamicWorkflow with connections', () => {
         connections: {
           app: {
             ops: [
-              'ui.find',
+              'ui.find*',
             ],
           },
         },
@@ -1044,6 +1053,8 @@ describe('dynamicWorkflow with connections', () => {
     expect(prompt).toContain('ui.find args:');
     expect(prompt).toContain('profiles: ui');
     expect(prompt).not.toContain('ui.tap args:');
+    // Kept for the server's own page.
+    expect(prompt).not.toContain('ui.find.more');
     await harness.close();
   });
 

@@ -1,9 +1,11 @@
 import { afterEach, describe, expect, it } from 'bun:test';
 import assert from 'node:assert';
+import { defineProfile } from '@noetic-tools/types';
+import { z } from 'zod';
 import type { McpConnection, McpOptions } from '../src/index';
 import { UI_EXTENSION, UI_RESOURCE_MIME_TYPE } from '../src/index';
 import type { TestResource, TestTool } from './_helpers';
-import { connectOptions, TestServer } from './_helpers';
+import { connectOptions, TestServer, waitFor } from './_helpers';
 
 //#region Fixtures
 
@@ -46,6 +48,7 @@ const boardResource: TestResource = {
         frameDomains: 'not a list',
       },
       prefersBorder: true,
+      theme: 'dark',
       domain: 9,
     },
   },
@@ -253,6 +256,8 @@ describe('MCP Apps', () => {
     ]);
     expect(ui?.csp?.frameDomains).toBeUndefined();
     expect(ui?.prefersBorder).toBe(true);
+    // A key this package does not know is kept for the host.
+    expect(ui?.theme).toBe('dark');
     expect(ui?.domain).toBeUndefined();
     expect(connection.manifest.resources).toEqual({});
   });
@@ -287,6 +292,97 @@ describe('MCP Apps', () => {
       ...connection.uiResources.keys(),
     ]).toEqual([
       BOARD,
+    ]);
+  });
+
+  it('leaves a ui:// resource that is no app page among the reads, and one a profile declares', async () => {
+    const acme = defineProfile({
+      name: 'acme',
+      version: '1.0.0',
+      operations: {},
+      reads: {
+        'acme.page': {
+          description: 'A page the profile reads.',
+          schema: z.unknown(),
+          sense: 'state',
+        },
+      },
+    });
+    const connection = await connect(
+      new TestServer({
+        declaration: DECLARATION,
+        events: [
+          {
+            name: 'identity.changed',
+          },
+        ],
+        resources: [
+          IDENTITY,
+          boardResource,
+          {
+            ...boardResource,
+            uri: 'ui://acme/page',
+            name: 'acme.page',
+          },
+          {
+            uri: 'ui://acme/state',
+            name: 'acme.state',
+            read: () => ({}),
+          },
+        ],
+      }),
+      {
+        profiles: [
+          acme,
+        ],
+      },
+    );
+    expect(Object.keys(connection.manifest.resources).sort()).toEqual([
+      'acme.page',
+      'acme.state',
+    ]);
+  });
+
+  it('keeps the newest manifest when an older re-list finishes last', async () => {
+    const fixture = new TestServer({
+      tools: [
+        boardTool,
+      ],
+      resources: [
+        boardResource,
+      ],
+    });
+    const connection = await connect(fixture, UI);
+    const changes = {
+      count: 0,
+    };
+    connection.onChange(() => {
+      changes.count += 1;
+    });
+    const slow = Promise.withResolvers<void>();
+    const started = Promise.withResolvers<void>();
+    fixture.beforeResourceList = () => {
+      started.resolve();
+      return slow.promise;
+    };
+    await fixture.notifyAll('notifications/tools/list_changed');
+    await started.promise;
+    fixture.beforeResourceList = undefined;
+    fixture.tools = [
+      boardTool,
+      {
+        ...boardTool,
+        name: 'add_card',
+      },
+    ];
+    await fixture.notifyAll('notifications/tools/list_changed');
+    await waitFor(() => changes.count === 1);
+    slow.resolve();
+    await Bun.sleep(20);
+    expect(changes.count).toBe(1);
+    expect(Object.keys(connection.manifest.operations)).toEqual([
+      'show_board',
+      'add_card',
     ]);
   });
 

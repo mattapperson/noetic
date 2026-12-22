@@ -193,6 +193,9 @@ export class McpConnection implements Connection {
   private unavailableReason: string | undefined;
   /** Set when a re-read of `noetic://identity` failed; cleared by the next successful one. */
   private identityUnreadable = false;
+  /** Manifest re-lists started, and the latest of them that has been applied. */
+  private refreshes = 0;
+  private appliedRefresh = 0;
   private readonly listeners = new Set<ChangeListener>();
   private readonly lifetime = new AbortController();
   private readonly offs: Array<() => void> = [];
@@ -624,8 +627,15 @@ export class McpConnection implements Connection {
   }
 
   private async refreshManifest(): Promise<void> {
+    this.refreshes += 1;
+    const order = this.refreshes;
     try {
       const served = await this.init.session.listServed(this.lifetime.signal);
+      if (order < this.appliedRefresh) {
+        // One that started later has already been applied.
+        return;
+      }
+      this.appliedRefresh = order;
       const outcome = discover(this.init.session.capabilities, served, this.init.catalog);
       this.served = served;
       if (!outcome.ok) {

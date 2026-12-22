@@ -41,13 +41,13 @@ import { z } from 'zod';
 import { rootIdOf } from '../runtime/context-impl';
 import { keyScopeOf } from '../runtime/tool-context';
 import { harnessInternal } from '../util/harness-internals';
+import { isForModel } from '../util/model-visibility';
 import { orderedCallId, toolIdempotencyKey } from './durability';
 import { entryName } from './entries';
 import { deniedError, invalidConnectionError, toolCollisionError } from './errors';
 import { matchesAnyGlob } from './glob';
 import { CONNECTION_NAME_PATTERN, handleTarget } from './handle';
 import { requirementFor } from './negotiation';
-import { isForModel } from './policy';
 import { refConnections } from './refs';
 import type { ConnectionRuntime, RuntimeResolveRequest } from './registry';
 import { isPlainRecord } from './values';
@@ -359,7 +359,7 @@ function listOps(
       ),
     )
     .map((op) => manifest?.operations[op])
-    .filter((info): info is ConnectionOperationInfo => info !== undefined)
+    .filter((info): info is ConnectionOperationInfo => info !== undefined && isForModel(info))
     .map((info) => ({
       op: info.name,
       description: info.description,

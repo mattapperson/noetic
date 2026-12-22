@@ -45,7 +45,7 @@ import {
   satisfiesRange,
 } from '@noetic-tools/types';
 import { z } from 'zod';
-import { isUiUri, toolUi } from './ui';
+import { isUiUri, toolUi, UI_RESOURCE_MIME_TYPE } from './ui';
 import type { EventInfo, ResourceInfo, ToolInfo } from './wire';
 import { COVERAGE_URI, IDENTITY_CHANGED_EVENT, IDENTITY_URI, UniversalTool } from './wire';
 
@@ -504,7 +504,7 @@ function checkCatalogProfiles(ctx: CheckContext): string | undefined {
   const servedIndex: ServedIndex = {
     routes: ctx.routes,
     toolsByName: ctx.toolsByName,
-    resourceNames: new Set(ctx.served.resources.filter((r) => !isUiUri(r.uri)).map((r) => r.name)),
+    resourceNames: new Set(ctx.served.resources.map((r) => r.name)),
     events: new Map(
       ctx.served.events.map((e) => [
         e.name,
@@ -939,6 +939,14 @@ function uiResources(served: ServedParts): ReadonlyMap<string, ResourceInfo> {
   );
 }
 
+/** Whether a resource is a page for a host that renders MCP Apps: one of its MIME type, or that a tool names. */
+function isAppPage(resource: ResourceInfo, named: ReadonlySet<string | undefined>): boolean {
+  return (
+    isUiUri(resource.uri) &&
+    (resource.mimeType === UI_RESOURCE_MIME_TYPE || named.has(resource.uri))
+  );
+}
+
 function profileLess(served: ServedParts): Discovery {
   const events = servedEvents(served, new Map(), NO_DECLARATION);
   const operations: Record<string, ConnectionOperationInfo> = {};
@@ -1050,11 +1058,12 @@ function declared(
   guardAliasTargets(operations, routes, index);
   const resources: Record<string, ConnectionResourceInfo> = {};
   const readUris = new Map<string, string>();
+  const appPages = new Set(served.tools.map((tool) => toolUi(tool).ui?.resourceUri));
   for (const resource of served.resources) {
     if (
       resource.uri === IDENTITY_URI ||
       resource.uri.startsWith(COVERAGE_URI) ||
-      isUiUri(resource.uri)
+      (isAppPage(resource, appPages) && !index.reads.has(resource.name))
     ) {
       continue;
     }

@@ -30,11 +30,11 @@ const DomainsSchema = z
 
 const PermissionSchema = z.record(z.string(), z.unknown()).optional().catch(undefined);
 
-/** @public A `ui://` resource's `_meta.ui`: what its frame asks the host for. */
-export const McpUiMetaSchema = z.object({
+/** A `ui://` resource's `_meta.ui`: what its frame asks the host for. Keys it does not know are kept. */
+export const McpUiMetaSchema = z.looseObject({
   /** Origins to add to the frame's content security policy. */
   csp: z
-    .object({
+    .looseObject({
       connectDomains: DomainsSchema,
       resourceDomains: DomainsSchema,
       frameDomains: DomainsSchema,
@@ -44,7 +44,7 @@ export const McpUiMetaSchema = z.object({
     .catch(undefined),
   /** Browser features the frame asks for; present means asked. */
   permissions: z
-    .object({
+    .looseObject({
       camera: PermissionSchema,
       microphone: PermissionSchema,
       geolocation: PermissionSchema,

@@ -18,7 +18,8 @@ import type {
   ObservedChange,
 } from '@noetic-tools/types';
 import { hashString, OBSERVED_RECORD, ObservationPlanSchema } from '@noetic-tools/types';
-import { evaluatePolicy, isForModel } from './policy';
+import { isForModel } from '../util/model-visibility';
+import { evaluatePolicy } from './policy';
 import { isPlainRecord } from './values';
 
 //#region Types
@@ -300,6 +301,12 @@ export function manifestFingerprint(
         info.outputSchema ?? null,
         info.effects ?? null,
         info.annotations?.readOnlyHint ?? null,
+        // A plan a model wrote may not name such an operation, so it is stale.
+        ...(isForModel(info)
+          ? []
+          : [
+              'not-for-model',
+            ]),
       ]),
     ),
   );

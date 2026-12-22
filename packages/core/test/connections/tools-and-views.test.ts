@@ -15,7 +15,7 @@ import {
   connectionToolName,
   runtimeOf,
 } from '../../src/connections/model-tools';
-import { refusalOf } from '../../src/connections/observation-plan';
+import { manifestFingerprint, refusalOf } from '../../src/connections/observation-plan';
 import type { ConnectionRuntime } from '../../src/connections/registry';
 import { createConnectionRuntime } from '../../src/connections/registry';
 import type { ConnectionViewState } from '../../src/connections/views';
@@ -230,7 +230,7 @@ describe("an operation kept for the server's own UI", () => {
     }
   });
 
-  test('is refused to a model at the gate, and open to a step', async () => {
+  test('is refused to a model and a document at the gate, and open to a step', async () => {
     const runtime = await runtimeWith({
       board: board().provider,
     });
@@ -245,7 +245,7 @@ describe("an operation kept for the server's own UI", () => {
       scope,
       caller: 'step',
     });
-    const call = (caller: 'model' | 'step') =>
+    const call = (caller: 'model' | 'step' | 'document') =>
       resolved.call(
         'move_card',
         {},
@@ -255,9 +255,53 @@ describe("an operation kept for the server's own UI", () => {
           idempotencyKey: caller,
         },
       );
-    const refused = await rejected(call('model'));
-    expect(isNoeticError(refused) && refused.noeticError.kind).toBe('steering_denied');
+    for (const caller of [
+      'model',
+      'document',
+    ] as const) {
+      const refused = await rejected(call(caller));
+      expect(isNoeticError(refused) && refused.noeticError.kind).toBe('steering_denied');
+    }
     expect(await call('step')).toBe('moved');
+  });
+
+  test('makes a plan that names it stale once the server keeps it for its page', () => {
+    const fingerprint = (visibility?: ReadonlyArray<'model' | 'app'>) =>
+      manifestFingerprint(
+        {
+          profiles: {},
+          extensions: {},
+          operations: {
+            poll: {
+              name: 'poll',
+              inputSchema: OBJECT_SCHEMA,
+              effects: false,
+              ...(visibility && {
+                ui: {
+                  visibility,
+                },
+              }),
+            },
+          },
+          resources: {},
+          events: {},
+          senses: {},
+        },
+        {
+          policy: undefined,
+        },
+      );
+    expect(
+      fingerprint([
+        'app',
+      ]),
+    ).not.toBe(fingerprint());
+    expect(
+      fingerprint([
+        'model',
+        'app',
+      ]),
+    ).toBe(fingerprint());
   });
 
   test('is not one a model-written observation plan may name', () => {

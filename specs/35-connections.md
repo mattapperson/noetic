@@ -1014,13 +1014,14 @@ never trust them in place of a `policy` or a profile's `guarded`.
 An operation may also carry `ui`: the server's own interface for it.
 `resourceUri` names the page that shows its result, and `visibility` who may
 call it — `'model'`, the page (`'app'`), or both; absent means both. An
-operation a model may not call is in no model tool and no `<name>_ops`
-listing, a model-written observation plan may not name it, and gate 1 refuses a
-model's call to it. A step or a document may still call it: the host wrote or
-allowlisted that call.
+operation a model may not call is in no model tool, no `<name>_ops` listing and
+no workflow planner's prompt, and a model-written observation plan may not name
+it. Gate 1 refuses a call to it from a model or a document, whatever the
+allowlist's globs match. A step the host's own code wrote may still call it.
 
-`CallOptions.toolCallId` is the id of the model's tool call, when a model made
-the call, so a provider can tie what it keeps to that call.
+`CallOptions.toolCallId` is the id of the tool call a model's tool ran for, so a
+provider can tie what it keeps to that call. A step that runs such a tool itself
+has no call, and gets an id of its own. It is absent for `step.call`.
 
 `createInMemoryConnection()` implements the whole contract as scripted
 functions, events and tasks for tests; given `provision`, it also backs pools.
@@ -1045,7 +1046,9 @@ the MCP session.
 `mcp()` reads the [MCP Apps extension](https://github.com/modelcontextprotocol/ext-apps)
 (`io.modelcontextprotocol/ui`). A tool's `_meta.ui` becomes its operation's
 `ui` (the older `_meta["ui/resourceUri"]` key is read too); a malformed part is
-dropped, not the tool. `ui://` resources are never reads. The rest is opt-in and
+dropped, not the tool. An app page is never a read: a `ui://` resource of the MCP
+Apps MIME type, or one a tool names, unless a profile the server declares reads
+it. The rest is opt-in and
 stays on the `McpConnection`, for a host that renders apps:
 
 - `enableUiExtension: true` advertises the extension with the MIME type
@@ -1054,7 +1057,7 @@ stays on the `McpConnection`, for a host that renders apps:
   their own; a list that cannot be read leaves the pages last listed and never
   fails the connection.
 - `uiResources` is the listed `ui://` resources by URI, with their checked
-  `_meta.ui` (`csp`, `permissions`, `domain`, `prefersBorder`).
+  `_meta.ui` (`csp`, `permissions`, `domain`, `prefersBorder`; other keys as sent).
 - `readUiResource(uri, { signal })` reads one that a tool names or the server
   listed, and refuses any other URI as `undeclared`.
 - `includeRaw: true` on `call()` and `tasks.result()` returns the MCP result as
