@@ -1,3 +1,8 @@
+## @noetic-tools/core-v5.22.0-next.35 (2026-12-22)
+
+* feat(core): let a call step run a plain server's tool by its own name (#210) ([ff07f54](https://github.com/mattapperson/noetic/commit/ff07f54)), closes [#210](https://github.com/mattapperson/noetic/issues/210)
+* feat(mcp): support hosts that render MCP Apps (#209) ([a578214](https://github.com/mattapperson/noetic/commit/a578214)), closes [#209](https://github.com/mattapperson/noetic/issues/209)
+
 ## @noetic-tools/core-v5.22.0-next.34 (2026-12-22)
 
 * feat(core): let a caller poll or cancel a durable channel ask (#204) ([148d394](https://github.com/mattapperson/noetic/commit/148d394)), closes [#204](https://github.com/mattapperson/noetic/issues/204)
