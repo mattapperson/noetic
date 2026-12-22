@@ -68,8 +68,8 @@ interface SessionStoreHost {
   connections(): ConnectionGate;
   wake(opts: { threadId: string; options?: ExecuteOptions }): Promise<string[]>;
   now(): number;
-  /** Whether a call the execution holds was answered. */
-  answered(executionId: string): Promise<boolean>;
+  /** Whether a decision landed since a run last took the execution up. */
+  hasAnswer(executionId: string): Promise<boolean>;
 }
 
 export class SessionStoreOps {
@@ -124,7 +124,7 @@ export class SessionStoreOps {
     if (!turn.parked) {
       return this.isBackingOff(this.cuts?.markOf(threadId, turn), now);
     }
-    return !isParkDue(turn, now) && !(await this.#host.answered(turn.executionId));
+    return !isParkDue(turn, now) && !(await this.isAnswered(turn));
   }
 
   private isBackingOff(cut: StoredTurn['cut'], now: number): boolean {
@@ -292,7 +292,7 @@ export class SessionStoreOps {
     // deadline at all (it waits for an answer, not for a time), and one that
     // failed or was cancelled here: only a turn cut off by a crash resumes unasked.
     const routine = !scope?.threadId;
-    if (routine && !cancelled && this.waitToWake(id, turn, cut, now, scope?.options)) {
+    if (routine && !cancelled && (await this.waitToWake(id, turn, cut, now, scope?.options))) {
       return false;
     }
     return this.queueWake({
@@ -376,15 +376,23 @@ export class SessionStoreOps {
     return true;
   }
 
-  private waitToWake(
+  /**
+   * Whether a parked turn has an answer to act on. The answer itself counts, not only its
+   * mark on the turn: a process can die after it stored the one and before the other.
+   */
+  async isAnswered(turn: StoredTurnRecord): Promise<boolean> {
+    return turn.answerReady === true || (await this.#host.hasAnswer(turn.executionId));
+  }
+
+  private async waitToWake(
     id: string,
     turn: StoredTurnRecord,
     cut: StoredTurn['cut'],
     now: number,
     options?: ExecuteOptions,
-  ): boolean {
+  ): Promise<boolean> {
     if (turn.parked) {
-      if (isParkDue(turn, now)) {
+      if (isParkDue(turn, now) || (await this.isAnswered(turn))) {
         return false;
       }
       // A parked turn found in storage, as at boot, is watched from this host.

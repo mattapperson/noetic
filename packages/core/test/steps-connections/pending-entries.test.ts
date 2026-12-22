@@ -5,9 +5,10 @@
 
 import { describe, expect, it } from 'bun:test';
 import assert from 'node:assert';
-import type { Determinism } from '@noetic-tools/types';
+import type { ContextData, Determinism } from '@noetic-tools/types';
 import { isNoeticError } from '@noetic-tools/types';
-import { step } from '../../src/builders/step-builders';
+import { runCode, step } from '../../src/builders/step-builders';
+import { createInMemoryConnection } from '../../src/connections/in-memory-connection';
 import type { ConnectionScope } from '../../src/connections/registry-types';
 import { AgentHarness } from '../../src/harness/agent-harness';
 import type { PendingEntry, StepConnection } from '../../src/interpreter/connection-steps';
@@ -440,5 +441,69 @@ describe('clearPendingEntries', () => {
     expect(await storage.get('execution:run-1:ledger')).toEqual({
       kept: true,
     });
+  });
+});
+
+describe('a pending record that cannot be read', () => {
+  it('fails only the step where no lease lets the turn be cut, so a retry can help', async () => {
+    const base = createInMemoryStorage();
+    let isDown = true;
+    const app = createInMemoryConnection({
+      operations: {
+        'app.look': {
+          effects: false,
+          run: () => 'seen',
+        },
+      },
+    });
+    const harness = new AgentHarness({
+      name: 'unleased',
+      params: {},
+      connections: {
+        app,
+      },
+      agentGraph: [
+        step.call<ContextData, string>({
+          id: 'look',
+          connection: 'app',
+          op: 'app.look',
+          args: {},
+          execution: {
+            retry: {
+              maxAttempts: 2,
+              backoff: 'fixed',
+              initialDelay: 1,
+            },
+          },
+        }),
+        runCode<ContextData, unknown, string>({
+          id: 'say',
+          execute: async (output) => String(output),
+        }),
+      ],
+      environment: {
+        storage: {
+          adapter: {
+            ...base,
+            get: async (key) => {
+              if (isDown && key.includes(':pending:')) {
+                isDown = false;
+                throw new Error('storage failed');
+              }
+              return base.get(key);
+            },
+          },
+        },
+      },
+    });
+    await harness.execute('go', {
+      threadId: 't',
+    });
+    const { text } = await harness.getAgentResponse({
+      threadId: 't',
+    });
+    expect(isDown).toBe(false);
+    expect(text).toBe('seen');
+    await harness.close();
   });
 });

@@ -15,13 +15,18 @@ import { getContextChannelStore, isContextImpl } from './typeguards';
 export type PathDependsOn = ReadonlyArray<ReadonlyArray<number> | undefined> | undefined;
 
 /**
- * A path's place in the execution path. Paths with dependencies have unique ids,
- * so they are keyed by id and a resumed run finds them in whatever order they
- * are listed; other paths are keyed by position. Characters that delimit an
- * execution path are escaped.
+ * Each path's place in the execution path: its id, so a resumed run finds it in whatever
+ * order the paths are listed and whatever else was added. Paths that share an id are told
+ * apart by their order: `[a]`, `[a,2]`. Characters that delimit a place are escaped.
  */
-export function pathSegment(id: string, index: number, dependsOn: PathDependsOn): string {
-  return dependsOn ? `[${id.replace(/[%/[\]]/g, encodeURIComponent)}]` : `[${index}]`;
+export function pathSegments(ids: ReadonlyArray<string>): string[] {
+  const seen = new Map<string, number>();
+  return ids.map((id) => {
+    const count = (seen.get(id) ?? 0) + 1;
+    seen.set(id, count);
+    const name = id.replace(/[%/,[\]]/g, encodeURIComponent);
+    return count === 1 ? `[${name}]` : `[${name},${count}]`;
+  });
 }
 
 /** Whether path `index` waits, at any distance, for path `on`. */
@@ -61,8 +66,11 @@ function openPathSpan(
   return span;
 }
 
-/** One child context per path, each with its own span, state and place in the execution path. */
-export function createChildContexts({
+/**
+ * Makes the child context of the path at an index, with its own span, state and place in the
+ * execution path. A path that runs again gets a new one.
+ */
+export function childContextFactory({
   ctx,
   paths,
   segments,
@@ -77,13 +85,14 @@ export function createChildContexts({
   segments: ReadonlyArray<string>;
   stepId: string;
   dependsOn: PathDependsOn;
-}): ContextImpl[] {
+}): (index: number, previous?: ContextImpl) => ContextImpl {
   const threadId = isContextImpl(ctx) ? ctx.threadId : crypto.randomUUID();
   const resourceId = isContextImpl(ctx) ? ctx.resourceId : undefined;
   const channelStore = getContextChannelStore(ctx);
   const parentLedger = isContextImpl(ctx) ? ctx.ledger : undefined;
 
-  return paths.map((path, index) => {
+  return (index, previous) => {
+    const path = paths[index];
     const segment = segments[index];
     return new ContextImpl({
       harness: ctx.harness,
@@ -119,13 +128,14 @@ export function createChildContexts({
       unifiedTools: ctx.unifiedTools,
       ...(isContextImpl(ctx) && ctx.cassetteTurn
         ? {
-            id: ctx.cassetteTurn.idFactory('fork', `${ctx.currentPath()}${segment}`),
+            id:
+              previous?.id ?? ctx.cassetteTurn.idFactory('fork', `${ctx.currentPath()}${segment}`),
             cassetteTurn: ctx.cassetteTurn,
             cassetteCollector: ctx.cassetteCollector,
           }
         : {}),
     });
-  });
+  };
 }
 
 /**
@@ -136,12 +146,19 @@ export function createChildContexts({
 export function tracePaths(
   ctx: Context,
   executeStep: ExecuteStepFn,
-  childContexts: ContextImpl[],
+  childContexts: ReadonlyArray<ContextImpl>,
 ): {
   executeStep: ExecuteStepFn;
+  /** Ends the span of one path's context, if the path never started in it. */
+  closeIfUnstarted(child: ContextImpl): Promise<void>;
   closeUnstarted(): Promise<void>;
 } {
-  const unstarted = new Set<Context>(childContexts);
+  const started = new WeakSet<Context>();
+  const closeIfUnstarted = async (child: ContextImpl): Promise<void> => {
+    if (!started.has(child)) {
+      await closeUnstartedSpan(ctx, child.span);
+    }
+  };
   return {
     executeStep: <TContext, I, O>(
       step: Step<TContext, I, O>,
@@ -149,16 +166,17 @@ export function tracePaths(
       childCtx: Context<TContext>,
     ): Promise<O> => {
       const child = frameworkCast<Context>(childCtx);
-      if (!unstarted.delete(child)) {
+      if (started.has(child) || !childContexts.some((path) => path === child)) {
         return executeStep<TContext, I, O>(step, input, childCtx);
       }
+      started.add(child);
       return traceChild(ctx, child.span, () => executeStep<TContext, I, O>(step, input, childCtx));
     },
+    closeIfUnstarted,
     async closeUnstarted() {
-      for (const child of unstarted) {
-        await closeUnstartedSpan(ctx, child.span);
+      for (const child of childContexts) {
+        await closeIfUnstarted(child);
       }
-      unstarted.clear();
     },
   };
 }

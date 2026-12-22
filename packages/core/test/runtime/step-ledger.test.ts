@@ -732,6 +732,132 @@ describe('step ledger retention config', () => {
   });
 });
 
+describe('the result of a path of an open graph', () => {
+  const PLACE = '/tasks#0[agent]';
+
+  function ledgerKeeping(retention?: StepLedgerRetention): StepLedger {
+    const ledger = new StepLedger({
+      executionId: 'graph',
+      retention: resolveStepLedgerRetention(retention),
+      store: createStepLedgerStore({
+        storage: createInMemoryStorage(),
+      }),
+    });
+    ledger.keepResultsOf([
+      PLACE,
+    ]);
+    return ledger;
+  }
+
+  it('is not taken for lost when a record of one of its model rounds is', async () => {
+    const ledger = ledgerKeeping();
+    const round = {
+      ...entryOfBytes(`${PLACE}/agent#0/round#1`, 200 * 1024),
+      stepId: 'agent',
+    };
+    expect(await ledger.record(round)).toBe(false);
+    expect(ledger.stats.droppedOversize).toBe(1);
+    expect(await ledger.record(entryAt(`${PLACE}/agent#0`, 'agent', 'ok'))).toBe(true);
+    expect(ledger.takeLostResult(PLACE)).toBeUndefined();
+  });
+
+  it('is no longer lost once a later run of the path has stored one', async () => {
+    const ledger = ledgerKeeping();
+    const odd = {
+      ...entryAt(`${PLACE}/agent#0`, 'agent', ''),
+      output: 1n,
+    };
+    expect(await ledger.record(odd)).toBe(false);
+    expect(await ledger.record(entryAt(`${PLACE}/agent#1`, 'agent', 'ok'))).toBe(true);
+    expect(ledger.takeLostResult(PLACE)).toBeUndefined();
+  });
+
+  it('leaves nothing behind of a first write that landed though it failed', async () => {
+    const storage = createInMemoryStorage();
+    const { set } = storage;
+    let failures = 0;
+    storage.set = async (key, value) => {
+      await set.call(storage, key, value);
+      if (key.startsWith(stepLedgerPrefix('graph')) && failures === 0) {
+        failures += 1;
+        throw new Error('no answer');
+      }
+    };
+    const store = createStepLedgerStore({
+      storage,
+    });
+    const ledger = new StepLedger({
+      executionId: 'graph',
+      store,
+    });
+    ledger.keepResultsOf([
+      PLACE,
+    ]);
+    const round = entryAt(`${PLACE}/agent#0/round#0`, 'agent', 'x');
+    expect(await ledger.record(round)).toBe(true);
+    expect(failures).toBe(1);
+    await ledger.drop(round.path);
+    expect((await store.load('graph')).entries.size).toBe(0);
+  });
+
+  it('is not lost, but the turn, once another harness took the turn', async () => {
+    const storage = createInMemoryStorage();
+    storage.set = async () => {
+      throw new Error('no answer');
+    };
+    const ledger = new StepLedger({
+      executionId: 'graph',
+      store: createStepLedgerStore({
+        storage,
+      }),
+    });
+    ledger.keepResultsOf([
+      PLACE,
+    ]);
+    const lost = new NoeticErrorImpl({
+      kind: 'lease_lost',
+      executionId: 'graph',
+      term: 1,
+      reason: 'replaced',
+    });
+    let checks = 0;
+    ledger.fence({
+      term: 1,
+      assert: () => {},
+      // Held as the write begins, and gone once it has failed.
+      verify: async () => {
+        checks += 1;
+        if (checks > 1) {
+          throw lost;
+        }
+      },
+      lose: () => lost,
+    });
+    for (const path of [
+      `${PLACE}/agent#0/round#0`,
+      `${PLACE}/agent#0`,
+    ]) {
+      checks = 0;
+      const error = await ledger.record(entryAt(path, 'agent', 'x')).catch((thrown) => thrown);
+      expect(error).toBe(lost);
+      expect(ledger.takeLostResult(PLACE)).toBeUndefined();
+    }
+  });
+
+  it('leaves the entry cap to the steps within the path', async () => {
+    const ledger = ledgerKeeping({
+      maxEntries: 1,
+    });
+    expect(await ledger.record(entryAt('/before#0', 'before', 'x'))).toBe(true);
+    expect(
+      await ledger.record({
+        ...entryAt(`${PLACE}/agent#0/round#0`, 'agent', 'x'),
+      }),
+    ).toBe(false);
+    expect(await ledger.record(entryAt(`${PLACE}/agent#0`, 'agent', 'ok'))).toBe(true);
+  });
+});
+
 describe('step ledger retention through the harness', () => {
   it('resumes over a bounded head: recorded steps replay, the rest re-run', async () => {
     const storage = createInMemoryStorage();

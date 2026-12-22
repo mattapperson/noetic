@@ -26,6 +26,7 @@ import { ConnectionUnsatisfiedError, TriggerObservationSchema } from '@noetic-to
 import { z } from 'zod';
 import type { CompiledExpression } from '../expression/jsonata';
 import { compileExpression, compute, computeMaybe, passes } from '../expression/jsonata';
+import { backoffMs } from '../util/backoff';
 import { invalidConnectionError, unknownConnectionError } from './errors';
 import { Observer } from './observation';
 import {
@@ -198,10 +199,6 @@ function isData(trigger: ConnectionTrigger): boolean {
 /** Whether a trigger names its connection or its event by pattern. */
 function isWild(trigger: ConnectionTrigger): boolean {
   return isPattern(trigger.connection) || isPattern(trigger.event);
-}
-
-function defaultDelay(attempt: number): number {
-  return Math.min(3e4, 1e3 * 2 ** attempt);
 }
 
 function naturalThread(event: ConnectionEvent, field: string | undefined): string | undefined {
@@ -1249,7 +1246,7 @@ export class TriggerRunner {
       if (signal.aborted) {
         return;
       }
-      await wait((this.options.relistenDelayMs ?? defaultDelay)(attempt), signal);
+      await wait((this.options.relistenDelayMs ?? backoffMs)(attempt), signal);
       attempt += 1;
     }
   }
@@ -1519,7 +1516,7 @@ export class TriggerRunner {
         }
         return;
       }
-      await wait((this.options.redeliverDelayMs ?? defaultDelay)(attempt - 1), signal);
+      await wait((this.options.redeliverDelayMs ?? backoffMs)(attempt - 1), signal);
     }
   }
 

@@ -27,6 +27,7 @@ One entry per successfully completed step:
 ```typescript
 interface StepLedgerEntry {
   path: string;          // ledger key — the execution path, or `key:<replayKey>`
+  positions?: string[];  // on a `key:` entry, the execution paths of the steps that share it
   stepId: string;
   kind: string;          // Step['kind'], or 'callModel:round' for a model-loop round
   output: unknown;       // replayed verbatim
@@ -65,7 +66,7 @@ Paths form a tree: each lane holds the counters for the steps dispatched beneath
 
 **Determinism.** A path depends only on the parent's path, the step id, and the dispatch ordinal, never on settle order:
 
-- An `inParallel` path's segment is `[<index>]`, its index in the `paths` array at dispatch. When any path declares `dependsOn`, every path's segment is `[<path id>]` instead: ids are then unique, and a path is found again whatever order the paths are listed in. `%`, `/`, `[` and `]` in an id are percent-encoded.
+- An `inParallel` path's segment is `[<path id>]`, so a path is found again whatever order the paths are listed in and whatever else the flow has gained. Paths that share an id are told apart by their order: `[a]`, `[a,2]`. `%`, `/`, `,`, `[` and `]` in an id are percent-encoded.
 - Concurrent calls with different step ids under one parent always get distinct, stable paths (`/left#0`, `/right#0`).
 - Concurrent calls with the same step id under one parent are numbered in dispatch order (`/worker#0`, `/worker#1`). That is stable across a resume only when dispatch order is; when it is not, give the step a `replayKey`.
 
@@ -110,7 +111,7 @@ JSON workflow nodes accept the same `execution` setting. The hydrator turns the 
 
 ### Failed parallel paths
 
-A `settle` step takes a path's failure as its result. If the turn parks or its process ends before the step completes, running the failed path once more could repeat its side effects and give the step a different answer. So the failure is recorded when it happens, at `<path>/!rejected` with kind `inParallel:rejected` and the hash of the path's input. A resumed run that takes the entry fails the path with the recorded error, without running it, and skips the paths that depend on it as before.
+A `settle` step takes a path's failure as its result. If the turn parks or its process ends before the step completes, running the failed path once more could repeat its side effects and give the step a different answer. So the failure is recorded when it happens, at `<path>/!rejected` with kind `inParallel:rejected` and the hash of the path's input. A resumed run that takes the entry fails the path with the recorded error, without running it, and skips the paths that depend on it as before. With `onFailure: 'hold'` the path's own record says where it stands instead (`03-control-flow` § Open Graphs): a resumed run finds it held, completed by a decision, or set to run again. The error in it is recorded the same way. One that holds a live object, such as `model_parse_error`, still holds the path: after a `deny` the merge gets a `step_failed` whose `cause` has the error's message, and its kind as `name`.
 
 - The recorded error keeps its `NoeticError` kind and fields. An `Error` inside it comes back with its name, message and cause.
 - Like any entry, the record carries the connections and lasting effects of the steps beneath the path, so a replaced connection discards it (`35-connections` § Durability).
@@ -215,7 +216,7 @@ Session totals add each turn's increase in usage rather than its context's total
 
 - A steer (`08-runtime` § Steers) sent while a turn runs is kept in the record until the turn ends. The next turn to start — a resumed one included — puts kept steers back in the queue. A steer whose items are already in the conversation, because a replayed round or step applied it, is taken off the queue without being applied again; a text steer's item id is `steer-<messageId>` for this check. When a turn ends, the record keeps only the steers still queued, and a turn that takes a kept steer as its input drops it from the record. A steer rewritten by an `onSteer` or `onItemAppend` layer has new item ids, so after a crash it can be applied twice.
 - A host resuming a turn after its sending connections are gone can pass `keptSteers: 'drop'` through `execute()`, `wake({ options })` or `turnOptions`. The turn clears those steers in the write that records its start, using the lease's term when held. Once the write succeeds, it emits `{name}:steer_dropped` with `{ messageId, reason: 'kept_steers' }` for each removed steer that was absent from the saved conversation. Steers already recorded can still be replayed. Ordinary queued messages, messages still in the live queue, and messages this harness saved for a parked turn stay eligible for delivery. Use the default `'apply'` when retrying a turn whose sending connections are still live. A steer waking a parked turn supplies the wake options. An automatic wake in the same harness carries forward the parked turn's options.
-- `getStoredThread(threadId)` (`08-runtime` § AgentHarness) answers what the record holds without the host reading it: `undefined` when the thread has no record, otherwise `{ threadId, hasHistory, turn? }`, `turn` the stored turn as `turnOptions` sees it. A host that keeps its own copy of the conversation seeds history (`seedSessionHistory`) only when the thread has none stored.
+- `getStoredThread(threadId)` (`08-runtime` § AgentHarness) answers what the record holds without the host reading it: `undefined` when the thread has no record, otherwise `{ threadId, hasHistory, turn?, paths? }`, `turn` the stored turn as `turnOptions` sees it and `paths` those of its open graphs. A host that keeps its own copy of the conversation seeds history (`seedSessionHistory`) only when the thread has none stored.
 
 Resuming a turn therefore requires the host to pass stable `messageId`s to `execute()`.
 
@@ -254,9 +255,11 @@ new AgentHarness({ /* … */ environment: { storage: { adapter, stepLedgerRetent
 2. **Live entries.** Once `maxEntries` are live, nothing more is recorded. A resume walks the run from the top, so the head of the ledger is what it reads first: keeping the head and dropping what follows keeps every replayed value consistent with the ones before it.
 3. **Pruning.** When a step records, every entry beneath it is deleted: a resumed run replays the parent without descending, so they will never be read. The live count therefore tracks the open part of the run — the in-flight frontier and the finished siblings along it — rather than its length, and a parent may always record, since it frees its children.
 
+**Results of an open graph's paths.** The record of a path of an open graph says that it is done (`03-control-flow` § Open Graphs), so its result has to be there for as long as the graph is. Such a result is recorded whatever its size, and takes no room under `maxEntries`. When storage refuses it twice, or JSON cannot carry it, the path is held in place of done, and a person can complete it with an `output` that fits. An entry from further within the path, a step's or a model round's, that storage refuses twice holds the path as well, before anything after it runs: cutting the turn would only run the step again, to be refused again. Whatever else ran in the path ends as it does when a sibling fails. (The exception is a tool call that an ACP step with a `replayKey` serves its agent: that still stops the turn.) What a step with a named context gave, in such a path, is recorded whatever the caps too, since the path's result cannot be recorded without it; under `maxEntries` it does take room. Three things still have a done path run again: a path whose step is not recorded, or in which a step that uses a named context is not (`durable: false`, or a `replayKey` that throws), which has no result on record; a change to whether the path declares `dependsOn`, which changes its input and with it the replay key; and a connection whose earlier use cannot be replayed, which discards what the run recorded since (`35-connections` § Durability).
+
 A pruned entry leaves a trail mark: its path, step id, kind, time, term, holder, flow version and receipt, without its output or items (`23-durable-execution` § The trail). Marks are never read on resume and do not count toward `maxEntries`.
 
-Every degradation reduces to one thing: a step with no entry re-runs. That costs work and repeats the step's effects, but never replays a value that disagrees with the recorded run. Retention is observable — `StepLedger.stats` counts what was recorded, dropped (oversize, unserialisable, full), and pruned — and the first drop of each kind warns.
+Every degradation reduces to one thing: a step with no entry re-runs. That costs work and repeats the step's effects, but never replays a value that disagrees with the recorded run. Retention is observable — `StepLedger.stats` counts what was recorded, dropped (oversize, unserialisable, full), and pruned — and the first drop of each kind warns. The result of a path of an open graph is the exception: when it cannot be stored, the path is held with the reason, and no drop is counted.
 
 ## Clearing a ledger
 

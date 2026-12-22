@@ -13,8 +13,8 @@ import {
 import { ContextImpl } from '../runtime/context-impl';
 import { StepIntent } from '../runtime/durable/step-intent';
 import { commandLaunchers } from '../util/workflow-command';
-import { pendingEntryKey, runRootOf } from './connection-steps';
-import type { StepKindScope } from './step-scope';
+import { keepPosition, pendingEntryKey, positionOfKeyed, runRootOf } from './connection-steps';
+import type { RecordedCleanup, StepKindScope } from './step-scope';
 
 interface StepLaunchOptions<TContext> {
   scope: StepKindScope<TContext>;
@@ -49,6 +49,16 @@ function launchIntent<TContext>({
   );
 }
 
+function causeOf(cause: unknown): {
+  cause?: Error;
+} {
+  return cause === undefined
+    ? {}
+    : {
+        cause: cause instanceof Error ? cause : new Error(String(cause)),
+      };
+}
+
 /** Keep a dispatch until its result lands. A refusal disarms the intent. */
 export function stepLaunch<TContext>(opts: StepLaunchOptions<TContext>) {
   const { scope, stepId, slot, external } = opts;
@@ -59,17 +69,24 @@ export function stepLaunch<TContext>(opts: StepLaunchOptions<TContext>) {
     new NoeticErrorImpl({
       kind: 'subprocess_outcome_unknown',
       stepId,
-      ...(cause === undefined
-        ? {}
-        : {
-            cause: cause instanceof Error ? cause : new Error(String(cause)),
-          }),
+      ...causeOf(cause),
     });
   let checked = false;
   let sent = false;
   let cleanup = false;
+  let isOver = false;
+  const intent = {
+    kind: slot,
+    stepId,
+    position:
+      scope.ledgerKey === undefined
+        ? undefined
+        : positionOfKeyed(frameworkCast<Context>(ctx), scope.ledgerKey),
+  };
   async function check(): Promise<void> {
-    if (!checked && pending && (await pending.read()) !== null) {
+    const left = checked ? null : ((await pending?.read()) ?? null);
+    if (pending && left !== null) {
+      await keepPosition(pending, left, intent.position);
       throw unknown();
     }
     checked = true;
@@ -88,10 +105,7 @@ export function stepLaunch<TContext>(opts: StepLaunchOptions<TContext>) {
         throw unknown();
       }
       await check();
-      await saved?.write({
-        kind: slot,
-        stepId,
-      });
+      await saved?.write(intent);
       if (ctx.aborted) {
         await saved?.clear();
         throw new NoeticErrorImpl({
@@ -100,13 +114,10 @@ export function stepLaunch<TContext>(opts: StepLaunchOptions<TContext>) {
         });
       }
       sent = true;
+      isOver = false;
       if (saved && !cleanup) {
         cleanup = true;
-        scope.onRecorded(async (stored) => {
-          if (stored) {
-            await saved.clear().catch(() => undefined);
-          }
-        });
+        scope.onRecorded(releaseIntent(saved, intent, () => isOver));
       }
       try {
         const spawned = await spawn();
@@ -114,6 +125,7 @@ export function stepLaunch<TContext>(opts: StepLaunchOptions<TContext>) {
           ...spawned,
           settled: spawned.settled.then(
             (handle) => {
+              isOver = true;
               if (slot === 'command' && exitedWithFailure(handle)) {
                 sent = false;
               }
@@ -139,6 +151,27 @@ export function stepLaunch<TContext>(opts: StepLaunchOptions<TContext>) {
 /** A command that ran to a failing exit code: its outcome is known, so it may run again. */
 function exitedWithFailure(handle: SubprocessHandle): boolean {
   return handle.status === 'failed' && typeof handle.metadata?.exitCode === 'number';
+}
+
+/**
+ * Clears the intent once the step's result is stored. When what was launched has ended and
+ * the step failed, says so in it; unwritten, the outcome only counts as unknown.
+ */
+function releaseIntent(saved: StepIntent, intent: object, isOver: () => boolean): RecordedCleanup {
+  return async (stored, failed) => {
+    if (stored) {
+      await saved.clear().catch(() => undefined);
+      return;
+    }
+    if (failed && isOver()) {
+      await saved
+        .write({
+          ...intent,
+          failed: true,
+        })
+        .catch(() => undefined);
+    }
+  };
 }
 
 function refusedLaunch(error: unknown): boolean {

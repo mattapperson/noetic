@@ -366,6 +366,9 @@ inParallel<I, O>({ id, mode: 'settle', paths, merge: (results: SettleResult[]) =
 
 // Dependencies ('all' and 'settle', array form): d starts when c completes, not when a and e do
 inParallel<I, O>({ id, mode: 'settle', paths: [a, c, e, { step: d, dependsOn: ['c'] }], merge })
+
+// Open graph ('settle' only): a failed path is held for a decision, its dependents stay blocked
+inParallel<I, O>({ id, mode: 'settle', onFailure: 'hold', paths, merge })
 ```
 
 Option types are exported for building options apart from the call:
@@ -379,7 +382,17 @@ type MergeFn<TContext = ContextData, O = unknown, R = O> = (results: R[], ctx: C
 // ConditionalOpts<TContext, I, O>: { id, route }
 ```
 
+**Path ids.** `{ id, step }` in `paths` (type `NamedPath`; `id` also on `{ step, dependsOn }`) gives the path an id that stays when its step is renamed or gets others beside it: results, `dependsOn`, decisions and resume go by it. It runs as a `sequence` with that id, also for one step. Without it the id is the step's, or an array's step ids joined by ` > `. Give ids before the graph first runs. In JSON it is the node's `id`.
+
 **Path dependencies.** A path with `dependsOn` takes `DependentPathInput<I, O>` = `{ input, outputs }`, with `outputs` keyed by dependency id (its item log does not include the dependencies' items; layer state they returned is there). In `settle`, a failed path skips its dependents only, transitively: `SettleResult` is `{ stepId, status: 'fulfilled' | 'rejected' | 'skipped', value?, error?, failedDependency? }`, `failedDependency` being the path that failed. In `all`, failure stays fail-fast. A cycle, self-reference, unknown id, repeated path id, or `dependsOn` in `race` throws `INVALID_PATH_DEPENDENCY` at build time. `concurrency` counts running paths only. On resume, completed paths replay by id and a failed `settle` path stays failed.
+
+**Open graphs.** With `onFailure: 'hold'` a failed path is a held call (`reason: 'path'`, `name` its id, `path: ParallelPath`) in `pending()`, `onHeld` and `tool_call_held`; a turn with only held paths and waits left parks. Settle a path from any process with `execute({ type: 'noetic:decision', callId, argsHash?, output } | { …, action }, { threadId })`, `callId` being the path's `callId` or its id when no other open path has it:
+
+- held: `output` completes it, `allow` runs it again from its last recorded step (after an `*_outcome_unknown` error it says that effect may be repeated), `deny` leaves it `rejected` and skips its dependents.
+- waiting to start: `output` completes it unrun, `deny` withdraws it (`skipped` with no `failedDependency`; its dependents name it). `allow` is refused.
+- running: `output` is kept in case it fails. `allow` and `deny` are refused. Ended: all refused. `guide` never fits. Refusals are `hold_refused`; the same decision again is a no-op.
+
+`(await harness.getStoredThread(threadId))?.paths` is `ParallelPath[]` while the graph is open: `{ id, callId, parallel, dependsOn, status: 'pending' | 'running' | 'held' | 'blocked' | 'done' | 'failed' | 'withdrawn' | 'skipped', blockedBy?, error?: { kind, message } }`. Outputs given by hand are not checked against the path's type. A path that depends on work outside the graph checks for it and throws until it is done; the host then sends `allow`.
 
 **Paths run concurrently -- the one exception to array order.** Every other array of steps in Noetic (`loop`'s `steps`, a JSON `sequence`) runs one step at a time, in order, each on the previous step's output. `inParallel` starts all its paths together (up to `concurrency`), and every path gets the same input. Steps *inside* one path still run in order.
 
@@ -2191,7 +2204,7 @@ A `callModel` step's tool loop records each finished round (`<path>/round#n`): a
 
 ```typescript
 interface StepLedgerRetention {
-  maxEntryBytes?: number; // default 128 * 1024 — larger output+items are NOT recorded
+  maxEntryBytes?: number; // default 128 * 1024 — larger output+items are NOT recorded (an open graph's path results, and what named-context steps in its paths gave, always are)
   maxEntries?: number;    // default 1e3 live entries — past this nothing more is recorded
 }
 
@@ -2247,7 +2260,7 @@ interface StorageAdapter {
 // HarnessResponse.cut?: { reason: 'lease_lost' | 'ledger_write_failed'; attempt?: number; wakeAt: number } — event `{name}:turn_cut`
 ```
 
-On storage with `swap` (`createFileStorage`, `createSqliteStorage`, `createInMemoryStorage({ swap: true })`), each `harness.execute()` turn takes its thread's lease: one harness writes a turn, a replaced harness stops with `lease_lost`, and a failed ledger write stops the turn with `ledger_write_failed`. A failed write **cuts** the turn rather than failing it: the response resolves with `cut`, the turn stays on record, and a routine `wake()` runs it again after a back-off (1 s doubling, at most 60 s), failing it only after `cut.attempts`. A `lease_lost` while the other holder still runs the turn is a cut too (no `attempt`, `wakeAt` = its lease end); once that holder finished it, the response rejects as before. A host with a stable single-instance identity (a Durable Object) passes it as `holder`, so it takes its own leases over at once after a restart.
+On storage with `swap` (`createFileStorage`, `createSqliteStorage`, `createInMemoryStorage({ swap: true })`), each `harness.execute()` turn takes its thread's lease: one harness writes a turn, a replaced harness stops with `lease_lost`, and a failed ledger write stops the turn with `ledger_write_failed` (within a path of an open graph, one that storage refuses twice holds the path instead). A failed write **cuts** the turn rather than failing it: the response resolves with `cut`, the turn stays on record, and a routine `wake()` runs it again after a back-off (1 s doubling, at most 60 s), failing it only after `cut.attempts`. A `lease_lost` while the other holder still runs the turn is a cut too (no `attempt`, `wakeAt` = its lease end); once that holder finished it, the response rejects as before. A host with a stable single-instance identity (a Durable Object) passes it as `holder`, so it takes its own leases over at once after a restart.
 
 ### Flow versions and the trail
 
@@ -2275,7 +2288,7 @@ harness.forget(scope: { threadId } | { executionId }, options?: { keepTrail?: bo
 // ForgetReport: { threadId?, executionIds: string[], spend: SpendSettlement[] }
 harness.listStoredThreads(options?: { prefix?: string }): Promise<string[]>;
 harness.getStoredThread(threadId: string): Promise<StoredThread | undefined>;
-// StoredThread: { threadId, hasHistory, turn?: StoredTurn } — decide whether to seedSessionHistory without reading keys
+// StoredThread: { threadId, hasHistory, turn?: StoredTurn, paths?: ParallelPath[] } — decide whether to seedSessionHistory without reading keys
 harness.listStoredExecutions(options?: { prefix?: string }): Promise<StoredExecution[]>;
 // StoredExecution: { executionId, parts: ExecutionPart[], resumable }  — parts: snapshot|ledger|trail|held|intent|pending|child|flow|other
 ```
@@ -2294,7 +2307,7 @@ harness.execute({ type: 'noetic:decision', callId, argsHash?, output }, { thread
 // a function_call_output item naming a held call is refused (hold_refused): use the { callId, output } decision
 // output must be a JSON value. Add executionId to answer a call held by a run you started yourself
 // (parseAndRunWorkflow), which has no thread. Several decisions in one list: all read first, then taken in order.
-// HeldCall: { callId, name, args, argsHash, reason: 'approval' | 'result' | 'outcome' | 'question', dueAt?, onDue?, request?, question?: { message, schema?, url? } }  — a question takes { output } (checked against schema) or deny (declined)
+// HeldCall: { callId, name, args, argsHash, reason: 'approval' | 'result' | 'outcome' | 'question' | 'path', dueAt?, onDue?, request?, question?: { message, schema?, url? } }  — a question takes { output } (checked against schema) or deny (declined); a path (path: ParallelPath) takes { output }, allow (again) or deny
 
 // Showing a person: the approver decides, onHeld shows what it held. Once per question per process.
 new AgentHarness({
@@ -3061,7 +3074,7 @@ const step = hydrateWorkflow(doc, ctx);
 
 A `callModel` node opts into a generative-UI codec with `output: { codec: 'openui', library: '<ref>' }`; the hydrator resolves `<ref>` from `ctx.uiLibraries` to a live `OutputCodec` and throws `UNKNOWN_UI_LIBRARY_REFERENCE` if it is unregistered. See [Generative UI](#generative-ui-openui).
 
-**`inParallel` path dependencies.** A node in the `paths` of an `all` or `settle` `inParallel` may carry `"dependsOn": ["<path id>", ...]`. Its input is then the JSON text `{ "input", "outputs" }`. `"merge": "results"` gives a JSON array in path order: outputs in `all`, `{ stepId, status, value?, error?: { kind, message }, failedDependency? }` in `settle`. Bad or misplaced `dependsOn` fails with `WORKFLOW_VALIDATION_FAILED`.
+**`inParallel` path dependencies.** A node in the `paths` of an `all` or `settle` `inParallel` may carry `"dependsOn": ["<path id>", ...]`. Its input is then the JSON text `{ "input", "outputs" }`. `"merge": "results"` gives a JSON array in path order: outputs in `all`, `{ stepId, status, value?, error?: { kind, message }, failedDependency? }` in `settle`. Bad or misplaced `dependsOn` fails with `WORKFLOW_VALIDATION_FAILED`. `"onFailure": "hold"` (`settle` only) keeps the graph open as above; an `output` given by a decision becomes text.
 
 ```json
 { "kind": "inParallel", "id": "tasks", "mode": "settle", "merge": "results", "paths": [
@@ -3289,7 +3302,7 @@ callModel({ id: 'turn', model, instructions, tools: [connectionTools(app, { ops:
 
 - `connection(name, profile?, { from?, fresh?: 'run' | 'path', setup?, extensions? })`. `setup` without `fresh` throws `CONNECTION_INVALID`.
 - `step.call({ id, connection, op, args? })` — `connection` is a handle or a harness connection name; `op` is a profile operation (`'ui.tap'`) or a plain server's tool name (`'create_issue'`); a malformed name is `CONNECTION_INVALID`. The JSON by-name shorthand (`{ "ui.tap": … }`) needs a dot; write other names as a `call` node. `args` is a value or `(input, ctx) => value`. Long upstream operations (SEP-2663 tasks) are awaited.
-- `step.wait({ id, connection, event, filter?, around?, timeoutMs })` — `timeoutMs` must be positive. `around` is a step or an array of steps (runs in sequence — there is no `step.sequence`).
+- `step.wait({ id, connection, event, filter?, around?, timeoutMs? })` — `timeoutMs` must be positive; without one the step waits until the event comes (parked with no wake time on a `replay: 'durable'` event, holding the process on any other). `around` is a step or an array of steps (runs in sequence — there is no `step.sequence`).
 - Values: locators (`'button "Pay"'`, resolved to exactly one element or refused `ambiguous`), refs (`Ref` with `connection`/`kind`/`id`, sealed; `refId(ref)`), blobs (`{ $blob: { uri, mimeType, bytes, sha256 } }` in the artifact store), secrets (`secret(name)`, only in `sensitive` fields; resolved by `environment.secrets`; redacted everywhere as `"<redacted>"`).
 - Gates, in order: operation declared → args match schema → refs issued to this thread → `policy` / `guarded` approval → `beforeToolCall` + approver → secrets filled, sent. A refusal fails a step with `steering_denied`.
 

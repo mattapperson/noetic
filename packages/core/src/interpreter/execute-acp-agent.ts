@@ -366,8 +366,12 @@ async function runAcpStep<TContext, I, O>(params: {
   const recoveryHandle =
     step.session?.reuse || resolution.live.host.subprocesses ? undefined : connection.reattach;
   ledger?.noteEffect(position);
-  scope.onRecorded((stored) =>
-    releaseSession(
+  let isAnswered = false;
+  scope.onRecorded(async (stored, failed) => {
+    if (failed && isAnswered && !baseCtx.aborted) {
+      await sessions?.fail();
+    }
+    await releaseSession(
       {
         ctx: baseCtx,
         ledger,
@@ -377,9 +381,10 @@ async function runAcpStep<TContext, I, O>(params: {
         recoverable: recoveryHandle !== undefined && connection.detach !== undefined,
       },
       stored,
-    ),
-  );
+    );
+  });
   const beforePrompt = async (prompt: PromptAttempt): Promise<void> => {
+    isAnswered = false;
     checkTranscript(policy);
     await sessions?.write({
       sessionId: session.sessionId,
@@ -407,6 +412,9 @@ async function runAcpStep<TContext, I, O>(params: {
     turnHost,
     tools,
     beforePrompt,
+    onAnswered: () => {
+      isAnswered = true;
+    },
     beforeCollect: async () => {
       await ledger?.verifyHeld();
       checkTranscript(policy);

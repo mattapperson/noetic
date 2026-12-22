@@ -562,6 +562,8 @@ export function openRoundJournal({
       cut: true,
     };
     checkpoints = checkpoints.then(() => writeRound(record));
+    // `wait` gives a failure once the stream has ended; until then nobody is there to take it.
+    checkpoints.catch(() => {});
   };
   return {
     enabled: roundLedger !== undefined,

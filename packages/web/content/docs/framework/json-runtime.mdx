@@ -437,6 +437,7 @@ Dynamic fan-out — one child per array item (data-dependent N):
 | `over` | `string \| string[]` | `undefined` | With `each`: selector key into the input JSON object locating the array. When omitted, the input string is parsed as a JSON array directly. A list of connection names instead fans `each` out over those connections, binding each name to `$item` (see [Fan-out over connections](#fan-out-over-connections)). |
 | `merge` | `'last' \| 'first' \| 'concat' \| 'results'` | `'last'` | How to combine results. `concat` writes object results (such as a `decide` node's answers) as JSON. `results` gives a JSON array in path order: the outputs in `all` mode, or each path's status in `settle` mode. Ignored in `race` mode. |
 | `concurrency` | `number` | `undefined` | Maximum concurrent paths. |
+| `onFailure` | `'hold'` | `undefined` | `settle` only. A failed path [waits for a decision](#paths-that-can-be-put-right) instead of ending its dependents. |
 
 #### Paths that need others
 
@@ -473,6 +474,28 @@ A path with `dependsOn` gets JSON text as its input: `{ "input": <the node's inp
 ```
 
 `dependsOn` works only on nodes directly in the `paths` of an `all` or `settle` `inParallel`. Anywhere else, or with a cycle, an unknown id or a repeated path id, the document fails with `WORKFLOW_VALIDATION_FAILED`. See [Path Dependencies](/docs/framework/operators/in-parallel#path-dependencies) for the full rules.
+
+#### Paths that can be put right
+
+With `"onFailure": "hold"` a failed path of a `settle` graph is held, and the paths that need it stay blocked, until a decision completes it, has it run again or leaves it failed:
+
+```json
+{
+  "kind": "inParallel",
+  "id": "tasks",
+  "mode": "settle",
+  "onFailure": "hold",
+  "merge": "results",
+  "paths": [
+    { "kind": "callModel", "id": "build", "instructions": "Build the service." },
+    { "kind": "callModel", "id": "deploy", "dependsOn": ["build"], "instructions": "Deploy outputs.build." }
+  ]
+}
+```
+
+Decisions and the paths' statuses work as in [Open Graphs](/docs/framework/operators/in-parallel#open-graphs). A node's output is text, so an `output` you give that is not a string is written as JSON. It is also what `$steps` holds for that node. With `each`, a path's id is the fork's id and the item, such as `tasks-item-0`, and an output you give is in the fork's result but not in `$steps`.
+
+#### Results by path
 
 To key the results by path, follow the fork with a `compute` that reads each path's output from [`$steps`](/docs/framework/expressions#the-input):
 
@@ -921,7 +944,7 @@ Waits for a connection event. With `around`, it starts listening, runs `around`,
 | `event` | `string` | required | The event type. |
 | `filter` | `string` | `undefined` | An expression evaluated against `{ "event": …, "input": … }`; the event matches when it gives `true`. Without one, every event of the type matches. |
 | `around` | node, op, or array | `undefined` | Steps run once listening has started. |
-| `timeoutMs` | `number` | required | How long to wait, from when listening starts. |
+| `timeoutMs` | `number` | `undefined` | How long to wait, from when listening starts. Without one, until the event comes. |
 
 ### verify
 

@@ -9,6 +9,7 @@ import {
   step,
 } from '@noetic-tools/core';
 import { frameworkCast } from '@noetic-tools/core/unstable';
+import { discoverFields } from '../../src/optimization/field-discovery';
 import { applyCandidate } from '../../src/optimization/mutator';
 
 function mockAcpAgent(agentId: string): AcpAgent {
@@ -53,6 +54,44 @@ function getSpawnChild(s: Step): Step {
 }
 
 describe('applyCandidate', () => {
+  test('tells the steps of two inParallel paths apart by the ids of the paths', () => {
+    const ask = (instructions: string) =>
+      callModel<ContextData, string, string>({
+        id: 'ask',
+        model: 'test-model',
+        instructions,
+      });
+    const graph = inParallel<ContextData, string, string>({
+      id: 'g',
+      mode: 'all',
+      paths: [
+        {
+          id: 'fr',
+          step: ask('French'),
+        },
+        {
+          id: 'de',
+          step: ask('German'),
+        },
+      ],
+      merge: (results) => results.join(' '),
+    });
+    const erased = frameworkCast<Step>(graph);
+    const instructions = (step: Step) =>
+      discoverFields(step, '').map(({ path, value }) => `${path}=${value}`);
+    expect(instructions(erased)).toEqual([
+      'g.fr.ask.instructions=French',
+      'g.de.ask.instructions=German',
+    ]);
+    const changed = applyCandidate(erased, {
+      'g.fr.ask.instructions': 'Better French',
+    });
+    expect(instructions(changed)).toEqual([
+      'g.fr.ask.instructions=Better French',
+      'g.de.ask.instructions=German',
+    ]);
+  });
+
   test('replaces instructions in StepCallModel', () => {
     const callModelStep: Step = {
       kind: 'callModel',

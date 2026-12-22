@@ -362,6 +362,11 @@ export class TurnLease implements LedgerFence {
     this.boundTo = executionId;
   }
 
+  /** The execution `bind` named. */
+  get executionId(): string | undefined {
+    return this.boundTo;
+  }
+
   get cancelled(): boolean {
     return this.boundTo !== undefined && this.wasCancelled(this.boundTo);
   }

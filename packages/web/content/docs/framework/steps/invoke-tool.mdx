@@ -214,8 +214,9 @@ const harness = new AgentHarness({
   approveToolCall: ({ toolName }) => (alwaysSafe(toolName) ? { action: 'allow' } : { action: 'hold' }),
   onHeld: async (call, { signal }) => {
     // call.reason: 'approval' (not run yet), 'result' (a tool's hold()),
-    // 'outcome' (a durable tool cut off, effect unknown: allow runs it again), or
-    // 'question' (call.question asks a person for input: { output } answers, deny declines).
+    // 'outcome' (a durable tool cut off, effect unknown: allow runs it again),
+    // 'question' (call.question asks a person for input: { output } answers, deny declines), or
+    // 'path' (a path of an open inParallel failed, see call.path: { output } completes it, allow runs it again).
     const answer = await showCard(call, signal); // close the card when signal aborts
     if (answer === undefined) {
       return undefined; // leave it held; answer later with execute()

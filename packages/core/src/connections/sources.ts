@@ -562,6 +562,8 @@ export const cron: Cron = (schedule, options) => {
   const events: CronEvents = {
     tick: CronTickSchema,
   };
+  /** A cursor and the runs since, as last counted. Catching up asks from each of them in turn. */
+  let missed: number[] = [];
   /** Cursors found to be too far behind to catch up from: they stay so. */
   const abandoned = new Set<string>();
   /**
@@ -574,13 +576,19 @@ export const cron: Cron = (schedule, options) => {
     if (cursor === null || Number.isNaN(resumed) || abandoned.has(cursor)) {
       return now;
     }
-    let at = resumed;
-    for (let missed = 0; missed <= CRON_CATCH_UP_LIMIT; missed += 1) {
-      const next = nextCronRun(parsed, at);
+    const counted = missed.indexOf(resumed);
+    missed =
+      counted < 0
+        ? [
+            resumed,
+          ]
+        : missed.slice(counted);
+    while (missed.length <= CRON_CATCH_UP_LIMIT + 1) {
+      const next = nextCronRun(parsed, missed[missed.length - 1]);
       if (next === undefined || next > now) {
         return resumed;
       }
-      at = next;
+      missed.push(next);
     }
     abandoned.add(cursor);
     return now;

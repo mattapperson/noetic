@@ -148,7 +148,11 @@ export function hydrateInParallelNode(
           execCtx,
         ),
       concurrency: node.concurrency,
+      ...(node.onFailure && {
+        onFailure: node.onFailure,
+      }),
       _dependentInput: dependentInput(ctx),
+      _givenOutput: outputText,
     });
   }
 

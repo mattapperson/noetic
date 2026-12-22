@@ -221,9 +221,9 @@ A `durable: false` step's channel sends run again on resume. The checkpoint alre
 
 #### Parallel paths
 
-An [`inParallel`](/docs/framework/operators/in-parallel) path is found again by its index in `paths`. When any path has [dependencies](/docs/framework/operators/in-parallel#path-dependencies), every path is found by its id instead, so reordering them does not lose finished work.
+An [`inParallel`](/docs/framework/operators/in-parallel) path is found again by its id, so reordering the paths, adding one, or adding the first [`dependsOn`](/docs/framework/operators/in-parallel#path-dependencies) does not lose finished work. Give a path an [`id`](/docs/framework/operators/in-parallel#path-ids) of its own, and once it has finished, renaming or adding steps in it does not either. In a path that has not finished, a step that was renamed or that moved runs again. Paths that share an id are told apart by their order. Earlier releases found the paths of an `inParallel` with no `dependsOn` by their index: let runs with one in flight finish before you upgrade. What such a run had recorded beneath its paths is otherwise not found: finished paths and steps run again, side effects included, a wait starts over, and an approval or a decision has to be given again. Record [cassettes](#cassette-replay-mode) of one anew.
 
-In `settle` mode a path that failed stays failed when the turn resumes: its error is on record, so the path and its side effects do not run again, and the paths that need it are skipped as before. If the `inParallel` itself fails, because `merge` threw for example, that record is dropped and a retry runs the failed paths again. A failed path in `all` mode always runs again.
+In `settle` mode a path that failed stays failed when the turn resumes: its error is on record, so the path and its side effects do not run again, and the paths that need it are skipped as before. If the `inParallel` itself fails, because `merge` threw for example, that record is dropped and a retry runs the failed paths again. A failed path in `all` mode always runs again. With [`onFailure: 'hold'`](/docs/framework/operators/in-parallel#open-graphs) a failed path waits for a decision instead, in this process or a later one.
 
 ### Retention
 
@@ -249,8 +249,8 @@ const harness = new AgentHarness({
 
 | Cap | Default | What exceeding it does |
 |---|---|---|
-| `maxEntryBytes` | 128 KiB | Measured over the output plus the items the step appended. The entry is not recorded, keeping one write inside the per-value limit real backends impose. An output that cannot be JSON-encoded at all (a cycle, a `BigInt`) is treated the same way. |
-| `maxEntries` | 1000 | Live entries per execution. Past the cap nothing more is recorded, so a resume replays the head of the run and runs the rest live. Entries beneath a step that recorded are pruned — it replays without descending — so the cap bounds the open part of a run, not its length. |
+| `maxEntryBytes` | 128 KiB | Measured over the output plus the items the step appended. The entry is not recorded, keeping one write inside the per-value limit real backends impose. An output that cannot be JSON-encoded at all (a cycle, a `BigInt`) is treated the same way. The result of a path of an [open graph](/docs/framework/operators/in-parallel#open-graphs) is recorded whatever its size, and so is what a step in such a path gave in a named `context`. |
+| `maxEntries` | 1000 | Live entries per execution. Past the cap nothing more is recorded, so a resume replays the head of the run and runs the rest live. Entries beneath a step that recorded are pruned — it replays without descending — so the cap bounds the open part of a run, not its length. Results of an open graph's paths are recorded past the cap and do not count; what a step in such a path gave in a named `context` is recorded past it too, but counts. |
 
 Pass `Infinity` on either axis to disable that cap. A non-positive or `NaN` cap throws `NoeticConfigError` with `code: 'STEP_LEDGER_RETENTION_INVALID'` at construction — a silently-wrong cap would record nothing while the run still looked healthy.
 
@@ -315,7 +315,7 @@ A host that journals tool traffic of its own — written before rounds and calls
 - Different messages after a cut-off turn abandon it and start fresh.
 - [Steers](/docs/framework/runtime#steering-a-running-turn) sent into a running turn are kept until it ends. A resumed turn applies the ones the cut-off run had not; ones it already applied come back with the replayed work and are not applied twice.
 - When resuming after the sending connections are gone, pass `keptSteers: 'drop'` through `execute()`, `wake({ options })` or `turnOptions`. The turn clears the old steers in its start write, fenced when leased. After the write succeeds, it emits `steer_dropped` with `{ messageId, reason: 'kept_steers' }` for each removed steer absent from the saved conversation. Saved steers can still be replayed. Ordinary queued messages, messages still in the live queue, and messages this harness saved for a parked turn stay eligible for delivery. Use the default `'apply'` when retrying with live sending connections. A steer that wakes a parked turn supplies the wake options, while automatic wakes in the same harness reuse the parked turn's options.
-- `harness.getStoredThread(threadId)` tells you what the record holds — `undefined` when the thread has none, else `{ threadId, hasHistory, turn? }` — so a host that keeps its own copy of the conversation seeds history only when none is stored, without reading `session:` keys.
+- `harness.getStoredThread(threadId)` tells you what the record holds — `undefined` when the thread has none, else `{ threadId, hasHistory, turn?, paths? }`, `paths` those of its [open graphs](/docs/framework/operators/in-parallel#open-graphs) — so a host that keeps its own copy of the conversation seeds history only when none is stored, without reading `session:` keys.
 
 ```ts validate=none
 // First host: the turn dies mid-run.
@@ -353,7 +353,7 @@ const harness = new AgentHarness({
 - **Taking over.** A harness that finds the turn held waits for the lease to run out, up to `waitMs` (default: one `ttlMs`). A holder that died stops renewing, so a restarted host picks its turn up without retrying. If the turn is still held after the wait, `getAgentResponse()` rejects with `lease_lost`.
 - **Being replaced.** A harness that stalled past its lease and came back finds a newer writer's term on its next ledger write, stops with `lease_lost`, and does not make another paid call.
 - **The thread commits the answer before cleanup.** A leased turn saves its baseline before dispatch. The thread keeps its ledger until the history and delivery receipt land together, so a crash between the last step and the thread commit can replay the answer with the same message ids.
-- **Failed writes stop the turn.** Under a lease, a ledger entry that cannot be written raises `ledger_write_failed` instead of a warning, so a turn never runs on with work a resume could not replay.
+- **Failed writes stop the turn.** Under a lease, a ledger entry that cannot be written raises `ledger_write_failed` instead of a warning, so a turn never runs on with work a resume could not replay. In a path of an [open graph](/docs/framework/operators/in-parallel#open-graphs) an entry that storage refuses twice holds that path for a decision, and the rest of the turn goes on.
 - **A stopped turn is cut, not failed.** The turn can resume after `ledger_write_failed`, a recoverable ACP link drop, or a connection response loss with a recorded task or safe same-key retry. `getAgentResponse()` resolves with `cut: { reason, attempt, wakeAt }` (event `{name}:turn_cut`), the turn stays on record, and `getNextWakeTime()` and a routine `wake()` bring it back after a back-off: 1 s, doubling each time, at most 60 s. After 3 cuts the next one fails the turn as before. Tune it with `lease: { cut: { attempts, delayMs, maxDelayMs } }`; `attempts: 0` turns it off.
 - **A replaced harness is told so.** On `lease_lost` while the other holder still runs the turn, the response is `cut` with `reason: 'lease_lost'` and `wakeAt` when that holder's lease runs out; this harness writes and counts nothing. If the other holder already finished it, the response rejects with `lease_lost` as before.
 - **Name the holder after a stable identity.** Each harness needs its own `holder`; the default is a random id. A host with a stable identity that runs once at a time, such as a Cloudflare Durable Object, passes that identity (`ctx.id.toString()`): coming back after its process died, it takes its own leases over at once rather than waiting one `ttlMs`.
@@ -394,7 +394,7 @@ const harness = new AgentHarness({
 await harness.execute(text, { threadId, messageId });
 const response = await harness.getAgentResponse({ threadId });
 if (response.parked) {
-  // Nothing is running. response.parked.wakeAt is the wait's deadline.
+  // Nothing is running. response.parked.wakeAt is when the wait is due.
 }
 ```
 
@@ -404,16 +404,16 @@ Later, in this process or another one:
 await harness.wake();               // resume turns that are due, and turns that were cut off
 await harness.wake({ threadId });   // the event for this thread arrived: resume it now
 await harness.wake({ threadId, executionId }); // the same, unless the thread is on another run by now
-const at = await harness.getNextWakeTime(); // a parked deadline or the next cron() tick, or undefined
+const at = await harness.getNextWakeTime(); // when a parked turn is due or the next cron() tick, or undefined
 await harness.waitForIdle();                // nothing due is unread, and no turn is running
 const stop = harness.onWakeTimeChange((at) => setMyAlarm(at)); // told whenever that time changes
 ```
 
-- **What parks.** Only a `wait` on an event the connection can replay from a cursor (`replay: 'durable'` in its manifest), such as a [source](/docs/framework/connections#sources) with a `start`. A turn with a model call, a tool or user code still running stays live, as does a wait on an event that cannot be replayed.
-- **How long a wait may last.** As long as its `timeoutMs`: days or weeks are fine. Every wait needs one.
+- **What parks.** A `wait` on an event the connection can replay from a cursor (`replay: 'durable'` in its manifest), such as a [source](/docs/framework/connections#sources) with a `start`; a held tool call; or a held path of an [open graph](/docs/framework/operators/in-parallel#open-graphs). A turn with a model call, a tool or user code still running stays live, as does a wait on an event that cannot be replayed.
+- **How long a wait may last.** As long as its `timeoutMs`: days or weeks are fine. Without one it waits until the event comes, and `wakeAt` is `undefined`. On a source that knows when its next event comes, such as `cron()`, `wakeAt` is that time if it is before the deadline, so a routine `wake()` brings the turn back for it. With `autoWake: false` nothing but your `wake({ threadId })` brings such a turn back, so call it from whatever receives the event. On an event that cannot be replayed, such a wait holds its process for as long.
 - **What a woken turn does.** It replays its ledger, so finished model calls are not made again, and listens from the recorded cursor until the original deadline. With nothing to receive it parks again; past the deadline the wait fails as it would have live.
 - **Who wakes it.** The harness that parked it, by default: it keeps a timer for the deadline and a listener for the event, and resumes the turn when either fires. A long-lived process only calls `wake()` once at boot, which also picks up the parked turns an earlier process left. Where no process lives between requests, set `park: { autoWake: false }` and call `wake()` from an alarm you set in `onWakeTimeChange()`, and `wake({ threadId })` when an event arrives. A parking turn waits for that listener before it answers, and fails its response if the listener throws, so a turn never looks parked with no alarm behind it. The listener does not turn the harness's own timer off; that is still `autoWake`.
-- **A watcher cannot run your `filter`.** It wakes on any event of the awaited type; a turn whose filter turns the event down parks again. Each event wakes it at most once.
+- **A watcher cannot run your `filter`.** It wakes on any event of the awaited type; a turn whose filter turns the event down parks again. A turn is not woken again for an event it turned down.
 - **Options for a woken turn.** A stored turn keeps no `execute()` options: tools, layers and connections are live objects. A wake with none asks `turnOptions(turn)` on the harness, with `turn` the stored turn (`threadId`, `executionId`, `messageIds`, `parked`, `cut`), so a host that passes per-turn options rebuilds them there:
 
 ```ts validate=none

@@ -307,8 +307,8 @@ const login = [
   server with no profile gives its tool (`'create_issue'`): letters, digits,
   `_` and `-`, in parts joined by dots. Operations that run long upstream (an
   app install, a test run) are waited for automatically.
-- **`step.wait({ id, connection, event, filter?, around?, timeoutMs })`**
-  waits for an event. With `around`, it starts listening, runs `around`, then
+- **`step.wait({ id, connection, event, filter?, around?, timeoutMs? })`**
+  waits for an event, for as long as it takes when it has no `timeoutMs`. With `around`, it starts listening, runs `around`, then
   waits — so the event an action causes cannot slip past:
 
   ```ts

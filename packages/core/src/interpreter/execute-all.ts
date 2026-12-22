@@ -15,12 +15,21 @@ import { NoeticAttr } from '../observability/genai-attributes';
 import type { ContextImpl } from '../runtime/context-impl';
 import { taintCassette } from '../runtime/durable/cassette-helpers';
 import { releasePathLeases } from './connection-steps';
+import { OpenGraph } from './parallel-open';
 import type { PathRun, StepError } from './parallel-run';
 import { abortOthers, assertParentRunning, leaveRecording, wasCancelled } from './parallel-run';
 import { dropFailures } from './path-failures';
-import type { PathOutcome } from './path-schedule';
+import { startedPaths } from './path-progress';
+import type { PathOutcome, PathSchedule, PathSlot } from './path-schedule';
 import { runPaths } from './path-schedule';
-import { isRunStopping, runStopIn, siblingAbort, toNoeticError, turnEndingIn } from './turn-ending';
+import {
+  isRunStopping,
+  RACE_LOST_ABORT,
+  runStopIn,
+  siblingAbort,
+  toNoeticError,
+  turnEndingIn,
+} from './turn-ending';
 
 //#region Running paths
 
@@ -61,7 +70,9 @@ function runPathsOf<TContext, I, O>(
   opts: {
     indices: ReadonlyArray<number>;
     outcomes: Array<PathOutcome<O> | undefined>;
-    runPath: (index: number, input: I) => Promise<O>;
+    runPath: (index: number, input: I, slot: PathSlot) => Promise<PathOutcome<O>>;
+    started?: ReadonlyArray<number>;
+    open?: PathSchedule<O>['open'];
   },
 ): Promise<void> {
   const { childContexts, cassette, holds } = run;
@@ -71,17 +82,17 @@ function runPathsOf<TContext, I, O>(
     concurrency: run.concurrency,
     dependsOn,
     outcomes: opts.outcomes,
-    run: async (index, yieldSlot) => {
+    run: async (index, slot) => {
       holds.begin(index);
       if (dependsOn) {
         // On replay a finished path may wait for one that has not started yet.
-        cassette?.gate?.onBlocked(index, yieldSlot);
+        cassette?.gate?.onBlocked(index, slot.give);
         if (dependsOn[index]?.some((dependency) => childContexts[dependency].cassetteTainted)) {
           childContexts[index].cassetteTainted = true;
         }
       }
       try {
-        return await opts.runPath(index, pathInput(step, run, opts.outcomes, index));
+        return await opts.runPath(index, pathInput(step, run, opts.outcomes, index), slot);
       } finally {
         // A path's `fresh: 'path'` connections go back now: a path waiting for it may need one.
         await releasePathLeases([
@@ -90,7 +101,16 @@ function runPathsOf<TContext, I, O>(
       }
     },
     ended: holds.end,
+    started: opts.started,
+    open: opts.open,
   });
+}
+
+function fulfilled<T>(value: T): PathOutcome<T> {
+  return {
+    status: 'fulfilled',
+    value,
+  };
 }
 
 interface StepResult<T> {
@@ -243,7 +263,8 @@ export async function executeAll<TContext, I, O>(
     run,
     hasFailed: false,
   };
-  const runPath = (index: number, input: I): Promise<O> => runFailFast(scope, index, input);
+  const runPath = async (index: number, input: I): Promise<PathOutcome<O>> =>
+    fulfilled(await runFailFast(scope, index, input));
   const allIndices = paths.map((_path, i) => i);
   const outcomes = new Array<PathOutcome<O> | undefined>(paths.length);
   await runPathsOf(step, run, {
@@ -251,6 +272,7 @@ export async function executeAll<TContext, I, O>(
     indices: allIndices.filter((i) => !wasCancelled(run, i)),
     outcomes,
     runPath,
+    started: await startedPaths(run, step._dependsOn),
   });
 
   const deferredIndices = allIndices.filter((i) => outcomes[i] === undefined);
@@ -268,12 +290,12 @@ export async function executeAll<TContext, I, O>(
   // A path that never started, for a failure behind it or beside it, was cancelled.
   const settled = allIndices.map((i): PromiseSettledResult<O> => {
     const outcome = outcomes[i];
-    return outcome === undefined || outcome.status === 'skipped'
-      ? {
+    return outcome?.status === 'fulfilled' || outcome?.status === 'rejected'
+      ? outcome
+      : {
           status: 'rejected',
           reason: siblingFailed(step.id),
-        }
-      : outcome;
+        };
   });
   throwTurnEnding(settled);
   const { succeeded, failed } = classifyResults(settled, paths);
@@ -300,29 +322,61 @@ export async function executeAll<TContext, I, O>(
 
 //#region settle
 
+/** What was decided for an open graph's paths holds until its result is kept, or a race it was in is over. */
+function forgetOnceOver<TContext, I, O>(
+  open: OpenGraph<TContext, I, O>,
+  { ctx, childContexts, onRecorded }: PathRun<TContext, I, O>,
+): void {
+  onRecorded?.(async (stored, failed) => {
+    const isGivenUp = failed && ctx.aborted && !isRunStopping(frameworkCast<Context>(ctx));
+    const isLost = isGivenUp && ctx.abortReason === RACE_LOST_ABORT;
+    if (stored || isLost || (!failed && !childContexts[0].ledger)) {
+      // What storage failed to drop goes with the turn's other records.
+      await open.forget().catch(() => undefined);
+    } else if (isGivenUp) {
+      await open.giveUp().catch(() => undefined);
+    }
+  });
+}
+
+/**
+ * A path's failure outlives this attempt only when the turn stops to go on later from
+ * here. An attempt that failed, or that a sibling's failure cancelled, made no result of
+ * it: a retry runs the path again.
+ */
+function dropFailuresOnRetry<TContext, I, O>(
+  { ctx, childContexts, onRecorded }: PathRun<TContext, I, O>,
+  isEnding: () => boolean,
+): void {
+  onRecorded?.(async (_stored, failed) => {
+    if (failed && !isEnding() && !isRunStopping(frameworkCast<Context>(ctx))) {
+      await dropFailures(childContexts);
+    }
+  });
+}
+
 export async function executeSettle<TContext, I, O>(
   step: StepInParallelSettle<TContext, I, O>,
   run: PathRun<TContext, I, O>,
 ): Promise<O> {
   const { paths, ctx, childContexts } = run;
+  const open = step.onFailure === 'hold' ? new OpenGraph(step, run) : undefined;
   let ending: NoeticErrorImpl | undefined;
-  // A path's failure outlives this attempt only when the turn stops to go on later
-  // from here. An attempt that failed, or that a sibling's failure cancelled, made no
-  // result of it: a retry runs the path again.
-  run.onRecorded?.(async (_stored, failed) => {
-    if (failed && !ending && !isRunStopping(frameworkCast<Context>(ctx))) {
-      await dropFailures(childContexts);
-    }
-  });
+  if (open) {
+    forgetOnceOver(open, run);
+  } else {
+    dropFailuresOnRetry(run, () => ending !== undefined);
+  }
 
-  const runPath = async (i: number, input: I): Promise<O> => {
+  const runPath = async (i: number, input: I, slot: PathSlot): Promise<PathOutcome<O>> => {
     if (ending) {
       throw ending;
     }
+    const attempt = (): Promise<O> => runPathStep(run, i, input);
     try {
-      return await runPathStep(run, i, input);
+      return open ? await open.runPath(i, slot, attempt) : fulfilled(await attempt());
     } catch (error) {
-      const failure = runStopIn(error, frameworkCast<Context>(ctx));
+      const failure = runStopIn(error, frameworkCast<Context>(ctx)) ?? open?.storageError;
       if (failure && !ending) {
         ending = failure;
         abortOthers(childContexts, i, {
@@ -333,12 +387,19 @@ export async function executeSettle<TContext, I, O>(
     }
   };
 
-  const outcomes = new Array<PathOutcome<O> | undefined>(paths.length);
-  await runPathsOf(step, run, {
-    indices: paths.map((_path, i) => i),
-    outcomes,
-    runPath,
-  });
+  await open?.open();
+  const outcomes = open?.outcomes ?? new Array<PathOutcome<O> | undefined>(paths.length);
+  try {
+    await runPathsOf(step, run, {
+      indices: paths.map((_path, i) => i),
+      outcomes,
+      runPath,
+      started: open ? open.started : await startedPaths(run, step._dependsOn),
+      open: open?.schedule,
+    });
+  } finally {
+    open?.stop();
+  }
   if (ending) {
     throw ending;
   }
@@ -380,6 +441,12 @@ function settleResult<O>(
       stepId,
       status: 'rejected',
       error: toNoeticError(outcome.reason, stepId),
+    };
+  }
+  if (outcome.status === 'withdrawn') {
+    return {
+      stepId,
+      status: 'skipped',
     };
   }
   const failedDependency = paths[outcome.failedDependency].id;

@@ -38,6 +38,7 @@ import type {
   ConnectionTaskEventData,
   ConnectionTaskStatus,
   Context,
+  EventSchedule,
   EventStream,
   SecretResolver,
   StorageAdapter,
@@ -1193,6 +1194,9 @@ class Runtime implements ConnectionRuntime {
       lease,
       get manifest(): ConnectionManifest {
         return current().manifest;
+      },
+      get schedule(): EventSchedule | undefined {
+        return current().schedule;
       },
       identity: () => current().identity,
       call: async (

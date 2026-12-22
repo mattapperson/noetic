@@ -108,11 +108,13 @@ export interface HarnessResponse<TItem = Item> {
   readonly text: string;
   /**
    * Set when the turn parked instead of finishing: every part of it is waiting, and
-   * no process holds it. `wakeAt` is the earliest deadline among its waits, in epoch
-   * ms. `harness.wake()` resumes it, as does a decision for a held call, passed to `harness.execute()`. `text` is empty and `items` are those so far.
+   * no process holds it. `wakeAt` is when the first of its waits is due, in epoch ms:
+   * at its deadline or, on a source such as `cron()`, when its next event comes. `harness.wake()`
+   * resumes it, as does a decision for a held call, passed to `harness.execute()`. `text`
+   * is empty and `items` are those so far.
    */
   readonly parked?: {
-    /** Absent when nothing the turn waits on has a deadline, such as a held tool call. */
+    /** Absent when nothing the turn waits on has such a time, as with a held tool call. */
     readonly wakeAt?: number;
   };
   /**

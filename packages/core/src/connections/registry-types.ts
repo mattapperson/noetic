@@ -21,6 +21,7 @@ import type {
   ConnectionStatus,
   ConnectionTaskStatus,
   Context,
+  EventSchedule,
   EventStream,
   FreshScope,
 } from '@noetic-tools/types';
@@ -125,6 +126,8 @@ export interface ResolvedConnection {
   identity(): ConnectionIdentity;
   /** Present when this resolution holds a pool lease. */
   readonly lease?: ConnectionLease;
+  /** When its events come, on a connection that can tell in advance. */
+  readonly schedule?: EventSchedule;
   /** Runs one operation and returns its output, waiting on long operations. */
   call(op: string, args: unknown, opts: GatedCallOptions): Promise<unknown>;
   read(
