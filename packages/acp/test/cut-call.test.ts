@@ -293,6 +293,47 @@ describe.skipIf(process.platform === 'win32').each([
   }, 40e3);
 });
 
+describe.skipIf(process.platform === 'win32')(
+  'a host that loses its lease while a tool runs',
+  () => {
+    it('ends its turn without waiting for the tool, and the next host is told', async () => {
+      const { dir, runs, agents } = workspace();
+      const storage = createInMemoryStorage({
+        swap: true,
+      });
+      const opts = {
+        dir,
+        kind: 'plain',
+        storage,
+      } as const;
+      const first = hostHere({
+        ...opts,
+        ends: false,
+      });
+      await first.execute('go', TURN);
+      await until('the tool to run', () => runs() === 1);
+      await takeLease(storage);
+      const lost = await Promise.race([
+        first.getAgentResponse({
+          threadId: THREAD,
+        }),
+        Bun.sleep(5e3),
+      ]);
+      expect(lost?.cut?.reason).toBe('lease_lost');
+
+      const text = await finish(
+        hostHere({
+          ...opts,
+          ends: true,
+        }),
+      );
+      expect(text).toContain('not run again');
+      expect(runs()).toBe(1);
+      expect(agents()).toBe(1);
+    }, 40e3);
+  },
+);
+
 describe.skipIf(process.platform === 'win32')('a turn cut because a call was not recorded', () => {
   it('leaves the call unanswered, and the next host says its outcome is unknown', async () => {
     const { dir, runs, agents } = workspace();

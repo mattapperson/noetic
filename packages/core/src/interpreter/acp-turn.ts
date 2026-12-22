@@ -15,6 +15,7 @@ import {
   isAcpCapabilityError,
   isAcpConnectError,
   isNoeticError,
+  letsGoOfAgent,
   NoeticConfigError,
   NoeticErrorImpl,
 } from '@noetic-tools/types';
@@ -127,9 +128,14 @@ export function publishStepMeta(
   }
 }
 
+/** Whether the turn was stopped because another host has it. */
+function hasLostLease(ctx: Context<ContextData>): boolean {
+  return ctx.abortReason?.startsWith('lease_lost: ') === true;
+}
+
 /** What a turn that was cut short failed with: the lost lease, when that is why, else `cancelled`. */
 function cancellation(ctx: Context<ContextData>, fallback: string): NoeticErrorImpl {
-  if (ctx instanceof ContextImpl && ctx.abortReason?.startsWith('lease_lost: ')) {
+  if (ctx instanceof ContextImpl && hasLostLease(ctx)) {
     try {
       ctx.ledger?.assertHeld();
     } catch (error) {
@@ -363,30 +369,24 @@ export async function runTurn<TContext, I, O>(params: {
       recovery: params.recovery,
       isReattached: params.isReattached,
     });
-    if (
-      baseCtx.abortReason === TURN_CUT_ABORT ||
-      (isNoeticError(failure) && failure.noeticError.kind === 'acp_link_lost')
-    ) {
-      // Calls still waiting on the old host must not block a new attachment.
-      tools?.unbind();
+    if (isNoeticError(failure) && failure.noeticError.kind === 'acp_link_lost') {
       baseCtx.abort(TURN_CUT_ABORT);
-    } else {
-      await settle(tools);
-      tools?.takeFinished();
     }
+    await settle(tools, baseCtx, false);
+    tools?.takeFinished();
     bridge.abort(failure);
     throw failure;
   }
   // The agent answered: its turn is over, whatever its bridged calls still do.
   bridge.withdrawChildStops();
-  await settle(tools);
-  if (turnError.error !== undefined) {
+  const isSettled = await settle(tools, baseCtx, params.recovery !== 'reattach');
+  if (turnError.error !== undefined || !isSettled) {
     tools?.takeFinished();
     const failure = promptFailure({
       step,
       ctx: baseCtx,
       session,
-      cause: turnError.error,
+      cause: turnError.error ?? cancellation(baseCtx, 'the turn was let go of'),
     });
     bridge.abort(failure);
     throw failure;
@@ -461,13 +461,42 @@ function promptFailure({
   });
 }
 
-/** Let every bridged call the turn started finish, then stop taking calls. */
-async function settle(tools: AcpToolRunner | undefined): Promise<void> {
-  if (!tools) {
-    return;
+/**
+ * Let every bridged call the turn started finish, then stop taking calls. A turn that leaves
+ * its agent to another host waits for none: they are the next host's to answer. With
+ * `isRecordable`, the agent answered and no other host can collect that, so a cut turn waits:
+ * its result can still be recorded here.
+ * Returns whether all of them finished.
+ */
+async function settle(
+  tools: AcpToolRunner | undefined,
+  ctx: Context<ContextData>,
+  isRecordable: boolean,
+): Promise<boolean> {
+  if (!tools || tools.isIdle) {
+    tools?.unbind();
+    return true;
   }
-  await tools.idle();
+  const letGo = Promise.withResolvers<false>();
+  const onAbort = (): void => {
+    if (hasLostLease(ctx) || (!isRecordable && letsGoOfAgent(ctx.abortReason))) {
+      letGo.resolve(false);
+    }
+  };
+  const signal = abortSignalOf(ctx);
+  signal?.addEventListener('abort', onAbort, {
+    once: true,
+  });
+  if (ctx.aborted) {
+    onAbort();
+  }
+  const isIdle = await Promise.race([
+    letGo.promise,
+    tools.idle().then(() => true),
+  ]);
+  signal?.removeEventListener('abort', onAbort);
   tools.unbind();
+  return isIdle;
 }
 
 export async function stepOutput<TContext, I, O>(

@@ -384,6 +384,8 @@ export class AcpToolRunner implements AcpToolHost {
   private readonly wrapped: ReadonlySet<string>;
   private binding: AcpToolBinding | undefined;
   private queue: Promise<unknown> = Promise.resolve();
+  /** Calls queued or running. */
+  private unsettled = 0;
   private finished: SettledCall[] = [];
   private round = 0;
   /** Set when a call's pipeline threw: the turn is failing, so no further call runs. */
@@ -451,6 +453,11 @@ export class AcpToolRunner implements AcpToolHost {
   unbind(): void {
     this.ended = this.binding;
     this.binding = undefined;
+  }
+
+  /** Whether no call is queued or running. */
+  get isIdle(): boolean {
+    return this.unsettled === 0;
   }
 
   /**
@@ -698,7 +705,12 @@ export class AcpToolRunner implements AcpToolHost {
 
   private enqueue(call: AcpToolCall): Promise<AcpToolResult> {
     const binding = this.binding;
-    const next = this.queue.then(() => this.run(call, binding));
+    this.unsettled += 1;
+    const next = this.queue
+      .then(() => this.run(call, binding))
+      .finally(() => {
+        this.unsettled -= 1;
+      });
     this.queue = next.catch(() => undefined);
     return next.then((result) => {
       const turn = binding ?? this.ended;

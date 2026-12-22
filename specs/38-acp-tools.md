@@ -207,7 +207,11 @@ while the host was down is found when the resumed agent makes the call again.
 A call the agent cancels while it runs, or one still running when the agent
 ends its turn, runs to completion and is recorded: the turn ends only once the
 runner is idle, as an in-flight `callModel` call belongs to its aborted round.
-Tools take no abort signal.
+Tools take no abort signal. A turn that leaves its agent to another host (it lost the
+lease, or was cut) waits for no call: the
+tool's body may run on here, but the turn is the next host's, and the agent never gets
+what the tool returns here. A cut turn still waits when its agent has already answered and
+no host can reattach to it, because that answer can only be recorded here.
 
 If the pipeline itself throws — a result item that fails its schema, a layer
 hook configured to throw — rather than the tool, the agent gets an
