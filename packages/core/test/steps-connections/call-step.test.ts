@@ -126,16 +126,31 @@ describe('step.call builder', () => {
     );
   });
 
-  it('rejects an operation name without a dot with CONNECTION_INVALID', () => {
-    expectConfigCode(
-      () =>
-        step.call({
-          id: 'x',
-          connection: 'app',
-          op: 'tap',
-        }),
-      'CONNECTION_INVALID',
-    );
+  it('takes an operation name with or without dots, and rejects anything else with CONNECTION_INVALID', () => {
+    const call = (op: string) =>
+      step.call({
+        id: 'x',
+        connection: 'app',
+        op,
+      });
+    for (const op of [
+      'create_issue',
+      'get-user',
+      'ui.tap',
+      'com.acme.tool',
+    ]) {
+      expect(call(op).op).toBe(op);
+    }
+    for (const op of [
+      '',
+      ' ',
+      'create issue',
+      '.tap',
+      'ui.',
+      'ui..tap',
+    ]) {
+      expectConfigCode(() => call(op), 'CONNECTION_INVALID');
+    }
   });
 
   it('types op, args and output by the handle profile', () => {

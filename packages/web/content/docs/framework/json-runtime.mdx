@@ -900,7 +900,7 @@ Runs one connection operation and returns its result. Operations that run long u
 |---|---|---|---|
 | `id` | `string` | required | Unique step identifier. |
 | `connection` | `string \| { "$expr" }` | enclosing connection | A manifest name, or an expression (`$item` in a fan-out). |
-| `op` | `string` | required | The operation, e.g. `ui.tap`. |
+| `op` | `string` | required | The operation, e.g. `ui.tap`, or a plain server's own tool name, e.g. `create_issue`. |
 | `args` | `object \| { "$expr" }` | `{}` | The operation's arguments (see [Values](#values)). |
 
 ### wait

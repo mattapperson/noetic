@@ -195,14 +195,28 @@ describe('call and wait nodes', () => {
     });
   });
 
-  it('rejects an op without a dot', () => {
-    expect(
+  it('takes an op with or without a dot, and rejects a malformed one', () => {
+    const accepts = (op: string) =>
       WorkflowNodeSchema.safeParse({
         kind: 'call',
         id: 'c',
-        op: 'tap',
-      }).success,
-    ).toBe(false);
+        op,
+      }).success;
+    expect(
+      [
+        'ui.tap',
+        'create_issue',
+        '',
+        'create issue',
+        'ui.',
+      ].map(accepts),
+    ).toEqual([
+      true,
+      true,
+      false,
+      false,
+      false,
+    ]);
   });
 
   it('parses a wait with around, filter and timeout', () => {

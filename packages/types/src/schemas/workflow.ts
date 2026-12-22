@@ -1623,7 +1623,9 @@ const AcpAgentNodeSchema = z.object({
 
 //#region Connection Value and Node Schemas
 
-const OP_NAME_RE = /^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)+$/;
+const OP_NAME_RE = /^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*$/;
+/** An operation written as a step's only key needs its dot: a key without one reads as a node's field. */
+const SHORTHAND_OP_RE = /^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)+$/;
 const EVENT_NAME_RE = /^[A-Za-z0-9_.-]+$/;
 const SENSE_KEY_RE = /^(ui|net|log|route|state|signal|storage|time|visual|x-[a-z0-9-]+|event)$/;
 const EXTENSION_ID_RE = /^[a-z0-9-]+(\.[a-z0-9-]+){2,}$/;
@@ -1698,7 +1700,12 @@ const ConnectionRefSchema: z.ZodType<WorkflowConnectionRef> = z.union([
 /** @public Zod schema validating an operation written by name: exactly one `op.name` key. */
 export const WorkflowOpShorthandSchema: z.ZodType<WorkflowOpShorthand> = z
   .record(
-    z.string().regex(OP_NAME_RE, 'An operation name has at least one dot: ui.tap.'),
+    z
+      .string()
+      .regex(
+        SHORTHAND_OP_RE,
+        "An operation written by name has at least one dot: ui.tap. Write any other as { kind: 'call', op }.",
+      ),
     WorkflowArgsSchema,
   )
   .refine((entry) => Object.keys(entry).length === 1, {

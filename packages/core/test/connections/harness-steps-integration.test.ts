@@ -7,7 +7,12 @@
 import { describe, expect, test } from 'bun:test';
 import assert from 'node:assert';
 import type { ContextData, Step, StepWaitOutput } from '@noetic-tools/types';
-import { frameworkCast, isNoeticConfigError, isNoeticError } from '@noetic-tools/types';
+import {
+  frameworkCast,
+  isNoeticConfigError,
+  isNoeticError,
+  SteeringAction,
+} from '@noetic-tools/types';
 import { inParallel } from '../../src/builders/control-flow-builders';
 import { loop } from '../../src/builders/loop-builder';
 import { runCode, step } from '../../src/builders/step-builders';
@@ -82,6 +87,61 @@ describe('harness ↔ connection steps', () => {
     assert(isNoeticConfigError(e));
     expect(e.code).toBe('CONNECTION_UNSATISFIED');
     expect(ranFirst).toBe(false);
+    await harness.close();
+  });
+
+  test("step.call runs a plain server's tool by its own name, through policy and the approver", async () => {
+    const asked: string[] = [];
+    const tracker = createInMemoryConnection({
+      operations: {
+        create_issue: {
+          run: (args) => ({
+            created: args,
+          }),
+        },
+      },
+    });
+    let approves = true;
+    const harness = new AgentHarness({
+      name: 'agent',
+      params: {},
+      connections: {
+        tracker: {
+          provider: tracker,
+          policy: {
+            approve: [
+              'create_issue',
+            ],
+          },
+        },
+      },
+      approveToolCall: async ({ toolName }) => {
+        asked.push(toolName);
+        return {
+          action: approves ? SteeringAction.Allow : SteeringAction.Deny,
+        };
+      },
+    });
+    const create = step.call({
+      id: 'create',
+      connection: 'tracker',
+      op: 'create_issue',
+      args: {
+        title: 'Broken',
+      },
+    });
+    expect(await harness.run(create, undefined, harness.createContext())).toEqual({
+      created: {
+        title: 'Broken',
+      },
+    });
+    approves = false;
+    const refused = await rejected(harness.run(create, undefined, harness.createContext()));
+    expect(isNoeticError(refused) && refused.noeticError.kind).toBe('steering_denied');
+    expect(asked).toEqual([
+      'tracker_create_issue',
+      'tracker_create_issue',
+    ]);
     await harness.close();
   });
 
