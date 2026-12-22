@@ -29,7 +29,20 @@ export interface ParallelOrderRecord {
   rejectOrder?: number[];
   outcomes: ParallelLegOutcome[];
   winner?: number;
+  /** By path index, what a person decided for a path of an open graph (spec 03 § Open Graphs). */
+  decided?: Record<number, DecidedPath>;
 }
+
+/** A path a person completed or withdrew: it settles so without running. */
+export type DecidedPath =
+  | {
+      state: 'done';
+      hasOutput: true;
+      output: unknown;
+    }
+  | {
+      state: 'withdrawn';
+    };
 
 /** Coordinates settle order on replay, releasing all waiters if any leg taints or rejects. */
 export class SettleOrderGate {
@@ -109,6 +122,8 @@ export interface ParallelCassetteController {
   noteFulfilled(index: number): void;
   noteRejected(index: number, isCancelled: boolean): void;
   noteWinner(index: number): void;
+  readonly decided: Record<number, DecidedPath>;
+  noteDecided(index: number, decided: DecidedPath): void;
   finalize(parentCtx: Context, childContexts: readonly ContextImpl[]): void;
 }
 
@@ -179,6 +194,7 @@ function recordOrder(
     rejectOrder,
     outcomes,
     winner,
+    decided,
   }: ParallelCassetteController,
   childContexts: readonly ContextImpl[],
 ): void {
@@ -197,6 +213,9 @@ function recordOrder(
     outcomes,
     ...(winner !== undefined && {
       winner,
+    }),
+    ...(Object.keys(decided).length > 0 && {
+      decided,
     }),
   };
   turn.record({
@@ -268,6 +287,10 @@ export function openParallelCassette(params: {
     settleOrder,
     rejectOrder,
     outcomes,
+    decided: {},
+    noteDecided(index: number, decision: DecidedPath) {
+      this.decided[index] = decision;
+    },
     noteFulfilled(index: number) {
       outcomes[index] = 'fulfilled';
       settleOrder.push(index);

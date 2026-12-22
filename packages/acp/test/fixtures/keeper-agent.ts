@@ -2,7 +2,8 @@
  * Child-process fixture: an ACP agent for the keeper tests. On a prompt it
  * says "one ", then — by the prompt's text — asks permission (`ask`) or
  * waits a moment (`slow`), and says "two" before it ends the turn. On
- * `steer` it waits to be steered, and says what it was steered with.
+ * `steer` it waits to be steered, and says what it was steered with. On `hold`
+ * it works until it is cancelled.
  */
 
 import { appendFileSync } from 'node:fs';
@@ -36,6 +37,8 @@ function textOf(prompt: unknown): string {
   return blocks.map((block) => (block.type === 'text' ? block.text : '')).join('');
 }
 
+let onCancel: () => void = () => undefined;
+
 new AgentSideConnection(
   (conn) => ({
     async initialize() {
@@ -68,7 +71,9 @@ new AgentSideConnection(
       };
     },
     async authenticate() {},
-    async cancel() {},
+    async cancel() {
+      onCancel();
+    },
     async setSessionMode() {
       return {};
     },
@@ -89,6 +94,14 @@ new AgentSideConnection(
     async prompt(params) {
       const text = textOf(params.prompt);
       await say(conn, params.sessionId, 'one ');
+      if (text.includes('hold')) {
+        await new Promise<void>((resolve) => {
+          onCancel = resolve;
+        });
+        return {
+          stopReason: 'cancelled',
+        };
+      }
       if (text.includes('ask')) {
         const answer = await conn.requestPermission({
           sessionId: params.sessionId,

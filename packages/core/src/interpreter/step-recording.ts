@@ -280,6 +280,7 @@ export async function recordToLedger<TContext, I, O>(
   const stored = await ledger.record(entry, positionalPath, guardFor(entry, lane));
   const seq = ledger.sequenceOf(ledgerKey);
   if (stored) {
+    ledger.parking.recorded();
     lane?.acceptNamedItems();
   }
   if (lane && namespaceState) {

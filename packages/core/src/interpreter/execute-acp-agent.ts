@@ -23,7 +23,7 @@ import {
   replayAcpStep,
 } from './acp-cassette';
 import { renderLayerContext } from './acp-layers';
-import type { PromptAttempt } from './acp-prompt';
+import type { PromptAttempt, PromptProgress } from './acp-prompt';
 import { promptAgent } from './acp-prompt';
 import type { QuestionAsker } from './acp-questions';
 import { questionAsker } from './acp-questions';
@@ -35,6 +35,7 @@ import {
   resolveServedTools,
   resolveSessionSettings,
 } from './acp-request';
+import type { AcpSessionRecord } from './acp-resume';
 import { acpRecovery, wasCut } from './acp-resume';
 import type { SessionResolution } from './acp-session';
 import {
@@ -42,6 +43,8 @@ import {
   assertReuseIsKeptAlive,
   detachSession,
   finalizeSession,
+  leaveSession,
+  openingSignal,
   openSession,
 } from './acp-session';
 import {
@@ -50,7 +53,7 @@ import {
   prepareTranscript,
   selectTranscript,
 } from './acp-transcript';
-import { stepFailure } from './acp-turn';
+import { mayMove, neverSent, stepFailure } from './acp-turn';
 import { AcpTurnHost } from './acp-turn-host';
 import { resolveLazy } from './action-tools';
 import { appendUserInput } from './context-assembly';
@@ -196,7 +199,7 @@ export async function executeAcpAgent<TContext, I, O>(
   }
 }
 
-async function runAcpStep<TContext, I, O>(params: {
+interface AcpStepRun<TContext, I, O> {
   step: StepAcpAgent<TContext, I, O>;
   input: I;
   ctx: Context<TContext>;
@@ -205,8 +208,57 @@ async function runAcpStep<TContext, I, O>(params: {
   scope: StepKindScope<TContext>;
   /** The step's settings, when a cassette needed them before the run. */
   resolved?: ResolvedAcpRequest;
-}): Promise<O> {
-  const { step, input, ctx, agent, questions, scope, resolved } = params;
+}
+
+/** Sessions a step opens itself before it fails for want of one that takes its prompt. */
+const MAX_OPENED = 2;
+
+/**
+ * Run the step on a session, and on another one while its prompt could not be
+ * sent: the agent never saw it, so nothing runs twice.
+ */
+async function runAcpStep<TContext, I, O>(params: AcpStepRun<TContext, I, O>): Promise<O> {
+  const prepared = await prepareAcpStep(params);
+  const { recorded, sessions } = prepared.recovery;
+  const progress: PromptProgress = {
+    prompt: {
+      steering: recorded?.steering ?? 0,
+      promptId: recorded?.promptId,
+      guidance: recorded?.guidance,
+      scopedCalls: recorded?.scopedCalls,
+    },
+    opened: 0,
+    answered: [],
+  };
+  let resuming = recorded;
+  for (;;) {
+    try {
+      return await runOnSession(params, prepared, progress, resuming);
+    } catch (error) {
+      if (!neverSent(error)) {
+        throw error;
+      }
+      // The record says the prompt was sent, which would block a retry. Under
+      // guidance it also says the step's own message was, which is true.
+      if (progress.prompt.guidance === undefined) {
+        await sessions?.clear();
+      }
+      if (progress.opened >= MAX_OPENED || !mayMove(error, prepared.baseCtx)) {
+        throw error;
+      }
+      resuming = undefined;
+      progress.prompt.promptId = undefined;
+    } finally {
+      if (progress.session) {
+        leaveSession(progress.session);
+      }
+    }
+  }
+}
+
+/** What the step asks for, resolved once however many sessions it takes. */
+async function prepareAcpStep<TContext, I, O>(params: AcpStepRun<TContext, I, O>) {
+  const { step, input, ctx, agent, scope, resolved } = params;
   const baseCtx = frameworkCast<Context<ContextData>>(ctx);
   const { layers } = baseCtx;
   const prompt = resolved ? resolved.prompt : await resolveLazy(step.prompt, ctx);
@@ -250,7 +302,7 @@ async function runAcpStep<TContext, I, O>(params: {
     selection,
     capabilities: step.clientCapabilities,
   });
-  const { sessions, recorded, ledger, position, bridgePath, promptHash } = await acpRecovery({
+  const recovery = await acpRecovery({
     ctx: baseCtx,
     stepId: step.id,
     agentId: agent.agentId,
@@ -271,8 +323,8 @@ async function runAcpStep<TContext, I, O>(params: {
     history: priorHistory,
     prompt: promptText,
     blocks,
-    sessions,
-    recorded,
+    sessions: recovery.sessions,
+    recorded: recovery.recorded,
     servesTools: tools !== undefined,
     render: () =>
       renderLayerContext({
@@ -282,6 +334,35 @@ async function runAcpStep<TContext, I, O>(params: {
         rerenderRequests,
       }),
   });
+  return {
+    baseCtx,
+    layers,
+    blocks,
+    promptText,
+    adapters,
+    cwd,
+    settings,
+    tools,
+    startedAt: priorHistory.length,
+    rerenderRequests,
+    policy,
+    selection,
+    transcriptBinding,
+    recovery,
+    transcript,
+  };
+}
+
+/** Take the step's turns on one session: a kept one, one an earlier host left, or a new one. */
+async function runOnSession<TContext, I, O>(
+  { step, ctx, agent, questions, scope }: AcpStepRun<TContext, I, O>,
+  prepared: Awaited<ReturnType<typeof prepareAcpStep<TContext, I, O>>>,
+  progress: PromptProgress,
+  recorded: AcpSessionRecord | undefined,
+): Promise<O> {
+  const { baseCtx, layers, adapters, cwd, settings, tools, policy, transcript } = prepared;
+  const { sessions, ledger, position, bridgePath, promptHash } = prepared.recovery;
+  const attempt = progress.prompt;
   const resumeId = recorded?.sessionId;
   const fingerprint = recorded?.fingerprint;
 
@@ -294,9 +375,18 @@ async function runAcpStep<TContext, I, O>(params: {
     tools,
   });
   const bridge = turnHost.openBridge();
+  const opening = openingSignal(baseCtx);
+  // Only a connection kept for the run follows its opener past the step.
+  let runOwned = false;
+  scope.onRecorded(async () => {
+    if (!runOwned) {
+      opening.release();
+    }
+  });
   const host = turnHost.build(bridge, {
     cwd,
     subprocess: adapters.subprocess,
+    signal: opening.signal,
   });
   const reattach = host.subprocesses ? undefined : recorded?.reattach;
 
@@ -306,12 +396,6 @@ async function runAcpStep<TContext, I, O>(params: {
   if (reattach) {
     await ledger?.verifyHeld();
   }
-  const attempt: PromptAttempt = {
-    steering: recorded?.steering ?? 0,
-    promptId: recorded?.promptId,
-    guidance: recorded?.guidance,
-    scopedCalls: recorded?.scopedCalls,
-  };
   const scoped = reattach !== undefined && attempt.scopedCalls === true;
   tools?.setPrompt(attempt.promptId);
   // The bridge starts accepting calls during the connection handshake.
@@ -332,6 +416,8 @@ async function runAcpStep<TContext, I, O>(params: {
     baseCtx,
     cwd,
     host,
+    opening,
+    replaces: progress.session !== undefined,
     rebind: (host) => turnHost.bind(host, bridge),
     tools,
     resumeId,
@@ -352,10 +438,15 @@ async function runAcpStep<TContext, I, O>(params: {
     .finally(() => {
       turnHost.reloading = false;
     });
+  runOwned = resolution.keepAlive === 'run';
+  progress.session = resolution;
+  if (resolution.fresh) {
+    progress.opened += 1;
+  }
   // A live turn already has the mode and model under which it started.
   const selectedModel = resolution.reattached
     ? undefined
-    : await applySessionSelection(step, ctx, resolution, baseCtx, selection).catch(
+    : await applySessionSelection(step, ctx, resolution, baseCtx, prepared.selection).catch(
         (cause: unknown) => {
           throw stepFailure(step, cause, baseCtx);
         },
@@ -366,8 +457,12 @@ async function runAcpStep<TContext, I, O>(params: {
   const recoveryHandle =
     step.session?.reuse || resolution.live.host.subprocesses ? undefined : connection.reattach;
   ledger?.noteEffect(position);
-  scope.onRecorded((stored) =>
-    releaseSession(
+  let isAnswered = false;
+  scope.onRecorded(async (stored, failed) => {
+    if (failed && isAnswered && !baseCtx.aborted) {
+      await sessions?.fail();
+    }
+    await releaseSession(
       {
         ctx: baseCtx,
         ledger,
@@ -377,16 +472,17 @@ async function runAcpStep<TContext, I, O>(params: {
         recoverable: recoveryHandle !== undefined && connection.detach !== undefined,
       },
       stored,
-    ),
-  );
+    );
+  });
   const beforePrompt = async (prompt: PromptAttempt): Promise<void> => {
+    isAnswered = false;
     checkTranscript(policy);
     await sessions?.write({
       sessionId: session.sessionId,
       agentId: agent.agentId,
       sent: true,
       promptHash,
-      transcriptBinding,
+      transcriptBinding: prepared.transcriptBinding,
       bridgePath,
       stableCalls: true,
       ...prompt,
@@ -407,6 +503,9 @@ async function runAcpStep<TContext, I, O>(params: {
     turnHost,
     tools,
     beforePrompt,
+    onAnswered: () => {
+      isAnswered = true;
+    },
     beforeCollect: async () => {
       await ledger?.verifyHeld();
       checkTranscript(policy);
@@ -415,7 +514,8 @@ async function runAcpStep<TContext, I, O>(params: {
         turnHost.bind(resolution.live.host, bridge);
       }
     },
-    prompt: attempt,
+    progress,
+    startedAt: prepared.startedAt,
     bridgePath,
     sessions,
     keepPromptId: sessions !== undefined && (recoveryHandle ?? reattach) !== undefined,
@@ -425,12 +525,12 @@ async function runAcpStep<TContext, I, O>(params: {
         : 'unavailable'
       : undefined,
     collectRequired: transcript.collectRequired,
-    promptText,
+    promptText: prepared.promptText,
     priorHistory: transcript.history(resolution.loaded),
     rendered: transcript.rendered,
     keepTranscript: (result) => transcript.keep(resolution, result),
-    blocks,
-    rerenderRequests,
+    blocks: prepared.blocks,
+    rerenderRequests: prepared.rerenderRequests,
     selectedModel,
   });
 }

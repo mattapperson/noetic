@@ -15,7 +15,7 @@ export { buildItemSchemaRegistry, harnessItemSchemas } from '../model-schema';
 export type { ReadDecision } from '../read-decision';
 export { readDecision } from '../read-decision';
 export type { Session, TurnTools } from '../session';
-export { answerRecorded, createSession, keepForLater, wakeKept } from '../session';
+export { answerRecorded, createSession, isTurnOf, keepForLater, wakeKept } from '../session';
 export { LEASE_WAIT_MARGIN_MS, SessionStoreOps, storedTurnOf } from '../session-store-ops';
 export { StoredFlows } from '../stored-flows';
 export type { StoredTurnRecord } from '../thread-record';

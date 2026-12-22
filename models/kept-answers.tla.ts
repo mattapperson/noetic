@@ -1,6 +1,7 @@
 /**
  * TLA-ts model of `HeldCalls.take` in `packages/core/src/runtime/held-calls.ts`: the mark a run
- * leaves on an answer whose record is kept (`holdAndWait` with `keepAnswer`).
+ * leaves on an answer whose record is kept: one it read (`holdAndWait` with `keepAnswer`), or one
+ * it found when it took the execution up (`acknowledge`).
  *
  * A marked answer no longer counts as one to wake a parked run for, so the mark must only ever
  * land on the answer the run read. Verifies that comparing the question and CAS in `take()` keep a
@@ -15,7 +16,7 @@ let question: 0 | 1 | 2 = 0;
 
 let takePc: 0 | 1 = 0;
 let takeSaw: 0 | 1 | 2 = 0;
-/** The last question whose answer the run read. */
+/** The last question whose answer the run read or found. */
 let ghostRead: 0 | 1 | 2 = 0;
 
 export const ask = () => {

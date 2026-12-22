@@ -411,6 +411,7 @@ interface InParallelWorkflowNode {
   paths: WorkflowNode[];
   merge?: MergeStrategy;
   concurrency?: number;
+  onFailure?: 'hold';
 }
 ```
 
@@ -420,6 +421,7 @@ interface InParallelWorkflowNode {
 | `paths`       | Yes      | Array of child nodes to execute in parallel.                |
 | `merge`       | No       | How to combine results. Default: `last`.                    |
 | `concurrency` | No       | Maximum number of paths running simultaneously.             |
+| `onFailure`   | No       | `hold` keeps a failed path open for a decision. `settle` only. |
 
 #### Path dependencies
 
@@ -439,6 +441,10 @@ A node in `paths` may carry `dependsOn`, the ids of sibling paths that must comp
 Scheduling, skipping and fail-fast are those of `03-control-flow` § Path Dependencies. A node takes text, so a path that declares `dependsOn` gets its `{ input, outputs }` as JSON text, with `input` and each output read as JSON when it parses. `outputs` is keyed by the ids the document wrote.
 
 `dependsOn` is only valid on a node directly in the `paths` of an `all` or `settle` `inParallel`. It is refused anywhere else, `race` and an `each` template included. A cycle, a path that names itself, an unknown id, and two paths with one id when any path declares `dependsOn` are refused too. All fail with `WORKFLOW_VALIDATION_FAILED`, before anything runs.
+
+#### Open graphs
+
+`"onFailure": "hold"` keeps a `settle` graph open when a path fails, as `03-control-flow` § Open Graphs describes. It works with `each` too, where a path is named by the `inParallel` node's id and its item (`tasks-item-0`). An output given by a decision is a node's output, so it is text: a value that is not a string is written as JSON. `$steps` holds it under the path's node id; for an `each` path, whose template node did not complete, only the graph's result has it. In any other mode the field is refused with `WORKFLOW_VALIDATION_FAILED`.
 
 ### `spawn`
 
@@ -940,7 +946,7 @@ A workflow's waits park with the turn it runs in (`23-durable-execution` § Park
 | `parseAndRunWorkflow({ ctx })` inside a step of such a turn, with that step's `ctx` | The same: the document's steps are the turn's steps. |
 | `parseAndRunWorkflow({ ctx: harness.createContext() })` | It never parks: the context belongs to no turn, so nothing could wake it. The call holds its process until the event comes or the deadline passes. |
 
-A wait lasts at most its `timeoutMs`, which is required and has no upper limit.
+A wait lasts at most its `timeoutMs`, which has no upper limit. Without one it lasts until the event comes, and its turn parks with no time to wake at.
 
 ### Tools
 

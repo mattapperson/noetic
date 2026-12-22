@@ -38,7 +38,8 @@ These take a step or an array, and turn an array into a step with `toStep`:
 `ctx.harness.detachedSpawn`, a harness's `agentGraph`, `spawn` and
 `withContext` children, `schedule` bodies, each `inParallel` path, a
 `conditional` route's pick, and the `when`/`otherwise` clauses of
-`semanticRoute`. There is no `step.sequence` builder. `toStep` turns an array
+`semanticRoute`. There is no `step.sequence` builder; an `inParallel` path with an
+`id` runs as one too (`03-control-flow` § Path Ids). `toStep` turns an array
 of two or more steps into a `sequence` step (one step is itself; an empty
 array is `EMPTY_STEP_ARRAY`), whose id joins its children's ids with ` > ` and
 whose `steps` is a frozen copy of the array, so changing the array afterwards
@@ -47,8 +48,9 @@ changes nothing. Every element must be a step — an object with a known step
 array is rejected, not flattened (spread it into its parent instead). The
 interpreter runs each child as its own step, with its own ledger path, events
 and gates. Tree walks (tool collection, custom items, connection needs, the
-optimizer) see through it: the optimizer gives a sequence's children the
-paths they would have as siblings.
+optimizer) see through it: the optimizer gives an array's steps the paths they
+would have as siblings, and puts the id of an `inParallel` path that has its own
+in front of its steps'.
 
 Three places take a list of single steps and run it in sequence themselves,
 without a `sequence` step: a `loop`'s `steps` (each iteration), a wait's

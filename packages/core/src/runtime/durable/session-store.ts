@@ -170,7 +170,7 @@ export const SessionRecordSchema = z.object({
       /** Set while the turn is parked: every part of it waits, and no harness holds it. */
       parked: z
         .object({
-          /** Epoch ms of the earliest deadline among its waits. Absent when none has one. */
+          /** Epoch ms at which it is due: see `parked.wakeAt` on the response. Absent when nothing sets a time. */
           until: z.number().optional(),
         })
         .optional(),

@@ -242,6 +242,12 @@ export function announcedChild(update: AcpSessionNotification['update']): string
   return typeof draft.subagentSessionId === 'string' ? draft.subagentSessionId : undefined;
 }
 
+/**
+ * How long an agent may take to answer `session/cancel` before its connection
+ * is given up. An abort waits for the answer, so this bounds the abort too.
+ */
+const CANCEL_ANSWER_MS = 5e3;
+
 /** JSON-RPC's "method not found". */
 const METHOD_NOT_FOUND = -32601;
 
@@ -254,6 +260,13 @@ function isMethodNotFound(error: unknown): boolean {
 //#endregion
 
 //#region Session
+
+/** The result of a turn that was cancelled before the agent was asked. */
+function cancelledTurn(): AcpTurnResult {
+  return new AcpTurnAccumulator().result({
+    stopReason: 'cancelled',
+  });
+}
 
 class AcpSessionImpl implements AcpSession {
   /** Set for the duration of a turn; notifications fan out to it. */
@@ -276,6 +289,12 @@ class AcpSessionImpl implements AcpSession {
   private claiming?: Promise<void>;
   /** The turn a `session/cancel` was sent for: it takes no more messages. */
   private cancelledTurn?: AcpTurnAccumulator;
+  /** Set by the connection: end it, for a turn left without its agent's answer. */
+  giveUp: (reason: string) => void = () => undefined;
+  /** Set by the connection: whether it ended, so nothing can be asked on it. */
+  ended: () => boolean = () => false;
+  /** Set by the connection: answer the permission requests this session's turn still waits on. */
+  withdrawPermissions: () => void = () => undefined;
   /** Set by the connection: whether `child` is a subagent below this session the agent lets a client stop. */
   stoppable: (child: string) => boolean = () => false;
 
@@ -381,21 +400,51 @@ class AcpSessionImpl implements AcpSession {
     // request fails immediately instead of after an unrelated turn.
     assertPromptContentSupported(this.agentId, opts.content, this.promptCapabilities);
 
+    // A turn aborted while another holds the session ends at once.
+    const queued = Promise.withResolvers<AcpTurnResult>();
+    const onAbort = (): void => queued.resolve(cancelledTurn());
+    if (opts.signal?.aborted) {
+      onAbort();
+    }
+    opts.signal?.addEventListener('abort', onAbort, {
+      once: true,
+    });
+    const run = (): Promise<AcpTurnResult> => {
+      opts.signal?.removeEventListener('abort', onAbort);
+      return this.runTurn(opts);
+    };
+
     // Wait for any turn already running on this session, then take our place at
     // the tail. A failed predecessor must not poison the queue.
-    const ours = this.queue.then(
-      () => this.runTurn(opts),
-      () => this.runTurn(opts),
-    );
+    const ours = this.queue.then(run, run);
     this.queue = ours.catch(() => undefined);
-    return await ours;
+    return await Promise.race([
+      ours,
+      queued.promise,
+    ]);
+  }
+
+  /** Refuse a prompt, unsent, on a connection the turn before it or a steer may have ended. */
+  private assertOpen(signal: AbortSignal | undefined): void {
+    if (this.ended() && !signal?.aborted) {
+      throw new AcpConnectError({
+        agentId: this.agentId,
+        message: `The connection to ACP agent '${this.agentId}' ended before the prompt was sent.`,
+        unsent: true,
+      });
+    }
   }
 
   private async runTurn(opts: AcpPromptOptions): Promise<AcpTurnResult> {
+    this.assertOpen(opts.signal);
     // A steer still unanswered may yet start a turn of its own, and updates
     // carry no turn id: this turn starts once nothing else can be running.
     if (!this.steering.isClear) {
-      await this.steering.clear(opts.signal);
+      await this.steering.clear(opts.signal).catch((error: unknown) => {
+        this.assertOpen(opts.signal);
+        throw error;
+      });
+      this.assertOpen(opts.signal);
     }
     const result = await this.collectTurn(opts.signal, async () =>
       this.agent.prompt({
@@ -499,19 +548,18 @@ class AcpSessionImpl implements AcpSession {
     signal: AbortSignal | undefined,
     send: () => Promise<acp.PromptResponse | undefined>,
   ): Promise<AcpTurnResult | undefined> {
-    const accumulator = new AcpTurnAccumulator();
     // Cancelled before it started: the agent is never asked, as one asked
     // and then cancelled would answer.
     if (signal?.aborted) {
-      return accumulator.result({
-        stopReason: 'cancelled',
-      });
+      return cancelledTurn();
     }
+    const accumulator = new AcpTurnAccumulator();
     this.activeTurn = accumulator;
     const opts = {
       signal,
     };
     const interruption = Promise.withResolvers<never>();
+    let unanswered: ReturnType<typeof setTimeout> | undefined;
     const onAbort = () => {
       const reason = opts.signal?.reason;
       if (
@@ -524,10 +572,13 @@ class AcpSessionImpl implements AcpSession {
             message: reason,
           }),
         );
+        // The agent may still be on this prompt, so no other turn can use the session.
+        this.giveUp('was let go of');
         return;
       }
       // The original prompt answers with a cancelled stop reason.
       void this.cancel().catch(() => undefined);
+      unanswered = setTimeout(() => this.giveUp('did not answer session/cancel'), CANCEL_ANSWER_MS);
     };
     opts.signal?.addEventListener('abort', onAbort, {
       once: true,
@@ -556,6 +607,7 @@ class AcpSessionImpl implements AcpSession {
         currentModeId: result.currentModeId ?? this.modeState?.currentModeId,
       };
     } finally {
+      clearTimeout(unanswered);
       opts.signal?.removeEventListener('abort', onAbort);
       this.activeTurn = undefined;
     }
@@ -563,6 +615,7 @@ class AcpSessionImpl implements AcpSession {
 
   async cancel(): Promise<void> {
     this.cancelledTurn = this.activeTurn;
+    this.withdrawPermissions();
     await this.agent.cancel({
       sessionId: this.sessionId,
     });
@@ -759,6 +812,10 @@ class AcpAgentConnectionImpl implements AcpAgentConnection {
     if (transport.detach) {
       this.detach = () => this.letGo();
     }
+  }
+
+  get closed(): boolean {
+    return this.watch.closed;
   }
 
   /** Set on a reattached connection; see `AcpAgentConnection.attachSession`. */
@@ -1296,6 +1353,12 @@ class AcpAgentConnectionImpl implements AcpAgentConnection {
     }
     session.usageOf = this.settings.usageOf;
     session.steerable = this.settings.steerable === true;
+    session.giveUp = (reason) => this.watch.shutdown(reason);
+    session.ended = () => this.closed;
+    session.withdrawPermissions = () =>
+      this.client.withdrawPermissions(
+        (sessionId) => (this.rootOf(sessionId) ?? sessionId) === session.sessionId,
+      );
     session.stoppable = (child) =>
       this.children.has(child) &&
       this.childInfo.get(child)?.cancellable === true &&

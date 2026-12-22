@@ -6,6 +6,7 @@ import type {
   ContextData,
   DependentPath,
   DependentPathInput,
+  NamedPath,
   SettleResult,
   StepRunCode,
   Steps,
@@ -18,6 +19,7 @@ import { createCheckpointStore } from '../../src/runtime/durable/checkpoint-stor
 import { sleep } from '../_helpers';
 
 export type Path = StepRunCode<ContextData, string, string>;
+export type Named = NamedPath<ContextData, string, string>;
 export type Dependent = DependentPath<ContextData, string, string>;
 export type DependentInput = DependentPathInput<string, string>;
 
@@ -106,7 +108,7 @@ export function durableHarness(storage: StorageAdapter): AgentHarness {
 }
 
 export function settle(
-  paths: Array<Steps<ContextData, string, string> | Dependent>,
+  paths: Array<Steps<ContextData, string, string> | Named | Dependent>,
   concurrency?: number,
 ) {
   return inParallel<ContextData, string, string>({

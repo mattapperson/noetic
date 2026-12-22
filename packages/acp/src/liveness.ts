@@ -31,6 +31,8 @@ export interface WatchedTransport {
    * so it is safe to `Promise.race` against any request.
    */
   death: Promise<never>;
+  /** True once {@link death} has rejected. */
+  readonly closed: boolean;
   /**
    * Report the connection as gone. A deliberate close must reject in-flight
    * requests too — once the transport is down nothing can ever answer them,
@@ -113,6 +115,9 @@ export function watchTransport(
   return {
     readable: watched,
     death,
+    get closed() {
+      return reject === undefined;
+    },
     shutdown(reason = 'connection was closed') {
       die(reason);
     },

@@ -225,8 +225,11 @@ export interface WaitOpts<TContext, I, A = unknown>
   filter?: (event: ConnectionEvent, input: I, ctx: Context<TContext>) => boolean | Promise<boolean>;
   /** A step, or an array of steps run in sequence, run once listening has started. */
   around?: Step<TContext, I, A> | ReadonlyArray<Step<TContext, I, unknown>>;
-  /** How long to wait, in ms, from when listening starts. Must be positive. */
-  timeoutMs: number;
+  /**
+   * How long to wait, in ms, from when listening starts. Must be positive. Absent: as
+   * long as it takes, with nothing to wake a parked turn but the event.
+   */
+  timeoutMs?: number;
 }
 
 //#endregion
@@ -274,14 +277,14 @@ function requireOpName(id: string, op: string): void {
   });
 }
 
-function requireTimeout(id: string, timeoutMs: number): void {
-  if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+function requireTimeout(id: string, timeoutMs: number | undefined): void {
+  if (timeoutMs === undefined || (Number.isFinite(timeoutMs) && timeoutMs > 0)) {
     return;
   }
   throw new NoeticConfigError({
     code: 'CONNECTION_INVALID',
     message: `step.wait(${JSON.stringify(id)}) has timeoutMs ${timeoutMs}; it must be a positive number.`,
-    hint: 'Give the longest the wait may take, in ms, e.g. timeoutMs: 18e5 for 30 minutes.',
+    hint: 'Give the longest the wait may take, in ms, e.g. timeoutMs: 18e5 for 30 minutes, or leave it out to wait as long as it takes.',
   });
 }
 
@@ -586,7 +589,7 @@ export const step = {
    * @param opts.event - The event type to wait for.
    * @param opts.filter - Picks the matching event: `(event, input, ctx) => boolean`.
    * @param opts.around - A step or an array of steps to run once listening has started.
-   * @param opts.timeoutMs - How long to wait, in ms.
+   * @param opts.timeoutMs - How long to wait, in ms. Absent: as long as it takes.
    * @returns A `StepWait`, auto-registered in the step registry.
    * @throws `NoeticConfigError` `EMPTY_STEP_ID`, or `CONNECTION_INVALID` for a missing connection, an empty event or a timeout that is not positive.
    */

@@ -184,6 +184,20 @@ async function runHarnessGates(
   return true;
 }
 
+/**
+ * @internal
+ * Whether an aborted `ctx` leaves the long operation it waited for running: a parked turn
+ * comes back for its task (spec 23 § Parked turns), and so does one that was cut off.
+ */
+export function leavesTaskRunning(ctx: Context | undefined): boolean {
+  const reason = ctx?.abortReason;
+  return (
+    reason === PARK_REASON ||
+    reason === TURN_CUT_ABORT ||
+    reason?.startsWith('lease_lost: ') === true
+  );
+}
+
 /** Waits for a long operation, answering questions through the hooks when someone can. */
 async function awaitTask(
   gc: GateContext,
@@ -240,13 +254,7 @@ async function awaitTask(
       await gc.connection.tasks.cancel(request.taskId).catch(() => undefined);
       throw inputRequiredError(gc.name, unanswered.request);
     }
-    // A parked turn comes back for its task (spec 23 § Parked turns): leave it running.
-    if (
-      request.signal.aborted &&
-      request.ctx?.abortReason !== PARK_REASON &&
-      request.ctx?.abortReason !== TURN_CUT_ABORT &&
-      !request.ctx?.abortReason?.startsWith('lease_lost: ')
-    ) {
+    if (request.signal.aborted && !leavesTaskRunning(request.ctx)) {
       await gc.connection.tasks.cancel(request.taskId).catch(() => undefined);
     }
     throw e;

@@ -1,46 +1,70 @@
 /**
  * Runs the paths of an `all` or `settle` `inParallel` under its concurrency
  * limit, each as soon as the paths it depends on have completed (spec 03 § Path
- * dependencies). Without dependencies every path is ready from the start.
+ * dependencies). Without dependencies every path is ready from the start. In a graph that
+ * stays open, a path can also be settled from outside before it starts (spec 03 § Open Graphs).
  */
 
 //#region Types
 
-/** How one path ended: it ran, or a path it depends on (at any distance) failed. */
+/** How one path ended: it ran, a person withdrew it, or a path it depends on (at any distance) failed. */
 export type PathOutcome<T> =
   | PromiseSettledResult<T>
+  | {
+      status: 'withdrawn';
+    }
   | {
       status: 'skipped';
       /** Index of the failed path that caused the skip. */
       failedDependency: number;
     };
 
+/** A path's place under the concurrency limit. */
+export interface PathSlot {
+  /** Give it to another path before this one ends, for a path that only waits. */
+  give(): void;
+  /** Wait for a place again after giving it away. Paths are served in declaration order. */
+  take(): Promise<void>;
+}
+
+/** Decides how a path that has not started ends. `false` when it has started, or has ended. */
+export type SettlePath<T> = (index: number, outcome: PathOutcome<T>) => boolean;
+
 export interface PathSchedule<T> {
-  /** The paths to run, by index. */
+  /** The paths to run, by index. One that has an outcome already does not. */
   readonly indices: ReadonlyArray<number>;
   readonly concurrency: number;
   /** Per path, the indices of the paths it depends on. */
   readonly dependsOn: ReadonlyArray<ReadonlyArray<number> | undefined> | undefined;
+  /** The paths an earlier run had started, which go on before any other starts. */
+  readonly started?: ReadonlyArray<number>;
   /** Outcomes by path index. Read for dependencies, and filled in as paths end. */
   readonly outcomes: Array<PathOutcome<T> | undefined>;
-  /**
-   * Runs one path. `yieldSlot` gives its place under the concurrency limit to
-   * another path before it ends, for a path that only waits on others.
-   */
-  run(index: number, yieldSlot: () => void): Promise<T>;
+  /** Runs one path. A rejection is a `rejected` outcome. */
+  run(index: number, slot: PathSlot): Promise<PathOutcome<T>>;
   /** Called once a path has ended and every path that was waiting for it has started. */
   ended?(index: number): void;
+  /**
+   * Makes the graph stay open: a path behind a failure is not skipped until nothing else is
+   * left to run, since it may still be settled from outside. `close` is then called with
+   * the paths still waiting, and answers with the outcomes some of them got after all; with
+   * none, the graph ends.
+   */
+  readonly open?: {
+    attach(settle: SettlePath<T>): void;
+    close(waiting: ReadonlyArray<number>): Promise<ReadonlyMap<number, PathOutcome<T>>>;
+  };
 }
 
 //#endregion
 
 //#region Helpers
 
-/** The first dependency of `index`, as declared, that failed or was skipped. */
+/** The first dependency of `index`, as declared, that did not complete. */
 function blockerOf<T>(schedule: PathSchedule<T>, index: number): number | undefined {
   return schedule.dependsOn?.[index]?.find((dependency) => {
     const status = schedule.outcomes[dependency]?.status;
-    return status === 'rejected' || status === 'skipped';
+    return status !== undefined && status !== 'fulfilled';
   });
 }
 
@@ -104,77 +128,192 @@ function nameFailures<T>(schedule: PathSchedule<T>): void {
 
 //#endregion
 
+//#region PathRunner
+
+/** One run of a schedule. */
+class PathRunner<T> {
+  private readonly waiting: Set<number>;
+  /** Paths that gave their place away and want one again. */
+  private readonly returning = new Map<number, () => void>();
+  /** The running paths that have a place. */
+  private readonly placed = new Set<number>();
+  private running = 0;
+  private readonly finished = Promise.withResolvers<void>();
+
+  constructor(private readonly schedule: PathSchedule<T>) {
+    this.waiting = new Set(schedule.indices.filter((i) => schedule.outcomes[i] === undefined));
+  }
+
+  run(): Promise<void> {
+    this.skipUnlessOpen();
+    this.schedule.open?.attach((index, outcome) => this.settle(index, outcome));
+    this.startReady();
+    return this.finished.promise;
+  }
+
+  /** A path behind a failure is skipped at once, unless it may still be settled from outside. */
+  private skipUnlessOpen(): void {
+    if (!this.schedule.open) {
+      skipBlocked(this.schedule, this.waiting);
+    }
+  }
+
+  private startReady(): void {
+    this.goOn();
+    for (const index of this.schedule.indices) {
+      const resume = this.returning.get(index);
+      if (!resume && !this.canStart(index)) {
+        continue;
+      }
+      if (this.placed.size + this.reserved() >= this.schedule.concurrency) {
+        break;
+      }
+      if (resume) {
+        this.returning.delete(index);
+        resume();
+        continue;
+      }
+      this.start(index);
+    }
+    if (this.running === 0) {
+      this.finish();
+    }
+  }
+
+  /** The paths an earlier run had started go on first: it had places for them. */
+  private goOn(): void {
+    for (const index of this.schedule.started ?? []) {
+      if (this.placed.size < this.schedule.concurrency && this.canStart(index)) {
+        this.start(index);
+      }
+    }
+  }
+
+  /**
+   * How many places to keep for paths that an earlier run had started and that only wait for
+   * paths that are replaying: they go on once what they depend on has.
+   */
+  private reserved(): number {
+    const started = (this.schedule.started ?? []).filter((index) => this.waiting.has(index));
+    const coming = new Map<number, boolean>();
+    const isComing = (index: number): boolean => {
+      const known = coming.get(index);
+      if (known !== undefined) {
+        return known;
+      }
+      const answer = (this.schedule.dependsOn?.[index] ?? []).every(
+        (dependency) =>
+          this.schedule.outcomes[dependency]?.status === 'fulfilled' ||
+          this.placed.has(dependency) ||
+          (started.includes(dependency) && isComing(dependency)),
+      );
+      coming.set(index, answer);
+      return answer;
+    };
+    return started.filter(isComing).length;
+  }
+
+  private canStart(index: number): boolean {
+    return this.waiting.has(index) && isReady(this.schedule, index);
+  }
+
+  private start(index: number): void {
+    this.waiting.delete(index);
+    this.running += 1;
+    this.placed.add(index);
+    this.schedule.run(index, this.slotOf(index)).then(
+      (outcome) => this.end(index, outcome),
+      (reason: unknown) =>
+        this.end(index, {
+          status: 'rejected',
+          reason,
+        }),
+    );
+  }
+
+  private slotOf(index: number): PathSlot {
+    return {
+      give: () => {
+        this.placed.delete(index);
+        this.startReady();
+      },
+      take: () =>
+        new Promise((granted) => {
+          this.returning.set(index, () => {
+            this.placed.add(index);
+            granted();
+          });
+          this.startReady();
+        }),
+    };
+  }
+
+  private end(index: number, outcome: PathOutcome<T>): void {
+    this.schedule.outcomes[index] = outcome;
+    this.running -= 1;
+    this.placed.delete(index);
+    this.skipUnlessOpen();
+    this.startReady();
+    this.schedule.ended?.(index);
+  }
+
+  private settle(index: number, outcome: PathOutcome<T>): boolean {
+    if (!this.waiting.delete(index)) {
+      return false;
+    }
+    this.schedule.outcomes[index] = outcome;
+    this.startReady();
+    return true;
+  }
+
+  private finish(): void {
+    const { open } = this.schedule;
+    if (!open || this.waiting.size === 0) {
+      this.conclude();
+      return;
+    }
+    // Counts as running, so the graph is closed once.
+    this.running += 1;
+    open
+      .close([
+        ...this.waiting,
+      ])
+      .then((late) => this.closed(late))
+      .catch(this.finished.reject);
+  }
+
+  /** `open.close` answered with the outcomes that paths behind a failure got after all. */
+  private closed(late: ReadonlyMap<number, PathOutcome<T>>): void {
+    this.running -= 1;
+    if (late.size === 0) {
+      this.conclude();
+      return;
+    }
+    for (const [index, outcome] of late) {
+      this.waiting.delete(index);
+      this.schedule.outcomes[index] = outcome;
+    }
+    this.startReady();
+  }
+
+  private conclude(): void {
+    skipBlocked(this.schedule, this.waiting);
+    nameFailures(this.schedule);
+    this.finished.resolve();
+  }
+}
+
+//#endregion
+
 //#region Public API
 
 /**
- * Runs `schedule` to the end and never rejects: each path's outcome is in
- * `schedule.outcomes`. Ready paths start in declaration order. A path whose
+ * Runs `schedule` to the end: each path's outcome is in `schedule.outcomes`, and it
+ * rejects only when `open.close` does. Ready paths start in declaration order. A path whose
  * dependency is neither in `indices` nor settled is left without an outcome.
  */
 export function runPaths<T>(schedule: PathSchedule<T>): Promise<void> {
-  const waiting = new Set(schedule.indices);
-  let running = 0;
-  let slots = schedule.concurrency;
-
-  return new Promise((resolve) => {
-    const startReady = (): void => {
-      for (const index of waiting) {
-        if (slots <= 0) {
-          break;
-        }
-        if (isReady(schedule, index)) {
-          waiting.delete(index);
-          start(index);
-        }
-      }
-      if (running === 0) {
-        nameFailures(schedule);
-        resolve();
-      }
-    };
-
-    const start = (index: number): void => {
-      running += 1;
-      slots -= 1;
-      let holdsSlot = true;
-      const freeSlot = (): void => {
-        if (holdsSlot) {
-          holdsSlot = false;
-          slots += 1;
-        }
-      };
-      const end = (outcome: PathOutcome<T>): void => {
-        schedule.outcomes[index] = outcome;
-        running -= 1;
-        freeSlot();
-        if (outcome.status === 'rejected') {
-          skipBlocked(schedule, waiting);
-        }
-        startReady();
-        schedule.ended?.(index);
-      };
-      schedule
-        .run(index, () => {
-          freeSlot();
-          startReady();
-        })
-        .then(
-          (value) =>
-            end({
-              status: 'fulfilled',
-              value,
-            }),
-          (reason: unknown) =>
-            end({
-              status: 'rejected',
-              reason,
-            }),
-        );
-    };
-
-    skipBlocked(schedule, waiting);
-    startReady();
-  });
+  return new PathRunner(schedule).run();
 }
 
 //#endregion

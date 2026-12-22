@@ -9,7 +9,7 @@ import { frameworkCast } from '@noetic-tools/types';
 import { openParallelCassette } from './cassette-parallel';
 import type { ForkLayerOpts } from './parallel-boundary';
 import { createForkLayerBridge, createPathHolds, withForkLayers } from './parallel-boundary';
-import { createChildContexts, pathSegment, tracePaths, waitsFor } from './parallel-children';
+import { childContextFactory, pathSegments, tracePaths, waitsFor } from './parallel-children';
 import type { PathRun } from './parallel-run';
 import { keepFailures } from './path-failures';
 
@@ -41,14 +41,15 @@ export function openPathRun<TContext, I, O>(
 } {
   const baseCtx = frameworkCast<Context<ContextData>>(ctx);
   const dependsOn = step.mode === 'race' ? undefined : step._dependsOn;
-  const segments = paths.map(({ id }, index) => pathSegment(id, index, dependsOn));
-  const childContexts = createChildContexts({
+  const segments = pathSegments(paths.map(({ id }) => id));
+  const openChild = childContextFactory({
     ctx: baseCtx,
     paths,
     segments,
     stepId: step.id,
     dependsOn,
   });
+  const childContexts = paths.map((_path, index) => openChild(index));
   const concurrency = step.concurrency ?? paths.length;
   const holds = createPathHolds(childContexts);
   const cassette = openParallelCassette({
@@ -74,7 +75,8 @@ export function openPathRun<TContext, I, O>(
   });
   const traced = tracePaths(
     baseCtx,
-    step.mode === 'settle' ? keepFailures(pathStep, childContexts) : pathStep,
+    // A path that may be held has its failure in its record.
+    step.mode === 'settle' && !step.onFailure ? keepFailures(pathStep, childContexts) : pathStep,
     childContexts,
   );
   const run: PathRun<TContext, I, O> = {
@@ -86,6 +88,20 @@ export function openPathRun<TContext, I, O>(
     concurrency,
     cassette,
     holds,
+    async renewChild(index) {
+      const previous = childContexts[index];
+      previous.detachFromParent();
+      const renewed = openChild(index, previous);
+      // It stays off the recording once it has left it.
+      renewed.cassetteTainted ||= previous.cassetteTainted;
+      childContexts[index] = renewed;
+      if (previous.aborted) {
+        renewed.abort(previous.abortReason);
+      }
+      // A resumed run holds a path that failed before without starting it.
+      await traced.closeIfUnstarted(previous);
+      return renewed;
+    },
     onRecorded: opts?.onRecorded,
   };
   return {

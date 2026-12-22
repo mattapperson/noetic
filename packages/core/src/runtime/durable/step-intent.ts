@@ -5,13 +5,16 @@ import type { StepLedger } from './step-ledger';
 /** A pending step record. Retain a tombstone so clearing it can use the same CAS as writing it. */
 export class StepIntent {
   private raw: unknown = null;
+  private readonly storage: StorageAdapter;
 
   constructor(
-    private readonly storage: StorageAdapter,
+    storage: StorageAdapter,
     private readonly key: string,
     private readonly ledger?: StepLedger,
     private readonly guard?: StorageGuard,
-  ) {}
+  ) {
+    this.storage = ledger?.over(storage) ?? storage;
+  }
 
   async read(): Promise<unknown> {
     const raw = await this.storage.get<unknown>(this.key);

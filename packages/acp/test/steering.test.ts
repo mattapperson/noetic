@@ -510,6 +510,51 @@ describe('a steer that fails', () => {
     expect(isAcpConnectError(await steered)).toBe(true);
     await turn;
   });
+
+  for (const [name, onSteer] of [
+    [
+      'an unanswered steer',
+      () => new Promise(() => undefined),
+    ],
+    [
+      'a turn it started',
+      async (conn) => {
+        await conn.sessionUpdate(threadStatus('session-1', 'active'));
+        return {
+          outcome: 'startedNewTurn',
+        };
+      },
+    ],
+  ] satisfies [
+    string,
+    FakeAgentScript['onSteer'],
+  ][]) {
+    test(`a prompt waiting for ${name} is left unsent when the connection ends`, async () => {
+      const { rig, session, started, finish } = await steerableRig({
+        onSteer,
+      });
+      const first = session.prompt({
+        content: text('go'),
+      });
+      await started;
+      const steered = rejection(steer(session, 'left'));
+      finish();
+      await first;
+      const waiting = rejection(
+        session.prompt({
+          content: text('next'),
+        }),
+      );
+      await Bun.sleep(20);
+      await rig.close();
+
+      const error = await waiting;
+      assert(isAcpConnectError(error));
+      expect(error.unsent).toBe(true);
+      expect(isAcpConnectError(await steered)).toBe(true);
+      expect(rig.calls.prompt).toHaveLength(1);
+    });
+  }
 });
 
 describe('a started turn that does not stop', () => {

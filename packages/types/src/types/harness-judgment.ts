@@ -2,7 +2,7 @@ import type { LLMResponse } from './common';
 import type { Context } from './context';
 import type { ContextLayer } from './context-layer';
 import type { DecideRequest, DecideResponse, DecisionRecord } from './decide';
-import type { HeldCall } from './held-call';
+import type { HeldCall, ParallelPath } from './held-call';
 import type { OnSteerParams, SteerVerdict } from './steering';
 import type { SteeringDecision } from './steering-decision';
 
@@ -101,7 +101,9 @@ export type ToolApprover = (
  * @public The answer to a held call: a decision for one that waits for approval, an
  * output for one that waits for its result. A call held as `outcome` takes either:
  * an output says it landed and gives its result, `allow` runs it again, and
- * `deny` or `guide` refuses it.
+ * `deny` or `guide` refuses it. A path held as `path` takes an output, which completes
+ * it, `allow`, which runs it again, or `deny`, which leaves it failed. The same decisions
+ * reach a path that has not started: `deny` withdraws it and an output completes it.
  */
 export type HeldResolution =
   | {
@@ -288,6 +290,11 @@ export interface StoredThread {
   readonly hasHistory: boolean;
   /** The turn in flight, cut off or parked, as `turnOptions` sees it. */
   readonly turn?: StoredTurn;
+  /**
+   * The paths of the turn's open `inParallel` steps with `onFailure: 'hold'`, in the
+   * order they were listed (spec 03 § Open Graphs). Absent when none is open.
+   */
+  readonly paths?: ReadonlyArray<ParallelPath>;
 }
 
 /** @public A turn that stopped rather than redo a recorded effect (spec 23 § Versions). */
