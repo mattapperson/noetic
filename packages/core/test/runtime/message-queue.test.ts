@@ -83,6 +83,26 @@ describe('MessageQueue', () => {
     ]);
   });
 
+  test('requeue puts missing messages ahead of later ones, behind an interrupt', () => {
+    const q = new MessageQueue();
+    q.enqueue({
+      ...makeMessage('stop'),
+      deliveryMode: 'interrupt',
+    });
+    q.enqueue(makeMessage('late'));
+    q.requeue([
+      makeMessage('one'),
+      makeMessage('late'),
+      makeMessage('two'),
+    ]);
+    expect(q.peekAll().map((m) => m.id)).toEqual([
+      'stop',
+      'one',
+      'two',
+      'late',
+    ]);
+  });
+
   test('unsubscribe stops notifications', () => {
     const q = new MessageQueue();
     const sizes: number[] = [];

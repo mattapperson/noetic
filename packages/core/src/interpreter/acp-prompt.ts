@@ -45,6 +45,7 @@ export async function promptAgent<TContext, I, O>(params: {
   step: StepAcpAgent<TContext, I, O>;
   baseCtx: Context<ContextData>;
   layers: ContextLayer[] | undefined;
+  takesSteers: boolean;
   bridge: AcpEventBridge;
   resolution: SessionResolution;
   turnHost: AcpTurnHost<TContext, I, O>;
@@ -125,6 +126,8 @@ export async function promptAgent<TContext, I, O>(params: {
     const result = await runTurn({
       step,
       baseCtx,
+      layers,
+      takesSteers: params.takesSteers,
       session: resolution.live.session,
       bridge,
       tools,

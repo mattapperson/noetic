@@ -153,6 +153,7 @@ const KeeperSessionSchema = z.object({
   configOptions: z.custom<acp.SessionConfigOption[]>((value) => Array.isArray(value)).optional(),
   steersLeft: z.boolean().optional(),
   steers: z.record(z.string(), z.string()).optional(),
+  turn: z.string().optional(),
 });
 
 const StopReasonSchema = z.enum([
@@ -359,10 +360,17 @@ class AcpSessionImpl implements AcpSession {
   }
 
   async steer(opts: AcpSteerOptions): Promise<AcpSteerResult> {
-    assertPromptContentSupported(this.agentId, opts.content, this.promptCapabilities);
     // The keeper says nothing of an earlier host's steers until its turn is claimed.
     await this.claiming;
-    const turn = this.activeTurn;
+    return await this.steerTurn(this.activeTurn, opts);
+  }
+
+  /** Steer `turn` and no other; with none, only an earlier host's steer has an answer. */
+  private async steerTurn(
+    turn: AcpTurnAccumulator | undefined,
+    opts: AcpSteerOptions,
+  ): Promise<AcpSteerResult> {
+    assertPromptContentSupported(this.agentId, opts.content, this.promptCapabilities);
     if (!this.steerable || (!turn && !this.steering.mayHaveSent(opts.steerId))) {
       return {
         taken: false,
@@ -397,8 +405,8 @@ class AcpSessionImpl implements AcpSession {
     if (!this.steering.isClear) {
       await this.steering.clear(opts.signal);
     }
-    const result = await this.collectTurn(opts.signal, async () =>
-      this.agent.prompt({
+    const result = await this.collectTurn(opts.signal, async (turn) => {
+      const answer = this.agent.prompt({
         sessionId: this.sessionId,
         ...(opts.promptId === undefined
           ? {}
@@ -410,8 +418,10 @@ class AcpSessionImpl implements AcpSession {
         prompt: [
           ...opts.content,
         ],
-      }),
-    );
+      });
+      opts.onStart?.((steer) => this.steerTurn(turn, steer));
+      return answer;
+    });
     if (!result) {
       throw new Error('session/prompt returned no answer.');
     }
@@ -423,12 +433,22 @@ class AcpSessionImpl implements AcpSession {
    * previous host left running through the keeper, and the steers it left are
    * settled before anything is sent.
    */
-  enableResume(left: Parameters<SessionSteering['takeOver']>[0]): void {
+  enableResume(left: z.infer<typeof KeeperSessionSchema>): void {
     this.steering.takeOver(left);
+    let isRunning = left.turn === 'running';
     this.resumeTurn = async (opts: AcpResumeTurnOptions) => {
       const claimed = Promise.withResolvers<void>();
       this.claiming = claimed.promise;
-      const collect = () => this.collectKept(opts, claimed.resolve).finally(claimed.resolve);
+      const onAsked = (turn: AcpTurnAccumulator) => {
+        claimed.resolve();
+        if (isRunning) {
+          isRunning = false;
+          opts.onStart?.((steer) => this.steerTurn(turn, steer));
+          return true;
+        }
+        return false;
+      };
+      const collect = () => this.collectKept(opts, onAsked).finally(claimed.resolve);
       const ours = this.queue.then(collect, collect);
       this.queue = ours.catch(() => undefined);
       const result = await ours;
@@ -443,14 +463,20 @@ class AcpSessionImpl implements AcpSession {
 
   private async collectKept(
     opts: AcpResumeTurnOptions,
-    onAsked: () => void,
+    onAsked: (turn: AcpTurnAccumulator) => boolean,
   ): Promise<AcpTurnResult | undefined> {
     await this.steering.quiesce(opts.signal);
-    const result = await this.collectTurn(opts.signal, () => {
+    let isAnnounced = false;
+    const result = await this.collectTurn(opts.signal, (turn) => {
       const answer = this.keeperTurn(opts.promptId);
-      onAsked();
+      isAnnounced = onAsked(turn);
       return answer;
     });
+    // A turn already over takes nothing more. With no turn at all the caller
+    // prompts next, and that turn can.
+    if (result && !isAnnounced) {
+      opts.onStart?.((steer) => this.steerTurn(undefined, steer));
+    }
     // Now, not at the next prompt: a turn an earlier host's steer started may
     // follow this one, and its output is nobody's. The next prompt settles
     // again, and reports a failure.
@@ -497,7 +523,7 @@ class AcpSessionImpl implements AcpSession {
    */
   private async collectTurn(
     signal: AbortSignal | undefined,
-    send: () => Promise<acp.PromptResponse | undefined>,
+    send: (turn: AcpTurnAccumulator) => Promise<acp.PromptResponse | undefined>,
   ): Promise<AcpTurnResult | undefined> {
     const accumulator = new AcpTurnAccumulator();
     // Cancelled before it started: the agent is never asked, as one asked
@@ -534,7 +560,7 @@ class AcpSessionImpl implements AcpSession {
     });
     try {
       const response = await Promise.race([
-        send(),
+        send(accumulator),
         this.death,
         interruption.promise,
       ]);

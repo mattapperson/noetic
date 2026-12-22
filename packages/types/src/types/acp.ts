@@ -532,7 +532,16 @@ export interface AcpPromptOptions {
   signal?: AbortSignal;
   /** The keeper's identity for this prompt when a host may need to collect it later. */
   promptId?: string;
+  /**
+   * Called when the prompt has been sent, after any turn queued before it, with
+   * a `steer` for this turn alone. On a session several callers prompt,
+   * {@link AcpSession.steer} reaches whichever turn is running.
+   */
+  onStart?: (steer: AcpTurnSteer) => void;
 }
+
+/** @public {@link AcpSession.steer} for one turn; once that turn is over it sends nothing. */
+export type AcpTurnSteer = (opts: AcpSteerOptions) => Promise<AcpSteerResult>;
 
 /** @public Input for {@link AcpSession.steer}. */
 export interface AcpSteerOptions {
@@ -749,6 +758,12 @@ export interface AcpResumeTurnOptions {
   signal?: AbortSignal;
   /** Collect this prompt only. Returning no result certifies it was never accepted. */
   promptId?: string;
+  /**
+   * As {@link AcpPromptOptions.onStart}. With the turn already over, its `steer`
+   * sends nothing new: it says what became of an earlier host's messages. Not
+   * called when there was no turn to collect.
+   */
+  onStart?: (steer: AcpTurnSteer) => void;
 }
 
 /** @public Options handed to {@link AcpAgent.connect}. */

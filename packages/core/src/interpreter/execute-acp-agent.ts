@@ -50,7 +50,7 @@ import {
   prepareTranscript,
   selectTranscript,
 } from './acp-transcript';
-import { stepFailure } from './acp-turn';
+import { holdingSteers, stepFailure } from './acp-turn';
 import { AcpTurnHost } from './acp-turn-host';
 import { resolveLazy } from './action-tools';
 import { appendUserInput } from './context-assembly';
@@ -170,18 +170,21 @@ export async function executeAcpAgent<TContext, I, O>(
   // taking it and before the agent got it is not asked again (spec 27
   // § Questions the agent asks). A step cut off with its host never gets here.
   try {
-    const output = await runAcpStep({
-      step,
-      input,
-      ctx: acpCtx,
-      agent,
-      questions,
-      scope: {
-        ...scope,
-        stepCtx: acpCtx,
-      },
-      resolved,
-    });
+    const output = await holdingSteers(baseCtx, (takesSteers) =>
+      runAcpStep({
+        step,
+        input,
+        ctx: acpCtx,
+        agent,
+        questions,
+        takesSteers,
+        scope: {
+          ...scope,
+          stepCtx: acpCtx,
+        },
+        resolved,
+      }),
+    );
     recording?.settle();
     await questions.release().catch(() => undefined);
     recording?.save(output);
@@ -202,6 +205,7 @@ async function runAcpStep<TContext, I, O>(params: {
   ctx: Context<TContext>;
   agent: AcpAgent;
   questions: QuestionAsker;
+  takesSteers: boolean;
   scope: StepKindScope<TContext>;
   /** The step's settings, when a cassette needed them before the run. */
   resolved?: ResolvedAcpRequest;
@@ -402,6 +406,7 @@ async function runAcpStep<TContext, I, O>(params: {
     step,
     baseCtx,
     layers,
+    takesSteers: params.takesSteers,
     bridge,
     resolution,
     turnHost,

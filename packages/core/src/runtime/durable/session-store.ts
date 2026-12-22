@@ -102,6 +102,11 @@ export const SessionRecordSchema = z.object({
       inputItems: z.array(z.unknown()).optional(),
       resourceId: z.string().optional(),
       /**
+       * Set with `stopped`, `parked`, `cut` or `stuck`: ids of the kept steers the turn had
+       * taken. Resumed, it may need them again; given up, they go with it.
+       */
+      takenSteers: z.array(z.string()).optional(),
+      /**
        * Set when the turn ended in a live process without finishing: it failed or was
        * cancelled. A turn with neither this nor `parked` was cut off by its process
        * dying. A routine wake resumes only the latter; delivering the turn's messages

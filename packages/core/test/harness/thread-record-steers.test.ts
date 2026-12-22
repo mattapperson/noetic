@@ -120,6 +120,81 @@ describe('ThreadRecord steers', () => {
     ]);
   });
 
+  it('keeps a steer a replaced harness stored while the turn ran', async () => {
+    const storage = createInMemoryStorage();
+    const record = makeRecord(storage);
+    await record.keepSteer(message('applied', 'between-rounds'));
+    await makeRecord(storage).keepSteer(message('unseen', 'between-rounds'));
+
+    await record.end(ctx, {
+      history: [],
+      queuedIds: [],
+    });
+
+    expect((await record.steers()).map((steer) => steer.id)).toEqual([
+      'unseen',
+    ]);
+  });
+
+  it('drops the steers a stuck turn had taken when it is abandoned', async () => {
+    const storage = createInMemoryStorage();
+    const record = makeRecord(storage);
+    await record.keepSteer(message('taken', 'between-rounds'));
+    await record.keepSteer(message('waiting', 'between-rounds'));
+    await record.begin(
+      ctx,
+      [
+        'go',
+      ],
+      NO_FLOW,
+    );
+    const store = createSessionStore(storage);
+    const saved = await store.load('t');
+    assert(saved?.turn);
+    await store.save('t', {
+      ...saved,
+      turn: {
+        ...saved.turn,
+        takenSteers: [
+          'taken',
+        ],
+      },
+    });
+    // The turn runs again, and gets stuck before it takes anything.
+    await record.begin(
+      ctx,
+      [
+        'go',
+      ],
+      NO_FLOW,
+      {
+        resumeId: ctx.id,
+      },
+    );
+    await record.stick(ctx, {
+      path: 'p',
+      from: '1',
+      to: '2',
+    });
+    await record.settle('abandon');
+
+    expect((await record.steers()).map((steer) => steer.id)).toEqual([
+      'waiting',
+    ]);
+  });
+
+  it('says whether storage took a steer', async () => {
+    const storage = createInMemoryStorage();
+    expect(await makeRecord(storage).keepSteer(message('a', 'between-rounds'))).toBe(true);
+    const failing = makeRecord({
+      ...storage,
+      set: async () => {
+        throw new Error('full');
+      },
+    });
+    expect(await failing.keepSteer(message('b', 'between-rounds'))).toBe(false);
+  });
+
   it('drops a kept steer once a turn takes it as input', async () => {
     const record = makeRecord();
     await record.keepSteer(message('late', 'between-rounds'));
