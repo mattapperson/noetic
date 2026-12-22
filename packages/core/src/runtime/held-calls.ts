@@ -106,6 +106,8 @@ const HeldRecordSchema = z.object({
     })
     .optional(),
   resolution: ResolutionSchema.optional(),
+  /** The run read this kept answer (`holdAndWait` with `keepAnswer`), so it waits for nothing here. */
+  taken: z.literal(true).optional(),
 });
 
 /** @internal A held call as stored. */
@@ -266,9 +268,12 @@ export function isDenied(record: HeldRecord, now: number): boolean {
 
 /** The same question: everything but who asks and any answer is unchanged. */
 function sameQuestion(before: HeldRecord, after: HeldRecord): boolean {
-  const { resolution: _resolvedBefore, scope: _scopeBefore, ...questionBefore } = before;
-  const { resolution: _resolvedAfter, scope: _scopeAfter, ...questionAfter } = after;
-  return JSON.stringify(questionBefore) === JSON.stringify(questionAfter);
+  return JSON.stringify(questionPart(before)) === JSON.stringify(questionPart(after));
+}
+
+function questionPart(record: HeldRecord): Partial<HeldRecord> {
+  const { resolution: _resolution, taken: _taken, scope: _scope, ...question } = record;
+  return question;
 }
 
 function sameResolution(a: HeldRecord['resolution'], b: HeldRecord['resolution']): boolean {
@@ -427,6 +432,35 @@ export class HeldCalls {
       }
     }
     return found;
+  }
+
+  /** Whether the execution has an answer it has not read yet, so waking it moves it on. */
+  async hasAnswer(executionId: string): Promise<boolean> {
+    return (await this.list(executionId)).some(
+      (record) => record.resolution !== undefined && record.taken !== true,
+    );
+  }
+
+  /** Note that the run read `answered`, whose record is kept. */
+  take(executionId: string, answered: HeldRecord): Promise<void> {
+    const { callId } = answered;
+    return this.exclusive(executionId, callId, async () => {
+      const key = `${heldPrefix(executionId)}${callId}`;
+      const { raw, record } = await this.read(key);
+      if (record?.resolution === undefined || record.taken || !sameQuestion(answered, record)) {
+        return;
+      }
+      const next: HeldRecord = {
+        ...record,
+        taken: true,
+      };
+      if (!this.storage.swap) {
+        await this.storage.set(key, next);
+        return;
+      }
+      // An answer never changes, so only another take or a close can win this swap.
+      await this.storage.swap(key, raw, next);
+    });
   }
 
   private readonly activeWaiters = new Map<symbol, string>();
@@ -1090,9 +1124,12 @@ export async function holdAndWait(opts: {
   for (;;) {
     const current = await holds.load(executionId, callId);
     const settled = current?.resolution !== undefined;
-    if (settled && opts.keepAnswer) {
+    if (current && settled && opts.keepAnswer) {
+      if (mayWriteHolds(opts.ctx)) {
+        await holds.take(executionId, current);
+      }
       return {
-        resolution: current?.resolution,
+        resolution: current.resolution,
       };
     }
     if (!current || settled || isOverdue(current, holds.now())) {

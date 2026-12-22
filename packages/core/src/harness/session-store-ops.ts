@@ -1,7 +1,12 @@
 import { isNoeticError, NoeticConfigError } from '@noetic-tools/types';
 import { pendingTasksOf, resumableWaitsOf } from '../interpreter/connection-steps';
 import type { EnsureContextWake } from '../runtime/durable/invocations';
-import { ContextInvocations, isPeer, runnableInvocation } from '../runtime/durable/invocations';
+import {
+  ContextInvocations,
+  isParkDue,
+  isPeer,
+  runnableInvocation,
+} from '../runtime/durable/invocations';
 import { DEFAULT_PARK_GRACE_MS } from '../runtime/durable/parking';
 import type { SessionStore } from '../runtime/durable/session-store';
 import { createSessionStore } from '../runtime/durable/session-store';
@@ -40,6 +45,8 @@ interface WakeThreads {
 
 type WakeScope = {
   threadId?: string;
+  /** Wake only this run: the thread's turn in flight, or the invocation it runs next. */
+  executionId?: string;
   options?: ExecuteOptions;
 };
 
@@ -61,6 +68,8 @@ interface SessionStoreHost {
   connections(): ConnectionGate;
   wake(opts: { threadId: string; options?: ExecuteOptions }): Promise<string[]>;
   now(): number;
+  /** Whether a call the execution holds was answered. */
+  answered(executionId: string): Promise<boolean>;
 }
 
 export class SessionStoreOps {
@@ -94,9 +103,32 @@ export class SessionStoreOps {
   }
 
   contextInvocations(ensureWake: EnsureContextWake): ContextInvocations {
-    return new ContextInvocations(this.leaseOptions ? this.store : undefined, ensureWake, () =>
-      this.#host.now(),
+    return new ContextInvocations(
+      this.leaseOptions ? this.store : undefined,
+      ensureWake,
+      () => this.#host.now(),
+      (threadId, turn) => this.rests(threadId, turn),
     );
+  }
+
+  /** Whether waking `turn` now would achieve nothing, or run a cut turn before its back-off. */
+  private async rests(threadId: string, turn: StoredTurnRecord): Promise<boolean> {
+    // The wake that finds a cancelled turn is what ends it.
+    if (await this.wasCancelled(threadId, turn.executionId)) {
+      return false;
+    }
+    if (turn.stuck) {
+      return true;
+    }
+    const now = this.#host.now();
+    if (!turn.parked) {
+      return this.isBackingOff(this.cuts?.markOf(threadId, turn), now);
+    }
+    return !isParkDue(turn, now) && !(await this.#host.answered(turn.executionId));
+  }
+
+  private isBackingOff(cut: StoredTurn['cut'], now: number): boolean {
+    return cut !== undefined && this.cuts !== undefined && this.cuts.dueAt(cut) > now;
   }
 
   cancelSpawn(threadId: string, executionId: string): Promise<void> | undefined {
@@ -181,8 +213,12 @@ export class SessionStoreOps {
     }
     const row = await this.store?.load(id);
     const context = isPeer(row);
+    const only = scope?.executionId;
     const turn =
-      row?.turn ?? (context && this.leaseOptions ? await this.nextInvocation(id) : undefined);
+      row?.turn ?? (context && this.leaseOptions ? await this.nextInvocation(id, only) : undefined);
+    if (only !== undefined && turn?.executionId !== only) {
+      return false;
+    }
     if (turn) {
       return this.wakeTurn({
         id,
@@ -200,14 +236,18 @@ export class SessionStoreOps {
       : false;
   }
 
-  /** The invocation a recipient thread runs next, when one is ready. */
-  private async nextInvocation(threadId: string): Promise<StoredTurnRecord | undefined> {
+  /** The invocation a recipient thread runs next, when one is ready and is `executionId`, if given. */
+  private async nextInvocation(
+    threadId: string,
+    executionId: string | undefined,
+  ): Promise<StoredTurnRecord | undefined> {
     return (
       this.store &&
       (await runnableInvocation({
         store: this.store,
         threadId,
         revision: this.#host.version(),
+        executionId,
       }))
     );
   }
@@ -344,21 +384,20 @@ export class SessionStoreOps {
     options?: ExecuteOptions,
   ): boolean {
     if (turn.parked) {
-      const { until } = turn.parked;
-      if (turn.answerReady || (until !== undefined && until <= now)) {
+      if (isParkDue(turn, now)) {
         return false;
       }
       // A parked turn found in storage, as at boot, is watched from this host.
       if (this.parkWatchers && !this.parkWatchers.has(id)) {
         this.parkWatchers.watch(id, {
           executionId: turn.executionId,
-          until,
+          until: turn.parked.until,
           options,
         });
       }
       return true;
     }
-    return Boolean(turn.stopped || (cut && this.cuts && this.cuts.dueAt(cut) > now));
+    return turn.stopped !== undefined || this.isBackingOff(cut, now);
   }
 
   /** The stored record for `threadId`, when durability is on. */

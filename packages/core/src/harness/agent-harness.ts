@@ -416,6 +416,7 @@ export class AgentHarness<
         connections: () => this.#connections,
         wake: (opts) => this.wake(opts),
         now: () => this.now(),
+        answered: (executionId) => heldCallsOf(this).hasAnswer(executionId),
       },
       {
         now: opts.now,
@@ -1263,6 +1264,10 @@ export class AgentHarness<
    * it knows the event a parked turn waits for has arrived. A turn another harness
    * holds, or one already running here, is left alone.
    *
+   * `executionId` narrows the wake to one run: the thread's turn in flight, or the
+   * invocation it runs next. A caller that may be late names the run it means, so it
+   * never starts the one after it.
+   *
    * A turn that was cut (spec 23 § Cut turns) is due once its back-off is over.
    *
    * A resumed turn replays what it finished and goes on. `options` are the
@@ -1272,7 +1277,11 @@ export class AgentHarness<
    * Resolves the ids of the threads it resumed. Durable sessions only.
    * @public
    */
-  async wake(scope?: { threadId?: string; options?: ExecuteOptions }): Promise<string[]> {
+  async wake(scope?: {
+    threadId?: string;
+    executionId?: string;
+    options?: ExecuteOptions;
+  }): Promise<string[]> {
     await this.#connections.triggers.recover();
     return this.storedSessions.wake(scope, {
       forgetting: (threadId) => this.forgetting.has(threadId),
@@ -1507,7 +1516,7 @@ export class AgentHarness<
     if (scope && 'executionId' in scope) {
       return;
     }
-    await this.wakeAnswered(scope?.threadId ?? DEFAULT_THREAD_ID, options);
+    await this.wakeAnswered(scope?.threadId ?? DEFAULT_THREAD_ID, executionId, options);
   }
 
   /**
@@ -1540,15 +1549,23 @@ export class AgentHarness<
       }
       await record.readyAfterAnswer(answer.executionId);
     }
-    await this.wakeAnswered(answer.threadId);
+    await this.wakeAnswered(answer.threadId, answer.executionId);
   }
 
-  /** A thread's turn was answered: resume it if parked, now or once it comes to rest. */
-  private async wakeAnswered(threadId: string, options?: ExecuteOptions): Promise<void> {
+  /**
+   * A thread's turn was answered: resume it if parked, now or once it comes to rest.
+   * Only the run that was answered: the thread may have gone on to another meanwhile.
+   */
+  private async wakeAnswered(
+    threadId: string,
+    executionId: string,
+    options?: ExecuteOptions,
+  ): Promise<void> {
     const runner = this.#sessions.get(threadId)?.runner;
     if (runner?.context === undefined) {
       await this.wake({
         threadId,
+        executionId,
         options,
       });
       return;
@@ -1561,6 +1578,7 @@ export class AgentHarness<
         if ((await this.storedSessions.store?.load(threadId))?.turn?.parked) {
           await this.wake({
             threadId,
+            executionId,
             options,
           });
         }
@@ -1891,14 +1909,14 @@ export class AgentHarness<
 
   /** Resume a parked turn when one of its held calls already has an answer. */
   private async wakeIfAnswered(threadId: string, executionId: string): Promise<void> {
-    const records = await heldCallsOf(this).list(executionId);
-    if (!records.some((record) => record.resolution !== undefined)) {
+    if (!(await heldCallsOf(this).hasAnswer(executionId))) {
       return;
     }
     // The runner is still closing the parked turn out; let it go idle first.
     await this.#sessions.get(threadId)?.runner.whenIdle();
     await this.wake({
       threadId,
+      executionId,
     });
   }
 
