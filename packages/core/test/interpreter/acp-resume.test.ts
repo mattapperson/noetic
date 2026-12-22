@@ -13,12 +13,13 @@ import type {
   HeldCall,
   Tool,
 } from '@noetic-tools/types';
-import { isNoeticError } from '@noetic-tools/types';
+import { frameworkCast, isNoeticError } from '@noetic-tools/types';
 import { z } from 'zod';
 import { runCode, step } from '../../src/builders/step-builders';
 import { tool } from '../../src/builders/tool-builder';
 import { AgentHarness } from '../../src/harness/agent-harness';
 import { BridgedCallRecords } from '../../src/interpreter/acp-resume';
+import { AcpToolRunner } from '../../src/interpreter/acp-tools';
 import { createInMemoryStorage } from '../../src/runtime/in-memory-storage';
 import { makeMessage } from '../_helpers';
 
@@ -63,6 +64,8 @@ function agent(opts: {
   kept?: boolean;
   stableIds?: boolean;
   earlyCall?: boolean;
+  /** The calls are ones an earlier host was cut off from, handed over as this one attaches. */
+  redelivered?: boolean;
 }): AcpAgent {
   const { log } = opts;
   let made = 0;
@@ -86,6 +89,7 @@ function agent(opts: {
                     agentCallId: `call-${made}`,
                   }
                 : {}),
+              redelivered: opts.redelivered,
               signal: new AbortController().signal,
             }),
           );
@@ -134,8 +138,8 @@ function agent(opts: {
                 keeper: 'fixture',
               },
               async attachSession(sessionId: string) {
-                const running = opts.earlyCall ? finish() : undefined;
-                if (running) {
+                const running = opts.earlyCall || opts.redelivered ? finish() : undefined;
+                if (opts.earlyCall) {
                   await until(() => log.results.length > 0);
                 }
                 return {
@@ -784,5 +788,267 @@ describe('a bridged tool that needs approval, with no approver', () => {
     expect(runs).toEqual([]);
     expect(log.results[0]?.isError).toBe(true);
     expect(log.results[0]?.output).toContain('not in this repo');
+  });
+});
+
+describe('a bridged call handed over from a host that went away', () => {
+  const CALLS: Call[] = [
+    {
+      name: 'write',
+      args: {
+        file: 'a.ts',
+      },
+    },
+  ];
+
+  /** A step cut off with its one call unanswered, and the agent the next host attaches to. */
+  async function handOver(opts: {
+    write: Tool;
+    /** Whether the first host got as far as the call was to get. */
+    reached: (harness: AgentHarness, executionId: string) => Promise<boolean>;
+  }) {
+    const storage = createInMemoryStorage();
+    const log = agentLog();
+    const first = harnessOn(storage);
+    const ctx = first.createContext();
+    const kept = {
+      calls: CALLS,
+      kept: true,
+      stableIds: true,
+    };
+    void first
+      .run(
+        coder(
+          agent({
+            ...kept,
+            log,
+          }),
+          [
+            opts.write,
+          ],
+        ),
+        undefined,
+        ctx,
+      )
+      .catch(() => {});
+    await until(() => opts.reached(first, ctx.id));
+    const next = agentLog();
+    return {
+      ctx,
+      log,
+      next,
+      resumeNext: () =>
+        resume({
+          storage,
+          executionId: ctx.id,
+          acpAgent: agent({
+            ...kept,
+            log: next,
+            redelivered: true,
+          }),
+          tools: [
+            opts.write,
+          ],
+        }),
+    };
+  }
+
+  /** A tool whose first run never ends, as the host dies inside it. */
+  function hangsOnce(runs: string[]): Tool {
+    return tool({
+      name: 'write',
+      description: 'Write.',
+      input: z.object({
+        file: z.string(),
+      }),
+      output: z.string(),
+      execute: async ({ file }) => {
+        runs.push(file);
+        if (runs.length === 1) {
+          await new Promise(() => {});
+        }
+        return 'written';
+      },
+    });
+  }
+
+  it('is not run again when the tool may have run, and the turn still ends', async () => {
+    const runs: string[] = [];
+    const { next, resumeNext } = await handOver({
+      write: hangsOnce(runs),
+      reached: async () => runs.length === 1,
+    });
+    const { running } = await resumeNext();
+    expect(await running).toBe('done');
+    expect(runs).toEqual([
+      'a.ts',
+    ]);
+    expect(next.results).toEqual([
+      {
+        output: expect.stringContaining('it was not run again'),
+        isError: true,
+      },
+    ]);
+  });
+
+  it('runs once when it was still held, after the person answers the next host', async () => {
+    const runs: string[] = [];
+    const { ctx, next, resumeNext } = await handOver({
+      write: counted('write', runs, {
+        needsApproval: true,
+      }),
+      reached: async (harness, executionId) =>
+        (
+          await harness.pending({
+            executionId,
+          })
+        ).length === 1,
+    });
+    const { harness, running } = await resumeNext();
+    const held = await heldCall(harness, ctx.id);
+    expect(runs).toEqual([]);
+    await harness.resolveHeld(
+      {
+        executionId: ctx.id,
+      },
+      {
+        callId: held.callId,
+        action: 'allow',
+      },
+    );
+    expect(await running).toBe('done');
+    expect(runs).toEqual([
+      'write:a.ts',
+    ]);
+    expect(next.results).toEqual([
+      {
+        output: 'write a.ts #1',
+        isError: false,
+      },
+    ]);
+  });
+
+  it('is left unanswered, its question open, by a host that lets go of the turn', async () => {
+    const { ctx, log, resumeNext } = await handOver({
+      write: counted('write', [], {
+        needsApproval: true,
+      }),
+      reached: async (harness, executionId) =>
+        (
+          await harness.pending({
+            executionId,
+          })
+        ).length === 1,
+    });
+    ctx.abort('turn_cut');
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(log.results).toEqual([]);
+    const { harness } = await resumeNext();
+    expect(await heldCall(harness, ctx.id)).toMatchObject({
+      name: 'write',
+      reason: 'approval',
+    });
+  });
+
+  it('may have run unless a record rules it out', async () => {
+    const storage = createInMemoryStorage({
+      swap: true,
+    });
+    const harness = harnessOn(storage);
+    const request = {
+      ctx: harness.createContext(),
+      stepId: 'code',
+      tool: counted('write', []),
+      wireName: 'write',
+      agentCallId: 'a',
+      args: {
+        file: 'a.ts',
+      },
+      redelivered: true,
+    };
+    const placed = async (over: Partial<typeof request> = {}) => {
+      const records = new BridgedCallRecords();
+      records.bind('/work', 'resume');
+      return records.recordFor({
+        ...request,
+        ...over,
+      });
+    };
+    try {
+      // Recorded, and never started.
+      const record = await placed();
+      expect(record.mayHaveRun).toBe(false);
+      expect((await placed()).mayHaveRun).toBe(false);
+      await record.running?.(true);
+      expect((await placed()).mayHaveRun).toBe(true);
+      await record.running?.(false);
+      expect((await placed()).mayHaveRun).toBe(false);
+
+      // Written before `running` was kept.
+      const [key] = (await storage.list('')).filter((name) => name.endsWith('/tool'));
+      assert(key);
+      const saved = await storage.get<Record<string, unknown>>(key);
+      assert(saved);
+      const { running: _running, ...old } = saved;
+      await storage.set(key, old);
+      expect((await placed()).mayHaveRun).toBe(true);
+
+      // Nothing to match a record by.
+      const unhashable = {
+        file: 1n,
+      };
+      expect(
+        (
+          await placed({
+            args: frameworkCast(unhashable),
+          })
+        ).mayHaveRun,
+      ).toBe(true);
+      // `durable: false` asks to be run again.
+      expect(
+        (
+          await placed({
+            tool: counted('write', [], {
+              durable: false,
+            }),
+          })
+        ).mayHaveRun,
+      ).toBeFalsy();
+    } finally {
+      await harness.close();
+    }
+  });
+
+  it('is left unanswered when it comes in after the turn was let go', async () => {
+    const harness = harnessOn(createInMemoryStorage());
+    const runner = new AcpToolRunner([
+      counted('write', []),
+    ]);
+    const answerIn = async (reason: string, shared = false) => {
+      const ctx = harness.createContext();
+      runner.bind(
+        frameworkCast({
+          ctx,
+          shared,
+        }),
+      );
+      runner.unbind();
+      ctx.abort(reason);
+      return Promise.race([
+        runner
+          .call({
+            name: 'write',
+            args: {},
+            signal: new AbortController().signal,
+          })
+          .then((result) => result.output),
+        new Promise((resolve) => setTimeout(() => resolve('no answer'), 20)),
+      ]);
+    };
+    expect(await answerIn('turn_cut')).toBe('no answer');
+    // No next host answers for a shared session, and its agent may wait on this.
+    expect(await answerIn('turn_cut', true)).toBe("Error: unknown tool 'write'");
+    expect(await answerIn('user stop')).toBe("Error: unknown tool 'write'");
+    await harness.close();
   });
 });

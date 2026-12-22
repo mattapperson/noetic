@@ -19,11 +19,13 @@ import type { ChildProcess } from 'node:child_process';
 import { spawn } from 'node:child_process';
 import { timingSafeEqual } from 'node:crypto';
 import { appendFileSync, rmSync } from 'node:fs';
-import type { IncomingMessage, Server, ServerResponse } from 'node:http';
+import type { ClientRequest, IncomingMessage, Server, ServerResponse } from 'node:http';
 import * as http from 'node:http';
 import type { Socket } from 'node:net';
 import * as net from 'node:net';
 import { frameworkCast } from '@noetic-tools/types';
+import { z } from 'zod';
+import { AnswerStream, REDELIVERED_HEADER } from '../redelivery';
 import { stopProcessTree } from '../stdio-process';
 import type { KeeperConfig, KeeperHostLine, KeeperLine } from './protocol';
 import { isControlLine, KeeperHostLineSchema, LineSplitter } from './protocol';
@@ -31,10 +33,17 @@ import { AcpRelay } from './relay';
 
 //#region Types
 
-interface HeldRequest {
+/** One request the agent sent to a bridge port. */
+interface BridgeRequest {
   readonly req: IncomingMessage;
   readonly res: ServerResponse;
   readonly body: Buffer;
+  /** A host was given it before and went away: it may already have acted on it. */
+  redelivered: boolean;
+  /** The agent no longer wants an answer. */
+  cancelled: boolean;
+  /** Take it back from the host it is with, unless that host has begun its answer. */
+  takeBack?: () => void;
 }
 
 /** A loopback port the agent reaches the host's bridge on. */
@@ -44,7 +53,9 @@ interface Port {
   /** The attached host's bridge, or none while no host serves one. */
   target?: URL;
   /** Requests that arrived while no bridge was there to answer them. */
-  readonly held: HeldRequest[];
+  readonly held: BridgeRequest[];
+  /** Requests a host is answering. */
+  readonly open: Set<BridgeRequest>;
 }
 
 type ControlHandler<K extends KeeperHostLine['keeper']> = (
@@ -72,10 +83,32 @@ const HOP_HEADERS = new Set([
 const UNDELIVERED = new Set([
   'ECONNREFUSED',
   'ENOENT',
-  'ECONNRESET',
 ]);
+/** The connection ended with the request sent and no response: a bridge may have acted on it. */
+const CUT_OFF = 'ECONNRESET';
+
+/** How often a call with no host to answer it says it is still waited on, as the bridge does. */
+const KEEPALIVE_MS = 15e3;
 
 //#endregion
+
+const CancelledSchema = z.object({
+  method: z.literal('notifications/cancelled'),
+  params: z.object({
+    requestId: z.union([
+      z.string(),
+      z.number(),
+    ]),
+  }),
+});
+
+const CallSchema = z.object({
+  id: z.union([
+    z.string(),
+    z.number(),
+  ]),
+  method: z.string(),
+});
 
 //#region Helpers
 
@@ -91,6 +124,61 @@ function errorCode(error: unknown): string | undefined {
   }
   const code = Reflect.get(error, 'code');
   return typeof code === 'string' ? code : undefined;
+}
+
+/** The call a `notifications/cancelled` body gives up on, or undefined for any other. */
+function cancelledCallOf(body: Buffer): unknown {
+  if (!body.includes('notifications/cancelled')) {
+    return undefined;
+  }
+  const message = parseJson(body.toString('utf8'));
+  return CancelledSchema.safeParse(message).data?.params.requestId;
+}
+
+function parseJson(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+}
+
+/** Whether `request` is in the MCP session of `from`, and, when `id` is given, is that call. */
+function isCall(request: BridgeRequest, from: IncomingMessage, id: unknown): boolean {
+  if (request.req.headers['mcp-session-id'] !== from.headers['mcp-session-id']) {
+    return false;
+  }
+  return id === undefined || CallSchema.safeParse(bodyOf(request)).data?.id === id;
+}
+
+function bodyOf(request: BridgeRequest): unknown {
+  return parseJson(request.body.toString('utf8'));
+}
+
+/** Tell the agent the call it waits on is still wanted, before its client gives up on it. */
+function keepWaiting(request: BridgeRequest): void {
+  const { res } = request;
+  if (!res.headersSent) {
+    const isToolCall = CallSchema.safeParse(bodyOf(request)).data?.method === 'tools/call';
+    // A request no host was given may yet be refused, by its status.
+    if (!request.redelivered || !isToolCall) {
+      return;
+    }
+    // The bridge answers a call handed over so.
+    res.writeHead(200, {
+      'content-type': 'text/event-stream',
+      'cache-control': 'no-cache',
+    });
+  }
+  res.write(': keepalive\n\n');
+}
+
+/** Whether a bridge answers on an event stream, as it does every JSON-RPC call. */
+function isEventStream(response: IncomingMessage): boolean {
+  return (
+    response.statusCode === 200 &&
+    response.headers['content-type']?.startsWith('text/event-stream') === true
+  );
 }
 
 //#endregion
@@ -171,7 +259,7 @@ class Keeper {
   }
 
   private greet(socket: Socket, line: string): boolean {
-    const parsed = KeeperHostLineSchema.safeParse(this.json(line));
+    const parsed = KeeperHostLineSchema.safeParse(parseJson(line));
     if (!parsed.success || parsed.data.keeper !== 'hello') {
       return false;
     }
@@ -203,7 +291,7 @@ class Keeper {
       this.relay.fromHost(line);
       return;
     }
-    const parsed = KeeperHostLineSchema.safeParse(this.json(line));
+    const parsed = KeeperHostLineSchema.safeParse(parseJson(line));
     if (!parsed.success) {
       return;
     }
@@ -251,14 +339,6 @@ class Keeper {
       return;
     }
     this.host.write(`${line}\n`);
-  }
-
-  private json(line: string): unknown {
-    try {
-      return JSON.parse(line);
-    } catch {
-      return undefined;
-    }
   }
 
   //#endregion
@@ -341,8 +421,12 @@ class Keeper {
       });
     }
     for (const port of this.ports.values()) {
-      for (const held of port.held) {
-        held.res.writeHead(503).end();
+      for (const { res } of port.held) {
+        if (res.headersSent) {
+          res.destroy();
+        } else {
+          res.writeHead(503).end();
+        }
       }
       port.server.close();
       port.server.closeAllConnections();
@@ -379,6 +463,13 @@ class Keeper {
       id: line.id,
       url: port.url,
     });
+    // The earlier host's bridge may still be there, its process stalled or shutting
+    // down; this host answers from here on.
+    for (const request of [
+      ...port.open,
+    ]) {
+      request.takeBack?.();
+    }
     const held = port.held.splice(0);
     for (const request of held) {
       this.forward(port, request);
@@ -386,7 +477,7 @@ class Keeper {
   }
 
   private async openPort(path: string): Promise<Port> {
-    const held: HeldRequest[] = [];
+    const held: BridgeRequest[] = [];
     let port: Port | undefined;
     const server = http.createServer((req, res) => {
       const chunks: Buffer[] = [];
@@ -396,14 +487,19 @@ class Keeper {
           res.writeHead(503).end();
           return;
         }
-        const request: HeldRequest = {
+        const request: BridgeRequest = {
           req,
           res,
           body: Buffer.concat(chunks),
+          redelivered: false,
+          cancelled: false,
         };
-        if (!port.target) {
-          port.held.push(request);
-          return;
+        // A write to an agent that hung up must not take the keeper down.
+        res.on('error', () => undefined);
+        const cancelled = cancelledCallOf(request.body);
+        const endsSession = req.method === 'DELETE' && req.headers['mcp-session-id'] !== undefined;
+        if (cancelled !== undefined || endsSession) {
+          this.cancel(port, req, cancelled);
         }
         this.forward(port, request);
       });
@@ -423,53 +519,195 @@ class Keeper {
       server,
       url: `http://127.0.0.1:${address.port}${path}`,
       held,
+      open: new Set(),
     };
     this.ports.set(path, port);
+    setInterval(() => {
+      for (const request of held) {
+        keepWaiting(request);
+      }
+    }, KEEPALIVE_MS).unref();
     return port;
   }
 
   /**
-   * Send one request to the host's bridge. A request that never reached it —
-   * the host went away — waits for the next host's bridge instead of failing.
+   * The agent gave up on call `id`, or, with none, on its whole MCP session. A call's first host is told by the notification
+   * itself; one handed over since knows the call only by this request.
    */
-  private forward(port: Port, request: HeldRequest): void {
+  private cancel(port: Port, from: IncomingMessage, id?: unknown): void {
+    for (const request of [
+      ...port.held,
+      ...port.open,
+    ]) {
+      if (!isCall(request, from, id)) {
+        continue;
+      }
+      request.cancelled = true;
+      if (request.redelivered) {
+        request.res.end();
+        request.takeBack?.();
+      }
+    }
+  }
+
+  /**
+   * Send one request to the host's bridge. A request whose host goes away before
+   * it answered waits for the next host's bridge instead of failing.
+   */
+  private forward(port: Port, request: BridgeRequest): void {
+    const { req, res } = request;
+    if (request.cancelled || res.destroyed) {
+      res.end();
+      return;
+    }
     const target = port.target;
     if (!target) {
       port.held.push(request);
       return;
     }
     const headers: Record<string, string | string[]> = {};
-    for (const [name, value] of Object.entries(request.req.headers)) {
+    for (const [name, value] of Object.entries(req.headers)) {
       if (value !== undefined && !HOP_HEADERS.has(name)) {
         headers[name] = value;
       }
     }
-    const path = new URL(request.req.url ?? '/', target.origin);
+    if (request.redelivered) {
+      headers[REDELIVERED_HEADER] = '1';
+    }
+    const path = new URL(req.url ?? '/', target.origin);
     const outgoing = http.request(
       new URL(path.pathname + path.search, target.origin),
       {
-        method: request.req.method,
+        method: req.method,
         headers,
+        // A kept-alive connection the bridge closed while idle looks like a host gone.
+        agent: false,
       },
       (response) => {
-        request.res.writeHead(response.statusCode ?? 502, response.headers);
-        response.pipe(request.res);
+        outgoing.off('error', onError);
+        // A later failure is the response's to report.
+        outgoing.on('error', () => undefined);
+        this.answer(port, request, {
+          outgoing,
+          response,
+        });
       },
     );
-    outgoing.on('error', (error: unknown) => {
-      if (UNDELIVERED.has(errorCode(error) ?? '') && !request.res.headersSent) {
-        if (port.target === target) {
-          port.target = undefined;
-        }
-        port.held.push(request);
+    let over = false;
+    const end = (): void => {
+      over = true;
+      port.open.delete(request);
+    };
+    /** Send the request again, or drop it if the agent gave up on it. */
+    const passOn = (redelivered: boolean): void => {
+      request.redelivered ||= redelivered && req.method === 'POST';
+      this.forward(port, request);
+    };
+    const onError = (error: unknown): void => {
+      if (over) {
         return;
       }
-      if (!request.res.headersSent) {
-        request.res.writeHead(502);
+      end();
+      const code = errorCode(error) ?? '';
+      const undelivered = UNDELIVERED.has(code);
+      if (!undelivered && code !== CUT_OFF) {
+        if (res.headersSent) {
+          res.destroy();
+        } else {
+          res.writeHead(502).end();
+        }
+        return;
       }
-      request.res.end();
-    });
+      if (port.target === target) {
+        port.target = undefined;
+      }
+      passOn(!undelivered);
+    };
+    outgoing.on('error', onError);
+    port.open.add(request);
+    request.takeBack = () => {
+      if (over) {
+        return;
+      }
+      end();
+      outgoing.destroy();
+      passOn(true);
+    };
     outgoing.end(request.body);
+  }
+
+  /** Carry a bridge's response to the agent. */
+  private answer(
+    port: Port,
+    request: BridgeRequest,
+    {
+      outgoing,
+      response,
+    }: {
+      outgoing: ClientRequest;
+      response: IncomingMessage;
+    },
+  ): void {
+    const { req, res } = request;
+    const carriesCall = req.method === 'POST' && isEventStream(response);
+    if (!res.headersSent) {
+      res.writeHead(response.statusCode ?? 502, response.headers);
+      res.flushHeaders();
+    } else if (!carriesCall) {
+      // The agent already has the start of an answer this one cannot continue.
+      port.open.delete(request);
+      response.resume();
+      res.destroy();
+      return;
+    }
+    if (!carriesCall) {
+      port.open.delete(request);
+      response.on('error', () => res.destroy());
+      response.pipe(res);
+      return;
+    }
+    const stream = new AnswerStream();
+    let over = false;
+    const finish = (): void => {
+      if (over) {
+        return;
+      }
+      over = true;
+      port.open.delete(request);
+      // A bridge answers every call, so a stream without an answer was cut off.
+      if (stream.answered || request.cancelled) {
+        res.end();
+        return;
+      }
+      request.redelivered = true;
+      this.forward(port, request);
+    };
+    request.takeBack = () => {
+      if (!stream.answered) {
+        finish();
+        outgoing.destroy();
+      }
+    };
+    response.on('data', (chunk: Buffer) => {
+      if (!over) {
+        res.write(stream.push(chunk));
+      }
+    });
+    for (const event of [
+      'end',
+      'error',
+      'aborted',
+      'close',
+    ]) {
+      response.on(event, finish);
+    }
+    // An agent that hangs up on a handed-over call has no other way to say so.
+    res.once('close', () => {
+      if (request.redelivered && !over) {
+        request.cancelled = true;
+        request.takeBack?.();
+      }
+    });
   }
 
   //#endregion

@@ -289,7 +289,7 @@ const charge = tool({
 
 A tool with a lasting effect passes the key to whatever it writes to, and the write lands once. [Connection](/docs/framework/connections) tools send it for you.
 
-Where the downstream system cannot dedupe on a key, mark the tool `durable: true`. A call cut off by a crash is then [held](/docs/framework/steps/invoke-tool#human-in-the-loop-approval) for a person, who says whether it landed, instead of being repeated. `durable: false` is the opposite: the result is never recorded, for a cheap read that should be fresh.
+Where the downstream system cannot dedupe on a key, mark the tool `durable: true`. A call cut off by a crash is then [held](/docs/framework/steps/invoke-tool#human-in-the-loop-approval) for a person, who says whether it landed, instead of being repeated. A tool an [ACP agent](/docs/framework/acp-agents#when-the-host-dies-mid-step) was calling is not repeated either way: see that page. `durable: false` is the opposite: the result is never recorded, for a cheap read that should be fresh.
 
 ### Which Calls a Resume Brings Back
 

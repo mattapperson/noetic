@@ -163,6 +163,7 @@ export function bindHostToStep<TContext, I, O>(
     layers: opts.layers,
     events: opts.events,
     fail: opts.failTurn,
+    shared: opts.step.session?.reuse !== undefined,
   });
 }
 

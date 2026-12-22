@@ -415,6 +415,11 @@ export interface AcpToolCall {
   readonly agentCallId?: string;
   /** Set by a transport that can prove which prompt originated the call. */
   readonly promptId?: string;
+  /**
+   * An earlier host was already given this very request and went away before it
+   * answered: whether the tool ran there is for the host's records to say.
+   */
+  readonly redelivered?: boolean;
   /** Aborted when the agent cancels the call. */
   readonly signal: AbortSignal;
 }

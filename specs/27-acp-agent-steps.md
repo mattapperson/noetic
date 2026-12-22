@@ -445,7 +445,11 @@ waiting on, and a turn result no host was there to take.
 detaches and, under `whenHostExits: 'keep'` (the default), lets the agent work
 on: its updates are kept, its permission, `fs/*` and `terminal/*` requests wait,
 and the bridge port holds the agent's tool calls until a host serves the bridge
-again (a call that was mid-way in the dead host fails with `502`). A kept agent
+again. A call the dead host had not answered is held the same way: the agent's
+request stays open, and the next host is given it, marked as one an earlier
+host may already have acted on (`38-acp-tools` § Handing a call over). A host
+that serves the bridge while an earlier one still holds a request, its process
+stalled, takes that request over. A kept agent
 with no host is stopped after `detachedTimeoutMs` only when one is set; by
 default (`0`) there is no limit, and it runs until a host reattaches and closes
 it, or it exits. Under `'stop'` the keeper stops the agent's whole tree as soon as the
@@ -1123,7 +1127,9 @@ to this dispatch can all leave `acp_outcome_unknown`. The step refuses to
 send another prompt. A transient failure to reach the keeper only retries the attachment.
 
 The tool bridge records completed calls in the step ledger and uses the
-agent's original call ID to match a redelivery. If a matching receipt lacks
+agent's original call ID to match a redelivery. A call that was unanswered when
+the host went away is handed to the replacement (`38-acp-tools` § Handing a
+call over), so the agent's turn never waits on a host that is gone. If a matching receipt lacks
 enough identity to tell a redelivery from a new call, the outcome is unknown
 (`38-acp-tools` § Replay). The keeper does not establish whether an agent's own tools, files,
 terminal commands or third-party services finished their writes. A host

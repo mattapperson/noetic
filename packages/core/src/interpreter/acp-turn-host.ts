@@ -12,12 +12,14 @@ import type {
   ContextLayer,
   StepAcpAgent,
 } from '@noetic-tools/types';
+import { TURN_CUT_ABORT } from '../runtime/durable/parking';
 import { AcpEventBridge } from './acp-events';
 import type { HostBindingOptions } from './acp-host';
 import { bindHostToStep, buildHost } from './acp-host';
 import type { QuestionAsker } from './acp-questions';
 import type { AcpToolRunner } from './acp-tools';
 import type { TurnError } from './acp-turn';
+import { cutReasonOf, refusedEntryIn } from './turn-ending';
 
 interface AcpTurnHostOptions<TContext, I, O> {
   step: StepAcpAgent<TContext, I, O>;
@@ -111,6 +113,12 @@ export class AcpTurnHost<TContext, I, O> {
       return;
     }
     this.turnError.error = error;
+    // The turn is cut, to be resumed: its agent is the next host's, not to be stopped.
+    // An entry storage refuses only holds its path in an open graph.
+    if (cutReasonOf(error) && !refusedEntryIn(error)) {
+      this.opts.ctx.abort(TURN_CUT_ABORT);
+      return;
+    }
     void this.turnError.cancel?.().catch(() => undefined);
   }
 }

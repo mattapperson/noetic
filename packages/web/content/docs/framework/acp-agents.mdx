@@ -565,6 +565,12 @@ agent could have changed before sending a new prompt.
 
 When a reattached agent redelivers a tool call with its original call ID,
 Noetic returns the saved result or keeps waiting on that call's approval.
+A tool call that was unanswered when the host died is handed to the next host,
+so the agent does not wait on it forever. If the call was still held, or its
+tool had not started, it goes on as usual. If the tool had started, Noetic does
+not run it again, because it might act twice. The agent gets an error saying
+that the outcome is unknown. Set `durable: true` on the tool to have a person
+settle such a call instead, or `durable: false` if it is safe to run again.
 For an interrupted tool call without a stable ID, Noetic reports an unknown
 outcome when it cannot safely assign the earlier receipt or approval. This
 check applies within the prompt that made the call. A new guidance prompt

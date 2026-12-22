@@ -228,7 +228,7 @@ Deliveries to a thread are taken one at a time, so two arriving at the same inst
 
 Replaying an output replays a step's **value**, not its **effect**. A `runCode` step that wrote a file, or an `invokeTool` step that opened a PR, returns its recorded output on replay while the effect is not redone — correct only if the effect was durable when it happened.
 
-Within a model loop, a recorded round's tools do not run again, and neither does a call that finished in a round that was cut off (§ Tool calls in a round). The one call that was running when the host died runs again on resume, with the idempotency key it had before. Core cannot know whether that call's effect landed. A tool whose duplication matters either passes `idempotencyKey` to what it writes to, or declares `durable: true` so the call is held for a person instead of repeated (§ Tool calls in a round).
+Within a model loop, a recorded round's tools do not run again, and neither does a call that finished in a round that was cut off (§ Tool calls in a round). The one call that was running when the host died runs again on resume, with the idempotency key it had before. Core cannot know whether that call's effect landed. A tool whose duplication matters either passes `idempotencyKey` to what it writes to, or declares `durable: true` so the call is held for a person instead of repeated (§ Tool calls in a round). A call an ACP agent was waiting on is not repeated unless its tool is `durable: false` (`38-acp-tools` § Handing a call over).
 
 ## Interaction with context layers
 

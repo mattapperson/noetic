@@ -31,6 +31,7 @@ import {
   defaultItemSchemaRegistry,
   frameworkCast,
   identifyToolCall,
+  letsGoOfAgent,
   namesBridgedToolCall,
   presentToolCall,
   presentToolContent,
@@ -77,6 +78,8 @@ export interface AcpToolBinding {
    * results. A `callModel` step fails on such an error, so the turn must too.
    */
   fail: (error: unknown) => void;
+  /** The session is shared (`session.reuse`): no next host answers what this one leaves. */
+  shared?: boolean;
 }
 
 /** One call's binding: where it reports as it runs. */
@@ -117,6 +120,34 @@ const WRAPPED_ARG = 'value';
 const ANNOUNCEMENT_GRACE_MS = 50;
 
 const CANCELLED_OUTPUT = 'Error: the step was cancelled before this tool call ran.';
+
+/** What the agent is told of a call an earlier host may have run. Never run again: it might act twice. */
+const LOST_OUTPUT =
+  'Error: the host running this tool call went away before it answered. Whether the call took effect is unknown; it was not run again. Check before you repeat it.';
+
+//#endregion
+
+//#region Recording
+
+/** Run the call, keeping on record whether the tool's body is running. */
+async function runRecorded(
+  record: BridgedCallRecord,
+  params: Parameters<typeof executeToolCall>[0],
+): ReturnType<typeof executeToolCall> {
+  let started = false;
+  const executed = await executeToolCall({
+    ...params,
+    onStart: async () => {
+      started = true;
+      await record.running?.(true);
+    },
+  });
+  // Its question is on record now, and the body runs again once it is answered.
+  if (started && executed.held !== undefined) {
+    await record.running?.(false);
+  }
+  return executed;
+}
 
 //#endregion
 
@@ -373,6 +404,10 @@ export class AcpToolRunner implements AcpToolHost {
   /** What each call recorded, so a resumed step replays it (spec 27 § Resuming a step). */
   private readonly records = new BridgedCallRecords();
   private promptId?: string;
+  /** The turn just unbound: when it was let go of, a call that still comes in is the next host's. */
+  private ended?: AcpToolBinding;
+  /** While the host attaches: settles once it knows which prompt the agent's calls are for. */
+  private collecting?: PromiseWithResolvers<void>;
 
   constructor(private readonly source: ReadonlyArray<Tool>) {
     const wrapped = new Set<string>();
@@ -414,6 +449,7 @@ export class AcpToolRunner implements AcpToolHost {
 
   /** Stop running calls: the turn they belonged to has ended. */
   unbind(): void {
+    this.ended = this.binding;
     this.binding = undefined;
   }
 
@@ -433,6 +469,12 @@ export class AcpToolRunner implements AcpToolHost {
   /** Bind tool receipts to the active prompt, even if the step moves on wake. */
   recordCallsAt(path: string | undefined, mode: BridgeMode, prompt?: number): void {
     this.records.bind(path, mode, prompt);
+    if (mode === 'attach') {
+      this.collecting ??= Promise.withResolvers();
+      return;
+    }
+    this.collecting?.resolve();
+    this.collecting = undefined;
   }
 
   setPrompt(id: string | undefined): void {
@@ -646,11 +688,31 @@ export class AcpToolRunner implements AcpToolHost {
         isError: true,
       });
     }
+    // A call made on an earlier host belongs to the prompt this one is about to
+    // collect. The agent will not make it again, so it waits rather than fails.
+    if (call.redelivered && this.collecting) {
+      return this.collecting.promise.then(() => this.enqueue(call));
+    }
+    return this.enqueue(call);
+  };
+
+  private enqueue(call: AcpToolCall): Promise<AcpToolResult> {
     const binding = this.binding;
     const next = this.queue.then(() => this.run(call, binding));
     this.queue = next.catch(() => undefined);
-    return next;
-  };
+    return next.then((result) => {
+      const turn = binding ?? this.ended;
+      // The next host answers the call, which the keeper hands to it unanswered.
+      return turn && !turn.shared && letsGoOfAgent(turn.ctx.abortReason)
+        ? new Promise(() => undefined)
+        : result;
+    });
+  }
+
+  /** Whether nothing of the call may start any more. */
+  private isOff(call: AcpToolCall, binding: AcpToolBinding): boolean {
+    return binding !== this.binding || this.failed || binding.ctx.aborted || call.signal.aborted;
+  }
 
   private async run(
     call: AcpToolCall,
@@ -672,7 +734,7 @@ export class AcpToolRunner implements AcpToolHost {
     const callId = await this.callIdFor(binding, call);
     // Like the `callModel` loop, which starts no call once its step is aborted
     // or a call's pipeline has thrown. Checked after every wait.
-    if (binding !== this.binding || this.failed || binding.ctx.aborted || call.signal.aborted) {
+    if (this.isOff(call, binding)) {
       return {
         output: CANCELLED_OUTPUT,
         isError: true,
@@ -680,7 +742,7 @@ export class AcpToolRunner implements AcpToolHost {
     }
     const owner = await this.ownerOf(callId);
     // Waiting for its owner was a wait too: nothing starts once the call is off.
-    if (binding !== this.binding || this.failed || binding.ctx.aborted || call.signal.aborted) {
+    if (this.isOff(call, binding)) {
       return {
         output: CANCELLED_OUTPUT,
         isError: true,
@@ -690,7 +752,8 @@ export class AcpToolRunner implements AcpToolHost {
       return await this.runInRound(this.bindingFor(binding, owner), call, callId);
     } catch (e) {
       this.failed = true;
-      if (this.binding === binding) {
+      // A turn let go of ends for that reason, not for what it cut short.
+      if (this.binding === binding && !letsGoOfAgent(binding.ctx.abortReason)) {
         binding.fail(e);
       }
       return {
@@ -838,7 +901,7 @@ export class AcpToolRunner implements AcpToolHost {
           }
         : params;
     };
-    let result = await executeToolCall(withLatestScope());
+    let result = await runRecorded(record, withLatestScope());
     let announced: string | undefined;
     while (result.held !== undefined) {
       let held = result.held;
@@ -889,7 +952,8 @@ export class AcpToolRunner implements AcpToolHost {
       }).then(
         () => signal.aborted,
         (error: unknown) => {
-          if (signal.aborted) {
+          // Letting go of the agent ends its requests too: the question stays, for the next host.
+          if (signal.aborted && !letsGoOfAgent(ctx.abortReason)) {
             return true;
           }
           throw error;
@@ -906,7 +970,7 @@ export class AcpToolRunner implements AcpToolHost {
           error: true,
         };
       }
-      result = await executeToolCall(withLatestScope());
+      result = await runRecorded(record, withLatestScope());
     }
     const stored = await record.store(result);
     if (!mayWriteHolds(ctx)) {
@@ -917,6 +981,23 @@ export class AcpToolRunner implements AcpToolHost {
       await holds.disarm(heldScopeOf(ctx), record.id);
     }
     if (result.settled) {
+      await holds.close(heldScopeOf(ctx), record.id);
+    }
+    return result;
+  }
+
+  /** Settle a call an earlier host may have run: recorded as failed, with no question left open. */
+  private async giveUpLost(
+    ctx: Context<ContextData>,
+    record: BridgedCallRecord,
+  ): ReturnType<typeof executeToolCall> {
+    const result = {
+      output: LOST_OUTPUT,
+      error: true,
+    };
+    await record.store(result);
+    const holds = heldCallsOf(ctx.harness);
+    if (mayWriteHolds(ctx) && (await holds.load(heldScopeOf(ctx), record.id))) {
       await holds.close(heldScopeOf(ctx), record.id);
     }
     return result;
@@ -946,6 +1027,7 @@ export class AcpToolRunner implements AcpToolHost {
       wireName: call.name,
       agentCallId: call.agentCallId,
       attributed: call.promptId !== undefined,
+      redelivered: call.redelivered,
       args,
     });
     if (record.blocked) {
@@ -966,8 +1048,11 @@ export class AcpToolRunner implements AcpToolHost {
         await holds.close(executionId, record.id);
       }
     }
+    const lost =
+      !replayed && record.mayHaveRun ? await this.giveUpLost(binding.ctx, record) : undefined;
     const result =
       replayed ??
+      lost ??
       (await this.settle(binding, record, {
         signal: call.signal,
         params: {

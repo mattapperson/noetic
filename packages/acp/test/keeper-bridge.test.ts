@@ -4,10 +4,11 @@
  * bridge at the same address — so the agent's MCP settings stay valid.
  */
 
-import { describe, expect, it } from 'bun:test';
+import { afterEach, describe, expect, it } from 'bun:test';
 import assert from 'node:assert';
 import type { Server } from 'node:http';
 import { createServer } from 'node:http';
+import type { KeeperLink } from '../src/keeper/client';
 import { attachKeeper, startKeeper } from '../src/keeper/client';
 
 const POSIX = process.platform !== 'win32';
@@ -40,6 +41,103 @@ function close(server: Server): Promise<void> {
     server.close(() => resolve());
     server.closeAllConnections();
   });
+}
+
+const ANSWER = 'event: message\ndata: {"jsonrpc":"2.0","id":7,"result":{}}\n\n';
+
+const cleanups: Array<() => Promise<void>> = [];
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0)) {
+    await cleanup();
+  }
+});
+
+/** A bridge that answers a call with `chunks` on an event stream, and then ends it or leaves it open. */
+async function callBridge(
+  chunks: string[],
+  ends = false,
+): Promise<{
+  server: Server;
+  url: string;
+  /** Settles once a call has been given its chunks. */
+  asked: Promise<void>;
+  /** The marker each request carried. */
+  redelivered: unknown[];
+}> {
+  const redelivered: unknown[] = [];
+  const asked = Promise.withResolvers<void>();
+  const server = createServer((req, res) => {
+    redelivered.push(req.headers['x-noetic-redelivered']);
+    res.on('error', () => undefined);
+    res.writeHead(200, {
+      'content-type': 'text/event-stream',
+    });
+    for (const chunk of chunks) {
+      res.write(chunk);
+    }
+    if (ends) {
+      res.end();
+    }
+    setTimeout(asked.resolve, 50);
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  assert(address && typeof address !== 'string');
+  return {
+    server,
+    url: `http://127.0.0.1:${address.port}/mcp/abc`,
+    asked: asked.promise,
+    redelivered,
+  };
+}
+
+function call(url: string, id: number): Promise<Response> {
+  return fetch(url, {
+    method: 'POST',
+    headers: {
+      'mcp-session-id': 's',
+    },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id,
+      method: 'tools/call',
+      params: {
+        name: 'act',
+      },
+    }),
+  });
+}
+
+/** A keeper with an agent that just waits, and the next host's connection to it. */
+async function keptAgent(): Promise<{
+  link: KeeperLink;
+  reach: (target: string) => Promise<string>;
+  next: () => Promise<KeeperLink>;
+}> {
+  const link = await startKeeper('hand-over-test', {
+    whenHostExits: 'keep',
+    detachedTimeoutMs: 0,
+  });
+  assert(link);
+  await link.launch({
+    command: process.execPath,
+    args: [
+      '-e',
+      'setInterval(() => {}, 1000)',
+    ],
+    env: {
+      PATH: process.env.PATH,
+    },
+  });
+  return {
+    link,
+    reach: (target) => link.reach('/mcp/abc', target),
+    next: async () => {
+      const next = await attachKeeper('hand-over-test', link.handle, 'keep');
+      cleanups.push(() => next.stop());
+      return next;
+    },
+  };
 }
 
 describe.skipIf(!POSIX)('the keeper bridge port', () => {
@@ -105,6 +203,233 @@ describe.skipIf(!POSIX)('the keeper bridge port', () => {
       await close(second.server);
     }
   }, 20e3);
+
+  it('hands a call its host was cut off from to the next host, on the same stream', async () => {
+    const { link, reach, next } = await keptAgent();
+    const first = await callBridge([
+      ': keepalive\n\n',
+      'data: {"half',
+    ]);
+    const url = await reach(first.url);
+    const calling = call(url, 7);
+    await first.asked;
+    link.detach();
+    await close(first.server);
+    await Bun.sleep(100);
+
+    const second = await callBridge(
+      [
+        ANSWER,
+      ],
+      true,
+    );
+    await (await next()).reach('/mcp/abc', second.url);
+    const text = await (await calling).text();
+    // Whole events only: nothing of the answer the first host began.
+    expect(text).toBe(`: keepalive\n\n${ANSWER}`);
+    expect(first.redelivered).toEqual([
+      undefined,
+    ]);
+    expect(second.redelivered).toEqual([
+      '1',
+    ]);
+    await close(second.server);
+  }, 20e3);
+
+  it('takes a call back from a host that stalled once another serves the bridge', async () => {
+    const { reach, next } = await keptAgent();
+    const stalled = await callBridge([
+      ': keepalive\n\n',
+    ]);
+    const url = await reach(stalled.url);
+    const calling = call(url, 7);
+    await stalled.asked;
+    // Its process is still there, and so is its connection.
+    const second = await callBridge(
+      [
+        ANSWER,
+      ],
+      true,
+    );
+    await (await next()).reach('/mcp/abc', second.url);
+    expect(await (await calling).text()).toEndWith(ANSWER);
+    expect(second.redelivered).toEqual([
+      '1',
+    ]);
+    await close(stalled.server);
+    await close(second.server);
+  }, 20e3);
+
+  it('never hands over a call that was answered', async () => {
+    const { link, reach, next } = await keptAgent();
+    const first = await callBridge([
+      ANSWER,
+    ]);
+    const url = await reach(first.url);
+    const calling = call(url, 7);
+    await first.asked;
+    await Bun.sleep(100);
+    link.detach();
+    await close(first.server);
+    expect(await (await calling).text()).toBe(ANSWER);
+    const second = await callBridge(
+      [
+        ANSWER,
+      ],
+      true,
+    );
+    await (await next()).reach('/mcp/abc', second.url);
+    await Bun.sleep(100);
+    expect(second.redelivered).toEqual([]);
+    await close(second.server);
+  }, 20e3);
+
+  it('drops a call the agent cancelled while no host was there', async () => {
+    const { link, reach, next } = await keptAgent();
+    const first = await callBridge([
+      ': keepalive\n\n',
+    ]);
+    const url = await reach(first.url);
+    const calling = call(url, 7);
+    await first.asked;
+    link.detach();
+    await close(first.server);
+    await Bun.sleep(100);
+    const cancelling = fetch(url, {
+      method: 'POST',
+      headers: {
+        'mcp-session-id': 's',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        method: 'notifications/cancelled',
+        params: {
+          requestId: 7,
+        },
+      }),
+    });
+    expect(await (await calling).text()).toBe(': keepalive\n\n');
+    const second = await callBridge(
+      [
+        ANSWER,
+      ],
+      true,
+    );
+    await (await next()).reach('/mcp/abc', second.url);
+    await cancelling;
+    // Only the notification itself reaches the next host.
+    expect(second.redelivered).toEqual([
+      undefined,
+    ]);
+    await close(second.server);
+  }, 20e3);
+
+  it('opens a connection for each call, so none goes to one the bridge has closed', async () => {
+    const { reach, link } = await keptAgent();
+    cleanups.push(() => link.stop());
+    const sockets = new Set<unknown>();
+    const server = createServer((req, res) => {
+      sockets.add(req.socket);
+      res.writeHead(200, {
+        'content-type': 'text/event-stream',
+      });
+      res.end(ANSWER);
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    assert(address && typeof address !== 'string');
+    const url = await reach(`http://127.0.0.1:${address.port}/mcp/abc`);
+    for (const id of [
+      1,
+      2,
+    ]) {
+      expect(await (await call(url, id)).text()).toBe(ANSWER);
+    }
+    expect(sockets.size).toBe(2);
+    await close(server);
+  }, 10e3);
+
+  it('never sends a call again once the agent ended its MCP session', async () => {
+    const { reach, link } = await keptAgent();
+    cleanups.push(() => link.stop());
+    let asked = 0;
+    let ended: (() => void) | undefined;
+    // Ends the session's open streams unanswered on a DELETE, as the MCP transport does.
+    const server = createServer((req, res) => {
+      if (req.method === 'DELETE') {
+        ended?.();
+        res.writeHead(200).end();
+        return;
+      }
+      asked += 1;
+      res.writeHead(200, {
+        'content-type': 'text/event-stream',
+      });
+      res.write(': keepalive\n\n');
+      ended = () => res.end();
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    assert(address && typeof address !== 'string');
+    const url = await reach(`http://127.0.0.1:${address.port}/mcp/abc`);
+    const calling = await call(url, 7);
+    await fetch(url, {
+      method: 'DELETE',
+      headers: {
+        'mcp-session-id': 's',
+      },
+    });
+    expect(await calling.text()).toBe(': keepalive\n\n');
+    expect(asked).toBe(1);
+    await close(server);
+  }, 10e3);
+
+  it('goes on serving calls after the agent cancels one its new host was slow to take', async () => {
+    const { link, reach, next } = await keptAgent();
+    const first = await callBridge([
+      ': keepalive\n\n',
+    ]);
+    const url = await reach(first.url);
+    const calling = call(url, 7);
+    await first.asked;
+    link.detach();
+    await close(first.server);
+    await Bun.sleep(100);
+
+    // This host sends no headers for the call handed over, and answers any other.
+    const taken = Promise.withResolvers<void>();
+    const server = createServer((req, res) => {
+      if (req.headers['x-noetic-redelivered'] !== undefined) {
+        taken.resolve();
+        return;
+      }
+      res.writeHead(200, {
+        'content-type': 'text/event-stream',
+      });
+      res.end(ANSWER);
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    assert(address && typeof address !== 'string');
+    await (await next()).reach('/mcp/abc', `http://127.0.0.1:${address.port}/mcp/abc`);
+    await taken.promise;
+    await fetch(url, {
+      method: 'POST',
+      headers: {
+        'mcp-session-id': 's',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        method: 'notifications/cancelled',
+        params: {
+          requestId: 7,
+        },
+      }),
+    });
+    expect(await (await calling).text()).toBe(': keepalive\n\n');
+    expect(await (await call(url, 8)).text()).toBe(ANSWER);
+    await close(server);
+  }, 10e3);
 
   it('refuses a connection with the wrong token', async () => {
     const link = await startKeeper('token-test', {
