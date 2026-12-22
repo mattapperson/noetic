@@ -27,6 +27,7 @@ One entry per successfully completed step:
 ```typescript
 interface StepLedgerEntry {
   path: string;          // ledger key — the execution path, or `key:<replayKey>`
+  positions?: string[];  // on a `key:` entry, the execution paths of the steps that share it
   stepId: string;
   kind: string;          // Step['kind'], or 'callModel:round' for a model-loop round
   output: unknown;       // replayed verbatim
@@ -110,7 +111,7 @@ JSON workflow nodes accept the same `execution` setting. The hydrator turns the 
 
 ### Failed parallel paths
 
-A `settle` step takes a path's failure as its result. If the turn parks or its process ends before the step completes, running the failed path once more could repeat its side effects and give the step a different answer. So the failure is recorded when it happens, at `<path>/!rejected` with kind `inParallel:rejected` and the hash of the path's input. A resumed run that takes the entry fails the path with the recorded error, without running it, and skips the paths that depend on it as before.
+A `settle` step takes a path's failure as its result. If the turn parks or its process ends before the step completes, running the failed path once more could repeat its side effects and give the step a different answer. So the failure is recorded when it happens, at `<path>/!rejected` with kind `inParallel:rejected` and the hash of the path's input. A resumed run that takes the entry fails the path with the recorded error, without running it, and skips the paths that depend on it as before. With `onFailure: 'hold'` the path's own record says where it stands instead (`03-control-flow` § Open Graphs): a resumed run finds it held, completed by a decision, or set to run again. The error in it is recorded the same way. One that holds a live object, such as `model_parse_error`, still holds the path: after a `deny` the merge gets a `step_failed` whose `cause` has the error's message, and its kind as `name`.
 
 - The recorded error keeps its `NoeticError` kind and fields. An `Error` inside it comes back with its name, message and cause.
 - Like any entry, the record carries the connections and lasting effects of the steps beneath the path, so a replaced connection discards it (`35-connections` § Durability).
@@ -215,7 +216,7 @@ Session totals add each turn's increase in usage rather than its context's total
 
 - A steer (`08-runtime` § Steers) sent while a turn runs is kept in the record until the turn ends. The next turn to start — a resumed one included — puts kept steers back in the queue. A steer whose items are already in the conversation, because a replayed round or step applied it, is taken off the queue without being applied again; a text steer's item id is `steer-<messageId>` for this check. When a turn ends, the record keeps only the steers still queued, and a turn that takes a kept steer as its input drops it from the record. A steer rewritten by an `onSteer` or `onItemAppend` layer has new item ids, so after a crash it can be applied twice.
 - A host resuming a turn after its sending connections are gone can pass `keptSteers: 'drop'` through `execute()`, `wake({ options })` or `turnOptions`. The turn clears those steers in the write that records its start, using the lease's term when held. Once the write succeeds, it emits `{name}:steer_dropped` with `{ messageId, reason: 'kept_steers' }` for each removed steer that was absent from the saved conversation. Steers already recorded can still be replayed. Ordinary queued messages, messages still in the live queue, and messages this harness saved for a parked turn stay eligible for delivery. Use the default `'apply'` when retrying a turn whose sending connections are still live. A steer waking a parked turn supplies the wake options. An automatic wake in the same harness carries forward the parked turn's options.
-- `getStoredThread(threadId)` (`08-runtime` § AgentHarness) answers what the record holds without the host reading it: `undefined` when the thread has no record, otherwise `{ threadId, hasHistory, turn? }`, `turn` the stored turn as `turnOptions` sees it. A host that keeps its own copy of the conversation seeds history (`seedSessionHistory`) only when the thread has none stored.
+- `getStoredThread(threadId)` (`08-runtime` § AgentHarness) answers what the record holds without the host reading it: `undefined` when the thread has no record, otherwise `{ threadId, hasHistory, turn?, paths? }`, `turn` the stored turn as `turnOptions` sees it and `paths` those of its open graphs. A host that keeps its own copy of the conversation seeds history (`seedSessionHistory`) only when the thread has none stored.
 
 Resuming a turn therefore requires the host to pass stable `messageId`s to `execute()`.
 

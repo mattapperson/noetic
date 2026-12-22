@@ -21,6 +21,7 @@ import type {
   HeldCallSettled,
   HeldFailureHandler,
   HeldResolution,
+  ParallelPath,
   ToolApprover,
 } from '@noetic-tools/types';
 import { NoeticErrorImpl } from '@noetic-tools/types';
@@ -30,8 +31,12 @@ import { MAX_TIMER_MS } from '../util/long-timer';
 import { emitFrameworkEvent, getBroadcaster } from './broadcaster-utils';
 import { ContextImpl, rootIdOf } from './context-impl';
 import { hashStepInput } from './durable/step-ledger';
+import { turnStorage } from './durable/turn-storage';
 import { questionAnswerProblem } from './held-question';
 import { createInMemoryStorage } from './in-memory-storage';
+import { KeyedQueue } from './keyed-queue';
+import type { PathRecord } from './path-records';
+import { describePaths, heldCallOf, PathRecords } from './path-records';
 
 /** Tries at a compare-and-set before giving way to whatever is stored. */
 const RESCOPE_ATTEMPTS = 3;
@@ -106,7 +111,7 @@ const HeldRecordSchema = z.object({
     })
     .optional(),
   resolution: ResolutionSchema.optional(),
-  /** The run read this kept answer (`holdAndWait` with `keepAnswer`), so it waits for nothing here. */
+  /** A run took the answer up, by reading it or by going on with the execution: no reason to wake a parked turn. */
   taken: z.literal(true).optional(),
 });
 
@@ -215,7 +220,7 @@ function intentPrefix(executionId: string): string {
 }
 
 /** How often a live turn re-reads held calls that another process may have answered. */
-const HELD_POLL_MS = 2e3;
+export const HELD_POLL_MS = 2e3;
 
 function heldPrefix(executionId: string): string {
   return `execution:${executionId}:held:`;
@@ -274,6 +279,11 @@ function sameQuestion(before: HeldRecord, after: HeldRecord): boolean {
 function questionPart(record: HeldRecord): Partial<HeldRecord> {
   const { resolution: _resolution, taken: _taken, scope: _scope, ...question } = record;
   return question;
+}
+
+/** Whether the call has an answer that no run has taken up. */
+function isNews(record: HeldRecord): boolean {
+  return record.resolution !== undefined && record.taken !== true;
 }
 
 function sameResolution(a: HeldRecord['resolution'], b: HeldRecord['resolution']): boolean {
@@ -384,11 +394,24 @@ export class HeldCalls {
   private readonly closing = new Set<string>();
   /** Re-reads watched calls on shared storage, which another harness may settle. */
   private sweeper: ReturnType<typeof setInterval> | undefined;
+  /** The paths of open graphs: a failed one is held like a call. */
+  readonly paths: PathRecords;
+
+  /** The executions that run here under a turn's lease, which storage that fails cuts. */
+  readonly leased = new Set<string>();
+  private readonly storage: StorageAdapter;
 
   constructor(
-    private readonly storage: StorageAdapter,
+    storage: StorageAdapter,
     private readonly clock: () => number,
-  ) {}
+  ) {
+    this.storage = turnStorage(storage, (key) =>
+      [
+        ...this.leased,
+      ].find((id) => key.startsWith(`execution:${id}:`)),
+    );
+    this.paths = new PathRecords(storage);
+  }
 
   now(): number {
     return this.clock();
@@ -420,7 +443,7 @@ export class HeldCalls {
   }
 
   /** Answers being taken, by execution and call, so two never overlap. */
-  private readonly answering = new Map<string, Promise<unknown>>();
+  private readonly answering = new KeyedQueue();
 
   /** Every held call of an execution. */
   async list(executionId: string): Promise<HeldRecord[]> {
@@ -434,20 +457,68 @@ export class HeldCalls {
     return found;
   }
 
-  /** Whether the execution has an answer it has not read yet, so waking it moves it on. */
+  /** What waits for a person: the calls held without an answer, and the paths held after a failure. */
+  async unanswered(executionId: string): Promise<HeldCall[]> {
+    const calls = (await this.list(executionId))
+      .filter((record) => !record.private && record.resolution === undefined)
+      .map(toHeldCall);
+    const paths = (await this.paths.list(executionId))
+      .filter((record) => record.state === 'held')
+      .map(heldCallOf);
+    return [
+      ...calls,
+      ...paths,
+    ];
+  }
+
+  /** How each path of the execution's open graphs stands. */
+  async describePaths(executionId: string): Promise<ParallelPath[]> {
+    return describePaths(await this.paths.list(executionId));
+  }
+
+  /** Whether a decision landed since a run last took the execution up. */
   async hasAnswer(executionId: string): Promise<boolean> {
-    return (await this.list(executionId)).some(
-      (record) => record.resolution !== undefined && record.taken !== true,
+    return (
+      (await this.list(executionId)).some(isNews) ||
+      (await this.paths.list(executionId)).some((record) => record.isNews === true)
     );
   }
 
-  /** Note that the run read `answered`, whose record is kept. */
+  /**
+   * Note that a run took the execution up: what was decided before is no reason to wake
+   * it again. An answer stays for the call it is for, which may sit in a path that is
+   * held and so is only asked for once the path runs again.
+   */
+  async acknowledge(executionId: string): Promise<void> {
+    await this.paths.acknowledge(executionId);
+    for (const answered of (await this.list(executionId)).filter(isNews)) {
+      await this.take(executionId, answered);
+    }
+  }
+
+  /**
+   * Drop the denials that calls under `path` were given: a person lets the path run
+   * again, so those calls are put to a person again too.
+   */
+  async forgetDenials(executionId: string, path: string): Promise<void> {
+    const prefix = heldPrefix(executionId);
+    for (const key of await this.storage.list(`${prefix}${path}/`)) {
+      const callId = key.slice(prefix.length);
+      await this.exclusive(executionId, callId, async () => {
+        if ((await this.read(key)).denied) {
+          await this.storage.delete(key);
+        }
+      });
+    }
+  }
+
+  /** Note that a run took `answered` up. Its record is kept. */
   take(executionId: string, answered: HeldRecord): Promise<void> {
     const { callId } = answered;
     return this.exclusive(executionId, callId, async () => {
       const key = `${heldPrefix(executionId)}${callId}`;
       const { raw, record } = await this.read(key);
-      if (record?.resolution === undefined || record.taken || !sameQuestion(answered, record)) {
+      if (!record || !isNews(record) || !sameQuestion(answered, record)) {
         return;
       }
       const next: HeldRecord = {
@@ -622,6 +693,7 @@ export class HeldCalls {
         this.settleWatch(key, 'cancelled');
       }
     }
+    await this.paths.clear(executionId);
     for (const prefix of [
       heldPrefix(executionId),
       intentPrefix(executionId),
@@ -636,6 +708,15 @@ export class HeldCalls {
           : this.exclusive(executionId, callId, () => this.storage.delete(key)));
       }
     }
+  }
+
+  /** Forget paths of an open graph that is over; one still held is held no more. */
+  async dropPaths(executionId: string, records: ReadonlyArray<PathRecord>): Promise<void> {
+    const callIds = records.map(({ callId }) => callId);
+    for (const callId of callIds) {
+      this.settleWatch(watchKey(executionId, callId), 'cancelled');
+    }
+    await this.paths.clear(executionId, callIds);
   }
 
   /**
@@ -770,12 +851,15 @@ export class HeldCalls {
     for (const [key, watch] of [
       ...this.watches,
     ]) {
-      const record = await this.load(watch.executionId, watch.held.callId);
+      const isShown =
+        watch.held.reason === 'path'
+          ? await this.paths.isHeld(watch.executionId, watch.held)
+          : stillShown(await this.load(watch.executionId, watch.held.callId), watch.held);
       if (this.watches.get(key) !== watch || this.closing.has(key)) {
         continue;
       }
       // Settled by another harness, which cannot say how: reported as answered.
-      if (!stillShown(record, watch.held)) {
+      if (!isShown) {
         this.settleWatch(key, 'answer');
       }
     }
@@ -790,6 +874,11 @@ export class HeldCalls {
       this.watches.delete(key);
       watch.controller.abort(settledOf(watch.held, 'cancelled'));
     }
+  }
+
+  /** Another harness's answer to a call this one announced was seen here. */
+  noteAnswered(executionId: string, callId: string): void {
+    this.settleWatch(watchKey(executionId, callId), 'answer');
   }
 
   private settleWatch(key: string, by: HeldCallSettled['by']): void {
@@ -833,16 +922,7 @@ export class HeldCalls {
 
   /** Run `change` after every earlier change to the same call in this process. */
   private exclusive<T>(executionId: string, callId: string, change: () => Promise<T>): Promise<T> {
-    const key = `${executionId}\u0000${callId}`;
-    const turn = (this.answering.get(key) ?? Promise.resolve()).catch(() => undefined).then(change);
-    this.answering.set(key, turn);
-    const forget = (): void => {
-      if (this.answering.get(key) === turn) {
-        this.answering.delete(key);
-      }
-    };
-    turn.then(forget, forget);
-    return turn;
+    return this.answering.run(watchKey(executionId, callId), change);
   }
 
   private async resolveOne(
@@ -863,7 +943,11 @@ export class HeldCalls {
     for (let attempt = 0; ; attempt += 1) {
       const { raw, record } = await this.read(key);
       if (!record) {
-        throw refused(callId, 'no call with this id is held');
+        await this.resolvePath(executionId, callId, {
+          decision: resolution,
+          argsHash: answer.argsHash,
+        });
+        return;
       }
       if (record.private === true && answer.private !== true) {
         throw refused(callId, 'the call is held for an internal resolver');
@@ -902,6 +986,23 @@ export class HeldCalls {
       }
     }
     this.settleWatch(watchKey(executionId, callId), 'answer');
+    this.notify(executionId);
+  }
+
+  /** The answer names no held call: it is for a path of an open graph, or for nothing. */
+  private async resolvePath(
+    executionId: string,
+    name: string,
+    answer: Parameters<PathRecords['decide']>[2],
+  ): Promise<void> {
+    const result = await this.paths.decide(executionId, name, answer);
+    if (!result) {
+      throw refused(name, 'no call with this id is held');
+    }
+    if ('refused' in result) {
+      throw refused(name, result.refused);
+    }
+    this.noteAnswered(executionId, result.callId);
     this.notify(executionId);
   }
 

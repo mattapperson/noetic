@@ -695,6 +695,8 @@ export interface InParallelWorkflowNode extends WorkflowNodeBase {
   over?: string | string[];
   merge?: MergeStrategy;
   concurrency?: number;
+  /** `settle` only. `hold`: a failed path waits for a person, and its dependents with it (spec 03 § Open Graphs). */
+  onFailure?: 'hold';
 }
 
 export interface SpawnWorkflowNode extends WorkflowNodeBase {
@@ -936,7 +938,8 @@ export interface WaitWorkflowNode extends WorkflowNodeBase {
   /** Evaluated against `{ "event": <the event>, "input": <the node's input> }`; the event matches on `true`. */
   filter?: Expression;
   around?: WorkflowStepList;
-  timeoutMs: number;
+  /** Absent: it waits as long as it takes. */
+  timeoutMs?: number;
 }
 
 /**
@@ -1460,9 +1463,16 @@ const InParallelNodeSchema = z
       .optional(),
     merge: MergeStrategySchema.optional(),
     concurrency: z.number().int().positive().optional(),
+    onFailure: z.literal('hold').optional(),
     fromParams: fromParams([
       'merge',
     ]),
+  })
+  .refine((node) => node.onFailure === undefined || node.mode === 'settle', {
+    message: "'onFailure' only goes on an inParallel node in mode 'settle'.",
+    path: [
+      'onFailure',
+    ],
   })
   .refine((node) => (node.paths === undefined) !== (node.each === undefined), {
     message: "inParallel node requires exactly one of 'paths' (static) or 'each' (dynamic).",
@@ -1746,7 +1756,7 @@ const WaitNodeSchema = z.object({
   event: z.string().regex(EVENT_NAME_RE),
   filter: ExpressionSchema.optional(),
   around: WorkflowStepListSchema.optional(),
-  timeoutMs: z.number().positive(),
+  timeoutMs: z.number().positive().optional(),
 });
 
 /** @public Zod schema validating a JSON verify matcher. */

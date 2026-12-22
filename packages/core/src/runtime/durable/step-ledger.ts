@@ -35,11 +35,12 @@
 import type { StorageAdapter } from '@noetic-tools/context';
 import { storageGetMany } from '@noetic-tools/context';
 import type { StorageGuard } from '@noetic-tools/types';
-import { isNoeticError, NoeticConfigError, NoeticErrorImpl } from '@noetic-tools/types';
+import { NoeticConfigError, NoeticErrorImpl } from '@noetic-tools/types';
 import { z } from 'zod';
 import { NamespaceLayersSchema } from '../../types/checkpoint';
 import { hashText } from '../../util/hash-text';
 import { isBeneath, Parking } from './parking';
+import { ledgerWriteFailed, turnStorage } from './turn-storage';
 
 //#region Fence
 
@@ -89,6 +90,8 @@ export const StepLedgerEntrySchema = z.object({
    * or `key:<replayKey>` for a step that sets `replayKey`.
    */
   path: z.string().min(1),
+  /** The execution paths of the steps kept under this `key:` replay key. */
+  positions: z.array(z.string()).optional(),
   stepId: z.string(),
   kind: z.string(),
   /** Replayed verbatim in place of re-running the step. */
@@ -441,6 +444,16 @@ function seqKey(executionId: string, seq: number): string {
   return `${stepLedgerPrefix(executionId)}${String(seq).padStart(8, '0')}`;
 }
 
+/** Whether any of `places` is `path` or beneath it. */
+function isAnyWithin(places: Iterable<string>, path: string): boolean {
+  for (const place of places) {
+    if (place === path || isBeneath(place, path)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /** The sequence number a ledger key carries, or null when the suffix is not one. */
 function seqFromKey(executionId: string, key: string): number | null {
   const prefix = stepLedgerPrefix(executionId);
@@ -645,6 +658,8 @@ export class StepLedger {
   private readonly effects = new Set<string>();
   /** Every live entry, by path: what its trail mark is made from when it is pruned. */
   private readonly entries = new Map<string, StepLedgerEntry>();
+  /** Where the steps behind each `key:` entry sit: more than one may share a key. */
+  private readonly keyedAt = new Map<string, Set<string>>();
   private restored = false;
   private readonly counts: StepLedgerStats = {
     recorded: 0,
@@ -678,8 +693,12 @@ export class StepLedger {
     this.restored = true;
     this.replayable.clear();
     this.entries.clear();
+    this.keyedAt.clear();
     this.history.clear();
     for (const [path, entry] of recovered.entries) {
+      if (entry.positions) {
+        this.keyedAt.set(path, new Set(entry.positions));
+      }
       if (!path.startsWith(HISTORY_PREFIX)) {
         this.replayable.set(path, entry);
       }
@@ -732,6 +751,38 @@ export class StepLedger {
     return this.replayable.has(path);
   }
 
+  /** Whether the step at `position`, or one it runs in, has a result to replay: then it never runs again. */
+  hasResultFor(position: string): boolean {
+    for (const path of this.replayable.keys()) {
+      const places = this.keyedAt.get(path) ?? [
+        path,
+      ];
+      for (const place of places) {
+        if (place === position || isBeneath(position, place)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  /** Whether a step at `path` or beneath it has recorded anything. */
+  hasBegun(path: string): boolean {
+    return (
+      this.entries.has(path) ||
+      this.live.beneath(path).length > 0 ||
+      [
+        ...this.keyedAt.values(),
+      ].some((places) => isAnyWithin(places, path))
+    );
+  }
+
+  private noteKeyedAt(key: string, position: string): void {
+    const places = this.keyedAt.get(key) ?? new Set<string>();
+    places.add(position);
+    this.keyedAt.set(key, places);
+  }
+
   /** Note that the step at `path` has a lasting effect; its entry is marked so. */
   noteEffect(path: string | undefined): void {
     if (path !== undefined) {
@@ -781,8 +832,18 @@ export class StepLedger {
     return this.held?.cancel?.(path);
   }
 
+  /** Whether this execution writes under a lease, so that it can be cut and run again. */
+  get isLeased(): boolean {
+    return this.held !== undefined;
+  }
+
   async verifyHeld(): Promise<void> {
     await this.held?.verify();
+  }
+
+  /** `storage` for the turn's own records: under a lease, a failure of it cuts the turn. */
+  over(storage: StorageAdapter): StorageAdapter {
+    return turnStorage(storage, () => (this.held ? this.executionId : undefined));
   }
 
   /** Save an intent before dispatch. A competing write stops the caller before it can send. */
@@ -817,15 +878,7 @@ export class StepLedger {
       }
       await this.verifyHeld();
     } catch (error) {
-      if (isNoeticError(error)) {
-        throw error;
-      }
-      throw new NoeticErrorImpl({
-        kind: 'ledger_write_failed',
-        executionId: this.executionId,
-        path: key,
-        cause: error instanceof Error ? error : new Error(String(error)),
-      });
+      throw ledgerWriteFailed(this.executionId, key, error);
     }
   }
 
@@ -892,6 +945,9 @@ export class StepLedger {
       // A replayed effect is still an effect: the step above it records one too.
       if (entry.effect === true) {
         this.effects.add(position);
+      }
+      if (path !== position) {
+        this.noteKeyedAt(path, position);
       }
       return entry;
     }
@@ -984,14 +1040,7 @@ export class StepLedger {
       await this.write(seq, entry, guard);
     } catch (error) {
       if (this.held) {
-        throw error instanceof NoeticErrorImpl
-          ? error
-          : new NoeticErrorImpl({
-              kind: 'ledger_write_failed',
-              executionId: this.executionId,
-              path: entry.path,
-              cause: error instanceof Error ? error : new Error(String(error)),
-            });
+        throw ledgerWriteFailed(this.executionId, entry.path, error);
       }
       console.warn(
         `StepLedger: failed to record "${entry.path}":`,
@@ -1010,7 +1059,9 @@ export class StepLedger {
     } else {
       await this.deleteSeq(replaced);
     }
-    if (!entry.path.startsWith(REPLAY_KEY_PREFIX)) {
+    if (entry.path.startsWith(REPLAY_KEY_PREFIX)) {
+      this.noteKeyedAt(entry.path, position);
+    } else {
       await this.prune(this.live.beneath(entry.path), entry);
     }
     return true;
@@ -1025,6 +1076,16 @@ export class StepLedger {
       ].some((path) => path === recorded.path || path === position || isBeneath(path, position));
     return {
       ...recorded,
+      ...(recorded.path === position
+        ? {}
+        : {
+            positions: [
+              ...new Set([
+                ...(this.keyedAt.get(recorded.path) ?? []),
+                position,
+              ]),
+            ],
+          }),
       ...(this.held
         ? {
             term: this.held.term,
@@ -1084,6 +1145,31 @@ export class StepLedger {
     }
     if (!(await store.replace(slot, conflict))) {
       throw fence.lose(`ledger entry ${seq} changed while it was being replaced`);
+    }
+  }
+
+  /**
+   * Let what this run recorded beneath `path` replay, as it would for a run that resumes:
+   * the steps there run again, from the start of the path.
+   */
+  replayWithin(path: string): void {
+    const keyed = [
+      ...this.keyedAt,
+    ].flatMap(([key, places]) =>
+      isAnyWithin(places, path)
+        ? [
+            key,
+          ]
+        : [],
+    );
+    for (const beneath of [
+      ...this.live.beneath(path),
+      ...keyed,
+    ]) {
+      const entry = this.entries.get(beneath);
+      if (entry) {
+        this.replayable.set(beneath, entry);
+      }
     }
   }
 
@@ -1286,6 +1372,7 @@ export class StepLedger {
   private async leaveMark(path: string, seq: number): Promise<void> {
     const entry = this.entries.get(path);
     this.entries.delete(path);
+    this.keyedAt.delete(path);
     this.effects.delete(path);
     if (!entry || !this.store || !this.isHeld) {
       return;

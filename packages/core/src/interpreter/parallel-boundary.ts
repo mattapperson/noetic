@@ -78,6 +78,8 @@ export function createForkLayerBridge({
 
   return {
     async seed(index) {
+      // A path that runs again has a context of its own each time.
+      childExecCtxs[index] = contextToExecCtx(childContexts[index]);
       await spawnLayers({
         layers: layers ?? [],
         parentCtx: parentExecCtx,
@@ -132,20 +134,13 @@ export function withForkLayers({
   if (!bridge && !cassette) {
     return executeStep;
   }
-  const indexByContext = new Map<Context, number>(
-    childContexts.map((child, i) => [
-      child,
-      i,
-    ]),
-  );
-
   return async <TContext, I, O>(
     step: Step<TContext, I, O>,
     input: I,
     childCtx: Context<TContext>,
   ): Promise<O> => {
-    const index = indexByContext.get(frameworkCast<Context>(childCtx));
-    if (index === undefined) {
+    const index = childContexts.indexOf(frameworkCast<ContextImpl>(childCtx));
+    if (index === -1) {
       return executeStep<TContext, I, O>(step, input, childCtx);
     }
     await bridge?.seed(index);
@@ -190,45 +185,55 @@ export interface PathHolds {
   end(index: number): void;
   /** `executeStep`, letting go of the hold while a path's own step runs. */
   around(executeStep: ExecuteStepFn): ExecuteStepFn;
+  /** Runs `wait`, in which path `index` only waits: the turn may park until it is over. */
+  waiting<T>(index: number, wait: () => Promise<T>): Promise<T>;
 }
 
 export function createPathHolds(childContexts: ContextImpl[]): PathHolds {
-  const releases = new Map<Context, () => void>();
-  const hold = (child: ContextImpl): void => {
-    if (child.ledger) {
-      releases.set(child, child.ledger.parking.enter(undefined));
+  const releases = new Map<number, () => void>();
+  const begin = (index: number): void => {
+    const { ledger } = childContexts[index];
+    if (ledger) {
+      releases.set(index, ledger.parking.enter(undefined));
     }
   };
-  const release = (child: Context): void => {
-    releases.get(child)?.();
-    releases.delete(child);
+  const end = (index: number): void => {
+    releases.get(index)?.();
+    releases.delete(index);
   };
   return {
-    begin: (index) => hold(childContexts[index]),
-    end: (index) => release(childContexts[index]),
+    begin,
+    end,
     around: (executeStep) => {
-      const children = new Map<Context, ContextImpl>(
-        childContexts.map((child) => [
-          child,
-          child,
-        ]),
-      );
       return async <TContext, I, O>(
         step: Step<TContext, I, O>,
         input: I,
         childCtx: Context<TContext>,
       ): Promise<O> => {
-        const child = children.get(frameworkCast<Context>(childCtx));
-        if (!child || !releases.has(child)) {
+        const index = childContexts.indexOf(frameworkCast<ContextImpl>(childCtx));
+        if (!releases.has(index)) {
           return executeStep<TContext, I, O>(step, input, childCtx);
         }
-        release(child);
+        end(index);
         try {
           return await executeStep<TContext, I, O>(step, input, childCtx);
         } finally {
-          hold(child);
+          begin(index);
         }
       };
+    },
+    async waiting(index, wait) {
+      const child = childContexts[index];
+      const path = child.currentPath();
+      const leave = child.ledger?.parking.enter(path);
+      child.ledger?.parking.wait(path, Number.POSITIVE_INFINITY);
+      end(index);
+      try {
+        return await wait();
+      } finally {
+        begin(index);
+        leave?.();
+      }
     },
   };
 }

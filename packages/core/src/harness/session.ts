@@ -9,7 +9,6 @@ import { turnEndingIn } from '../interpreter/turn-ending';
 import { emitFrameworkEvent } from '../runtime/broadcaster-utils';
 import { PARK_REASON } from '../runtime/durable/parking';
 import type { HeldCalls } from '../runtime/held-calls';
-import { toHeldCall } from '../runtime/held-calls';
 import type { ParkResult } from '../runtime/session-runner';
 import { SessionRunner } from '../runtime/session-runner';
 import type { ConnectionGate } from './connection-gate';
@@ -239,20 +238,18 @@ export function createSession(
           try {
             await host.disposeNamespaces(ctx);
           } finally {
-            await releaseLease(session);
+            await releaseLease(host, session);
           }
           // An answer that landed while this harness still held the lease could not
           // wake the turn. Now that it is free, do that.
           if (parkedUntil(ctx) !== undefined) {
-            void host.wakeIfAnswered(threadId, ctx.id);
+            // Should this fail, the answer is stored, and the next `wake()` finds it.
+            void host.wakeIfAnswered(threadId, ctx.id).catch(() => undefined);
           }
         }
       },
       cutOf: (ctx) => host.cutOfContext.get(ctx),
-      heldCalls: async (ctx) =>
-        (await host.holds.list(rootIdOf(ctx)))
-          .filter((held) => !held.private && held.resolution === undefined)
-          .map(toHeldCall),
+      heldCalls: (ctx) => host.holds.unanswered(rootIdOf(ctx)),
       // Stored totals are the session's usage; the runner only mirrors them.
       onTurnUsage: record
         ? async (spent) => {
@@ -384,7 +381,7 @@ async function openTurn({
     throw error;
   } finally {
     if (!opened) {
-      await releaseLease(session);
+      await releaseLease(host, session);
     }
   }
 }
@@ -866,7 +863,7 @@ async function buildTurnContext({
       ctx.namespaceInput = items;
       loadThreadItems(setup, ctx, await record?.stored());
     }
-    bindLease(ctx, lease, host.parkGraceMs);
+    bindLease(ctx, lease, host);
     if (lease?.cancelled) {
       return ctx;
     }
@@ -1018,7 +1015,12 @@ async function closeOutPark(host: SessionHost, session: Session, ctx: Context): 
   const waiting = queued.filter((message) => message.deliveryMode !== 'interrupt');
   let putBack = queued;
   try {
-    await record.park(ctx, until, waiting);
+    await record.park(ctx, {
+      until,
+      queued: waiting,
+      // Stored with the park, so it brings the turn back even if this process ends here.
+      isAnswered: await host.holds.hasAnswer(rootIdOf(ctx)),
+    });
     putBack = queued.filter((message) => message.deliveryMode === 'interrupt');
     for (const message of waiting) {
       session.keptOptions.set(message.id, message.options);
@@ -1030,11 +1032,17 @@ async function closeOutPark(host: SessionHost, session: Session, ctx: Context): 
   }
   host.cuts?.forget(threadId);
   await host.connections.release(ctx.id);
-  host.parkWatchers?.watch(threadId, {
-    executionId: ctx.id,
-    until,
-    options: session.turnOptions,
-  });
+  host.parkWatchers?.watch(
+    threadId,
+    {
+      executionId: ctx.id,
+      until,
+      options: session.turnOptions,
+    },
+    {
+      hasRun: true,
+    },
+  );
   // Before the turn answers as parked: whoever wakes it has to know when.
   await host.announceWakeTime();
   return true;
@@ -1426,6 +1434,10 @@ async function beginStoredTurn({
         kept: queued,
       },
     );
+    if (resumeId !== undefined) {
+      // Only what is decided from here on may bring the turn back once it parks.
+      await host.holds.acknowledge(resumeId);
+    }
   } catch (error) {
     await host.connections.release(ctx.id);
     throw error;
@@ -1575,20 +1587,32 @@ async function setAside({
 }
 
 /** Hand the turn's lease back and return the thread record to best-effort writes. */
-async function releaseLease(session: Session): Promise<void> {
+async function releaseLease(
+  { holds }: Pick<SessionHost, 'holds'>,
+  session: Session,
+): Promise<void> {
   const lease = session.lease;
   session.lease = undefined;
   session.record?.hold(undefined);
+  if (lease?.executionId !== undefined) {
+    holds.leased.delete(lease.executionId);
+  }
   await lease?.release();
 }
 
 function bindLease(
   ctx: Context,
   lease: TurnLease | undefined,
-  parkGraceMs: number | undefined,
+  {
+    parkGraceMs,
+    parkWatchers,
+    holds,
+    now,
+  }: Pick<SessionHost, 'parkGraceMs' | 'parkWatchers' | 'holds' | 'now'>,
 ): void {
   if (lease) {
     lease.bind(ctx.id);
+    holds.leased.add(ctx.id);
     if (ctx instanceof ContextImpl) {
       ctx.ledger?.fence(lease);
     }
@@ -1597,6 +1621,8 @@ function bindLease(
       ctx.ledger?.parking.arm({
         graceMs: parkGraceMs,
         onPark: () => ctx.abort(PARK_REASON),
+        now,
+        news: parkWatchers?.newsOf(ctx.id),
       });
     }
   }

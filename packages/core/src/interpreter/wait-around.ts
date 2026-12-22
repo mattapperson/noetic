@@ -38,7 +38,7 @@ export function guardAround(
   guards.set(ledger, active);
   const guard: Guard = {
     path,
-    storage,
+    storage: ledger.over(storage),
     slots: new Set(),
     replayed: new Set(),
     unknown,

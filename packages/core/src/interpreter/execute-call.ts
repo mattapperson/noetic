@@ -5,9 +5,15 @@
  * the same idempotency key instead of acting twice (spec 23a § Connection Steps).
  */
 
-import type { ConnectionOperationInfo, Context, StepCall } from '@noetic-tools/types';
+import type {
+  ConnectionOperationInfo,
+  ConnectionTaskState,
+  Context,
+  StepCall,
+} from '@noetic-tools/types';
 import { frameworkCast, isNoeticError, NoeticErrorImpl } from '@noetic-tools/types';
 import { sameInstance } from '../connections/durability';
+import { leavesTaskRunning } from '../connections/gates';
 import type { ConnectionCaller, GatedCallOptions } from '../connections/registry-types';
 import { ownValue } from '../connections/values';
 import { ContextImpl } from '../runtime/context-impl';
@@ -120,6 +126,11 @@ function pendingCall(
     op,
     argsHash,
     effect: hasLastingEffect(info),
+    ...(info?.once === true
+      ? {
+          once: true,
+        }
+      : {}),
   };
 }
 
@@ -158,6 +169,22 @@ class CallProgress {
     this.markWaiting();
   }
 
+  /** The long operation is over without a result, which waiting for it once more cannot change. */
+  async taskFailed(): Promise<void> {
+    await this.saved.pending?.write({
+      ...this.saved.entry,
+      taskId: this.taskId,
+      failed: true,
+    });
+  }
+
+  /** The call failed and left nothing behind, so the next attempt owes this one nothing. */
+  async failed(): Promise<void> {
+    if (!this.saved.entry.effect) {
+      await this.saved.pending?.clear().catch(() => undefined);
+    }
+  }
+
   /**
    * Once the long operation has an id on record the step only waits for it, and a
    * parked turn can come back for it (spec 23 § Parked turns).
@@ -169,7 +196,21 @@ class CallProgress {
     this.endWait = this.ctx.ledger?.parking.wait(
       this.ctx.currentDispatch()?.path,
       Number.POSITIVE_INFINITY,
+      this.taskId,
     );
+  }
+
+  /** The state of the long operation. One that is over is about to give its result. */
+  taskState(state: ConnectionTaskState): void {
+    if (state !== 'working' && state !== 'input_required') {
+      this.stopWaiting();
+      return;
+    }
+    if (this.taskId !== undefined && this.ctx instanceof ContextImpl) {
+      this.ctx.ledger?.parking.hear(this.taskId, {
+        id: state,
+      });
+    }
   }
 
   stopWaiting(): void {
@@ -269,6 +310,12 @@ function callFailure({
   return unknownOutcome(request, key, canRetry ? 'same-key' : undefined);
 }
 
+/** Whether the long operation is over: it failed, or was cancelled for a question nobody answered. */
+function saysTaskFailed(error: unknown): boolean {
+  const kind = isNoeticError(error) ? error.noeticError.kind : undefined;
+  return kind === 'connection_failed' || kind === 'connection_input_required';
+}
+
 //#endregion
 
 //#region Public API
@@ -366,6 +413,7 @@ export async function executeCall<TContext, I, O>(
     beforeSend: () => progress.sending(),
     onRefused: () => progress.refused(),
     onTaskStarted: (taskId) => progress.taskStarted(taskId),
+    onTask: ({ state }) => progress.taskState(state),
   };
   if (prior?.taskId) {
     progress.markWaiting();
@@ -378,13 +426,22 @@ export async function executeCall<TContext, I, O>(
         ? await connection.resolved.awaitTask(prior.taskId, step.op, callOptions)
         : await connection.resolved.call(step.op, args, callOptions);
   } catch (error) {
-    throw callFailure({
+    const failure = callFailure({
       error,
       key,
       request,
       progress,
       aborted: signal.aborted,
     });
+    const isOver = signal.aborted ? !leavesTaskRunning(baseCtx) : saysTaskFailed(failure);
+    if (progress.taskId !== undefined && isOver) {
+      // Only what a retry may do depends on it, so the call's own error comes first.
+      await progress.taskFailed().catch(() => undefined);
+    }
+    if (failure === error && !signal.aborted && progress.taskId === undefined) {
+      await progress.failed();
+    }
+    throw failure;
   } finally {
     progress.stopWaiting();
   }

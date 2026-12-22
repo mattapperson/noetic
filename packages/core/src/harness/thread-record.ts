@@ -476,7 +476,19 @@ export class ThreadRecord {
    * The turn on `ctx` parked: keep its record, marked with when to wake it. Its
    * checkpoint and ledger stay, since they are what the woken turn resumes from.
    */
-  park(ctx: Context, until: number | undefined, queued: readonly QueuedMessage[]): Promise<void> {
+  park(
+    ctx: Context,
+    {
+      until,
+      queued,
+      isAnswered,
+    }: {
+      until: number | undefined;
+      queued: readonly QueuedMessage[];
+      /** An answer landed that the turn has not acted on: a routine wake is to resume it. */
+      isAnswered: boolean;
+    },
+  ): Promise<void> {
     return this.updateHeld(
       ctx,
       (record) => {
@@ -491,6 +503,11 @@ export class ThreadRecord {
           ...updateInvocation(record, usageOf(ctx)),
           turn: {
             ...withoutCut(record.turn),
+            ...(isAnswered
+              ? {
+                  answerReady: true,
+                }
+              : {}),
             parked:
               until === undefined
                 ? {}

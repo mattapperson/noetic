@@ -363,10 +363,10 @@ A step that runs a body step on a fixed-interval schedule, optionally woken soon
 | Field | Type | Description |
 |---|---|---|
 | `stepId` | `string` | Step that produced this result |
-| `status` | `'fulfilled' \| 'rejected' \| 'skipped'` | Outcome. `skipped`: a path it depends on failed |
+| `status` | `'fulfilled' \| 'rejected' \| 'skipped'` | Outcome. `skipped`: a path it depends on failed, or it was [withdrawn](/docs/framework/operators/in-parallel#open-graphs) |
 | `value` | `O` | Present if fulfilled |
 | `error` | `NoeticError` | Present if rejected |
-| `failedDependency` | `string` | Present if skipped: the id of the failed path |
+| `failedDependency` | `string` | The id of the failed or withdrawn path behind a skip. Absent on a path that was itself withdrawn |
 
 ### DependentPath
 

@@ -454,6 +454,7 @@ describe('a denial that was already given to the call', () => {
     });
     assert(held);
     const { callId, reason, ...call } = held;
+    assert(reason !== 'path');
     setAsks(false);
     await inRun(async (run) => {
       // What the run left when it stopped, found by the run that takes it up.

@@ -681,6 +681,7 @@ export type {
   HeldSteerPolicy,
   ItemSchemaConfig,
   KeptSteers,
+  ParallelPath,
   ReanchorReason,
   RecallLayerOutput,
   RecordedToolCall,

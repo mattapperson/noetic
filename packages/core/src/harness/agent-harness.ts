@@ -91,7 +91,7 @@ import {
 } from '@noetic-tools/types';
 import type { TriggerOutcome } from '../connections/trigger-outcomes';
 import type { HeldAnswerRequest } from '../runtime/held-calls';
-import { heldCallsOf, toHeldCall } from '../runtime/held-calls';
+import { heldCallsOf } from '../runtime/held-calls';
 import { ConnectionGate } from './connection-gate';
 import type { LayerStateStore, RecallCache } from './deps/context';
 import { assertLayerBudgets } from './deps/context';
@@ -416,7 +416,7 @@ export class AgentHarness<
         connections: () => this.#connections,
         wake: (opts) => this.wake(opts),
         now: () => this.now(),
-        answered: (executionId) => heldCallsOf(this).hasAnswer(executionId),
+        hasAnswer: (executionId) => heldCallsOf(this).hasAnswer(executionId),
       },
       {
         now: opts.now,
@@ -1295,7 +1295,8 @@ export class AgentHarness<
    * What the thread's stored record holds (spec 23a § Sessions): whether it has
    * history and the turn it has in flight, cut off or parked. Undefined when the
    * thread has no record, or the harness keeps none. A host that keeps its own
-   * copy of the conversation seeds history only when none is stored.
+   * copy of the conversation seeds history only when none is stored. Of a turn that
+   * runs a graph with `onFailure: 'hold'`, also how each of its paths stands.
    * @public
    */
   async getStoredThread(threadId: string): Promise<StoredThread | undefined> {
@@ -1309,12 +1310,18 @@ export class AgentHarness<
     }
     const turn = record.turn;
     const cut = turn && !turn.parked ? this.storedSessions.cuts?.markOf(threadId, turn) : undefined;
+    const paths = turn ? await heldCallsOf(this).describePaths(turn.executionId) : [];
     return {
       threadId,
       hasHistory: record.items.length > 0,
       ...(turn
         ? {
             turn: storedTurnOf(threadId, turn, cut),
+          }
+        : {}),
+      ...(paths.length > 0
+        ? {
+            paths,
           }
         : {}),
     };
@@ -1415,6 +1422,9 @@ export class AgentHarness<
     if (await this.storedSessions.wasCancelled(threadId, turn.executionId)) {
       return now;
     }
+    if (await this.storedSessions.isAnswered(turn)) {
+      return this.wakeAfterLease(threadId, now);
+    }
     const until = turn.parked?.until;
     return until === undefined ? undefined : this.wakeAfterLease(threadId, until);
   }
@@ -1456,7 +1466,8 @@ export class AgentHarness<
 
   /**
    * The tool calls a thread's turn holds for a person (spec 08 § Held tool calls):
-   * calls waiting for approval, and calls whose tool left its result open. Each
+   * calls waiting for approval, and calls whose tool left its result open; and, with
+   * `reason: 'path'`, the failed paths of its open graphs (spec 03 § Open Graphs). Each
    * carries what a decision needs to answer it.
    * @public
    */
@@ -1465,10 +1476,7 @@ export class AgentHarness<
     if (executionId === undefined) {
       return [];
     }
-    const records = await heldCallsOf(this).list(executionId);
-    return records
-      .filter((record) => !record.private && record.resolution === undefined)
-      .map(toHeldCall);
+    return heldCallsOf(this).unanswered(executionId);
   }
 
   /**
@@ -1516,7 +1524,27 @@ export class AgentHarness<
     if (scope && 'executionId' in scope) {
       return;
     }
-    await this.wakeAnswered(scope?.threadId ?? DEFAULT_THREAD_ID, executionId, options);
+    const threadId = scope?.threadId ?? DEFAULT_THREAD_ID;
+    await this.markAnswered(threadId, executionId);
+    await this.wakeAnswered(threadId, executionId, options);
+  }
+
+  /**
+   * Store that a turn at rest has an answer to act on, and say when to wake it: now. The
+   * answer is accepted by then, so it must bring the turn back even if this process is gone
+   * before the wake. A turn that is running here hears of the answer instead.
+   */
+  private async markAnswered(threadId: string, executionId: string): Promise<void> {
+    const session = this.#sessions.get(threadId);
+    const running = session?.runner.context;
+    if ((running && !running.aborted) || !(await heldCallsOf(this).hasAnswer(executionId))) {
+      return;
+    }
+    const record = session?.record ?? this.storedSessions.record(threadId);
+    if (record) {
+      await record.readyAfterAnswer(executionId);
+      await this.announceWakeTimeQuietly();
+    }
   }
 
   /**
@@ -1548,6 +1576,8 @@ export class AgentHarness<
         });
       }
       await record.readyAfterAnswer(answer.executionId);
+    } else {
+      await this.markAnswered(answer.threadId, answer.executionId);
     }
     await this.wakeAnswered(answer.threadId, answer.executionId);
   }
@@ -1912,6 +1942,7 @@ export class AgentHarness<
     if (!(await heldCallsOf(this).hasAnswer(executionId))) {
       return;
     }
+    await this.markAnswered(threadId, executionId);
     // The runner is still closing the parked turn out; let it go idle first.
     await this.#sessions.get(threadId)?.runner.whenIdle();
     await this.wake({

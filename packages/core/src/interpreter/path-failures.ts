@@ -63,6 +63,11 @@ function encode(value: unknown): unknown {
   return value;
 }
 
+/** The error `encodeError` wrote, or whatever else `value` holds. */
+export function decodeError(value: unknown): unknown {
+  return decode(value);
+}
+
 function decode(value: unknown): unknown {
   if (Array.isArray(value)) {
     return value.map(decode);
@@ -96,10 +101,10 @@ function decode(value: unknown): unknown {
   );
 }
 
-/** `error` as JSON, or `undefined` when it cannot be brought back (a live schema, a cycle). */
-function encodeError(error: NoeticErrorImpl): unknown {
+/** `error` as JSON, or `undefined` when it cannot be brought back (a live schema, a cycle, a `bigint`). */
+export function encodeError(error: NoeticErrorImpl): unknown {
   try {
-    return encode(error);
+    return JSON.parse(JSON.stringify(encode(error)));
   } catch {
     return undefined;
   }

@@ -14,11 +14,12 @@ import type {
 import { isNoeticError } from '@noetic-tools/types';
 import { z } from 'zod';
 import { callModel, runCode, step } from '../../src/builders/step-builders';
+import { createInMemoryConnection } from '../../src/connections/in-memory-connection';
 import { defineSource } from '../../src/connections/sources';
 import { AgentHarness } from '../../src/harness/agent-harness';
 import { Parking } from '../../src/runtime/durable/parking';
 import { createInMemoryStorage } from '../../src/runtime/in-memory-storage';
-import { assistantMessage } from '../_helpers';
+import { assistantMessage, sleep } from '../_helpers';
 
 //#region Fixtures
 
@@ -44,6 +45,7 @@ function armed(parking: Parking): {
   };
   parking.arm({
     graceMs: 0,
+    now: Date.now,
     onPark: (wakeAt) => {
       seen.parkedAt.push(wakeAt);
     },
@@ -122,6 +124,7 @@ describe('Parking', () => {
     };
     parking.arm({
       graceMs: 30,
+      now: Date.now,
       onPark: (wakeAt) => {
         seen.parkedAt.push(wakeAt);
       },
@@ -514,6 +517,68 @@ describe('a parked turn', () => {
     });
   });
 
+  it('goes on with the event it was woken for, however long storing that takes', async () => {
+    const base = createInMemoryStorage({
+      swap: true,
+    });
+    const slowly = async (value: unknown): Promise<void> => {
+      await sleep(JSON.stringify(value)?.includes('"matched"') ? 60 : 0);
+    };
+    const inbox = createInMemoryConnection({
+      events: {
+        reply: {
+          replay: 'durable',
+        },
+      },
+    });
+    const harness = new AgentHarness({
+      name: 'parking',
+      params: {},
+      agentGraph: [
+        step.wait<ContextData, string>({
+          id: 'wait',
+          connection: 'inbox',
+          event: 'reply',
+        }),
+        runCode<ContextData, unknown, string>({
+          id: 'say',
+          execute: async () => 'heard',
+        }),
+      ],
+      connections: {
+        inbox,
+      },
+      environment: {
+        storage: {
+          adapter: {
+            ...base,
+            swapGuarded: undefined,
+            set: async (key, value) => {
+              await slowly(value);
+              await base.set(key, value);
+            },
+            swap: async (key, previous, next) => {
+              assert(base.swap);
+              await slowly(next);
+              return base.swap(key, previous, next);
+            },
+          },
+          park: {
+            graceMs: 20,
+            autoWake: false,
+          },
+        },
+      },
+    });
+    inbox.connection.emit('reply', 'an earlier one');
+    await harness.execute('go', scope);
+    assert((await harness.getAgentResponse(scope)).parked);
+    inbox.connection.emit('reply', 'hello');
+    await harness.wake(scope);
+    expect((await harness.getAgentResponse(scope)).text).toBe('heard');
+    await harness.close();
+  });
+
   it('a woken turn with nothing to receive parks again', async () => {
     const fixture = fixtureOn(SWAP);
     await parkOnFirstHarness(fixture);
@@ -629,7 +694,7 @@ describe('a parked turn', () => {
 
   describe('woken by the harness that parked it', () => {
     /** A flow like `flow`, counting how often it started and taking only `accept`ed replies. */
-    function countingFlow(opts: { timeoutMs: number; accept?: string }): {
+    function countingFlow(opts: { timeoutMs?: number; accept?: string }): {
       starts: () => number;
       graph: typeof flow;
     } {
@@ -764,6 +829,69 @@ describe('a parked turn', () => {
       const response = await onceWoken(harness);
       expect(response.text).toBe('a-2');
       expect(counted.starts()).toBe(3);
+      await harness.close();
+    });
+
+    it('listens again when the stream breaks: a wait with no deadline has nothing else to wake it', async () => {
+      const mailbox: Mailbox = [];
+      const m = model('a');
+      let isBreaking = false;
+      const harness = new AgentHarness({
+        name: 'parking',
+        params: {},
+        agentGraph: countingFlow({}).graph,
+        connections: {
+          inbox: defineSource({
+            events: {
+              reply: z.object({
+                text: z.string(),
+              }),
+            },
+            async start({ emit, signal }) {
+              while (!signal.aborted) {
+                if (isBreaking) {
+                  isBreaking = false;
+                  throw new Error('socket closed');
+                }
+                const [text] = mailbox;
+                if (text !== undefined) {
+                  await emit({
+                    type: 'reply',
+                    id: 'reply-0',
+                    cursor: '0',
+                    payload: {
+                      text,
+                    },
+                  });
+                  return;
+                }
+                await tick(2);
+              }
+            },
+          }),
+        },
+        environment: {
+          storage: {
+            adapter: createInMemoryStorage(SWAP),
+            lease: {
+              waitMs: 0,
+            },
+            park: {
+              graceMs: 0,
+              wakeDebounceMs: 10,
+            },
+          },
+        },
+        _testCallModel: (request) => m.call(request),
+      });
+      await harness.execute('hello', delivery);
+      expect((await harness.getAgentResponse(scope)).parked).toEqual({});
+      await tick(20);
+      isBreaking = true;
+      await tick(20);
+      expect(isBreaking).toBe(false);
+      mailbox.push('approved');
+      expect((await onceWoken(harness)).text).toBe('a-2');
       await harness.close();
     });
 

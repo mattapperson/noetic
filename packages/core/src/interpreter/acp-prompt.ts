@@ -51,6 +51,8 @@ export async function promptAgent<TContext, I, O>(params: {
   tools: AcpToolRunner | undefined;
   beforePrompt(prompt: PromptAttempt): Promise<void>;
   beforeCollect(): Promise<void> | undefined;
+  /** Called once the agent has answered a prompt. */
+  onAnswered(): void;
   prompt: PromptAttempt;
   bridgePath: string | undefined;
   keepPromptId: boolean;
@@ -168,6 +170,7 @@ export async function promptAgent<TContext, I, O>(params: {
       },
     }).finally(() => observation?.end());
     collect = false;
+    params.onAnswered();
     applyTurnResult(baseCtx, result);
     try {
       assertTurnSucceeded(step.id, result, baseCtx);

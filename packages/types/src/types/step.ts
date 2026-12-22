@@ -106,14 +106,18 @@ export interface SettleResult<O> {
   stepId: string;
   /**
    * Whether the path completed, threw, or never ran because a path it depends on
-   * did not complete. `skipped` only appears when paths declare dependencies.
+   * did not complete. `skipped` only appears when paths declare dependencies, and for a
+   * path a person withdrew before it started (`onFailure: 'hold'`).
    */
   status: 'fulfilled' | 'rejected' | 'skipped';
   /** The path's return value (present when `status` is `'fulfilled'`). */
   value?: O;
   /** The error that caused rejection (present when `status` is `'rejected'`). */
   error?: NoeticError;
-  /** Id of the path whose failure caused the skip (present when `status` is `'skipped'`). */
+  /**
+   * Id of the path whose failure or withdrawal caused the skip. Absent on a `'skipped'` path
+   * that was itself withdrawn.
+   */
   failedDependency?: string;
 }
 
@@ -848,6 +852,15 @@ export interface StepInParallelSettle<TContext = ContextData, I = unknown, O = u
   kind: 'inParallel';
   id: string;
   mode: 'settle';
+  /**
+   * What a path's failure does. Default: it is the path's result, and paths that depend
+   * on it are skipped. `'hold'`: the path waits for a person, who completes it, has it
+   * run again or leaves it failed, and the paths that depend on it stay blocked until
+   * then (spec 03 § Open Graphs).
+   */
+  onFailure?: 'hold';
+  /** @internal Turns an output a person gave for a path into what its step returns; a JSON workflow node returns text. */
+  _givenOutput?: (output: unknown) => unknown;
   paths: (input: I, ctx: Context<TContext>) => Step<TContext, I, O>[];
   merge: MergeFn<TContext, O, SettleResult<O>>;
   concurrency?: number;
@@ -1055,8 +1068,8 @@ export interface StepWait<TContext = ContextData, I = unknown, O = unknown>
   filter?: StepWaitFilter<TContext, I>;
   /** A step, or an array of steps run in sequence, run once listening has started. */
   around?: Step<TContext, I, unknown> | ReadonlyArray<Step<TContext, I, unknown>>;
-  /** How long to wait, in ms, from when listening starts. */
-  timeoutMs: number;
+  /** How long to wait, in ms, from when listening starts. Absent: as long as it takes. */
+  timeoutMs?: number;
   /** Phantom field carrying the output type for inference. Never set at runtime. */
   readonly _output?: O;
 }

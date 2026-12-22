@@ -4,10 +4,12 @@
  */
 
 import type { Context, ExecuteStepFn, NoeticError, Step } from '@noetic-tools/types';
-import { NoeticErrorImpl } from '@noetic-tools/types';
+import { frameworkCast, NoeticErrorImpl } from '@noetic-tools/types';
 import type { ContextImpl } from '../runtime/context-impl';
+import { rootIdOf } from '../runtime/context-impl';
 import { taintCassette } from '../runtime/durable/cassette-helpers';
 import { replayDivergedError } from '../runtime/durable/cassette-policy';
+import { ledgerWriteFailed } from '../runtime/durable/turn-storage';
 import type { ParallelCassetteController } from './cassette-parallel';
 import type { PathHolds } from './parallel-boundary';
 
@@ -23,6 +25,8 @@ export interface PathRun<TContext, I, O> {
   concurrency: number;
   cassette: ParallelCassetteController | undefined;
   holds: PathHolds;
+  /** Gives path `index` a context as new, to run once more. */
+  renewChild(index: number): Promise<ContextImpl>;
   /** Registers what to do once the step has been recorded, or has not (see `StepKindScope`). */
   onRecorded?(cleanup: (stored: boolean, failed: boolean) => Promise<void>): void;
 }
@@ -102,6 +106,33 @@ export function leaveRecording<TContext, I, O>(
     childContexts[index].cassetteTainted = true;
   }
   return undefined;
+}
+
+/**
+ * Reads or writes, with `work`, what storage holds of a run, under the turn's lease. Storage
+ * that fails cuts the turn, as it does for the ledger, so that a later run goes by what was
+ * stored. Without a lease nothing would run the turn again, so the error stays as it is.
+ */
+export async function underLease<TContext, I, O, T>(
+  { ctx, childContexts }: Pick<PathRun<TContext, I, O>, 'ctx' | 'childContexts'>,
+  work: () => Promise<T>,
+): Promise<T> {
+  const { ledger } = childContexts[0];
+  try {
+    await ledger?.verifyHeld();
+    const result = await work();
+    await ledger?.verifyHeld();
+    return result;
+  } catch (error) {
+    if (!ledger?.isLeased) {
+      throw error;
+    }
+    throw ledgerWriteFailed(
+      rootIdOf(frameworkCast<Context>(ctx)),
+      frameworkCast<ContextImpl>(ctx).currentPath(),
+      error,
+    );
+  }
 }
 
 /** @throws `cancelled` when the parent was aborted while its paths ran: the whole step is (spec 09). */

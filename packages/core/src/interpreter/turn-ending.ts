@@ -27,6 +27,9 @@ export const TURN_ENDING_KINDS: ReadonlySet<string> = new Set([
 /** Why paths are aborted when a sibling's error ends the turn, or closing the harness cut it off. */
 const TURN_ENDED_ABORT: string = 'parallel path failed';
 
+/** Why the other paths of a race are aborted once one has won. */
+export const RACE_LOST_ABORT = 'race lost';
+
 type ErrorTest = (error: NoeticError) => boolean;
 
 const endsTurn: ErrorTest = (error) => TURN_ENDING_KINDS.has(error.kind);
@@ -116,6 +119,14 @@ export function cutReasonOf(error: unknown): TurnCutReason | undefined {
     case 'connection_outcome_unknown':
       return failure.retry === undefined ? undefined : failure.kind;
   }
+}
+
+/**
+ * True for an error that says an effect may or may not have landed, and that nothing can
+ * find out by itself. A person can, so an open graph holds the path (spec 03 § Open Graphs).
+ */
+export function needsPerson(error: NoeticErrorImpl): boolean {
+  return error.noeticError.kind.endsWith('_outcome_unknown') && cutReasonOf(error) === undefined;
 }
 
 /** True when a later process can go on with the run. An invocation ends as failed with its turn. */

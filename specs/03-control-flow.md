@@ -75,7 +75,8 @@ The `merge` function is mandatory for `all` and `settle` modes — this eliminat
 type InParallelOpts<I, O> =
   | { id: string; mode: 'race';   paths: PathFactory<I, O> | Step<I, O>[]; concurrency?: number }
   | { id: string; mode: 'all';    paths: PathFactory<I, O> | (Step<I, O> | DependentPath<I, O>)[]; merge: MergeFn<O>; concurrency?: number }
-  | { id: string; mode: 'settle'; paths: PathFactory<I, O> | (Step<I, O> | DependentPath<I, O>)[]; merge: MergeFn<O, SettleResult<O>>; concurrency?: number }
+  | { id: string; mode: 'settle'; paths: PathFactory<I, O> | (Step<I, O> | DependentPath<I, O>)[]; merge: MergeFn<O, SettleResult<O>>; concurrency?: number;
+      onFailure?: 'hold' }  // § Open Graphs
 
 type PathFactory<I, O> = (input: I, ctx: Context) => Step<I, O>[];
 
@@ -89,11 +90,11 @@ interface SettleResult<O> {
   status: 'fulfilled' | 'rejected' | 'skipped';
   value?: O;
   error?: NoeticError;
-  failedDependency?: string; // with 'skipped': the failed path behind the skip
+  failedDependency?: string; // with 'skipped': the failed or withdrawn path behind the skip
 }
 ```
 
-`skipped` only appears when paths declare dependencies.
+`skipped` only appears when paths declare dependencies, or when a path of an open graph was withdrawn. The withdrawn path itself has no `failedDependency`.
 
 ### Path Dependencies
 
@@ -129,10 +130,72 @@ inParallel({
 - **Ids.** A path's id is its step's id. An array of steps used as a path has the id its sequence gets: its step ids joined by ` > `.
 - **Input.** A path that declares `dependsOn`, an empty list included, takes `DependentPathInput`. Every other path takes the `inParallel` input unchanged. A dependent's item log and state are seeded from the parent, as for any path, so what its dependencies said reaches it only in `outputs`. Its layer state is seeded from the parent's when it starts, by when its dependencies have merged theirs back (§ Context Layers).
 - **Validation.** `inParallel()` throws `INVALID_PATH_DEPENDENCY` when a `dependsOn` names its own path or one that is not in the array, when the dependencies form a cycle, when two paths share an id, or when the mode is `race`. Ids are only required to be unique when some path declares `dependsOn`.
-- **Order.** Ready paths start in array order. `concurrency` counts running paths only; a path that is waiting takes no place under it.
+- **Order.** Ready paths start in array order. `concurrency` counts running paths only; a path that is waiting takes no place under it. A resumed turn goes on with the paths that had started before it starts any other.
 - **Failure in `settle`.** A failed path skips the paths that depend on it, at any distance, and nothing else. Each is reported as `skipped`, and `failedDependency` names the path that failed, not the skipped one in between. When several of its dependencies did not complete, the first one in `dependsOn` order counts, whichever ended first.
 - **Failure in `all`.** Fail-fast, as without dependencies. Paths that had not started appear in `fork_partial.failed` as `cancelled`.
 - **Resume.** Paths are keyed by id in the step ledger, so completed paths replay when the turn resumes (`23a-step-level-resume` § The execution path). A turn whose running paths are all waiting can park (`23-durable-execution` § Parked turns).
+
+### Open Graphs
+
+`onFailure: 'hold'` on a `settle` `inParallel` keeps the graph open when a path fails. The path is **held** for a decision, the paths that need it stay blocked, and every other path goes on. The graph completes, and `merge` runs, once every path has ended.
+
+```typescript
+inParallel({
+  id: 'tasks',
+  mode: 'settle',
+  onFailure: 'hold',
+  paths: [build, docs, { step: deploy, dependsOn: ['build'] }],
+  merge: (results) => results,
+});
+```
+
+A held path is a held call (`08-runtime` § Held tool calls) with `reason: 'path'`: `pending()` lists it, `onHeld` is asked about it, and a decision item passed to `execute()` settles it, from any process over the same storage. A turn left with nothing but held paths and waits parks (`23-durable-execution` § Parked turns), so an open graph holds no process while it waits for people.
+
+**Decisions.** A decision names a path by its `callId`, its place in the execution, or by its id when no other open path of the turn has that id. What it does depends on where the path stands:
+
+| The path is | `{ output }` | `allow` | `deny` |
+|---|---|---|---|
+| held | completes it with that output | runs it again | leaves it failed: `rejected`, its dependents `skipped` |
+| waiting to start | completes it without running it | refused: it has not failed | withdraws it: it never starts, and it and its dependents are `skipped` |
+| running | is kept, and completes the path if it fails | refused | refused |
+| ended | refused | refused | refused |
+
+- **Ended is final.** A path that completed, was left failed or was withdrawn takes no other decision. Once the graph has completed there is no path to decide on, and a decision is refused as for any call that is not held (`hold_refused`).
+- **One decision wins.** Each path has one record, and starting, failing, completing and deciding are each a compare-and-set on it. A path is either withdrawn or started, never both; of two different decisions the second is refused, and the same one again changes nothing. So decisions may arrive together, twice, from several processes, and at any moment of the turn: running, coming to rest or parked.
+- **`argsHash`** names one failure of one path. A decision that carries the hash of an earlier failure is refused, so an `allow` delivered late does not run the path once more.
+- **Running again** goes on from the path's last recorded step: steps that completed replay, and the one that failed runs. A `wait` among them that ran out gets its `timeoutMs` anew, from the cursor it had, and a connection call whose long operation failed is made again, under the idempotency key it had. An agent that refused, or whose answer the step could not take, is prompted anew in a new session, and a command or subprocess that ended in failure is started again. A call whose approval was refused is put to a person again. A path may also have failed because nobody knew whether an effect landed (`error.kind` is `connection_outcome_unknown`, `acp_outcome_unknown` or `subprocess_outcome_unknown`). Then `allow` is the person's word that this one effect may be repeated, and the step acts once more. When something else in the path was cut off mid-effect as well, the path is held again under that error before it runs, so each effect in doubt is asked about on its own. When the effect did land, complete the path with an `{ output }` instead. A path that ran without storage starts from its beginning.
+- **A path set to run again** and denied before it starts goes back to failed.
+- **Behind an ended path.** A path skipped because one it needs was left failed or withdrawn can still be completed with an `{ output }` for as long as another path keeps the graph open.
+- **The output** given for a path is taken as it is; it is not checked against the type of the path's step.
+- **Concurrency.** A held path takes no place under `concurrency`. One that runs again waits for a place, in array order with the paths that are ready to start.
+
+**Seeing the graph.** `harness.getStoredThread(threadId)` lists the paths of the thread's open graphs, whether its turn is running or parked and from any process:
+
+```typescript
+interface ParallelPath {
+  id: string;
+  callId: string;
+  parallel: string;                  // the inParallel's id
+  dependsOn: ReadonlyArray<string>;
+  status:
+    | 'pending'      // waits for its dependencies, or for a place
+    | 'running'      // started, also while all it does is wait
+    | 'held'         // failed, and waits for a decision
+    | 'blocked'      // a path it needs, at any distance, is held
+    | 'done'
+    | 'failed'       // failed, and left so
+    | 'withdrawn'
+    | 'skipped';     // a path it needs was left failed or withdrawn
+  blockedBy?: string;                // on 'blocked' and 'skipped': the path in the way
+  error?: { kind: string; message: string };  // on 'held' and 'failed'
+}
+```
+
+A path that a newer version of the flow no longer has is dropped from the graph when the turn next runs it. The records are deleted when the graph completes; what became of each path is then in `merge`'s results.
+
+**What an open graph does not hold.** Only a path's own failure is held. An error that ends the turn (a cancelled turn, a lost lease, storage that failed) ends it as anywhere else, and a turn that resumes goes by the records. A call, agent or subprocess whose outcome is unknown, and that nothing can pick up again, would end the turn elsewhere; here its path is held, since a person can find out. A turn that is aborted, or a graph that loses an enclosing `race`, leaves no path behind. A graph cancelled because a sibling failed holds no path either, but keeps what was decided on its paths, for when what encloses it runs it again.
+
+**Prerequisites outside the graph.** A path can stand for work that is done elsewhere. It checks whether that work is done and throws when it is not; it is then held, and whoever finishes the work sends the decision: `allow` to have the path check again, or `{ output }` to complete it. Where the work announces itself as a connection event, a `wait` with no `timeoutMs` does the same (`35-connections`).
 
 ### Dynamic Fan-Out
 
@@ -183,10 +246,10 @@ Every path's token and cost usage is charged to the parent context as it is spen
 
 ### Tracing
 
-Each path's context carries an `inParallel.path` span, a child of the parent's `ctx.span`, stamped with the path id, the `inParallel` id, and the path index. A path's model calls, tool calls, and loop verdicts land on its own span, so sibling traces never interleave. A path that declares `dependsOn` is also stamped with the ids it waits for. Every path span ends when its path settles; a path that never starts ends as cancelled (see `10-observability`, Child Context Spans).
+Each path's context carries an `inParallel.path` span, a child of the parent's `ctx.span`, stamped with the path id, the `inParallel` id, and the path index. A path's model calls, tool calls, and loop verdicts land on its own span, so sibling traces never interleave. A path that declares `dependsOn` is also stamped with the ids it waits for. Every path span ends when its path settles; a path of an open graph has one span per attempt, so a held path has none open. A path that never starts ends as cancelled (see `10-observability`, Child Context Spans).
 
 ### Error Behavior
 
 - **`mode: 'all'`** — If any path fails, cancel remaining paths and throw `fork_partial` (see `09-error-model`) with both succeeded and failed results. Cancellation is cooperative: paths still queued behind the `concurrency` limit or waiting for a dependency are not started, in-flight siblings are aborted and awaited (they stop at their next step boundary or blocked channel operation), and cancelled paths appear in `failed` with `{ kind: 'cancelled' }`. If the parent context itself is aborted mid-execution, the `inParallel` throws `cancelled`, not `fork_partial`.
-- **`mode: 'settle'`** — A path's failure never throws. Failed paths appear as `{ status: 'rejected' }` in the merge function's `SettleResult[]`, and paths that depend on one as `{ status: 'skipped' }`. A path that failed stays failed when the turn stops and resumes (`23a-step-level-resume` § Failed parallel paths). If ALL paths reject, the merge function still runs with an array of all-rejected `SettleResult` entries — it is the merge function's responsibility to handle this case (e.g., by throwing).
+- **`mode: 'settle'`** — A path's failure never throws. Failed paths appear as `{ status: 'rejected' }` in the merge function's `SettleResult[]`, and paths that depend on one as `{ status: 'skipped' }`. A path that failed stays failed when the turn stops and resumes (`23a-step-level-resume` § Failed parallel paths). With `onFailure: 'hold'` it is held for a decision first (§ Open Graphs). If ALL paths reject, the merge function still runs with an array of all-rejected `SettleResult` entries — it is the merge function's responsibility to handle this case (e.g., by throwing).
 - **`mode: 'race'`** — First success wins. If all fail, throw `fork_partial`.

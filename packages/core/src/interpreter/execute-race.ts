@@ -7,7 +7,7 @@ import type { Context, ContextData, StepInParallelRace } from '@noetic-tools/typ
 import { frameworkCast, NoeticErrorImpl } from '@noetic-tools/types';
 import type { PathRun, StepError } from './parallel-run';
 import { abortOthers, leaveRecording, wasCancelled } from './parallel-run';
-import { siblingAbort, toNoeticError, turnEndingIn } from './turn-ending';
+import { RACE_LOST_ABORT, siblingAbort, toNoeticError, turnEndingIn } from './turn-ending';
 import { isContextImpl } from './typeguards';
 
 //#region Types
@@ -207,7 +207,7 @@ class PathRace<TContext, I, O> {
     }
     const replaysRecording = index === this.pinnedWinner && !childContexts[index].cassetteTainted;
     abortOthers(childContexts, index, {
-      reason: 'race lost',
+      reason: RACE_LOST_ABORT,
       canAbort: (path) => !replaysRecording || !this.fulfilledInRecording(path),
     });
     if (!cassette) {

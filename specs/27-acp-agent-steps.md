@@ -1079,6 +1079,9 @@ intent write stops dispatch.
 The record lives at `execution:<root id>:pending:<ledger key>/acp-session`.
 The step removes it after its output is in the completion ledger. Until then,
 a kept agent can hand a replacement host the prompt's updates and result.
+The record notes when the agent answered and the step failed on the answer. When a
+person has a path of an open graph run again (`03-control-flow` § Open Graphs), the
+record and the calls the agent made are dropped, and the step opens a new session.
 
 A replacement reaches the same keeper through the stored adapter name,
 attaches to the same session and collects the original prompt. A live or

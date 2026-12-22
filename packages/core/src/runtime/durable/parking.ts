@@ -26,12 +26,40 @@ export const TURN_CUT_ABORT = 'turn_cut';
 /** @public How long every in-flight step must stay waiting before a turn parks, by default. */
 export const DEFAULT_PARK_GRACE_MS = 100;
 
+/** How long a woken step is given to hear what the turn was woken for before it counts as waiting. */
+const HEARING_MS = 3e4;
+
+/** @internal Something a parked turn waits for: an event, or a state of a long operation. */
+export interface News {
+  /** The event's id, or the state. */
+  readonly id: string;
+  /** Where to listen on from, for an event that has a cursor. */
+  readonly cursor?: string | null;
+}
+
+/**
+ * @internal What a turn was woken for, by the key of the wait or the id of the operation. A
+ * step comes to it a while after the turn resumes, by a read of its own.
+ */
+export interface ParkedNews {
+  /** The id of what the turn was woken for and has not heard yet. */
+  expected(key: string): string | undefined;
+  /** The turn heard `news`, and goes on waiting. */
+  heard(key: string, news: News): void;
+  /** The step listened for long and did not hear it: the turn may be woken for it again. */
+  missed(key: string): void;
+}
+
 /** @internal What arms a turn's parking. */
 export interface ParkingOptions {
   /** How long every in-flight step must stay waiting before the turn parks. */
   readonly graceMs: number;
   /** Called once, with the earliest deadline among the waits. */
   readonly onPark: (wakeAt: number) => void;
+  /** The clock wake times are read from. */
+  readonly now: () => number;
+  /** Absent when nothing in this process wakes the turn. */
+  readonly news?: ParkedNews;
 }
 
 interface Running {
@@ -65,6 +93,8 @@ export class Parking {
   private timer: ReturnType<typeof setTimeout> | undefined;
   private until: number | undefined;
   private anonymous = 0;
+  /** Steps that do not count as waiting until they have heard what the turn was woken for. */
+  private readonly hearing = new Map<string, () => void>();
 
   /** Turn parking on for this execution. Without it nothing ever parks. */
   arm(options: ParkingOptions): void {
@@ -74,6 +104,16 @@ export class Parking {
   /** When the parked turn should be woken, or undefined while it has not parked. */
   get parkedUntil(): number | undefined {
     return this.until;
+  }
+
+  /**
+   * A step's result was recorded. One that comes just as the turn parks leaves nothing to
+   * wait for where it waited, so the turn is due at once.
+   */
+  recorded(): void {
+    if (this.armed && this.until !== undefined) {
+      this.until = Math.min(this.until, this.armed.now());
+    }
   }
 
   /**
@@ -103,19 +143,58 @@ export class Parking {
 
   /**
    * The step at `path` is waiting until `until` and can be resumed without loss.
-   * Returns what to call when it stops waiting.
+   * Returns what to call when it stops waiting. `key` names what it waits for: when the turn
+   * was woken for that, the step has yet to hear it, and the turn must not park before.
    */
-  wait(path: string | undefined, until: number): () => void {
+  wait(path: string | undefined, until: number, key?: string): () => void {
     const entry = path === undefined ? undefined : this.running.get(path);
     if (!entry) {
       return () => {};
     }
-    entry.until = until;
-    this.settle();
+    const start = (): void => {
+      entry.until = until;
+      this.settle();
+    };
+    const stopHearing = this.hearFirst(key, start);
+    if (!stopHearing) {
+      start();
+    }
     return () => {
+      stopHearing?.();
       entry.until = undefined;
       this.settle();
     };
+  }
+
+  /** The step that waits for `key` heard `news`, which did not end its wait. */
+  hear(key: string, news: News): void {
+    const { news: parked } = this.armed ?? {};
+    const isExpected = parked?.expected(key) === news.id;
+    parked?.heard(key, news);
+    if (isExpected) {
+      this.hearing.get(key)?.();
+    }
+  }
+
+  /** Puts `start` off until the step has heard what is expected; `undefined` when nothing is. */
+  private hearFirst(key: string | undefined, start: () => void): (() => void) | undefined {
+    if (key === undefined || this.armed?.news?.expected(key) === undefined) {
+      return undefined;
+    }
+    const stop = (): void => {
+      clearTimeout(timer);
+      this.hearing.delete(key);
+    };
+    const go = (): void => {
+      stop();
+      start();
+    };
+    const timer = setTimeout(() => {
+      this.armed?.news?.missed(key);
+      go();
+    }, HEARING_MS);
+    this.hearing.set(key, go);
+    return stop;
   }
 
   /** The step in flight that `path` is directly beneath. */

@@ -378,10 +378,11 @@ describe('parking a document', () => {
   const THREAD = {
     threadId: 't',
   };
-  /** Two days, and longer than one timer can hold. */
+  /** Two days, longer than one timer can hold, and as long as it takes. */
   const TIMEOUTS = [
     2 * DAY,
     30 * DAY,
+    undefined,
   ];
 
   function inbox(mailbox: string[]) {
@@ -413,7 +414,7 @@ describe('parking a document', () => {
     });
   }
 
-  function waiting(timeoutMs: number): WorkflowDocument {
+  function waiting(timeoutMs?: number): WorkflowDocument {
     return {
       ...tasks([
         compute('a', "'first'"),
@@ -507,14 +508,18 @@ describe('parking a document', () => {
         insideAStep,
       ] as const,
     ]),
-  )('%s parks on a %d ms wait and resumes in a new harness', async (_name, timeoutMs, graph) => {
+  )('%s parks on a %p ms wait and resumes in a new harness', async (_name, timeoutMs, graph) => {
     const storage = createInMemoryStorage({
       swap: true,
     });
     const mailbox: string[] = [];
     const first = harnessOn(storage, mailbox, graph(waiting(timeoutMs)));
     await first.execute('{}', THREAD);
-    expect((await first.getAgentResponse(THREAD)).parked).toBeDefined();
+    const { parked } = await first.getAgentResponse(THREAD);
+    assert(parked);
+    // With no deadline, nothing but the reply ends the wait: there is no time to wake it.
+    expect(parked.wakeAt === undefined).toBe(timeoutMs === undefined);
+    expect((await first.getNextWakeTime()) === undefined).toBe(timeoutMs === undefined);
     await first.close();
 
     mailbox.push('hello');
@@ -563,19 +568,209 @@ describe('parking a document', () => {
     await harness.close();
   });
 
-  it('a wait must say how long it waits', () => {
-    const { root } = waiting(DAY);
-    assert(root.kind === 'inParallel');
-    const wait = root.paths?.[1];
-    assert(wait);
-    expect(
-      issuesOf({
+  it("onFailure: 'hold' keeps the graph open for a decision", async () => {
+    const storage = createInMemoryStorage({
+      swap: true,
+    });
+    const document: WorkflowDocument = {
+      version: 1,
+      root: {
+        kind: 'inParallel',
+        id: 'tasks',
+        mode: 'settle',
+        merge: 'results',
+        onFailure: 'hold',
+        paths: [
+          compute('a', "$error('a broke')"),
+          compute('b', "'b read ' & $string(outputs.a.n)", [
+            'a',
+          ]),
+          compute('c', "'c'"),
+          compute('d', "'d'", [
+            'c',
+          ]),
+          compute('e', "'e'", [
+            'b',
+          ]),
+        ],
+      },
+    };
+    const first = harnessOn(storage, [], asAgentGraph(document));
+    await first.execute('{}', THREAD);
+    expect((await first.getAgentResponse(THREAD)).parked).toEqual({});
+    const stored = await first.getStoredThread('t');
+    expect(stored?.paths?.map((path) => `${path.id}:${path.status}`)).toEqual([
+      'a:held',
+      'b:blocked',
+      'c:done',
+      'd:done',
+      'e:blocked',
+    ]);
+    await first.close();
+
+    const second = harnessOn(storage, [], asAgentGraph(document));
+    for (const decision of [
+      {
+        callId: 'e',
+        action: 'deny',
+      },
+      {
+        callId: 'a',
+        output: {
+          n: 1,
+        },
+      },
+    ] as const) {
+      await second.execute(
+        {
+          type: 'noetic:decision',
+          ...decision,
+        },
+        THREAD,
+      );
+    }
+    // The output is written as the text a node gives, so it reads like the node's own.
+    const { text } = await second.getAgentResponse(THREAD);
+    expect(JSON.parse(text)).toEqual([
+      {
+        stepId: 'a',
+        status: 'fulfilled',
+        value: {
+          n: 1,
+        },
+      },
+      {
+        stepId: 'b',
+        status: 'fulfilled',
+        value: 'b read 1',
+      },
+      {
+        stepId: 'c',
+        status: 'fulfilled',
+        value: 'c',
+      },
+      {
+        stepId: 'd',
+        status: 'fulfilled',
+        value: 'd',
+      },
+      {
+        stepId: 'e',
+        status: 'skipped',
+      },
+    ]);
+    await second.close();
+  });
+
+  it('$steps holds an output given to a path, for the graph and what follows it', async () => {
+    const storage = createInMemoryStorage({
+      swap: true,
+    });
+    const document: WorkflowDocument = {
+      version: 1,
+      root: {
+        kind: 'sequence',
+        id: 'all',
+        steps: [
+          {
+            kind: 'inParallel',
+            id: 'tasks',
+            mode: 'settle',
+            merge: 'results',
+            onFailure: 'hold',
+            paths: [
+              compute('a', "$error('a broke')"),
+              compute('b', '$steps.a.n + 1', [
+                'a',
+              ]),
+            ],
+          },
+          compute('sum', '$steps.a.n + $steps.b'),
+        ],
+      },
+    };
+    const harness = harnessOn(storage, [], asAgentGraph(document));
+    await harness.execute('{}', THREAD);
+    expect((await harness.getAgentResponse(THREAD)).parked).toEqual({});
+    await harness.execute(
+      {
+        type: 'noetic:decision',
+        callId: 'a',
+        output: {
+          n: 1,
+        },
+      },
+      THREAD,
+    );
+    expect((await harness.getAgentResponse(THREAD)).text).toBe('3');
+    await harness.close();
+  });
+
+  it('names the path of each item by the fork and the item', async () => {
+    const storage = createInMemoryStorage({
+      swap: true,
+    });
+    const harness = harnessOn(
+      storage,
+      [],
+      asAgentGraph({
         version: 1,
         root: {
-          ...wait,
-          timeoutMs: undefined,
+          kind: 'sequence',
+          id: 'all',
+          steps: [
+            compute('list', "[{ 'n': 1 }, { 'n': 2 }]"),
+            {
+              kind: 'inParallel',
+              id: 'tasks',
+              mode: 'settle',
+              merge: 'results',
+              onFailure: 'hold',
+              each: compute('worker', "n = 1 ? $error('broke') : n"),
+            },
+          ],
         },
       }),
-    ).toHaveLength(1);
+    );
+    await harness.execute('go', THREAD);
+    expect((await harness.getAgentResponse(THREAD)).parked).toEqual({});
+    await harness.execute(
+      {
+        type: 'noetic:decision',
+        callId: 'tasks-item-0',
+        output: 'by hand',
+      },
+      THREAD,
+    );
+    const { text } = await harness.getAgentResponse(THREAD);
+    expect(JSON.parse(text)).toMatchObject([
+      {
+        value: 'by hand',
+      },
+      {
+        value: 2,
+      },
+    ]);
+    await harness.close();
+  });
+
+  it("onFailure only goes on mode 'settle'", () => {
+    const document = tasks(
+      [
+        compute('a', "'a'"),
+      ],
+      {
+        mode: 'all',
+      },
+    );
+    expect(
+      issuesOf({
+        ...document,
+        root: {
+          ...document.root,
+          onFailure: 'hold',
+        },
+      }).join(),
+    ).toContain("only goes on an inParallel node in mode 'settle'");
   });
 });
