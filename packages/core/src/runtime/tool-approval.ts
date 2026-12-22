@@ -16,7 +16,7 @@ import {
   deepEqualStructural,
   fingerprintRequest,
 } from './durable/cassette-policy';
-import type { HeldRecord, HoldHost } from './held-calls';
+import type { HeldRecord, HoldHost, PriorHold } from './held-calls';
 import {
   announcerOf,
   HoldSignal,
@@ -56,6 +56,22 @@ interface AskApprovalParams {
    */
   matched?: boolean;
 }
+
+/**
+ * @internal What an earlier run of a call means for this one, whatever the approval
+ * rule says now: ask for approval (a held record may already carry the answer), or
+ * refuse as the person did.
+ */
+export type EarlierApproval =
+  | {
+      kind: 'ask';
+      /** The held record is for this call as it is now, so its answer applies. */
+      matched: boolean;
+    }
+  | {
+      kind: 'refused';
+      approval: ToolApproval;
+    };
 
 const warnedHeld = new WeakMap<HoldHost, Set<string>>();
 
@@ -132,6 +148,58 @@ function resolveHoldCassettePath(
     map.set(recordId, path);
   }
   return path;
+}
+
+/** Whether `record` was for this call before the call's arguments changed under it. */
+function askedBefore(
+  record: HeldRecord,
+  call: {
+    toolName: string;
+    rawHash?: string;
+  },
+): boolean {
+  return (
+    record.reason === 'approval' &&
+    record.name === call.toolName &&
+    (call.rawHash === undefined || record.rawHash === call.rawHash)
+  );
+}
+
+/**
+ * @internal
+ * What an earlier run of a call left for this one. A record for other arguments is
+ * not an answer, but the call was one a person had to approve: it is asked about again.
+ *
+ * `rawHash` is for calls whose id may name two calls (a model's): only a call that was
+ * sent with the same arguments is the same call.
+ */
+export function earlierApproval(
+  { record, denied }: PriorHold,
+  call: {
+    toolName: string;
+    argsHash: string;
+    rawHash?: string;
+  },
+  now: number,
+): EarlierApproval | undefined {
+  const left = record ?? denied;
+  if (left?.reason !== 'approval') {
+    return undefined;
+  }
+  const matched = left.argsHash === call.argsHash;
+  if (!matched && !askedBefore(left, call)) {
+    return undefined;
+  }
+  const refusal = matched && denied ? settledHold(denied, now) : undefined;
+  return refusal
+    ? {
+        kind: 'refused',
+        approval: refusal,
+      }
+    : {
+        kind: 'ask',
+        matched: matched && record !== undefined,
+      };
 }
 
 type HoldSource = 'approver' | 'decision' | 'deadline';

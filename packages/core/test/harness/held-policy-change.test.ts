@@ -10,8 +10,10 @@ import { frameworkCast } from '@noetic-tools/types';
 import { z } from 'zod';
 import { callModel, invokeTool, step } from '../../src/builders/step-builders';
 import { tool } from '../../src/builders/tool-builder';
+import { hydrateWorkflow } from '../../src/builders/workflow-source';
 import { createInMemoryConnection } from '../../src/connections/in-memory-connection';
 import { AgentHarness } from '../../src/harness/agent-harness';
+import { execute } from '../../src/interpreter/execute';
 import { createInMemoryStorage } from '../../src/runtime/in-memory-storage';
 import type { FakeOpenRouter } from '../_helpers';
 import { startFakeOpenRouter } from '../_helpers';
@@ -198,6 +200,31 @@ const callers: Record<string, (host: Host) => AgentHarness> = {
           op: 'shop.refund',
           args: REFUND,
         }),
+      ),
+    ),
+  "a document's call node": (host) =>
+    hostOf(
+      host,
+      frameworkCast<Step<ContextData, string, string>>(
+        hydrateWorkflow(
+          {
+            version: 1,
+            connections: {
+              shop: {},
+            },
+            root: {
+              kind: 'call',
+              id: 'refund-node',
+              connection: 'shop',
+              op: 'shop.refund',
+              args: REFUND,
+            },
+          },
+          {
+            tools: new Map(),
+            executeStep: execute,
+          },
+        ),
       ),
     ),
 };

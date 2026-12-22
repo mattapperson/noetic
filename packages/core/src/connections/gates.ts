@@ -30,6 +30,8 @@ import type {
 } from '@noetic-tools/types';
 import { SteeringAction } from '@noetic-tools/types';
 import { PARK_REASON, TURN_CUT_ABORT } from '../runtime/durable/parking';
+import type { EarlierApproval } from '../runtime/tool-approval';
+import type { ToolCallHold } from '../runtime/tool-context';
 import { attachBlobs, checkBlobs } from './blobs';
 import { deniedError, failedError, inputRequiredError } from './errors';
 import { validateJsonSchema } from './json-schema';
@@ -51,6 +53,8 @@ export interface GateRequest {
   /** The name a tool pipeline would know the call by: `<connection>_<op>`. */
   readonly toolName: string;
   readonly callId?: string;
+  /** For a model's call: how its tool pipeline holds it. */
+  readonly hold?: ToolCallHold;
   readonly ctx?: Context;
   /** Why approval is being asked: a policy or profile flag, or a server's `guarded` refusal. */
   readonly reason?: 'policy' | 'guarded';
@@ -63,10 +67,10 @@ export interface GateHooks {
   /** The harness approver. Without one, calls that need approval are refused. */
   approve?(request: GateRequest): Promise<SteeringDecision>;
   /**
-   * Whether this call was held for approval before. Its answer still applies when the
-   * policy stopped asking for one while it was held.
+   * What an earlier run of this call was told, read when the policy asks for no
+   * approval: an answer still applies when the policy stopped asking for one.
    */
-  wasHeld?(request: GateRequest): Promise<boolean>;
+  earlier?(request: GateRequest): Promise<EarlierApproval | undefined>;
   /** Answers an `input_required` question; `undefined` when nobody can. */
   answerInput?(
     request: GateRequest & {
@@ -162,8 +166,12 @@ async function runHarnessGates(
       refuse(decision, `operation '${request.op}' was refused by a steering layer`);
     }
   }
-  if (!needsApproval && !(await gc.hooks.wasHeld?.(request))) {
+  const earlier = needsApproval ? undefined : await gc.hooks.earlier?.(request);
+  if (!needsApproval && !earlier) {
     return false;
+  }
+  if (earlier?.kind === 'refused') {
+    refuse(earlier.approval.decision, `operation '${request.op}' was not approved`);
   }
   await approve(gc, request);
   return true;
@@ -413,6 +421,7 @@ export async function gatedCall(
     caller: opts.caller,
     toolName: toolNameOf(gc.name, op),
     callId: opts.toolCallId ?? opts.stepId,
+    hold: opts.hold,
     ctx: opts.ctx,
     reason: verdict.needsApproval ? 'policy' : undefined,
   };

@@ -1388,7 +1388,7 @@ The decisions in one list are all read before any is acted on, so a list with a 
 
 **One question at a time.** A call is held for one thing at a time. A tool that needs approval and then returns `hold()` is held for approval, runs once, and is then held for its result: the second hold replaces the first, and the approval's answer never passes for the result's. A `durable: true` tool that was approved and then cut off is held as `outcome`; it is not asked for approval again.
 
-**The answer stands.** A call held for approval waits for its answer and applies it, even if what asked for one stopped asking while it was held: a tool redeployed without `needsApproval`, or a connection `policy` that now allows the operation. A call a person denied never runs.
+**The answer stands.** A call held for approval waits for its answer and applies it, even if what asked for one stopped asking while it was held: a tool redeployed without `needsApproval`, or a connection `policy` that now allows the operation. A call a person denied never runs: the denial is kept until the execution's records are cleared, so a run that comes back after the rule was relaxed still refuses it. While the rule still asks, making the call again asks a person again. A call whose arguments read differently when it comes back (its tool's schema changed) is asked about again, whether or not anything asks for approval now. A model's call is recognised by its id and arguments together, never by its id alone.
 
 **An approval is used once.** Its record is dropped as soon as it is acted on, in the process that saw the call held or in one that resumed and found it answered. The same step asking again, with the same arguments, asks a person again.
 

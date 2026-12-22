@@ -78,6 +78,17 @@ const HeldRecordSchema = z.object({
   private: z.literal(true).optional(),
   /** An approval the tool's body asked for. The body reads its answer when it runs again. */
   askedInBody: z.literal(true).optional(),
+  /**
+   * Hash of the arguments as the caller sent them, before the tool's schema parsed
+   * them: tells a call whose schema changed from another call under the same id.
+   */
+  rawHash: z.string().optional(),
+  /**
+   * The denial was given to the call, which no longer waits. Kept until the
+   * execution's records are cleared, so a run that comes back after its approval rule
+   * was relaxed still finds the call denied.
+   */
+  spent: z.literal(true).optional(),
   /** The question, on a call held with `reason: 'question'`. */
   question: z
     .object({
@@ -99,6 +110,13 @@ const HeldRecordSchema = z.object({
 
 /** @internal A held call as stored. */
 export type HeldRecord = z.infer<typeof HeldRecordSchema>;
+
+/** @internal What an earlier run of a call left in storage. At most one is set. */
+export interface PriorHold {
+  readonly record?: HeldRecord;
+  /** The denial the call was already given. It is no longer held. */
+  readonly denied?: HeldRecord;
+}
 
 /** @internal What held calls need of a harness: where to keep them, and its clock. */
 export interface HoldHost {
@@ -218,6 +236,16 @@ function wrongAnswerKind(
   return record.reason === 'result'
     ? 'the call waits for a result, not an approval'
     : 'the call waits for an approval, not a result';
+}
+
+/** Whether `record` is a denied approval: a person refused it, or its deadline passed. */
+export function isDenied(record: HeldRecord, now: number): boolean {
+  if (record.reason !== 'approval') {
+    return false;
+  }
+  return record.resolution === undefined
+    ? isOverdue(record, now)
+    : record.resolution.action !== 'allow';
 }
 
 /** The same question: everything but who asks and any answer is unchanged. */
@@ -353,9 +381,20 @@ export class HeldCalls {
   private async read(key: string) {
     const raw = await this.storage.get<unknown>(key);
     const parsed = raw === null ? undefined : HeldRecordSchema.safeParse(raw);
+    const stored = parsed?.success ? parsed.data : undefined;
     return {
       raw,
-      record: parsed?.success ? parsed.data : undefined,
+      record: stored?.spent ? undefined : stored,
+      denied: stored?.spent ? stored : undefined,
+    };
+  }
+
+  /** What an earlier run of `callId` left: its held record, or the denial it was given. */
+  async prior(executionId: string, callId: string): Promise<PriorHold> {
+    const { record, denied } = await this.read(`${heldPrefix(executionId)}${callId}`);
+    return {
+      record,
+      denied,
     };
   }
 
@@ -367,7 +406,7 @@ export class HeldCalls {
     const found: HeldRecord[] = [];
     for (const key of await this.storage.list(heldPrefix(executionId))) {
       const parsed = HeldRecordSchema.safeParse(await this.storage.get<unknown>(key));
-      if (parsed.success) {
+      if (parsed.success && !parsed.data.spent) {
         found.push(parsed.data);
       }
     }
@@ -574,7 +613,8 @@ export class HeldCalls {
   /**
    * The call was settled and its result recorded, or it is being dropped: drop its
    * record. `by` says why, for a call this process announced; without it the record
-   * says: answered, overdue, or else cancelled.
+   * says: answered, overdue, or else cancelled. A denied approval stops being held but
+   * leaves its denial behind (`prior`).
    */
   close(executionId: string, callId: string, by?: HeldCallSettled['by']): Promise<void> {
     // In line with this process's other changes to the call: its settlement is
@@ -593,11 +633,23 @@ export class HeldCalls {
       this.closing.add(key);
     }
     try {
-      const settledBy =
-        watched && by === undefined
-          ? settledByOf(await this.load(executionId, callId), this.now())
-          : by;
-      await this.storage.delete(`${heldPrefix(executionId)}${callId}`);
+      const storageKey = `${heldPrefix(executionId)}${callId}`;
+      const { record, denied } =
+        by === undefined
+          ? await this.read(storageKey)
+          : {
+              record: undefined,
+              denied: undefined,
+            };
+      const settledBy = watched && by === undefined ? settledByOf(record, this.now()) : by;
+      if (record && isDenied(record, this.now())) {
+        await this.storage.set(storageKey, {
+          ...record,
+          spent: true,
+        });
+      } else if (!denied) {
+        await this.storage.delete(storageKey);
+      }
       if (settledBy !== undefined) {
         this.settleWatch(key, settledBy);
       }

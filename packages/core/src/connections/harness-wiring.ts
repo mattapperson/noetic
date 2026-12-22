@@ -35,7 +35,8 @@ import { emitFrameworkEvent, getBroadcaster } from '../runtime/broadcaster-utils
 import { ContextImpl } from '../runtime/context-impl';
 import type { EventBroadcaster } from '../runtime/event-broadcaster';
 import { heldArgsHash, heldCallsOf, heldScopeOf, holdAndWait } from '../runtime/held-calls';
-import { askApproval, awaitApproval } from '../runtime/tool-approval';
+import type { EarlierApproval } from '../runtime/tool-approval';
+import { askApproval, awaitApproval, earlierApproval } from '../runtime/tool-approval';
 import type { GateHooks, GateRequest } from './gates';
 import { buildConnectionTools } from './model-tools';
 import type { ConnectionFrameworkEventRecord, ConnectionRuntime } from './registry';
@@ -107,25 +108,27 @@ function deny(guidance: string): SteeringDecision {
   };
 }
 
-/** Whether this call was held at the gate for a person's approval, in an earlier run of it. */
-async function gateHeld(
+/** What an earlier run of this call was told when the gate asked for a person's approval. */
+async function earlierAtGate(
   harness: WiredHarness,
-  { ctx, caller, callId, toolName, args }: GateRequest,
-): Promise<boolean> {
+  { ctx, caller, callId, hold, toolName, args }: GateRequest,
+): Promise<EarlierApproval | undefined> {
+  // A model's record is under the tool it called: its pipeline matched it already.
+  if (caller === 'model') {
+    return hold?.earlier;
+  }
   if (!ctx || callId === undefined) {
-    return false;
+    return undefined;
   }
-  const isModel = caller === 'model';
-  const held = await heldCallsOf(harness).load(
-    heldScopeOf(ctx),
-    isModel ? callId : holdIdOf(ctx, callId),
+  const holds = heldCallsOf(harness);
+  return earlierApproval(
+    await holds.prior(heldScopeOf(ctx), holdIdOf(ctx, callId)),
+    {
+      toolName,
+      argsHash: heldArgsHash(toolName, args),
+    },
+    holds.now(),
   );
-  if (held?.reason !== 'approval') {
-    return false;
-  }
-  // A model's record is under the tool it called, whose arguments its tool
-  // pipeline already matched.
-  return isModel ? held.askedInBody === true : held.argsHash === heldArgsHash(toolName, args);
 }
 
 function gateHooks(harness: WiredHarness): GateHooks {
@@ -183,7 +186,7 @@ function gateHooks(harness: WiredHarness): GateHooks {
           }
         : undefined;
     },
-    wasHeld: (request) => gateHeld(harness, request),
+    earlier: (request) => earlierAtGate(harness, request),
     async approve(request: GateRequest): Promise<SteeringDecision> {
       // A model's tool call can be held for a person: its tool pipeline writes the
       // record when this throws, and answers from it when the call is made again.
@@ -193,8 +196,9 @@ function gateHooks(harness: WiredHarness): GateHooks {
           toolName: request.toolName,
           toolArgs: request.args,
           callId: request.callId,
+          recordId: request.hold?.recordId,
           ctx: request.ctx,
-          matched: true,
+          matched: request.hold?.matched,
         });
         return approval.decision;
       }

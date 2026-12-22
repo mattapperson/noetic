@@ -902,6 +902,10 @@ same gates, in order:
 5. `beforeToolCall` layers and the harness approver, as for any tool.
 6. Secrets are filled in, and the call is sent.
 
+A call that was held for approval keeps its answer when the policy is relaxed
+(`08-runtime` § Held tool calls, "The answer stands"): a denied call is refused,
+an unanswered one waits, and an allowed one is sent as confirmed.
+
 A refusal fails a step with `steering_denied` and returns a tool error to the
 model. Author-written steps are gated like everything else. On a harness with
 no approver, a step's call that needs approval is held for a person

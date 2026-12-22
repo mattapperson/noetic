@@ -42,20 +42,22 @@ import {
   resolveToolCassettePath,
   runToolWithCassette,
 } from './durable/cassette-tool';
-import type { HeldRecord, HoldDue } from './held-calls';
+import type { HeldRecord, HoldDue, PriorHold } from './held-calls';
 import {
   HoldSignal,
   heldArgsHash,
   heldCallsOf,
   heldScopeOf,
+  isDenied,
   isOverdue,
   mayWriteHolds,
   settledBy,
   toHeldCall,
 } from './held-calls';
-import type { ToolApproval } from './tool-approval';
-import { askApproval } from './tool-approval';
+import type { EarlierApproval, ToolApproval } from './tool-approval';
+import { askApproval, earlierApproval } from './tool-approval';
 import type { ApprovalOutcome, ToolCallResult } from './tool-call-result';
+import type { ToolCallHold } from './tool-context';
 import { buildToolExecutionContext } from './tool-context';
 import type { EmitToolUiParams } from './tool-ui';
 import { emitToolUi } from './tool-ui';
@@ -203,12 +205,12 @@ export async function executeToolCall(params: ExecuteToolCallParams): Promise<To
     };
   }
 
-  // A call that was held got past these layers before it was held.
   const holds = heldCallsOf(params.harness);
   const scope = heldScopeOf(params.context);
   const recordId = recordIdOf(params);
-  const prior = recordId === undefined ? undefined : await holds.load(scope, recordId);
-  if (!prior) {
+  const prior = recordId === undefined ? {} : await holds.prior(scope, recordId);
+  const rawHash = heldArgsHash(matchedTool.name, params.args);
+  if (!gotPastLayers(prior, rawHash)) {
     const refusal = await checkToolLayers(params, matchedTool);
     if (refusal) {
       return refusal;
@@ -224,7 +226,8 @@ export async function executeToolCall(params: ExecuteToolCallParams): Promise<To
   }
   const parsedArgs = validated.value;
 
-  const { held, rerun, onHold } = priorAttempt(prior, heldArgsHash(matchedTool.name, parsedArgs));
+  const argsHash = heldArgsHash(matchedTool.name, parsedArgs);
+  const { rerun, onHold } = priorAttempt(prior.record, argsHash);
   if (onHold) {
     const sideChannelSnapshot = cassetteSnapshotOf(params.context);
     const resumed = await resumeHeldCall(params, matchedTool, onHold);
@@ -247,13 +250,19 @@ export async function executeToolCall(params: ExecuteToolCallParams): Promise<To
     return resumed;
   }
 
-  const wasHeld = held !== undefined;
+  const asked = askedEarlier(prior, {
+    recordId,
+    argsHash,
+    rawHash,
+    toolName: matchedTool.name,
+    now: holds.now(),
+  });
   const approval = await approveCall(params, {
     tool: matchedTool,
     args: parsedArgs,
     recordId,
     rerun,
-    held,
+    asked,
   });
   if (approval.kind === 'stop') {
     return approval.result;
@@ -274,22 +283,32 @@ export async function executeToolCall(params: ExecuteToolCallParams): Promise<To
       return waiting;
     }
   }
-  const executed = await runMatchedTool(params, matchedTool, parsedArgs);
+  const executed = await runMatchedTool(params, {
+    tool: matchedTool,
+    args: parsedArgs,
+    hold: asked.hold,
+  });
   return {
     ...executed,
     approval: approval.outcome,
-    settled: wasHeld && !rerun && executed.held === undefined,
+    settled: asked.settles && !rerun && executed.held === undefined,
     armed,
   };
 }
 
+/**
+ * A call that was held got past the tool layers before it was held. Another call under
+ * the same id did not.
+ */
+function gotPastLayers({ record }: PriorHold, rawHash: string): boolean {
+  return record !== undefined && (record.rawHash ?? rawHash) === rawHash;
+}
+
 /** What an earlier attempt at a call left for this one. */
 interface PriorAttempt {
-  /** The call's own held record. */
-  held?: HeldRecord;
   /** A person answered an unknown outcome with "run it again". */
   rerun: boolean;
-  /** `held` again, when it settles the call or leaves it waiting, so the tool must not run. */
+  /** The call's own held record, when it settles the call or leaves it waiting: the tool must not run. */
   onHold?: HeldRecord;
 }
 
@@ -302,9 +321,50 @@ function priorAttempt(prior: HeldRecord | undefined, argsHash: string): PriorAtt
   }
   const rerun = prior.reason === 'outcome' && prior.resolution?.action === SteeringAction.Allow;
   return {
-    held: prior,
     rerun,
     onHold: prior.reason !== 'approval' && !rerun ? prior : undefined,
+  };
+}
+
+/** What an earlier attempt at a call was told when approval was asked for. */
+interface AskedEarlier {
+  /** For the pipeline to act on. Absent when the tool's body asked, and will read it. */
+  earlier?: EarlierApproval;
+  /** For the tool's body to go by, should it ask. */
+  hold?: ToolCallHold;
+  /** The call left a held record, which settling the call drops. */
+  settles: boolean;
+}
+
+function askedEarlier(
+  prior: PriorHold,
+  call: {
+    recordId: string | undefined;
+    toolName: string;
+    argsHash: string;
+    rawHash: string;
+    now: number;
+  },
+): AskedEarlier {
+  if (call.recordId === undefined) {
+    return {
+      settles: false,
+    };
+  }
+  const { record, denied } = prior;
+  const earlier = earlierApproval(prior, call, call.now);
+  const matched = record?.argsHash === call.argsHash;
+  const inBody = (record ?? denied)?.askedInBody === true;
+  // A denial the call was not given yet is given here: the body does not run at all.
+  const denies = matched && isDenied(record, call.now);
+  return {
+    earlier: inBody && !denies ? undefined : earlier,
+    hold: {
+      recordId: call.recordId,
+      matched: matched && record.reason === 'approval',
+      earlier: inBody ? earlier : undefined,
+    },
+    settles: matched || (record !== undefined && earlier !== undefined),
   };
 }
 
@@ -342,13 +402,13 @@ async function approveCall(
     args,
     recordId,
     rerun,
-    held,
+    asked,
   }: {
     tool: Tool;
     args: unknown;
     recordId: string | undefined;
     rerun: boolean;
-    held: HeldRecord | undefined;
+    asked: AskedEarlier;
   },
 ): Promise<
   | {
@@ -360,13 +420,16 @@ async function approveCall(
       result: ToolCallResult;
     }
 > {
+  const { earlier } = asked;
   let approval: ToolApproval | undefined;
   try {
     // A call a person just said to run again was approved the first time it ran. One
     // held for approval keeps its answer, even if the tool stopped needing one since.
-    const heldHere = held?.reason === 'approval' && held.askedInBody !== true;
-    approval =
-      (tool.needsApproval || heldHere) && !rerun
+    if (!tool.needsApproval && earlier?.kind === 'refused') {
+      approval = earlier.approval;
+    }
+    approval ??=
+      (tool.needsApproval || earlier?.kind === 'ask') && !rerun
         ? await askApproval({
             harness: params.harness,
             toolName: tool.name,
@@ -398,7 +461,7 @@ async function approveCall(
       result: {
         ...refusedResult(approval.decision),
         approval: approval.outcome,
-        settled: held !== undefined,
+        settled: asked.settles,
       },
     };
   }
@@ -514,6 +577,7 @@ async function holdCall(
     name: call.tool.name,
     args: call.args,
     argsHash: heldArgsHash(call.tool.name, call.args),
+    rawHash: heldArgsHash(call.tool.name, params.args),
     reason: call.reason,
     ...(call.askedInBody
       ? {
@@ -577,6 +641,7 @@ interface ToolRun {
   readonly args: unknown;
   /** Where the call's held record goes: the id that survives a resume. */
   readonly holdId: string | undefined;
+  readonly hold: ToolCallHold | undefined;
   heldResult?: ToolCallResult;
   error?: unknown;
   cannotBeHeld?: boolean;
@@ -592,8 +657,15 @@ interface ToolBodyOutcome {
 
 async function runMatchedTool(
   params: ExecuteToolCallParams,
-  tool: Tool,
-  args: unknown,
+  {
+    tool,
+    args,
+    hold,
+  }: {
+    tool: Tool;
+    args: unknown;
+    hold: ToolCallHold | undefined;
+  },
 ): Promise<ToolCallResult> {
   const holdId = recordIdOf(params);
   const run: ToolRun = {
@@ -601,6 +673,7 @@ async function runMatchedTool(
     tool,
     args,
     holdId,
+    hold,
   };
   showToolUi(run, {
     phase: 'call',
@@ -644,6 +717,7 @@ async function runMatchedTool(
           callId: params.callId,
           recordId: holdId,
           keyScope: params.keyScope,
+          hold,
         }),
       ),
   });

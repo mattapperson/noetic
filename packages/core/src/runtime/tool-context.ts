@@ -6,6 +6,7 @@ import type {
   ToolExecutionContext,
 } from '@noetic-tools/types';
 import { ContextImpl, rootIdOf } from './context-impl';
+import type { EarlierApproval } from './tool-approval';
 
 function buildToolContext(harness: AgentHarnessContract, ctx: Context): ToolContext {
   const stateId = layerStateId(ctx);
@@ -54,6 +55,24 @@ export function keyScopeOf(toolCtx: ToolExecutionContext): string | undefined {
   return keyScopes.get(toolCtx);
 }
 
+/** @internal What a tool's body needs to ask for approval as its call did before. */
+export interface ToolCallHold {
+  /** The id the call's held record is under. */
+  readonly recordId: string;
+  /** The held record is for this very call, so its answer applies. */
+  readonly matched: boolean;
+  /** What the body's own ask left, when it was the body that asked. */
+  readonly earlier?: EarlierApproval;
+}
+
+/** What each tool context's call was held as, for those built by a tool pipeline. */
+const callHolds = new WeakMap<ToolExecutionContext, ToolCallHold>();
+
+/** @internal How the call `toolCtx` belongs to is held, when a pipeline can hold it. */
+export function callHoldOf(toolCtx: ToolExecutionContext): ToolCallHold | undefined {
+  return callHolds.get(toolCtx);
+}
+
 export function buildToolExecutionContext(
   ctx: Context,
   harness: AgentHarnessContract,
@@ -65,6 +84,8 @@ export function buildToolExecutionContext(
         recordId?: string;
         /** Where in the run the call was made (see `toolIdempotencyKey`). */
         keyScope?: string;
+        /** What a body that asks for approval itself is to go by. */
+        hold?: ToolCallHold;
       },
 ): ToolExecutionContext {
   const callId = typeof call === 'string' ? call : call?.callId;
@@ -94,6 +115,9 @@ export function buildToolExecutionContext(
   };
   if (keyScope !== undefined) {
     keyScopes.set(built, keyScope);
+  }
+  if (typeof call === 'object' && call.hold) {
+    callHolds.set(built, call.hold);
   }
   return built;
 }
