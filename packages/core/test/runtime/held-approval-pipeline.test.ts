@@ -4,16 +4,16 @@
 
 import { afterEach, describe, expect, it } from 'bun:test';
 import assert from 'node:assert';
-import type { Context, ContextData, Step, Tool } from '@noetic-tools/types';
+import type { Context, ContextData, HeldCall, Step, Tool } from '@noetic-tools/types';
 import { frameworkCast } from '@noetic-tools/types';
 import { z } from 'zod';
-import { step } from '../../src/builders/step-builders';
+import { invokeTool, step } from '../../src/builders/step-builders';
 import { tool } from '../../src/builders/tool-builder';
 import { createInMemoryConnection } from '../../src/connections/in-memory-connection';
 import { AgentHarness } from '../../src/harness/agent-harness';
 import { AcpEventBridge } from '../../src/interpreter/acp-events';
 import { AcpToolRunner } from '../../src/interpreter/acp-tools';
-import { heldCallsOf } from '../../src/runtime/held-calls';
+import { heldArgsHash, heldCallsOf } from '../../src/runtime/held-calls';
 import type { ExecuteToolCallParams } from '../../src/runtime/tool-call';
 import { executeToolCall } from '../../src/runtime/tool-call';
 import type { ToolCallResult } from '../../src/runtime/tool-call-result';
@@ -419,34 +419,105 @@ describe('a denial that was already given to the call', () => {
     });
   }
 
-  it('stands for a step.call that runs again in the same place', async () => {
+  const refund = (amount: number) =>
+    step.call({
+      id: 'refund',
+      connection: 'shop',
+      op: 'shop.refund',
+      args: {
+        amount,
+      },
+    });
+
+  /** Deny the refund `running` is held on, and resolve with what was held and how it failed. */
+  async function deny(harness: AgentHarness, run: Run, running: Promise<unknown>) {
+    const failed = running.catch((error: unknown) => error);
+    const scope = {
+      executionId: run.ctx.id,
+    };
+    let held = await harness.pending(scope);
+    while (held.length === 0) {
+      await Bun.sleep(1);
+      held = await harness.pending(scope);
+    }
+    assert(held[0]);
+    await run.answer(held[0].callId, 'deny');
+    expect(await failed).toBeInstanceOf(Error);
+    return held[0];
+  }
+
+  it('is given once to a step.call of a run that comes back', async () => {
+    const { inRun, setAsks, sent, harness } = shop();
+    let held: HeldCall | undefined;
+    await inRun(async (run) => {
+      held = await deny(harness, run, harness.run(refund(1), undefined, run.ctx));
+    });
+    assert(held);
+    const { callId, reason, ...call } = held;
+    setAsks(false);
+    await inRun(async (run) => {
+      // What the run left when it stopped, found by the run that takes it up.
+      await heldCallsOf(harness).open(run.ctx.id, {
+        ...call,
+        callId,
+        reason,
+        argsHash: heldArgsHash(call.name, call.args),
+      });
+      await run.answer(callId, 'deny');
+      await run.settle(callId);
+      const again = harness.run(refund(1), undefined, run.ctx);
+      expect(await again.catch((error: unknown) => error)).toBeInstanceOf(Error);
+      expect(sent).toEqual([]);
+      expect(await harness.run(refund(1), undefined, run.ctx)).toBe('refunded');
+    });
+  });
+
+  it('leaves the later calls of one invokeTool step in a loop alone', async () => {
+    const { inRun, harness } = shop();
+    const runs: unknown[] = [];
+    const refundStep = (asks: boolean, amount: number) =>
+      invokeTool<ContextData, unknown, unknown>({
+        id: 'refund',
+        tool: refundTool(asks, runs),
+        args: {
+          amount,
+        },
+      });
+    await inRun(async (run) => {
+      await deny(harness, run, harness.run(refundStep(true, 500), undefined, run.ctx));
+      await harness.run(refundStep(false, 500), undefined, run.ctx);
+      await harness.run(refundStep(false, 1), undefined, run.ctx);
+    });
+    expect(runs).toEqual([
+      {
+        amount: 500,
+      },
+      {
+        amount: 1,
+      },
+    ]);
+  });
+
+  it('leaves the later calls of one step in a loop alone', async () => {
     const { inRun, setAsks, sent, harness } = shop();
     await inRun(async (run) => {
-      const refund = step.call({
-        id: 'refund',
-        connection: 'shop',
-        op: 'shop.refund',
+      await deny(harness, run, harness.run(refund(500), undefined, run.ctx));
+      setAsks(false);
+      await harness.run(refund(1), undefined, run.ctx);
+      expect(
+        await harness.pending({
+          executionId: run.ctx.id,
+        }),
+      ).toEqual([]);
+    });
+    expect(sent).toEqual([
+      {
         args: {
           amount: 1,
         },
-      });
-      const first = harness.run(refund, undefined, run.ctx).catch((error: unknown) => error);
-      const scope = {
-        executionId: run.ctx.id,
-      };
-      let held = await harness.pending(scope);
-      while (held.length === 0) {
-        await Bun.sleep(1);
-        held = await harness.pending(scope);
-      }
-      assert(held[0]);
-      await run.answer(held[0].callId, 'deny');
-      expect(await first).toBeInstanceOf(Error);
-      setAsks(false);
-      const again = harness.run(refund, undefined, run.ctx);
-      expect(await again.catch((error: unknown) => error)).toBeInstanceOf(Error);
-    });
-    expect(sent).toEqual([]);
+        confirmed: false,
+      },
+    ]);
   });
 });
 
@@ -534,5 +605,38 @@ describe('a call under the id of one that is held', () => {
       expect(same.held?.reason).toBe('approval');
     });
     expect(sent).toEqual([]);
+  });
+
+  it('never takes its approval, though both parse to the same JSON', async () => {
+    const { inRun } = shop();
+    const runs: unknown[] = [];
+    const refundTo = (to: string) => ({
+      toolName: 'refund',
+      tools: [
+        refundTool(
+          true,
+          runs,
+          z.object({
+            to: z.array(z.string()).transform((names) => new Set(names)),
+          }),
+        ),
+      ],
+      args: {
+        to: [
+          to,
+        ],
+      },
+    });
+    await inRun(async (run) => {
+      await run.call(refundTo('alice'));
+      await run.answer('call_0', 'allow');
+      const other = await run.call(refundTo('mallory'));
+      expect(other.held?.reason).toBe('approval');
+      expect(runs).toEqual([]);
+      // The new question replaced the old one, and its own answer settles it.
+      await run.answer('call_0', 'allow');
+      expect((await run.call(refundTo('mallory'))).approval).toBe('approved');
+    });
+    expect(runs).toHaveLength(1);
   });
 });

@@ -36,7 +36,7 @@ import { ContextImpl } from '../runtime/context-impl';
 import type { EventBroadcaster } from '../runtime/event-broadcaster';
 import { heldArgsHash, heldCallsOf, heldScopeOf, holdAndWait } from '../runtime/held-calls';
 import type { EarlierApproval } from '../runtime/tool-approval';
-import { askApproval, awaitApproval, earlierApproval } from '../runtime/tool-approval';
+import { askApproval, awaitApproval, earlierStepApproval } from '../runtime/tool-approval';
 import type { GateHooks, GateRequest } from './gates';
 import { buildConnectionTools } from './model-tools';
 import type { ConnectionFrameworkEventRecord, ConnectionRuntime } from './registry';
@@ -121,9 +121,12 @@ async function earlierAtGate(
     return undefined;
   }
   const holds = heldCallsOf(harness);
-  return earlierApproval(
-    await holds.prior(heldScopeOf(ctx), holdIdOf(ctx, callId)),
+  const holdId = holdIdOf(ctx, callId);
+  return earlierStepApproval(
+    await holds.prior(heldScopeOf(ctx), holdId),
     {
+      ctx,
+      holdId,
       toolName,
       argsHash: heldArgsHash(toolName, args),
     },

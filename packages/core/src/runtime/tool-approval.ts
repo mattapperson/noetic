@@ -1,7 +1,7 @@
 import type { AgentScope, Context, SteeringDecision } from '@noetic-tools/types';
 import { frameworkCast, SteeringAction } from '@noetic-tools/types';
 import { realHarnessOf } from '../util/harness-internals';
-import { ContextImpl } from './context-impl';
+import { ContextImpl, liveRootOf } from './context-impl';
 import {
   cassetteCollectorOf,
   cassettePathOf,
@@ -25,6 +25,7 @@ import {
   heldScopeOf,
   isOverdue,
   mayWriteHolds,
+  sameArgs,
   settledBy,
   toHeldCall,
   waitOnHeldCalls,
@@ -51,8 +52,8 @@ interface AskApprovalParams {
   recordId?: string;
   ctx: Context;
   /**
-   * The caller already matched the held record to this call, so `toolArgs` need not
-   * hash the same. Set by a seam that sees the arguments in another shape.
+   * Whether the held record is for this call, when the caller matched them already.
+   * Without it the record is matched on `toolArgs`.
    */
   matched?: boolean;
 }
@@ -186,7 +187,7 @@ export function earlierApproval(
   if (left?.reason !== 'approval') {
     return undefined;
   }
-  const matched = left.argsHash === call.argsHash;
+  const matched = sameArgs(left, call);
   if (!matched && !askedBefore(left, call)) {
     return undefined;
   }
@@ -200,6 +201,44 @@ export function earlierApproval(
         kind: 'ask',
         matched: matched && record !== undefined,
       };
+}
+
+/**
+ * The denials each live run gave its steps' calls, by hold id. A run that comes back
+ * starts with none given.
+ */
+const givenDenials = new WeakMap<Context, Set<string>>();
+
+function noteDenialGiven(ctx: Context, holdId: string): void {
+  const root = liveRootOf(ctx);
+  const given = givenDenials.get(root) ?? new Set();
+  givenDenials.set(root, given.add(holdId));
+}
+
+/**
+ * @internal
+ * `earlierApproval` for a step's own call. Two calls that one `runCode` body makes of
+ * one step may share a hold id, so once this run gave a stored denial, the next call
+ * under its id is another call.
+ */
+export function earlierStepApproval(
+  prior: PriorHold,
+  call: {
+    ctx: Context;
+    holdId: string;
+    toolName: string;
+    argsHash: string;
+  },
+  now: number,
+): EarlierApproval | undefined {
+  if (prior.denied && givenDenials.get(liveRootOf(call.ctx))?.has(call.holdId)) {
+    return undefined;
+  }
+  const earlier = earlierApproval(prior, call, now);
+  if (earlier?.kind === 'refused') {
+    noteDenialGiven(call.ctx, call.holdId);
+  }
+  return earlier;
 }
 
 type HoldSource = 'approver' | 'decision' | 'deadline';
@@ -378,7 +417,7 @@ export async function askApproval(params: AskApprovalParams): Promise<ToolApprov
     recordId === undefined ? undefined : await holds.load(heldScopeOf(params.ctx), recordId);
   const sameCall =
     held?.reason === 'approval' &&
-    (params.matched === true || held.argsHash === heldArgsHash(params.toolName, params.toolArgs));
+    (params.matched ?? held.argsHash === heldArgsHash(params.toolName, params.toolArgs));
   if (held && sameCall) {
     const settled = settledHold(held, holds.now());
     if (settled) {
@@ -480,6 +519,9 @@ export async function awaitApproval(params: {
       // under this id with nobody asked.
       if (mayWriteHolds(params.ctx)) {
         await holds.close(scope, heldAs);
+      }
+      if (approval.decision.action !== SteeringAction.Allow) {
+        noteDenialGiven(params.ctx, heldAs);
       }
       return approval;
     } catch (e) {

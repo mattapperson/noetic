@@ -188,6 +188,22 @@ export function heldArgsHash(name: string, args: unknown): string {
   );
 }
 
+/**
+ * @internal
+ * Whether two hashed calls were made with the same arguments. The arguments as sent
+ * count too, where both sides know them: a schema may parse two calls into values that
+ * read the same as JSON (a `Set`, a `Map`).
+ */
+export function sameArgs(
+  a: Pick<HeldRecord, 'argsHash' | 'rawHash'>,
+  b: Pick<HeldRecord, 'argsHash' | 'rawHash'>,
+): boolean {
+  return (
+    a.argsHash === b.argsHash &&
+    (a.rawHash === undefined || b.rawHash === undefined || a.rawHash === b.rawHash)
+  );
+}
+
 const IntentSchema = z.object({
   argsHash: z.string(),
 });
@@ -482,7 +498,7 @@ export class HeldCalls {
       const { raw, record: existing } = await this.read(key);
       if (
         existing &&
-        existing.argsHash === record.argsHash &&
+        sameArgs(existing, record) &&
         existing.reason === record.reason &&
         existing.private === record.private
       ) {
@@ -634,19 +650,22 @@ export class HeldCalls {
     }
     try {
       const storageKey = `${heldPrefix(executionId)}${callId}`;
-      const { record, denied } =
+      const { raw, record, denied } =
         by === undefined
           ? await this.read(storageKey)
           : {
+              raw: undefined,
               record: undefined,
               denied: undefined,
             };
       const settledBy = watched && by === undefined ? settledByOf(record, this.now()) : by;
       if (record && isDenied(record, this.now())) {
-        await this.storage.set(storageKey, {
+        const spent: HeldRecord = {
           ...record,
           spent: true,
-        });
+        };
+        // Compare-and-set: a question another process put in its place stays.
+        await (this.storage.swap?.(storageKey, raw, spent) ?? this.storage.set(storageKey, spent));
       } else if (!denied) {
         await this.storage.delete(storageKey);
       }

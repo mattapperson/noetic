@@ -51,6 +51,7 @@ import {
   isDenied,
   isOverdue,
   mayWriteHolds,
+  sameArgs,
   settledBy,
   toHeldCall,
 } from './held-calls';
@@ -227,7 +228,10 @@ export async function executeToolCall(params: ExecuteToolCallParams): Promise<To
   const parsedArgs = validated.value;
 
   const argsHash = heldArgsHash(matchedTool.name, parsedArgs);
-  const { rerun, onHold } = priorAttempt(prior.record, argsHash);
+  const { rerun, onHold } = priorAttempt(prior.record, {
+    argsHash,
+    rawHash,
+  });
   if (onHold) {
     const sideChannelSnapshot = cassetteSnapshotOf(params.context);
     const resumed = await resumeHeldCall(params, matchedTool, onHold);
@@ -298,10 +302,10 @@ export async function executeToolCall(params: ExecuteToolCallParams): Promise<To
 
 /**
  * A call that was held got past the tool layers before it was held. Another call under
- * the same id did not.
+ * the same id did not, nor is it known of a record that does not say what was sent.
  */
 function gotPastLayers({ record }: PriorHold, rawHash: string): boolean {
-  return record !== undefined && (record.rawHash ?? rawHash) === rawHash;
+  return record?.rawHash === rawHash;
 }
 
 /** What an earlier attempt at a call left for this one. */
@@ -312,9 +316,15 @@ interface PriorAttempt {
   onHold?: HeldRecord;
 }
 
-function priorAttempt(prior: HeldRecord | undefined, argsHash: string): PriorAttempt {
+function priorAttempt(
+  prior: HeldRecord | undefined,
+  call: {
+    argsHash: string;
+    rawHash: string;
+  },
+): PriorAttempt {
   // A record for other arguments is for another call: this one starts over.
-  if (prior?.argsHash !== argsHash) {
+  if (!prior || !sameArgs(prior, call)) {
     return {
       rerun: false,
     };
@@ -353,7 +363,7 @@ function askedEarlier(
   }
   const { record, denied } = prior;
   const earlier = earlierApproval(prior, call, call.now);
-  const matched = record?.argsHash === call.argsHash;
+  const matched = record !== undefined && sameArgs(record, call);
   const inBody = (record ?? denied)?.askedInBody === true;
   // A denial the call was not given yet is given here: the body does not run at all.
   const denies = matched && isDenied(record, call.now);
@@ -437,6 +447,7 @@ async function approveCall(
             callId: params.callId,
             recordId,
             ctx: params.context,
+            matched: asked.hold?.matched,
           })
         : undefined;
   } catch (e) {

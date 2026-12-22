@@ -27,7 +27,7 @@ import {
   holdAndWait,
   mayWriteHolds,
 } from '../runtime/held-calls';
-import { awaitApproval, earlierApproval } from '../runtime/tool-approval';
+import { awaitApproval, earlierStepApproval } from '../runtime/tool-approval';
 import { isToolHold } from '../runtime/tool-call';
 import { emitToolUi } from '../runtime/tool-ui';
 import { buildToolExecutionContext, emitFrameworkEvent, getBroadcaster } from './action-deps';
@@ -273,9 +273,11 @@ async function runInvokeTool<TContext, I, O>(
     ));
 
   // A step held for approval keeps its answer, even if its tool stopped needing one.
-  const earlier = earlierApproval(
+  const earlier = earlierStepApproval(
     prior,
     {
+      ctx: baseCtx,
+      holdId,
       toolName: held.name,
       argsHash: held.argsHash,
     },
