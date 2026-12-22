@@ -73,12 +73,13 @@ The `merge` function is mandatory for `all` and `settle` modes — this eliminat
 
 ```typescript
 type InParallelOpts<I, O> =
-  | { id: string; mode: 'race';   paths: PathFactory<I, O> | Step<I, O>[]; concurrency?: number }
-  | { id: string; mode: 'all';    paths: PathFactory<I, O> | (Step<I, O> | DependentPath<I, O>)[]; merge: MergeFn<O>; concurrency?: number }
-  | { id: string; mode: 'settle'; paths: PathFactory<I, O> | (Step<I, O> | DependentPath<I, O>)[]; merge: MergeFn<O, SettleResult<O>>; concurrency?: number;
+  | { id: string; mode: 'race';   paths: PathFactory<I, O> | PathEntry<I, O>[]; concurrency?: number }
+  | { id: string; mode: 'all';    paths: PathFactory<I, O> | (PathEntry<I, O> | DependentPath<I, O>)[]; merge: MergeFn<O>; concurrency?: number }
+  | { id: string; mode: 'settle'; paths: PathFactory<I, O> | (PathEntry<I, O> | DependentPath<I, O>)[]; merge: MergeFn<O, SettleResult<O>>; concurrency?: number;
       onFailure?: 'hold' }  // § Open Graphs
 
-type PathFactory<I, O> = (input: I, ctx: Context) => Step<I, O>[];
+type PathFactory<I, O> = (input: I, ctx: Context) => PathEntry<I, O>[];
+type PathEntry<I, O> = Step<I, O> | NamedPath<I, O>;  // § Path Ids
 
 // `R` is the element type of `results`: `O` in `all` mode, `SettleResult<O>` in `settle` mode.
 type MergeFn<O, R = O> = (results: R[], ctx: Context) => O;
@@ -96,12 +97,29 @@ interface SettleResult<O> {
 
 `skipped` only appears when paths declare dependencies, or when a path of an open graph was withdrawn. The withdrawn path itself has no `failedDependency`.
 
+### Path Ids
+
+A path's id names it in `merge`'s results, in `dependsOn`, in decisions (§ Open Graphs) and in the step ledger, where a resumed run looks for what the path had finished. An entry of `paths` can give it:
+
+```typescript
+interface NamedPath<I, O> {
+  id: string;
+  step: Step<I, O>;   // or an array of steps
+}
+```
+
+- **With an `id`** the path runs its step, or its array of steps, as a `sequence` with that id. One step is wrapped too, so that the path is the same one whatever it runs: a path that finished stays finished when its step is renamed, replaced or joined by others. Until it has finished, its steps are matched one by one as in any array (`23a-step-level-resume` § Identity): one that was renamed or moved runs again. Any mode takes such an entry, from an array or a factory; a factory's cannot declare `dependsOn` (`INVALID_PATH_DEPENDENCY`). A blank id throws `EMPTY_STEP_ID`. A path whose one step has `durable: false` is not recorded, as without an `id`.
+- **Without one** the path has its step's id; an array of steps has the id its sequence gets, its step ids joined by ` > `. Renaming the step, or adding one to the array, then makes it another path.
+- Giving an entry an `id` changes what the path is recorded as, so a graph that is already open may run the path again. Entries have theirs from the start.
+- In a JSON workflow a path's id is its node's required `id`.
+
 ### Path Dependencies
 
 Paths given as an array can wait for each other. An entry `{ step, dependsOn }` starts as soon as every path named in `dependsOn` has completed, whatever its other siblings are doing:
 
 ```typescript
 interface DependentPath<I, O> {
+  id?: string;                            // § Path Ids
   step: Step<DependentPathInput<I, O>, O>;
   dependsOn: ReadonlyArray<string>;
 }
@@ -127,7 +145,6 @@ inParallel({
 });
 ```
 
-- **Ids.** A path's id is its step's id. An array of steps used as a path has the id its sequence gets: its step ids joined by ` > `.
 - **Input.** A path that declares `dependsOn`, an empty list included, takes `DependentPathInput`. Every other path takes the `inParallel` input unchanged. A dependent's item log and state are seeded from the parent, as for any path, so what its dependencies said reaches it only in `outputs`. Its layer state is seeded from the parent's when it starts, by when its dependencies have merged theirs back (§ Context Layers).
 - **Validation.** `inParallel()` throws `INVALID_PATH_DEPENDENCY` when a `dependsOn` names its own path or one that is not in the array, when the dependencies form a cycle, when two paths share an id, or when the mode is `race`. Ids are only required to be unique when some path declares `dependsOn`.
 - **Order.** Ready paths start in array order. `concurrency` counts running paths only; a path that is waiting takes no place under it. A resumed turn goes on with the paths that had started before it starts any other.
@@ -193,7 +210,7 @@ interface ParallelPath {
 
 A path that the flow the turn runs does not have is not run, and its record stays as it is. Nothing tells an older flow from a newer one, so a host still on an older release does not cost the paths a newer one added; a run on a flow that has the path finds it as it was. Until then the path stays listed and can be decided on, and the next run on a flow that has it acts on the decision. While such a path of a graph that the turn has open could go on (it was running, or it is pending and what it depends on is done), a turn that parks is due again within a minute, so that a routine `wake()` on a host that has the path brings it back. For a path that a flow dropped for good, that goes on until the graph completes or, if the path has not started, a person denies it. The graph does not wait for such a path: it completes once the paths of the flow it runs have all ended, which drops what was held or pending beneath the others. The records are deleted when the graph completes; what became of each path is then in `merge`'s results.
 
-**What an open graph does not hold.** Only a path's own failure is held. A path whose result cannot be stored, tried twice, counts as failed (`23a-step-level-resume` § Results of an open graph's paths). An error that ends the turn (a cancelled turn, a lost lease, storage that failed) ends it as anywhere else, and a turn that resumes goes by the records. A call, agent or subprocess whose outcome is unknown, and that nothing can pick up again, would end the turn elsewhere; here its path is held, since a person can find out. A turn that is aborted, or a graph that loses an enclosing `race`, leaves no path behind. A graph cancelled because a sibling failed holds no path either, but keeps what was decided on its paths, for when what encloses it runs it again.
+**What an open graph does not hold.** Only a path's own failure is held. A path whose result, or what a step in it gave, cannot be stored, tried twice, counts as failed (`23a-step-level-resume` § Results of an open graph's paths). An error that ends the turn (a cancelled turn, a lost lease, storage that failed) ends it as anywhere else, and a turn that resumes goes by the records. A call, agent or subprocess whose outcome is unknown, and that nothing can pick up again, would end the turn elsewhere; here its path is held, since a person can find out. A turn that is aborted, or a graph that loses an enclosing `race`, leaves no path behind. A graph cancelled because a sibling failed holds no path either, but keeps what was decided on its paths, for when what encloses it runs it again.
 
 **Prerequisites outside the graph.** A path can stand for work that is done elsewhere. It checks whether that work is done and throws when it is not; it is then held, and whoever finishes the work sends the decision: `allow` to have the path check again, or `{ output }` to complete it. Where the work announces itself as a connection event, a `wait` with no `timeoutMs` does the same (`35-connections`).
 

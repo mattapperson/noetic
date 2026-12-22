@@ -5,10 +5,11 @@
 import { afterEach, describe, expect, it } from 'bun:test';
 import assert from 'node:assert';
 import type { StorageAdapter } from '@noetic-tools/context';
-import type { ContextData } from '@noetic-tools/types';
-import { frameworkCast } from '@noetic-tools/types';
+import type { ContextData, ToolExecutionContext } from '@noetic-tools/types';
+import { frameworkCast, isNoeticError, NoeticErrorImpl } from '@noetic-tools/types';
 import { z } from 'zod';
-import { callModel } from '../../src/builders/step-builders';
+import { inParallel } from '../../src/builders/control-flow-builders';
+import { callModel, runCode } from '../../src/builders/step-builders';
 import { tool } from '../../src/builders/tool-builder';
 import { AgentHarness } from '../../src/harness/agent-harness';
 import { bindSessionQueue } from '../../src/harness/steer-inbox';
@@ -16,7 +17,7 @@ import { createStepLedgerStore } from '../../src/runtime/durable/step-ledger';
 import { createInMemoryStorage } from '../../src/runtime/in-memory-storage';
 import { MessageQueue } from '../../src/runtime/message-queue';
 import type { FakeOpenRouter } from '../_helpers';
-import { assistantMessage, startFakeOpenRouter } from '../_helpers';
+import { assistantMessage, sleep, startFakeOpenRouter } from '../_helpers';
 
 //#region Fixtures
 
@@ -152,6 +153,62 @@ function watchRecords(ctx: object): EmittedEvent[] {
     },
   };
   return events;
+}
+
+/** Storage that never takes a value whose JSON holds `text`. */
+function refusing(text: string): {
+  storage: StorageAdapter;
+  refusals: () => number;
+} {
+  const storage = createInMemoryStorage();
+  const { set } = storage;
+  let refusals = 0;
+  storage.set = async (key, value) => {
+    if (JSON.stringify(value)?.includes(text)) {
+      refusals += 1;
+      throw new Error('value too large');
+    }
+    return set.call(storage, key, value);
+  };
+  return {
+    storage,
+    refusals: () => refusals,
+  };
+}
+
+type StartGraph = (
+  harness: AgentHarness,
+  graph: ReturnType<typeof inParallel<ContextData, string, string>>,
+  ctx: ReturnType<AgentHarness['createContext']>,
+) => Promise<unknown>;
+
+/** Runs `only` as the path of an open graph, and names what is held once anything is. */
+async function heldIn(
+  harness: AgentHarness,
+  only: ReturnType<typeof callModel<ContextData, string, string>>,
+  start: StartGraph = (on, graph, ctx) => on.run(graph, 'go', ctx),
+): Promise<string[]> {
+  const ctx = harness.createContext();
+  const graph = inParallel<ContextData, string, string>({
+    id: 'graph',
+    mode: 'settle',
+    onFailure: 'hold',
+    paths: [
+      only,
+    ],
+    merge: () => 'over',
+  });
+  void start(harness, graph, ctx).catch(() => {});
+  const names = async () =>
+    (
+      await harness.pending({
+        executionId: ctx.id,
+      })
+    ).map(({ name }) => name);
+  for (let i = 0; i < 200 && (await names()).length === 0; i += 1) {
+    await sleep(5);
+  }
+  return names();
 }
 
 const servers: FakeOpenRouter[] = [];
@@ -366,6 +423,111 @@ describe('durable model rounds', () => {
     ]);
     // The cut round reported no usage, so only the five answered rounds count.
     expect(resumed.tokens.total).toBe(5 * 15);
+  });
+
+  it('does not bring the host down when storage refuses a round that still streams', async () => {
+    const { server, harness, agent } = setup();
+    server.cutAt.set(1, 1);
+    const { storage, refusals } = refusing('"callModel:round"');
+    const unhandled: unknown[] = [];
+    const note = (error: unknown): void => {
+      unhandled.push(error);
+    };
+    process.on('unhandledRejection', note);
+    try {
+      const run = harness(storage);
+      expect(await heldIn(run, agent())).toEqual([
+        'agent',
+      ]);
+      expect(refusals()).toBeGreaterThan(0);
+      expect(unhandled).toEqual([]);
+      await run.close();
+    } finally {
+      process.off('unhandledRejection', note);
+    }
+  });
+
+  /** An agent whose `charge` tool does `charge`. */
+  function agentCharging(
+    charge: (ctx: ToolExecutionContext['ctx']) => Promise<string>,
+  ): ReturnType<typeof callModel<ContextData, string, string>> {
+    return callModel<ContextData, string, string>({
+      id: 'agent',
+      model: 'test/model',
+      tools: [
+        tool({
+          name: 'charge',
+          description: 'Charge a card once.',
+          input: z.object({
+            n: z.number(),
+          }),
+          output: z.string(),
+          execute: (_args, { ctx }) => charge(ctx),
+        }),
+      ],
+    });
+  }
+
+  it.each<
+    [
+      string,
+      StartGraph | undefined,
+    ]
+  >([
+    [
+      'a run',
+      undefined,
+    ],
+    [
+      'a detached spawn',
+      async (on, graph, ctx) => on.detachedSpawn(graph, 'go', ctx).await(),
+    ],
+  ])('holds the path, and tells the model nothing, when storage refuses a step a tool ran in %s', async (_name, start) => {
+    const { server, harness } = setup();
+    const { storage } = refusing('"stepId":"nested"');
+    let runs = 0;
+    const nested = runCode<ContextData, string, string>({
+      id: 'nested',
+      execute: async () => {
+        runs += 1;
+        return 'charged';
+      },
+    });
+    const run = harness(storage);
+    const agent = agentCharging(async (ctx) => String(await ctx.harness.run(nested, 'go', ctx)));
+    expect(await heldIn(run, agent, start)).toEqual([
+      'agent',
+    ]);
+    expect(runs).toBe(1);
+    expect(server.rounds).toHaveLength(1);
+    await run.close();
+  });
+
+  it.each([
+    [
+      'this',
+      (ctx: ToolExecutionContext['ctx']) => ctx.id,
+      1,
+    ],
+    [
+      'another',
+      () => 'elsewhere',
+      CHARGES + 1,
+    ],
+  ])('ends the run, or asks the model on, when a tool could not write for %s execution', async (_name, executionId, rounds) => {
+    const { server, harness } = setup();
+    const agent = agentCharging(async (ctx) => {
+      throw new NoeticErrorImpl({
+        kind: 'ledger_write_failed',
+        executionId: executionId(ctx),
+        path: '/nested#0',
+        cause: new Error('storage is away'),
+      });
+    });
+    const run = harness(createInMemoryStorage());
+    const ended = await run.run(agent, 'go', run.createContext()).catch((error) => error);
+    expect(isNoeticError(ended)).toBe(rounds === 1);
+    expect(server.rounds).toHaveLength(rounds);
   });
 
   it('asks the model what an uninterrupted run would after resuming a cut round', async () => {

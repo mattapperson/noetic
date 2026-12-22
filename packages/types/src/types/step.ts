@@ -102,7 +102,7 @@ export type StepToolEntry = Tool | ServerToolSpec | ConnectionEntry | Connection
  * @public
  */
 export interface SettleResult<O> {
-  /** Id of the step that produced this result. */
+  /** Id of the path that produced this result. */
   stepId: string;
   /**
    * Whether the path completed, threw, or never ran because a path it depends on
@@ -132,12 +132,25 @@ export interface DependentPathInput<I = unknown, O = unknown> {
 }
 
 /**
+ * An `inParallel` path with an id of its own (spec 03 § Path Ids). The id stays when the
+ * step is renamed or gets more steps, so a run that resumes still finds the path.
+ * Without an `id`, a path has its step's id, or its step ids joined by ` > `.
+ * @public
+ */
+export interface NamedPath<TContext = ContextData, I = unknown, O = unknown> {
+  id: string;
+  step: Steps<TContext, I, O>;
+  dependsOn?: undefined;
+}
+
+/**
  * An `inParallel` path that starts once every path in `dependsOn` has completed
- * (spec 03 § Path dependencies). A path's id is its step's id; an array of steps
- * has the id its sequence gets, its step ids joined by ` > `.
+ * (spec 03 § Path dependencies).
  * @public
  */
 export interface DependentPath<TContext = ContextData, I = unknown, O = unknown> {
+  /** The path's id, as for a `NamedPath`. */
+  id?: string;
   step: Steps<TContext, DependentPathInput<I, O>, O>;
   dependsOn: ReadonlyArray<string>;
 }
@@ -529,8 +542,9 @@ export type Steps<TContext = ContextData, I = unknown, O = unknown> =
 
 /**
  * Steps run in sequence: what an array of steps becomes where a `Steps` is
- * taken (`toStep`; spec 01 § Arrays of steps lists the places). Each child runs through the interpreter with its own ledger path, events
- * and gates; each output is the next child's input.
+ * taken (`toStep`; spec 01 § Arrays of steps lists the places), and what an
+ * `inParallel` path with an `id` runs as. Each child runs through the interpreter
+ * with its own ledger path, events and gates; each output is the next child's input.
  * @public
  */
 export interface StepSequence<TContext = ContextData, I = unknown, O = unknown>
@@ -539,7 +553,7 @@ export interface StepSequence<TContext = ContextData, I = unknown, O = unknown>
   kind: 'sequence';
   id: string;
   /**
-   * The steps, in order; at least two. Typed like a loop's steps: each child's
+   * The steps, in order; at least one. Typed like a loop's steps: each child's
    * own input and output types are checked where the array is written
    * (`StepArray`), not here.
    */

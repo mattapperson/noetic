@@ -33,7 +33,7 @@ const PathDecisionSchema = z.object({
 /** @internal A decision on a path: an `action`, or an `output` when `hasOutput` is set. */
 export type PathDecision = z.infer<typeof PathDecisionSchema>;
 
-const PathRecordSchema = z.object({
+const PathRecordShape = z.object({
   callId: z.string(),
   id: z.string(),
   /** The graph's own place in the execution, which tells its paths from another graph's. */
@@ -81,7 +81,10 @@ const PathRecordSchema = z.object({
 });
 
 /** @internal A path of an open graph, as stored. */
-export type PathRecord = z.infer<typeof PathRecordSchema>;
+export type PathRecord = z.infer<typeof PathRecordShape>;
+
+/** Keeps fields that a later release put on the record itself, so that a change made here does not lose them. */
+const PathRecordSchema: z.ZodType<PathRecord> = PathRecordShape.loose();
 
 type DecisionResult =
   | {

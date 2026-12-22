@@ -766,6 +766,7 @@ export type {
   ItemShape,
   JsonSchema,
   MergeFn,
+  NamedPath,
   PlainEmitHook,
   RunCodeExecute,
   SettleResult,

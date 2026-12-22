@@ -772,6 +772,78 @@ describe('the result of a path of an open graph', () => {
     expect(ledger.takeLostResult(PLACE)).toBeUndefined();
   });
 
+  it('leaves nothing behind of a first write that landed though it failed', async () => {
+    const storage = createInMemoryStorage();
+    const { set } = storage;
+    let failures = 0;
+    storage.set = async (key, value) => {
+      await set.call(storage, key, value);
+      if (key.startsWith(stepLedgerPrefix('graph')) && failures === 0) {
+        failures += 1;
+        throw new Error('no answer');
+      }
+    };
+    const store = createStepLedgerStore({
+      storage,
+    });
+    const ledger = new StepLedger({
+      executionId: 'graph',
+      store,
+    });
+    ledger.keepResultsOf([
+      PLACE,
+    ]);
+    const round = entryAt(`${PLACE}/agent#0/round#0`, 'agent', 'x');
+    expect(await ledger.record(round)).toBe(true);
+    expect(failures).toBe(1);
+    await ledger.drop(round.path);
+    expect((await store.load('graph')).entries.size).toBe(0);
+  });
+
+  it('is not lost, but the turn, once another harness took the turn', async () => {
+    const storage = createInMemoryStorage();
+    storage.set = async () => {
+      throw new Error('no answer');
+    };
+    const ledger = new StepLedger({
+      executionId: 'graph',
+      store: createStepLedgerStore({
+        storage,
+      }),
+    });
+    ledger.keepResultsOf([
+      PLACE,
+    ]);
+    const lost = new NoeticErrorImpl({
+      kind: 'lease_lost',
+      executionId: 'graph',
+      term: 1,
+      reason: 'replaced',
+    });
+    let checks = 0;
+    ledger.fence({
+      term: 1,
+      assert: () => {},
+      // Held as the write begins, and gone once it has failed.
+      verify: async () => {
+        checks += 1;
+        if (checks > 1) {
+          throw lost;
+        }
+      },
+      lose: () => lost,
+    });
+    for (const path of [
+      `${PLACE}/agent#0/round#0`,
+      `${PLACE}/agent#0`,
+    ]) {
+      checks = 0;
+      const error = await ledger.record(entryAt(path, 'agent', 'x')).catch((thrown) => thrown);
+      expect(error).toBe(lost);
+      expect(ledger.takeLostResult(PLACE)).toBeUndefined();
+    }
+  });
+
   it('leaves the entry cap to the steps within the path', async () => {
     const ledger = ledgerKeeping({
       maxEntries: 1,

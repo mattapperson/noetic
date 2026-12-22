@@ -22,7 +22,7 @@ import { assertParentRunning, underLease } from './parallel-run';
 import { decodeError, encodeError } from './path-failures';
 import { dropPending, renewPath } from './path-renewal';
 import type { PathOutcome, PathSlot, SettlePath } from './path-schedule';
-import { needsPerson, runStopIn, toNoeticError } from './turn-ending';
+import { needsPerson, refusedEntryIn, runStopIn, toNoeticError } from './turn-ending';
 
 //#region Helpers
 
@@ -322,7 +322,10 @@ export class OpenGraph<TContext, I, O> {
     try {
       value = await attempt();
     } catch (error) {
-      const failure = new NoeticErrorImpl(toNoeticError(error, this.run.paths[index].id));
+      const refused = refusedEntryIn(error);
+      const failure = new NoeticErrorImpl(
+        toNoeticError(refused ?? error, this.run.paths[index].id),
+      );
       if (!this.mayHold(index, error)) {
         throw isNoeticError(error) ? error : failure;
       }

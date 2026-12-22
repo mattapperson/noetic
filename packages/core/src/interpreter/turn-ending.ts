@@ -8,6 +8,7 @@
 import type { Context, NoeticError, TurnCutReason } from '@noetic-tools/types';
 import { isNoeticError, NoeticErrorImpl } from '@noetic-tools/types';
 import { TURN_CUT_ABORT } from '../runtime/durable/parking';
+import { RefusedEntry } from '../runtime/durable/step-ledger';
 import { harnessInternal } from '../util/harness-internals';
 import { rootOf } from '../util/root-context';
 import { isContextImpl } from './typeguards';
@@ -26,6 +27,9 @@ export const TURN_ENDING_KINDS: ReadonlySet<string> = new Set([
 
 /** Why paths are aborted when a sibling's error ends the turn, or closing the harness cut it off. */
 const TURN_ENDED_ABORT: string = 'parallel path failed';
+
+/** Why paths are aborted when a sibling's error holds the open graph's path that they are in. */
+const PATH_HELD_ABORT = 'enclosing path held';
 
 /** Why the other paths of a race are aborted once one has won. */
 export const RACE_LOST_ABORT = 'race lost';
@@ -123,10 +127,21 @@ export function cutReasonOf(error: unknown): TurnCutReason | undefined {
 
 /**
  * True for an error that says an effect may or may not have landed, and that nothing can
- * find out by itself. A person can, so an open graph holds the path (spec 03 § Open Graphs).
+ * find out by itself, or that storage refuses what a step gave. A person can put it right, so an open graph holds the path (spec 03 § Open Graphs).
  */
 export function needsPerson(error: NoeticErrorImpl): boolean {
-  return error.noeticError.kind.endsWith('_outcome_unknown') && cutReasonOf(error) === undefined;
+  return (
+    refusedEntryIn(error) !== undefined ||
+    (error.noeticError.kind.endsWith('_outcome_unknown') && cutReasonOf(error) === undefined)
+  );
+}
+
+/** What storage refused to keep of a path of an open graph, when `error` says so. */
+export function refusedEntryIn(error: unknown): RefusedEntry | undefined {
+  const failure = turnEndingIn(error)?.noeticError;
+  return failure?.kind === 'ledger_write_failed' && failure.cause instanceof RefusedEntry
+    ? failure.cause
+    : undefined;
 }
 
 /** True when a later process can go on with the run. An invocation ends as failed with its turn. */
@@ -141,6 +156,10 @@ function isResumable(ctx: Context): boolean {
  * the error cuts the turn, or when the harness closes on a run a later process can resume.
  */
 export function siblingAbort(error: unknown, ctx: Context, failed = TURN_ENDED_ABORT): string {
+  if (refusedEntryIn(error)) {
+    // Only the path is over for now, not the turn: what its steps hold goes, as for a failure.
+    return PATH_HELD_ABORT;
+  }
   if (cutReasonOf(error) || (isResumable(ctx) && closeCutIn(error, ctx))) {
     return TURN_CUT_ABORT;
   }

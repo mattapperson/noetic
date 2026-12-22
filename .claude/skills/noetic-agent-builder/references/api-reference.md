@@ -382,6 +382,8 @@ type MergeFn<TContext = ContextData, O = unknown, R = O> = (results: R[], ctx: C
 // ConditionalOpts<TContext, I, O>: { id, route }
 ```
 
+**Path ids.** `{ id, step }` in `paths` (type `NamedPath`; `id` also on `{ step, dependsOn }`) gives the path an id that stays when its step is renamed or gets others beside it: results, `dependsOn`, decisions and resume go by it. It runs as a `sequence` with that id, also for one step. Without it the id is the step's, or an array's step ids joined by ` > `. Give ids before the graph first runs. In JSON it is the node's `id`.
+
 **Path dependencies.** A path with `dependsOn` takes `DependentPathInput<I, O>` = `{ input, outputs }`, with `outputs` keyed by dependency id (its item log does not include the dependencies' items; layer state they returned is there). In `settle`, a failed path skips its dependents only, transitively: `SettleResult` is `{ stepId, status: 'fulfilled' | 'rejected' | 'skipped', value?, error?, failedDependency? }`, `failedDependency` being the path that failed. In `all`, failure stays fail-fast. A cycle, self-reference, unknown id, repeated path id, or `dependsOn` in `race` throws `INVALID_PATH_DEPENDENCY` at build time. `concurrency` counts running paths only. On resume, completed paths replay by id and a failed `settle` path stays failed.
 
 **Open graphs.** With `onFailure: 'hold'` a failed path is a held call (`reason: 'path'`, `name` its id, `path: ParallelPath`) in `pending()`, `onHeld` and `tool_call_held`; a turn with only held paths and waits left parks. Settle a path from any process with `execute({ type: 'noetic:decision', callId, argsHash?, output } | { …, action }, { threadId })`, `callId` being the path's `callId` or its id when no other open path has it:
@@ -2202,7 +2204,7 @@ A `callModel` step's tool loop records each finished round (`<path>/round#n`): a
 
 ```typescript
 interface StepLedgerRetention {
-  maxEntryBytes?: number; // default 128 * 1024 — larger output+items are NOT recorded (an open graph's path results always are)
+  maxEntryBytes?: number; // default 128 * 1024 — larger output+items are NOT recorded (an open graph's path results, and what named-context steps in its paths gave, always are)
   maxEntries?: number;    // default 1e3 live entries — past this nothing more is recorded
 }
 
@@ -2258,7 +2260,7 @@ interface StorageAdapter {
 // HarnessResponse.cut?: { reason: 'lease_lost' | 'ledger_write_failed'; attempt?: number; wakeAt: number } — event `{name}:turn_cut`
 ```
 
-On storage with `swap` (`createFileStorage`, `createSqliteStorage`, `createInMemoryStorage({ swap: true })`), each `harness.execute()` turn takes its thread's lease: one harness writes a turn, a replaced harness stops with `lease_lost`, and a failed ledger write stops the turn with `ledger_write_failed`. A failed write **cuts** the turn rather than failing it: the response resolves with `cut`, the turn stays on record, and a routine `wake()` runs it again after a back-off (1 s doubling, at most 60 s), failing it only after `cut.attempts`. A `lease_lost` while the other holder still runs the turn is a cut too (no `attempt`, `wakeAt` = its lease end); once that holder finished it, the response rejects as before. A host with a stable single-instance identity (a Durable Object) passes it as `holder`, so it takes its own leases over at once after a restart.
+On storage with `swap` (`createFileStorage`, `createSqliteStorage`, `createInMemoryStorage({ swap: true })`), each `harness.execute()` turn takes its thread's lease: one harness writes a turn, a replaced harness stops with `lease_lost`, and a failed ledger write stops the turn with `ledger_write_failed` (within a path of an open graph, one that storage refuses twice holds the path instead). A failed write **cuts** the turn rather than failing it: the response resolves with `cut`, the turn stays on record, and a routine `wake()` runs it again after a back-off (1 s doubling, at most 60 s), failing it only after `cut.attempts`. A `lease_lost` while the other holder still runs the turn is a cut too (no `attempt`, `wakeAt` = its lease end); once that holder finished it, the response rejects as before. A host with a stable single-instance identity (a Durable Object) passes it as `holder`, so it takes its own leases over at once after a restart.
 
 ### Flow versions and the trail
 

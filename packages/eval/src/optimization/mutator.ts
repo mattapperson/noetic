@@ -2,6 +2,7 @@ import type { Step, StepToolEntry } from '@noetic-tools/core';
 import { isConnectionEntry, isConnectionPick, isServerToolSpec } from '@noetic-tools/core';
 
 import type { Candidate } from '../types/optimizer';
+import { sequencePrefix } from './step-paths';
 
 //#region Helper Functions
 
@@ -98,11 +99,10 @@ function cloneAndReplace(step: Step, candidate: Candidate, prefix: string): Step
         ...step,
         step: cloneAndReplace(step.step, candidate, `${path}.`),
       };
-    // Transparent, as in field discovery: children keep their sibling paths.
     case 'sequence':
       return {
         ...step,
-        steps: step.steps.map((s) => cloneAndReplace(s, candidate, prefix)),
+        steps: step.steps.map((s) => cloneAndReplace(s, candidate, sequencePrefix(step, prefix))),
       };
     case 'conditional': {
       const children = cloneOptimizableChildren(step._optimizable, candidate, path);

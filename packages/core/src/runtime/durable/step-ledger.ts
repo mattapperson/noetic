@@ -273,7 +273,8 @@ export interface StepLedgerRetention {
    * recorded at all and re-runs on resume. Keeps one
    * entry inside the per-value limit real storage backends impose (128 KiB on several)
    * instead of failing the write. Pass `Infinity` to record any size. The result of a
-   * path of an open graph (`onFailure: 'hold'`) is recorded whatever its size.
+   * path of an open graph (`onFailure: 'hold'`) is recorded whatever its size, and so is
+   * what a step in such a path gave in a named context.
    *
    * Defaults to `DEFAULT_STEP_LEDGER_RETENTION.maxEntryBytes` (128 KiB).
    */
@@ -283,7 +284,7 @@ export interface StepLedgerRetention {
    * recorded, so resume replays the head of the run and runs the rest again. A
    * parent's receipt replaces the child entries it carries. Standalone named
    * history receipts still count toward the cap; results of an open graph's paths do
-   * not. Pass `Infinity` to record without limit.
+   * not, and those and what a step in such a path gave in a named context are recorded past it. Pass `Infinity` to record without limit.
    *
    * Defaults to `DEFAULT_STEP_LEDGER_RETENTION.maxEntries` (1000).
    */
@@ -656,7 +657,8 @@ export class StepLedger {
   /** Sequence number the next recorded entry takes. */
   private seq: number;
   private readonly store?: StepLedgerStore;
-  private readonly executionId: string;
+  /** The execution its entries are kept under: a detached spawn's is its own, not the turn's. */
+  readonly executionId: string;
   private readonly retention: Required<StepLedgerRetention>;
   /** Which steps are in flight, and whether the turn may park (spec 23 § Parked turns). */
   readonly parking = new Parking();
@@ -933,6 +935,16 @@ export class StepLedger {
     return place !== undefined && this.resultPlaces.has(place) ? place : undefined;
   }
 
+  /** Whether what ran at `position` is part of a path of an open graph. */
+  private isWithinPath(position: string): boolean {
+    for (const place of this.resultPlaces) {
+      if (isBeneath(position, place)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   /** Why the last result of the step at `place` could not be stored, once; `undefined` when it was. */
   takeLostResult(place: string): Error | undefined {
     const lost = this.lostResults.get(place);
@@ -1068,8 +1080,12 @@ export class StepLedger {
    * Without a lease this is best-effort: a failed write costs resumability, not the
    * run. Resolves whether the entry was stored.
    *
+   * Within a path of an open graph, storage that refuses an entry twice has the graph hold
+   * the path: its own result is for `takeLostResult`, any other entry throws a `RefusedEntry`.
+   *
    * @throws NoeticError `lease_lost` when the write shows another harness took the turn.
-   * @throws NoeticError `ledger_write_failed` when, under a lease, the write fails.
+   * @throws NoeticError `ledger_write_failed` when, under a lease, the write fails; caused by
+   *   a `RefusedEntry` within a path of an open graph, with or without a lease.
    */
   async record(
     recorded: StepLedgerEntry,
@@ -1086,16 +1102,18 @@ export class StepLedger {
     if (place !== undefined) {
       this.lostResults.delete(place);
     }
+    const isWithinPath = this.isWithinPath(position);
+    // Without the state of a named context that a step left, its path has no result to record.
+    const isKept = place !== undefined || (isWithinPath && entry.namespaceState !== undefined);
     const refusal = this.refusalOf(entry, {
       retain,
-      isResult: place !== undefined,
+      isKept,
     });
+    if (refusal && isKept) {
+      return this.lose(entry, place, refusal.message);
+    }
     if (refusal) {
-      if (place === undefined) {
-        this.noteDrop(refusal);
-      } else {
-        this.lostResults.set(place, lostResult(refusal.message));
-      }
+      this.noteDrop(refusal);
       return false;
     }
     const store = (): Promise<number> =>
@@ -1105,21 +1123,11 @@ export class StepLedger {
       });
     let seq: number;
     try {
-      seq = await (place === undefined
-        ? store()
-        : store().catch(async () => {
-            // A result is not given up on for one failure that a second try gets past.
-            await this.isStillHeld(entry.path);
-            return store();
-          }));
+      seq = await (isWithinPath ? this.storeTwice(entry.path, store) : store());
     } catch (error) {
-      if (place !== undefined && (await this.isStillHeld(entry.path))) {
-        // Cutting the turn would have the path run again, its effects too, to be refused again.
-        this.lostResults.set(
-          place,
-          lostResult(error instanceof Error ? error.message : String(error), error),
-        );
-        return false;
+      if (isWithinPath && (await this.isStillHeld(entry.path))) {
+        // Cutting the turn would have the step run again, its effects too, to be refused again.
+        return this.lose(entry, place, error);
       }
       if (this.held) {
         throw ledgerWriteFailed(this.executionId, entry.path, error);
@@ -1130,12 +1138,18 @@ export class StepLedger {
       );
       return false;
     }
-    const replaced = this.live.get(entry.path);
-    this.live.set(entry.path, seq);
-    this.entries.set(entry.path, entry);
     if (place !== undefined) {
       this.results.add(entry.path);
     }
+    await this.noteStored(entry, seq, position);
+    return true;
+  }
+
+  /** Go by the entry stored at `seq`, and prune what it replaces and makes dead. */
+  private async noteStored(entry: StepLedgerEntry, seq: number, position: string): Promise<void> {
+    const replaced = this.live.get(entry.path);
+    this.live.set(entry.path, seq);
+    this.entries.set(entry.path, entry);
     if (entry.effect) {
       this.effects.add(position);
     }
@@ -1149,7 +1163,50 @@ export class StepLedger {
     } else {
       await this.prune(this.live.beneath(entry.path), entry);
     }
-    return true;
+  }
+
+  /** `store`, once more when it fails: a path is not held for one failure that a second try gets past. */
+  private async storeTwice(path: string, store: () => Promise<number>): Promise<number> {
+    const first = this.seq;
+    try {
+      return await store();
+    } catch {
+      await this.isStillHeld(path);
+      const seq = await store();
+      // The first may have landed all the same, and nothing would delete it later.
+      await this.deleteSeq(first);
+      return seq;
+    }
+  }
+
+  /**
+   * `entry`, within a path of an open graph, could not be stored. As the result of the path at
+   * `place` it is the last thing there, and is noted; anything else must not be gone on from.
+   *
+   * @throws NoeticError `ledger_write_failed` when `place` is `undefined`.
+   */
+  private lose(
+    { path, stepId }: StepLedgerEntry,
+    place: string | undefined,
+    cause: unknown,
+  ): false {
+    const why = cause instanceof Error ? cause.message : String(cause);
+    if (place === undefined) {
+      const refused = new RefusedEntry(
+        `Step '${stepId}' of the path ran, but its result could not be stored: ${why}.`,
+        {
+          cause,
+        },
+      );
+      throw ledgerWriteFailed(this.executionId, path, refused);
+    }
+    this.lostResults.set(
+      place,
+      new Error(`The path ran, but its result could not be stored: ${why}.`, {
+        cause,
+      }),
+    );
+    return false;
   }
 
   /** Store `entry` under the next sequence number, and resolve that. */
@@ -1527,20 +1584,20 @@ export class StepLedger {
 
   /**
    * Why this entry is not recorded, so that its step re-runs on resume: JSON cannot carry it
-   * or, unless it is a result to keep, it is too large or the live cap is reached.
+   * or, unless it is to be kept, it is too large or the live cap is reached.
    */
   private refusalOf(
     entry: StepLedgerEntry,
     {
       retain,
-      isResult,
+      isKept,
     }: {
       retain: boolean;
-      isResult: boolean;
+      isKept: boolean;
     },
   ): Refusal | undefined {
     if (
-      !isResult &&
+      !isKept &&
       (retain || !this.live.has(entry.path)) &&
       this.liveAfter(entry) >= this.retention.maxEntries
     ) {
@@ -1565,7 +1622,7 @@ export class StepLedger {
         path: entry.path,
       };
     }
-    return isResult || fitsByteCap(bytes, this.retention.maxEntryBytes)
+    return isKept || fitsByteCap(bytes, this.retention.maxEntryBytes)
       ? undefined
       : {
           reason: 'droppedOversize',
@@ -1607,6 +1664,15 @@ export class StepLedger {
 }
 
 /**
+ * @internal
+ * Causes the `ledger_write_failed` of an entry that storage refused within a path of an open
+ * graph, while the turn was still this harness's: the graph holds the path, and the turn goes on.
+ */
+export class RefusedEntry extends Error {
+  override readonly name = 'RefusedEntry';
+}
+
+/**
  * Where step `stepId`, dispatched at `path`, runs: `path` without the step's own segment.
  * `undefined` for a record beneath the step, such as a model round's, which bears its id too.
  */
@@ -1614,12 +1680,6 @@ function placeOf(path: string, stepId: string): string | undefined {
   const segment = `/${stepId}#`;
   const at = path.lastIndexOf(segment);
   return at >= 0 && /^\d+$/.test(path.slice(at + segment.length)) ? path.slice(0, at) : undefined;
-}
-
-function lostResult(message: string, cause?: unknown): Error {
-  return new Error(`The path ran, but its result could not be stored: ${message}.`, {
-    cause,
-  });
 }
 
 function sameUse(a: StepLedgerConnectionUse, b: StepLedgerConnectionUse): boolean {

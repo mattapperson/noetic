@@ -1048,8 +1048,9 @@ const tasks = inParallel<ContextData, string, string>({
     task('c'),
     task('e'),
     {
+      id: 'd', // the path's own id: it stays when the step is renamed or gets others beside it
       step: runCode<ContextData, DependentPathInput<string, string>, string>({
-        id: 'd',
+        id: 'run-d',
         execute: async ({ input, outputs }) => run('d', `${input}\n${outputs.c}`),
       }),
       dependsOn: ['c'],

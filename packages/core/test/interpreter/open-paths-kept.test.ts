@@ -6,22 +6,25 @@ import assert from 'node:assert';
 import type { StorageAdapter } from '@noetic-tools/context';
 import type {
   AgentHarnessContract,
+  CallModelRequest,
   ConnectionProvider,
   ContextData,
   DecisionItem,
+  LLMResponse,
+  Step,
   Steps,
 } from '@noetic-tools/types';
 import { frameworkCast } from '@noetic-tools/types';
 import { z } from 'zod';
 import { conditional, inParallel } from '../../src/builders/control-flow-builders';
-import { invokeTool, runCode, step } from '../../src/builders/step-builders';
+import { callModel, invokeTool, runCode, step } from '../../src/builders/step-builders';
 import { tool } from '../../src/builders/tool-builder';
 import { defineSource } from '../../src/connections/sources';
 import { AgentHarness } from '../../src/harness/agent-harness';
 import type { StepLedgerRetention } from '../../src/runtime/durable/step-ledger';
 import { createInMemoryStorage } from '../../src/runtime/in-memory-storage';
-import { sleep } from '../_helpers';
-import type { Dependent, Path } from './_path-fixtures';
+import { assistantMessage, sleep } from '../_helpers';
+import type { Dependent, Named, Path } from './_path-fixtures';
 import { after, eventually, failing, gate, path } from './_path-fixtures';
 
 //#region Fixtures
@@ -30,20 +33,21 @@ const THREAD = {
   threadId: 't',
 };
 
-type Paths = Array<Steps<ContextData, string, string> | Dependent>;
+type Paths = Array<Steps<ContextData, string, string> | Named | Dependent>;
 
 const swapStorage = (): StorageAdapter =>
   createInMemoryStorage({
     swap: true,
   });
 
-/** Storage that takes no value longer than `limit`, as many a database does. */
-function cappedStorage(limit: number): StorageAdapter {
+/** Storage that throws the error `refusal` gives for a value, if any. */
+function pickyStorage(refusal: (json: string) => string | undefined): StorageAdapter {
   const memory = swapStorage();
   const { swapGuarded, swap, set } = memory;
   const check = (value: unknown): void => {
-    if ((JSON.stringify(value) ?? '').length > limit) {
-      throw new Error('value too large');
+    const message = refusal(JSON.stringify(value) ?? '');
+    if (message !== undefined) {
+      throw new Error(message);
     }
   };
   return Object.assign(Object.create(memory), {
@@ -62,7 +66,24 @@ function cappedStorage(limit: number): StorageAdapter {
   });
 }
 
+/** Storage that takes no value longer than `limit`, as many a database does. */
+const cappedStorage = (limit: number): StorageAdapter =>
+  pickyStorage((json) => (json.length > limit ? 'value too large' : undefined));
+
+/** Storage that fails the first `times` writes of the finished step `stepId`. */
+function flakyStorage(stepId: string, times: number): StorageAdapter {
+  let failures = 0;
+  return pickyStorage((json) => {
+    if (!json.includes(`"stepId":"${stepId}"`) || failures === times) {
+      return undefined;
+    }
+    failures += 1;
+    return 'storage is away';
+  });
+}
+
 interface HostOptions {
+  readonly callModel?: (request: CallModelRequest) => Promise<LLMResponse>;
   readonly concurrency?: number;
   readonly connections?: Record<string, ConnectionProvider>;
   readonly stepLedgerRetention?: StepLedgerRetention;
@@ -93,6 +114,7 @@ function host(storage: StorageAdapter, paths: Paths, opts: HostOptions = {}): Ag
         })
       : graph,
     connections: opts.connections,
+    _testCallModel: opts.callModel,
     environment: {
       storage: {
         adapter: storage,
@@ -312,6 +334,35 @@ describe('a host on another version of the flow', () => {
     log.length = 0;
     expect(await visit(storage, newer())).toBe('a:held c:done');
     expect(log).toEqual([]);
+  });
+
+  it('keeps what a later release wrote in a record and it knows nothing of', async () => {
+    const storage = swapStorage();
+    const paths = (): Paths => [
+      failing('a', []),
+      failing('b', []),
+    ];
+    await visit(storage, paths(), {
+      start: true,
+    });
+    const keys = (await storage.list('execution:')).filter((key) => key.includes(':path:'));
+    expect(keys).toHaveLength(2);
+    for (const key of keys) {
+      await storage.set(key, {
+        ...(await storage.get<object>(key)),
+        since: 'later',
+      });
+    }
+    const decider = host(storage, paths());
+    await decider.execute(complete('a', 'by hand'), THREAD);
+    await parks(decider);
+    await decider.close();
+    expect(await visit(storage, paths())).toBe('a:done b:held');
+    for (const key of keys) {
+      expect(await storage.get<object>(key)).toMatchObject({
+        since: 'later',
+      });
+    }
   });
 
   it('shows what an older host left alone, and takes a decision on it at once', async () => {
@@ -701,23 +752,33 @@ describe('a path that completed', () => {
       undefined,
     ],
   ])('is held, not run for ever, when storage refuses its result and %s', async (_name, size, stepLedgerRetention) => {
-    const storage = cappedStorage(128 * 1024);
     const log: string[] = [];
-    const paths = (): Paths => [
-      giving('big', log, () => 'x'.repeat(size)),
-      failing('b', log),
-    ];
+    const big = () => giving('big', log, () => 'x'.repeat(size));
     const opts = {
       stepLedgerRetention,
     };
-    expect(
-      await visit(storage, paths(), {
-        ...opts,
-        start: true,
+    for (const first of [
+      big,
+      () => ({
+        id: 'big',
+        step: big(),
       }),
-    ).toBe('big:held b:held');
-    expect(await visit(storage, paths(), opts)).toBe('big:held b:held');
-    expect(log.filter((id) => id === 'big')).toHaveLength(1);
+    ]) {
+      const storage = cappedStorage(128 * 1024);
+      const paths = (): Paths => [
+        first(),
+        failing('b', log),
+      ];
+      log.length = 0;
+      expect(
+        await visit(storage, paths(), {
+          ...opts,
+          start: true,
+        }),
+      ).toBe('big:held b:held');
+      expect(await visit(storage, paths(), opts)).toBe('big:held b:held');
+      expect(log.filter((id) => id === 'big')).toHaveLength(1);
+    }
   });
 
   it('is held when JSON cannot carry its result', async () => {
@@ -740,6 +801,234 @@ describe('a path that completed', () => {
     expect(log).toEqual([
       'odd',
     ]);
+  });
+});
+
+describe('a path in which storage refuses what a step gave', () => {
+  /** `ask` answers differently each time, and `pay` is only right for one answer. */
+  function purchase(ask: Step<ContextData, string, string>, log: string[]): Paths {
+    return [
+      {
+        id: 'purchase',
+        step: [
+          ask,
+          runCode<ContextData, string, string>({
+            id: 'pay',
+            execute: async (quote) => {
+              log.push(`pay ${quote}`);
+              return 'paid';
+            },
+          }),
+        ],
+      },
+      failing('b', []),
+    ];
+  }
+
+  function asking(log: string[], pad = 0) {
+    let asked = 0;
+    return giving('ask', log, () => `${++asked}`.padEnd(pad, ' '));
+  }
+
+  /** The same through a model, in a context of its own. */
+  function namedAsking(log: string[], pad = 0) {
+    let asked = 0;
+    return {
+      ask: callModel<ContextData, string, string>({
+        id: 'ask',
+        model: 'test/model',
+        context: 'buyer',
+      }),
+      callModel: async (): Promise<LLMResponse> => {
+        log.push('ask');
+        return {
+          items: [
+            assistantMessage(`${++asked}`.padEnd(pad, ' ')),
+          ],
+          usage: {
+            inputTokens: 1,
+            outputTokens: 1,
+          },
+        };
+      },
+    };
+  }
+
+  const UNCAPPED = {
+    stepLedgerRetention: {
+      maxEntryBytes: Number.POSITIVE_INFINITY,
+    },
+  };
+
+  it('is held there, and what comes next does not run', async () => {
+    const storage = cappedStorage(128 * 1024);
+    const log: string[] = [];
+    const paths = purchase(asking(log, 200 * 1024), log);
+    expect(
+      await visit(storage, paths, {
+        ...UNCAPPED,
+        start: true,
+      }),
+    ).toBe('purchase:held b:held');
+    expect(await visit(storage, paths, UNCAPPED)).toBe('purchase:held b:held');
+    expect(log).toEqual([
+      'ask',
+    ]);
+    const held = (await host(storage, paths).getStoredThread('t'))?.paths?.[0];
+    expect(held?.error?.message).toContain("Step 'ask' of the path ran, but its result could not");
+  });
+
+  it('goes on when the second try gets past', async () => {
+    const storage = flakyStorage('ask', 1);
+    const log: string[] = [];
+    expect(
+      await visit(storage, purchase(asking(log), log), {
+        start: true,
+      }),
+    ).toBe('purchase:done b:held');
+    expect(log).toEqual([
+      'ask',
+      'pay 1',
+    ]);
+  });
+
+  it('runs the step again once allowed, and pays once', async () => {
+    const storage = flakyStorage('ask', 2);
+    const log: string[] = [];
+    const paths = purchase(asking(log), log);
+    expect(
+      await visit(storage, paths, {
+        start: true,
+      }),
+    ).toBe('purchase:held b:held');
+    const decider = host(storage, paths);
+    await decider.execute(
+      {
+        type: 'noetic:decision',
+        callId: 'purchase',
+        action: 'allow',
+      },
+      THREAD,
+    );
+    await eventually(async () => (await statuses(decider)) === 'purchase:done b:held');
+    await decider.close();
+    expect(log).toEqual([
+      'ask',
+      'ask',
+      'pay 2',
+    ]);
+  });
+
+  it('is held for a step with a context of its own as well', async () => {
+    const storage = cappedStorage(128 * 1024);
+    const log: string[] = [];
+    const { ask, ...model } = namedAsking(log, 200 * 1024);
+    const opts = {
+      ...model,
+      ...UNCAPPED,
+    };
+    const paths = purchase(ask, log);
+    expect(
+      await visit(storage, paths, {
+        ...opts,
+        start: true,
+      }),
+    ).toBe('purchase:held b:held');
+    expect(await visit(storage, paths, opts)).toBe('purchase:held b:held');
+    expect(log).toEqual([
+      'ask',
+    ]);
+  });
+
+  it('completes when what was refused is of a step that lost a race in it', async () => {
+    const storage = cappedStorage(128 * 1024);
+    const over = gate();
+    const refused = gate();
+    const paths: Paths = [
+      runCode<ContextData, string, string>({
+        id: 'fastest',
+        // Records no result of its own that would settle what is known of the path.
+        durable: false,
+        execute: async (input, ctx) => {
+          const output = await ctx.harness.run(
+            inParallel<ContextData, string, string>({
+              id: 'race',
+              mode: 'race',
+              paths: [
+                path('quick', []),
+                runCode({
+                  id: 'slow',
+                  execute: async () => {
+                    await over.promise;
+                    setTimeout(refused.open, 20);
+                    return 'x'.repeat(200 * 1024);
+                  },
+                }),
+              ],
+            }),
+            input,
+            ctx,
+          );
+          over.open();
+          await refused.promise;
+          return String(output);
+        },
+      }),
+      failing('b', []),
+    ];
+    expect(
+      await visit(storage, paths, {
+        ...UNCAPPED,
+        start: true,
+      }),
+    ).toBe('fastest:done b:held');
+  });
+
+  it('leaves no path held in a graph beside the step', async () => {
+    const storage = cappedStorage(128 * 1024);
+    const isHeld = gate();
+    const paths: Paths = [
+      {
+        id: 'both',
+        step: inParallel<ContextData, string, string>({
+          id: 'parts',
+          mode: 'all',
+          paths: [
+            inner('graph', failing('within', [])),
+            runCode<ContextData, string, string>({
+              id: 'big',
+              execute: async () => {
+                await isHeld.promise;
+                return 'x'.repeat(200 * 1024);
+              },
+            }),
+          ],
+          merge: (parts) => parts.join(' '),
+        }),
+      },
+    ];
+    const harness = host(storage, paths, UNCAPPED);
+    await harness.execute('go', THREAD);
+    await eventually(async () => (await statuses(harness)).includes('within:held'));
+    isHeld.open();
+    await eventually(async () => (await statuses(harness)).includes('both:held'));
+    expect(await statuses(harness)).toBe('both:held');
+    await harness.close();
+  });
+
+  it('keeps what a step with a context of its own gave, though it is over the cap', async () => {
+    const storage = swapStorage();
+    const log: string[] = [];
+    const { ask, ...model } = namedAsking(log, 200 * 1024);
+    const paths = purchase(ask, log);
+    expect(
+      await visit(storage, paths, {
+        ...model,
+        start: true,
+      }),
+    ).toBe('purchase:done b:held');
+    expect(await visit(storage, paths, model)).toBe('purchase:done b:held');
+    expect(log).toHaveLength(2);
   });
 });
 

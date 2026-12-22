@@ -30,6 +30,7 @@ import {
 } from '@noetic-tools/types';
 import { z } from 'zod';
 import { findTool } from '../util/tool-name';
+import { ContextImpl } from './context-impl';
 import type { CassetteSideChannelSnapshot } from './durable/cassette-helpers';
 import {
   cassetteCollectorOf,
@@ -134,6 +135,28 @@ function sanitizeJsonSchemaValue(value: unknown): unknown {
 //#endregion
 
 //#region Execution
+
+/**
+ * Whether what a tool threw is no result of the tool: it ends the turn, or holds the open
+ * graph's path. A step that the tool ran and this turn's storage refused is one: told of it, the
+ * model would have the tool do again what it did. Another harness's storage is the tool's matter.
+ */
+function isPastTool(error: unknown, ctx: Context): boolean {
+  if (!isNoeticError(error)) {
+    return false;
+  }
+  const { noeticError } = error;
+  if (noeticError.kind === 'replay_diverged') {
+    return true;
+  }
+  if (noeticError.kind !== 'ledger_write_failed') {
+    return false;
+  }
+  const ledger = ctx instanceof ContextImpl ? ctx.ledger : undefined;
+  return (
+    noeticError.executionId === heldScopeOf(ctx) || noeticError.executionId === ledger?.executionId
+  );
+}
 
 /** @internal */
 export interface ExecuteToolCallParams {
@@ -805,7 +828,7 @@ async function runToolBody(run: ToolRun, toolCtx: ToolExecutionContext): Promise
       held: true,
     };
   } catch (e) {
-    if (isNoeticError(e) && e.noeticError.kind === 'replay_diverged') {
+    if (isPastTool(e, params.context)) {
       throw e;
     }
     if (e instanceof HoldSignal && holdId !== undefined) {

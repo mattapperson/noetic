@@ -30,7 +30,7 @@ const fastest = inParallel({
 
 Every path receives the same input. This differs from an array of steps elsewhere in Noetic, such as a `loop`'s `steps`, which runs sequentially and passes each step's output to the next (see [Running Steps in Order](/docs/framework/steps#running-steps-in-order)). `inParallel` is the only operator that runs steps concurrently. When some paths need the output of others, give them [dependencies](#path-dependencies).
 
-`paths` is an array of steps, or a function of the input that returns one.
+`paths` is an array of steps, or a function of the input that returns one. An entry can also be an array of steps to run in order, or `{ id, step }` to give the path [an id of its own](#path-ids).
 
 ## Modes
 
@@ -120,9 +120,29 @@ const settleExample = inParallel({
 });
 ```
 
+## Path Ids
+
+A path's id names it in `merge`'s results, in `dependsOn` and in decisions, and it is how a resumed run finds what the path had finished. Give it one with `{ id, step }`:
+
+```ts
+import { inParallel, runCode, type ContextData } from '@noetic-tools/core';
+
+const compile = runCode<ContextData, string, string>({ id: 'compile', execute: async (source) => `compiled ${source}` });
+const sign = runCode<ContextData, string, string>({ id: 'sign', execute: async (binary) => `signed ${binary}` });
+
+const tasks = inParallel<ContextData, string, string>({
+  id: 'tasks',
+  mode: 'settle',
+  paths: [{ id: 'build', step: [compile, sign] }],
+  merge: (results) => results.map((r) => `${r.stepId}: ${r.status}`).join('\n'), // "build: fulfilled"
+});
+```
+
+The id stays the same when you rename a step or add one, so a later release still finds the finished path. (In a path that has not finished, a step that was renamed or that moved runs again.) Without an `id`, a path has its step's id, or for an array the step ids joined by ` > ` (`compile > sign`), and renaming a step or adding one makes it a new path that runs from the start. Give ids before a graph first runs: adding one to a path of a graph that is already open can make that path run again. In a [JSON workflow](/docs/framework/json-runtime#inparallel) the `id` of the path's node is its id.
+
 ## Path Dependencies
 
-When some paths need others, list the paths as an array and write the dependent ones as `{ step, dependsOn }`. Each path starts as soon as the paths it names have completed, whatever the rest are doing:
+When some paths need others, list the paths as an array and write the dependent ones as `{ step, dependsOn }`, with an [`id`](#path-ids) if you like. Each path starts as soon as the paths it names have completed, whatever the rest are doing:
 
 ```ts
 import { inParallel, runCode, type ContextData, type DependentPathInput } from '@noetic-tools/core';
@@ -156,7 +176,6 @@ const tasks = inParallel<ContextData, string, string>({
 ```
 
 - **Input.** A path with `dependsOn` takes `{ input, outputs }`: the `inParallel` input, and the outputs of the paths it names, by id. Its conversation history and state are the parent's; what its dependencies said reaches it only through `outputs`. Context layers do carry over: what a dependency merged back with `onReturn` is there when the dependent starts.
-- **Ids.** A path's id is its step's id. An array of steps used as a path has its step ids joined by ` > `.
 - **Failure.** In `settle` mode a failed path skips only the paths that depend on it, directly or through others. Those have status `skipped`, and `failedDependency` names the path that failed (behind the first listed dependency that did not complete, if there are several). In `all` mode any failure still cancels everything.
 - **Concurrency.** `concurrency` counts running paths. A path that is waiting takes no place.
 - **Checks.** A cycle, a self-reference, an unknown id, a repeated path id, or `dependsOn` in a `race` throws [`INVALID_PATH_DEPENDENCY`](/docs/framework/errors#invalid_path_dependency) when the step is built.
@@ -214,8 +233,8 @@ You settle a path with the same [decision item](/docs/framework/steps/invoke-too
 - **Twice, or at once.** Decisions may arrive together, twice, from several processes, and while the turn runs, parks or is parked. The same one again changes nothing, a different one is refused with [`hold_refused`](/docs/framework/errors), and no dependent starts twice.
 - **Running again** goes on from the path's last recorded step. A `wait` in it that ran out gets its time anew, and a call that was refused asks for approval again. When the path failed because nobody knows whether a call, an agent or a command had its effect (`error.kind` ends in `_outcome_unknown`), check first: `allow` does it again, `output` completes the path if it did land. If several effects in the path are in doubt, it is held once for each. As with any step that is cut off, one that was running when its process died runs again, so make side effects idempotent.
 - **`argsHash`.** Pass the `argsHash` from `harness.pending()` to answer exactly the failure you saw: if the path has run since, the decision is refused.
-- **Results stay.** A finished path's output is kept for as long as the graph is open, whatever its size. If storage refuses it twice, the path is held instead: complete it with an `output` that fits. A `durable: false` path has no result to keep, so it runs again when the turn resumes. So does a finished path that gains its first `dependsOn` or loses its last, since its input changes, and one that finished after the first use of a [connection](/docs/framework/connections#durability) that was replaced and cannot replay.
-- **Other releases.** A path that the running flow does not have is not run, and its record is left alone, so a host on an older release does no harm to paths a newer one added. You can still see it and decide on it; a host whose flow has the path acts on the decision. While the path has something to do, the turn is due again every minute, so your routine `wake()` picks it up once such a host runs. Before a release drops a path for good, let the path finish, or `deny` it if it has not started: one that was running or ready to start keeps the turn waking every minute until the graph completes. The graph does not wait for it to complete.
+- **Results stay.** A finished path's output is kept for as long as the graph is open, whatever its size. If storage refuses it twice, or what a step in the path gave, the path is held instead: complete it with an `output` that fits, or `allow` it to run that step again (for a call with effects or an agent, `allow` it once more to confirm). A `durable: false` path has no result to keep, so it runs again when the turn resumes, as does one with a `durable: false` step that uses a named `context`. So does a finished path that gains its first `dependsOn` or loses its last, since its input changes, and one that finished after the first use of a [connection](/docs/framework/connections#durability) that was replaced and cannot replay.
+- **Other releases.** Give each path an [`id`](#path-ids), so that a renamed step does not make it a new path. A path that the running flow does not have is not run, and its record is left alone, so a host on an older release does no harm to paths a newer one added. You can still see it and decide on it; a host whose flow has the path acts on the decision. While the path has something to do, the turn is due again every minute, so your routine `wake()` picks it up once such a host runs. Before a release drops a path for good, let the path finish, or `deny` it if it has not started: one that was running or ready to start keeps the turn waking every minute until the graph completes. The graph does not wait for it to complete.
 - **Final.** `deny` cannot be undone. Once every path has ended, the graph is over and takes no more decisions.
 - **Outputs you give** are not checked against the type of the path's step.
 - **Its own thread.** A graph that stays open keeps its turn open, and a default (`next-turn`) message to that thread waits for the turn to end. Give a long-lived graph a thread of its own.
@@ -255,7 +274,7 @@ The path is held, and its dependents are blocked by it. Whoever finishes the wor
 
 | Property | Type | Description |
 | --- | --- | --- |
-| `stepId` | `string` | The id of the step that produced this result |
+| `stepId` | `string` | The [id of the path](#path-ids) that produced this result |
 | `status` | `'fulfilled' \| 'rejected' \| 'skipped'` | Whether the step succeeded, failed, or never ran because a path it [depends on](#path-dependencies) failed or it was [withdrawn](#open-graphs) |
 | `value` | `O \| undefined` | The output value (present when fulfilled) |
 | `error` | `NoeticError \| undefined` | The error (present when rejected) |
@@ -275,7 +294,7 @@ import type { InParallelOpts, MergeFn } from '@noetic-tools/core';
 | --- | --- | --- | --- |
 | `id` | `string` | Yes | Unique step identifier |
 | `mode` | `'race' \| 'all' \| 'settle'` | Yes | Execution mode |
-| `paths` | `Step<TContext, I, O>[] \| ((input: I, ctx: Context<TContext>) => Step<TContext, I, O>[])` | Yes | The steps to run, or a function returning them. In `all` and `settle`, an array may also hold [`{ step, dependsOn }`](#path-dependencies) entries |
+| `paths` | `Step<TContext, I, O>[] \| ((input: I, ctx: Context<TContext>) => Step<TContext, I, O>[])` | Yes | The steps to run, or a function returning them. Either may hold [`{ id, step }`](#path-ids) entries. In `all` and `settle`, an array may also hold [`{ step, dependsOn }`](#path-dependencies) entries |
 | `concurrency` | `number` | No | Max parallel executions |
 
 ### Mode-Specific Options

@@ -312,15 +312,15 @@ inParallel has three mode variants, each a separate interface.
 
 `StepSequence<TContext, I, O>`
 
-What an array of steps becomes. An array of steps runs in sequence, each step's output the next one's input, wherever these take a step: `harness.run` and `ctx.harness.run`, `harness.detachedSpawn` and `ctx.harness.detachedSpawn`, `agentGraph`, `spawn` and `withContext` children, `schedule` bodies, `inParallel` paths, a `conditional` route's pick, and `when`/`otherwise` clauses. There is no `step.sequence`; write the array.
+What an array of steps becomes, and what an `inParallel` path with [an id of its own](/docs/framework/operators/in-parallel#path-ids) runs as. An array of steps runs in sequence, each step's output the next one's input, wherever these take a step: `harness.run` and `ctx.harness.run`, `harness.detachedSpawn` and `ctx.harness.detachedSpawn`, `agentGraph`, `spawn` and `withContext` children, `schedule` bodies, `inParallel` paths, a `conditional` route's pick, and `when`/`otherwise` clauses. There is no `step.sequence`; write the array.
 
 A `loop`'s `steps`, a wait's `around` and a verify's `act` take a list of single steps and run it in sequence themselves, without a `sequence` step. `decide`/`routeSwitch` cases (and `uncertain`/`default`) and a loop's `until` decide step take a single step only.
 
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `kind` | `'sequence'` | yes | Discriminant |
-| `id` | `string` | yes | The children's ids joined with ` > ` |
-| `steps` | `ReadonlyArray<Step<TContext, I, O>>` | yes | The steps, in order; at least two |
+| `id` | `string` | yes | The children's ids joined with ` > `, or the `inParallel` path's own id |
+| `steps` | `ReadonlyArray<Step<TContext, I, O>>` | yes | The steps, in order; at least two, or one in an `inParallel` path with an id |
 
 An empty array throws [`EMPTY_STEP_ARRAY`](/docs/framework/errors#empty_step_array); a one-element array is its element. An element that is not a step (a nested array, `null`, an object without a step `kind` and string `id`) throws [`INVALID_STEP_IN_ARRAY`](/docs/framework/errors#invalid_step_in_array): nested arrays are rejected, not flattened. The sequence keeps a frozen copy of the array, so changing the array after building changes nothing.
 
@@ -362,11 +362,20 @@ A step that runs a body step on a fixed-interval schedule, optionally woken soon
 
 | Field | Type | Description |
 |---|---|---|
-| `stepId` | `string` | Step that produced this result |
+| `stepId` | `string` | Id of the path that produced this result |
 | `status` | `'fulfilled' \| 'rejected' \| 'skipped'` | Outcome. `skipped`: a path it depends on failed, or it was [withdrawn](/docs/framework/operators/in-parallel#open-graphs) |
 | `value` | `O` | Present if fulfilled |
 | `error` | `NoeticError` | Present if rejected |
 | `failedDependency` | `string` | The id of the failed or withdrawn path behind a skip. Absent on a path that was itself withdrawn |
+
+### NamedPath
+
+`NamedPath<TContext, I, O>` is an entry of `inParallel()`'s `paths` that gives the path an id of its own. See [Path Ids](/docs/framework/operators/in-parallel#path-ids).
+
+| Field | Type | Description |
+|---|---|---|
+| `id` | `string` | The path's id |
+| `step` | `Step<TContext, I, O>` or an array of steps | The path |
 
 ### DependentPath
 
@@ -374,6 +383,7 @@ A step that runs a body step on a fixed-interval schedule, optionally woken soon
 
 | Field | Type | Description |
 |---|---|---|
+| `id` | `string \| undefined` | The path's id. Defaults to its step's, or its step ids joined by ` > ` |
 | `step` | `Step<TContext, DependentPathInput<I, O>, O>` or an array of steps | The path |
 | `dependsOn` | `ReadonlyArray<string>` | Ids of the paths that must complete first |
 
