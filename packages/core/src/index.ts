@@ -947,6 +947,7 @@ export type {
   AcpTransportFactory,
   AcpTransportOptions,
   AcpTurnResult,
+  AcpTurnSteer,
   AcpUsage,
   AcpUsageUpdate,
   AcpWhenHostExits,

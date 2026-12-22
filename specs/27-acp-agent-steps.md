@@ -173,7 +173,7 @@ other outcome. Content the agent did not advertise is refused with
 
 **A turn no prompt asked for.** Every request carries
 `_meta.steering.idleBehavior: 'promptRequired'`, which asks the agent not to
-start a turn when none is running. An agent that ignores it (codex-acp) starts
+start a turn when none is running. An agent that ignores it (codex-acp 2.2.2) starts
 one and answers `startedNewTurn` when the turn ended as the message arrived.
 That turn has no `session/prompt` to collect it or to say when it ends, so:
 
@@ -203,6 +203,11 @@ That turn has no `session/prompt` to collect it or to say when it ends, so:
 
 A steer takes the session for the host that sends it, as a prompt does, so that
 host follows a turn it starts even when the keeper had no turn to hand over.
+
+`prompt()` and `resumeTurn()` take `onStart`, called once the turn is the one
+running on the session, with a `steer` (`AcpTurnSteer`) for that turn and no
+other: after it, or when `resumeTurn()` collects a turn already over, it sends
+nothing new. `AcpSession.steer()` reaches whichever turn runs.
 
 **A host that dies before the answer.** `steer({ content, steerId })` names the
 message, under `_meta['noetic/steer-id']`, and the keeper keeps the agent's last
@@ -873,6 +878,43 @@ args, env, spawn: agent.spawn })`: `AcpAgent.spawn` — `spawnOn(adapter)` for a
 preset — starts it there and carries its stdio back to noetic. Because nothing
 reaches the agent's own MCP client, an agent whose adapter drops a
 `session/new` server list — pi-acp does — still gets the tools.
+
+### Messages for a running step
+
+A steer (`08-runtime` § Steers) that arrives while an ACP step runs on the
+session's own context goes to the agent at once, through the turn's own
+`steer`. The host calls `execute()` as it does for any thread, and never
+handles whether the message was taken:
+
+- **Taken.** The message leaves the thread's queue, joins the conversation
+  through the `onItemAppend` pipeline, and is announced with `inbox_injected`
+  (no `round`: the agent's rounds are its own). The step's result covers it.
+- **Not taken**, whatever the reason: the agent cannot be steered, the turn ended
+  first, the agent failed on it, or the message holds more than text. It stays
+  queued with those behind it, keeping their order, and runs as the thread's
+  next turn. When the agent was asked, or the message was not text, the step
+  says so with `steer_not_taken` (`{ messageId, error? }`). A later step of the
+  same turn, or its next attempt, may still take it (`inbox_injected`).
+
+The layers' `onSteer` hooks see it at the `before_round` point first, with no
+pending calls; a deferred steer is offered again when the queue next changes, and a
+`recall` it asks for has nothing to run again until the next prompt. The step
+does not end while a steer is unanswered, unless its turn is aborted. An agent
+run by a model's tool call (`acpAgentTool`), or inside another ACP step, takes no
+steers, and neither does a model called inside an ACP step, whether or not the
+step's own agent can be steered: they are for the step the session is on, until its
+last tool call is over. A retry in a named context starts without the failed
+attempt's conversation, so the steers that attempt took are queued again for it.
+
+**A host that dies.** On a durable thread `execute()` resolves once the message is
+stored, the agent is given it only then, and it is dropped by the write that ends its turn, so it is there for the turn's next
+host. That host offers it again under the message's id (`steerId`), once the turn
+it collects is running or over, and the keeper answers for the first sending
+(§ Steering a running turn): a message the agent took is not sent again. One a
+finished step took is not either: the step's record names it (`steers`), also when
+the step ran in a spawn whose conversation does not come back. Only where nobody can
+say (the agent failed on it, or the keeper is gone too) can the agent be given a message
+twice, never losing it instead.
 
 ### Prompt content
 

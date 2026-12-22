@@ -2,8 +2,8 @@
  * Child-process fixture: an ACP agent for the keeper tests. On a prompt it
  * says "one ", then — by the prompt's text — asks permission (`ask`) or
  * waits a moment (`slow`), and says "two" before it ends the turn. On
- * `steer` it waits to be steered, and says what it was steered with. On `hold`
- * it works until it is cancelled.
+ * `steer` it waits to be steered, says what it was steered with, and with
+ * `confirm` then asks permission. On `hold` it works until it is cancelled.
  */
 
 import { appendFileSync } from 'node:fs';
@@ -27,6 +27,39 @@ function say(conn: AgentSideConnection, sessionId: string, text: string): Promis
       },
     },
   });
+}
+
+/** Asks permission, and says "two" once allowed. */
+async function ask(conn: AgentSideConnection, sessionId: string): Promise<void> {
+  const answer = await conn.requestPermission({
+    sessionId,
+    toolCall: {
+      toolCallId: 'call-1',
+      title: 'Write the file',
+      kind: 'edit',
+    },
+    options: [
+      {
+        optionId: 'allow',
+        name: 'Allow',
+        kind: 'allow_once',
+      },
+      {
+        optionId: 'deny',
+        name: 'Deny',
+        kind: 'reject_once',
+      },
+    ],
+  });
+  const allowed = answer.outcome.outcome === 'selected' && answer.outcome.optionId === 'allow';
+  await say(conn, sessionId, allowed ? 'two' : 'denied');
+}
+
+/** Tests that must know what reached the agent list it here. */
+function log(line: string): void {
+  if (process.env.KEEPER_AGENT_LOG) {
+    appendFileSync(process.env.KEEPER_AGENT_LOG, `${line}\n`);
+  }
 }
 
 /** Set while a turn waits to be steered: takes the text it is steered with. */
@@ -78,6 +111,7 @@ new AgentSideConnection(
       return {};
     },
     async extMethod(_method, params) {
+      log(`steer ${textOf(params.prompt)}`);
       const take = steered;
       if (!take) {
         return {
@@ -93,6 +127,7 @@ new AgentSideConnection(
     },
     async prompt(params) {
       const text = textOf(params.prompt);
+      log('prompt');
       await say(conn, params.sessionId, 'one ');
       if (text.includes('hold')) {
         await new Promise<void>((resolve) => {
@@ -103,29 +138,7 @@ new AgentSideConnection(
         };
       }
       if (text.includes('ask')) {
-        const answer = await conn.requestPermission({
-          sessionId: params.sessionId,
-          toolCall: {
-            toolCallId: 'call-1',
-            title: 'Write the file',
-            kind: 'edit',
-          },
-          options: [
-            {
-              optionId: 'allow',
-              name: 'Allow',
-              kind: 'allow_once',
-            },
-            {
-              optionId: 'deny',
-              name: 'Deny',
-              kind: 'reject_once',
-            },
-          ],
-        });
-        const allowed =
-          answer.outcome.outcome === 'selected' && answer.outcome.optionId === 'allow';
-        await say(conn, params.sessionId, allowed ? 'two' : 'denied');
+        await ask(conn, params.sessionId);
       }
       if (text.includes('slow')) {
         await new Promise((resolve) => setTimeout(resolve, 600));
@@ -136,6 +149,9 @@ new AgentSideConnection(
           steered = resolve;
         });
         await say(conn, params.sessionId, taken);
+        if (text.includes('confirm')) {
+          await ask(conn, params.sessionId);
+        }
       }
       return {
         stopReason: 'end_turn',

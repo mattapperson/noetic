@@ -14,12 +14,12 @@ import { extractUsage, toolsOnWire } from '../adapters/openrouter';
 import type { EventSink } from '../runtime/broadcaster-utils';
 import { emitFrameworkEvent } from '../runtime/broadcaster-utils';
 import type { drainsOf } from '../runtime/drain';
+import type { SteerInbox } from '../runtime/steer-inbox';
 import type { CallSpanCollector } from './call-span-collector';
 import type { CallSpend } from './call-spend';
 import type { buildTextFormat, prepareModelRequest } from './model-request';
 import type { openRoundJournal } from './model-rounds';
 import type { Dispatch, Spend } from './spend';
-import type { SteerInbox } from './steer-inbox';
 
 //#region Dispatch types
 

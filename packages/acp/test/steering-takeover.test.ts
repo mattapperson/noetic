@@ -10,6 +10,7 @@ import type {
   AcpAgentConnection,
   AcpSession,
   AcpSessionNotification,
+  AcpSteerResult,
   AcpTransport,
 } from '@noetic-tools/types';
 import { openAcpConnection } from '../src/connection';
@@ -556,4 +557,60 @@ describe('a steer with an id, sent again by the next host', () => {
       taken: false,
     });
   });
+});
+
+test('a collected turn that was already over is sent nothing new', async () => {
+  const agent = await abandonedSteer({}, 'm1');
+  agent.answer('injected');
+  agent.finishFirst();
+  await Bun.sleep(20);
+  const { session } = await takeOver(agent);
+  assert(session.resumeTurn);
+  const asked: Promise<AcpSteerResult>[] = [];
+  await session.resumeTurn({
+    onStart: (steer) => {
+      for (const steerId of [
+        'm1',
+        'm2',
+      ]) {
+        asked.push(
+          steer({
+            ...CONTENT,
+            steerId,
+          }),
+        );
+      }
+    },
+  });
+  expect(await Promise.all(asked)).toEqual([
+    {
+      taken: true,
+    },
+    {
+      taken: false,
+    },
+  ]);
+  expect(agent.received).toEqual([
+    'prompt',
+    'steer',
+  ]);
+});
+
+test('a session with no turn to collect hands out no steer', async () => {
+  const agent = keptAgent();
+  const first = await agent.attach(false);
+  await first.connection.newSession({
+    cwd: '/',
+  });
+  first.die();
+  const { session } = await takeOver(agent);
+  assert(session.resumeTurn);
+  let isStarted = false;
+  const result = await session.resumeTurn({
+    onStart: () => {
+      isStarted = true;
+    },
+  });
+  expect(result).toBeUndefined();
+  expect(isStarted).toBe(false);
 });

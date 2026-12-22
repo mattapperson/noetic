@@ -8,7 +8,7 @@ import { describe, expect, test } from 'bun:test';
 import assert from 'node:assert';
 import type * as acp from '@agentclientprotocol/sdk';
 import { RequestError } from '@agentclientprotocol/sdk';
-import type { AcpSession, AcpSteerResult } from '@noetic-tools/types';
+import type { AcpSession, AcpSteerResult, AcpTurnSteer } from '@noetic-tools/types';
 import { isAcpCapabilityError, isAcpConnectError } from '@noetic-tools/types';
 import type { SteeringTimings } from '../src/steering';
 import { SessionSteering } from '../src/steering';
@@ -626,4 +626,45 @@ describe('a started turn that does not stop', () => {
     expect(Date.now() - began).toBeGreaterThanOrEqual(50);
     expect(steering.isClear).toBe(true);
   });
+});
+
+test("a turn's own steer never reaches the turn after it", async () => {
+  const { rig, session, started, finish } = await steerableRig({
+    onSteer: async () => ({
+      outcome: 'injected',
+    }),
+  });
+  const own: AcpTurnSteer[] = [];
+  const first = session.prompt({
+    content: text('go'),
+    onStart: (steer) => own.push(steer),
+  });
+  const next = Promise.withResolvers<AcpTurnSteer>();
+  const second = session.prompt({
+    content: text('next'),
+    onStart: next.resolve,
+  });
+  await started;
+  const [ownSteer] = own;
+  assert(ownSteer);
+  expect(
+    await ownSteer({
+      content: text('left'),
+    }),
+  ).toEqual(TAKEN);
+
+  finish();
+  await first;
+  const steerNext = await next.promise;
+  const late = ownSteer({
+    content: text('late'),
+  });
+  const mine = steerNext({
+    content: text('mine'),
+  });
+  expect(await late).toEqual(NOT_TAKEN);
+  await mine;
+  await second;
+  expect(JSON.stringify(rig.calls.steer)).not.toContain('late');
+  await rig.close();
 });

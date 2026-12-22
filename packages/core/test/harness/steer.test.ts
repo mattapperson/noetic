@@ -26,10 +26,10 @@ import { frameworkCast, SteerAction, SteerPoint } from '@noetic-tools/types';
 import { z } from 'zod';
 import { tool } from '../../src/builders/tool-builder';
 import { AgentHarness } from '../../src/harness/agent-harness';
-import { bindSessionQueue, openSteerInbox, SteerInbox } from '../../src/harness/steer-inbox';
 import { createInMemoryStorage } from '../../src/runtime/in-memory-storage';
 import type { QueuedMessage, SessionCtxExtension } from '../../src/runtime/message-queue';
 import { MessageQueue } from '../../src/runtime/message-queue';
+import { bindSessionQueue, openSteerInbox, SteerInbox } from '../../src/runtime/steer-inbox';
 import { makeMessage } from '../_helpers';
 
 //#region Fakes
