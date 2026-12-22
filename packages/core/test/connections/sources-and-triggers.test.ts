@@ -452,6 +452,28 @@ describe('cron()', () => {
     await connection.release();
   });
 
+  test('waits for a tick further off than one timer reaches', async () => {
+    // The first of the month three months on: always more than 24.8 days away.
+    const month = ((new Date().getMonth() + 3) % 12) + 1;
+    const [connection] = await cron(`0 0 1 ${month} *`).connect({
+      name: 'quarter',
+      signal: new AbortController().signal,
+      artifacts: createInMemoryArtifactStore(),
+    });
+    assert(connection);
+    const stream = connection.listen({
+      event: 'tick',
+      cursor: null,
+      signal: new AbortController().signal,
+    });
+    const first = await Promise.race([
+      take(stream, 1),
+      sleep(30).then(() => 'no tick'),
+    ]);
+    expect(first).toBe('no tick');
+    await connection.release();
+  });
+
   test('delivers every tick missed since the cursor, each once', async () => {
     const source = cron('* * * * *');
     const [connection] = await source.connect({

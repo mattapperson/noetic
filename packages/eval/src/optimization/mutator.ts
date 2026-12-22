@@ -108,19 +108,34 @@ function cloneAndReplace(step: Step, candidate: Candidate, prefix: string): Step
       const children = cloneOptimizableChildren(step._optimizable, candidate, path);
       // A conditional whose route closes over its children (routeSwitch) must be
       // rebuilt, or the route keeps running the unmutated originals.
+      // The hydrator sets options on the built step, which the rebuilt one lacks.
       if (step._rebuild && children) {
-        return step._rebuild(children);
+        const { route, _optimizable, _rebuild } = step._rebuild(children);
+        return {
+          ...step,
+          route,
+          _optimizable,
+          _rebuild,
+        };
       }
       return {
         ...step,
         _optimizable: children,
       };
     }
-    case 'inParallel':
+    case 'inParallel': {
+      const children = cloneOptimizableChildren(step._optimizable, candidate, path);
       return {
         ...step,
-        _optimizable: cloneOptimizableChildren(step._optimizable, candidate, path),
+        _optimizable: children,
+        // A fixed list of paths is what runs, so the new steps take its place.
+        ...(step._fixedPaths && children
+          ? {
+              paths: () => children,
+            }
+          : {}),
       };
+    }
     case 'extract':
     case 'runCode':
       return {

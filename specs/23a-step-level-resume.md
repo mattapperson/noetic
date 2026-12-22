@@ -61,15 +61,15 @@ Sequence numbers are reserved synchronously, before the append's `await`. Concur
 
 Paths form a tree: each lane holds the counters for the steps dispatched beneath it and builds its path string only when something reads it — a ledger key, a checkpoint baseline, a child context's prefix. A run without a ledger never builds one, so deep recursion stays linear in depth. When a step settles, the counters beneath it are dropped, since nothing dispatches under a finished path again; its own counter, held by its parent, stays for the next dispatch of the same step id. A baseline lists every counter live when it is taken, in the flat `<parent path>/<step id>` form.
 
-**Every dispatch runs on its own lane.** `ContextImpl.enterStep` returns a *lane*: a view of the context that shares everything (state, item log, usage, abort, ledger) except its execution path and the record of items appended through it. `execute()` hands the lane to the step, so whatever the step dispatches — through the interpreter or by calling `harness.run(child, input, ctx)` on the context it was given — hangs under that step's path. Concurrent dispatches on one context therefore cannot interleave each other's paths, and the in-flight frontier is a set of frames, so frames may settle in any order. `inParallel` and `spawn` children get their own `ContextImpl`, prefixed with the dispatching lane's path plus `[i]`.
+**Every dispatch runs on its own lane.** `ContextImpl.enterStep` returns a *lane*: a view of the context that shares everything (state, item log, usage, abort, ledger) except its execution path and the record of items appended through it. `execute()` hands the lane to the step, so whatever the step dispatches — through the interpreter or by calling `harness.run(child, input, ctx)` on the context it was given — hangs under that step's path. Concurrent dispatches on one context therefore cannot interleave each other's paths, and the in-flight frontier is a set of frames, so frames may settle in any order. `inParallel` and `spawn` children get their own `ContextImpl`, prefixed with the dispatching lane's path plus a segment in brackets.
 
 **Determinism.** A path depends only on the parent's path, the step id, and the dispatch ordinal, never on settle order:
 
-- `inParallel` paths take their `[i]` from the `paths` array index at dispatch.
+- An `inParallel` path's segment is `[<index>]`, its index in the `paths` array at dispatch. When any path declares `dependsOn`, every path's segment is `[<path id>]` instead: ids are then unique, and a path is found again whatever order the paths are listed in. `%`, `/`, `[` and `]` in an id are percent-encoded.
 - Concurrent calls with different step ids under one parent always get distinct, stable paths (`/left#0`, `/right#0`).
 - Concurrent calls with the same step id under one parent are numbered in dispatch order (`/worker#0`, `/worker#1`). That is stable across a resume only when dispatch order is; when it is not, give the step a `replayKey`.
 
-**A failed dispatch gives its ordinal back.** A resumed run never sees a failed attempt — nothing records a failure — so if a retry took the next ordinal, every later dispatch would sit one position past where the resume looks for it. When a step throws, its lane returns the ordinal (and drops the counters beneath it) as long as no later dispatch of the same key has taken the next one. A retry then runs at the failed attempt's path.
+**A failed dispatch gives its ordinal back.** A resumed run never sees a failed attempt — only a `settle` path's failure is recorded, under a key of its own (§ Failed parallel paths) — so if a retry took the next ordinal, every later dispatch would sit one position past where the resume looks for it. When a step throws, its lane returns the ordinal (and drops the counters beneath it) as long as no later dispatch of the same key has taken the next one. A retry then runs at the failed attempt's path.
 
 ### The input hash
 
@@ -107,6 +107,16 @@ JSON workflow nodes accept the same `execution` setting. The hydrator turns the 
 3. If recorded items no longer parse through the context's item schemas, the step runs fresh rather than half-replaying its history.
 
 **Replay happens at the coarsest completed granularity.** A composite step is an ordinary step — the hydrator builds `sequence` as a `runCode` — so a parent that finished records its whole subtree's output and items, and a resumed run replays the parent without descending. Divergence detection therefore catches a changed step *at* a recorded path, not a changed step *beneath* one: a host that edited a workflow clears rather than resumes (`harness.clearCheckpoint`).
+
+### Failed parallel paths
+
+A `settle` step takes a path's failure as its result. If the turn parks or its process ends before the step completes, running the failed path once more could repeat its side effects and give the step a different answer. So the failure is recorded when it happens, at `<path>/!rejected` with kind `inParallel:rejected` and the hash of the path's input. A resumed run that takes the entry fails the path with the recorded error, without running it, and skips the paths that depend on it as before.
+
+- The recorded error keeps its `NoeticError` kind and fields. An `Error` inside it comes back with its name, message and cause.
+- Like any entry, the record carries the connections and lasting effects of the steps beneath the path, so a replaced connection discards it (`35-connections` § Durability).
+- Not recorded: a cancelled path, an error that ends the turn, a path of an aborted turn, a path cut off by `harness.close()` (next point), a step marked `durable: false`, and an error that holds a live object, such as `model_parse_error`. Such a path runs again.
+- `harness.close()` ends the event stream a wait listens on, and may cut off a call in flight. A path that loses a connection to it has no result, so the `settle` step does not merge: it stops the turn, as mode `all` does, and a resumed run runs the path again. Long operations and ACP sessions on sibling paths are left running for that run to pick up; a run no later process continues, one without a ledger or a recipient invocation (§ Durable recipient invocations), cancels them.
+- When the `settle` step itself fails, because its merge function throws or a failed sibling of the step cancels it, its records are dropped, so a retry runs every failed path again. They are kept when the whole run was aborted (which is also how a turn parks), when an error ended the turn, and when the step completed without being recorded.
 
 ### What must not be memoized
 
@@ -274,6 +284,7 @@ The ledger lives under its own keys, outside `CheckpointSnapshot`. The baseline 
 - Model loop: a round cut mid-stream resumes from the function calls it finished without asking that round again, and sends the model the input an uninterrupted run would; a cut answer ends the loop; a cut with nothing to go on from is asked again; a rejected round, retried or given up on, leaves no cut record; a retry after the step fails past the loop asks the final round again; each round the loop goes on from emits `model_round_recorded` once its record lands.
 - Model loop: a round rejected and asked again counts in the response; its bill survives a resume in the next round's record; a failed step charges every round it paid for, a round whose record did not land included, and a retry in place counts each recorded round once.
 - Sessions: a new harness continues a thread with its history; a re-delivered cut-off turn resumes on its execution; a different message after a cut-off turn starts fresh.
+- Path dependencies: completed paths replay by id, in any order; a failed `settle` path stays failed and its dependents stay skipped; a `settle` step whose merge threw runs its failed paths again.
 - Static inParallel: 5 paths, crash with 3 complete; resume replays 3, dispatches 2.
 - Divergence: an entry at a path whose `stepId` changed is discarded with its subtree.
 - Concurrent ordinal stability: concurrent `execute()` calls on one context get the same paths whichever settles first, and a resume replays both.

@@ -219,6 +219,12 @@ A `durable: false` step's channel sends run again on resume. The checkpoint alre
 
 `schedule` steps are never recorded, whatever `durable` says. A `replayKey` that throws costs that dispatch its durability, not its run: the step executes unrecorded and a warning is logged. If a different step id or kind shows up under a recorded `key:`, it runs fresh and only that entry is discarded.
 
+#### Parallel paths
+
+An [`inParallel`](/docs/framework/operators/in-parallel) path is found again by its index in `paths`. When any path has [dependencies](/docs/framework/operators/in-parallel#path-dependencies), every path is found by its id instead, so reordering them does not lose finished work.
+
+In `settle` mode a path that failed stays failed when the turn resumes: its error is on record, so the path and its side effects do not run again, and the paths that need it are skipped as before. If the `inParallel` itself fails, because `merge` threw for example, that record is dropped and a retry runs the failed paths again. A failed path in `all` mode always runs again.
+
 ### Retention
 
 Sharding bounds the cost of one append, not the total, so retention is bounded on two axes:
@@ -403,6 +409,7 @@ const stop = harness.onWakeTimeChange((at) => setMyAlarm(at)); // told whenever 
 ```
 
 - **What parks.** Only a `wait` on an event the connection can replay from a cursor (`replay: 'durable'` in its manifest), such as a [source](/docs/framework/connections#sources) with a `start`. A turn with a model call, a tool or user code still running stays live, as does a wait on an event that cannot be replayed.
+- **How long a wait may last.** As long as its `timeoutMs`: days or weeks are fine. Every wait needs one.
 - **What a woken turn does.** It replays its ledger, so finished model calls are not made again, and listens from the recorded cursor until the original deadline. With nothing to receive it parks again; past the deadline the wait fails as it would have live.
 - **Who wakes it.** The harness that parked it, by default: it keeps a timer for the deadline and a listener for the event, and resumes the turn when either fires. A long-lived process only calls `wake()` once at boot, which also picks up the parked turns an earlier process left. Where no process lives between requests, set `park: { autoWake: false }` and call `wake()` from an alarm you set in `onWakeTimeChange()`, and `wake({ threadId })` when an event arrives. A parking turn waits for that listener before it answers, and fails its response if the listener throws, so a turn never looks parked with no alarm behind it. The listener does not turn the harness's own timer off; that is still `autoWake`.
 - **A watcher cannot run your `filter`.** It wakes on any event of the awaited type; a turn whose filter turns the event down parks again. Each event wakes it at most once.

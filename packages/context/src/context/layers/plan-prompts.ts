@@ -292,7 +292,7 @@ const KIND_ENTRIES: Array<{
   {
     kind: 'inParallel',
     group: 'structure',
-    line: '`inParallel` — `paths` run at once (or `each` over a runtime array); `mode` is `all`, `race` or `settle`, and `merge` says how the outputs of an `all` come back together',
+    line: '`inParallel` — `paths` run at once (or `each` over a runtime array); `mode` is `all`, `race` or `settle`, and `merge` says how the outputs come back together. A path that needs others lists their ids in `dependsOn` and starts once they complete, on `{ input, outputs }`; in `settle`, a failed path only skips the paths that need it, and merge `results` gives every status',
   },
   {
     kind: 'conditional',

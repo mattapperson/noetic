@@ -36,8 +36,14 @@ export class SettleOrderGate {
   private pos = 0;
   private broken = false;
   private readonly waiters = new Map<number, () => void>();
+  private readonly blocked = new Map<number, () => void>();
 
   constructor(private readonly order: readonly number[]) {}
+
+  /** Calls `callback` if path `index` has to wait here for another path. */
+  onBlocked(index: number, callback: () => void): void {
+    this.blocked.set(index, callback);
+  }
 
   async waitForTurn(index: number): Promise<void> {
     if (this.broken) {
@@ -49,6 +55,7 @@ export class SettleOrderGate {
     }
     await new Promise<void>((resolve) => {
       this.waiters.set(index, resolve);
+      this.blocked.get(index)?.();
     });
   }
 
@@ -112,8 +119,12 @@ export function openParallelCassette(params: {
   concurrency: number;
   paths: readonly Step<unknown, unknown, unknown>[];
   childContexts: readonly ContextImpl[];
+  /** Per path, the indices of the paths it depends on, when any path declares some. */
+  dependsOn: ReadonlyArray<ReadonlyArray<number> | undefined> | undefined;
+  /** Whether the path at one execution-path segment runs after the one at another. */
+  waitsFor: (segment: string, on: string) => boolean;
 }): ParallelCassetteController | undefined {
-  const { ctx, stepId, mode, concurrency, paths, childContexts } = params;
+  const { ctx, stepId, mode, concurrency, paths, childContexts, dependsOn } = params;
   const turn = cassetteTurnOf(ctx);
   if (!turn || cassetteCollectorOf(ctx)) {
     return undefined;
@@ -125,6 +136,9 @@ export function openParallelCassette(params: {
     mode,
     concurrency,
     pathIds: paths.map((p) => p.id),
+    ...(dependsOn && {
+      dependsOn: dependsOn.map((dependencies) => dependencies ?? null),
+    }),
   });
 
   const lookup = turn.lookup({
@@ -168,7 +182,7 @@ export function openParallelCassette(params: {
   }
 
   const gate = recorded ? new SettleOrderGate(recorded.settleOrder) : undefined;
-  turn.registerActiveParallel(stepPath);
+  turn.registerActiveParallel(stepPath, params.waitsFor);
   const settleOrder: number[] = [];
   const rejectOrder: number[] = [];
   const outcomes: ParallelLegOutcome[] = new Array<ParallelLegOutcome>(paths.length).fill(

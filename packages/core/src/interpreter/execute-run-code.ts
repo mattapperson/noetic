@@ -8,7 +8,7 @@ import { ContextImpl } from '../runtime/context-impl';
 import { commandLaunchers } from '../util/workflow-command';
 import type { Context, RetryPolicy, StepRunCode } from './action-types';
 import { emitStepEvent, runToReturn } from './emit-items';
-import { turnEndingIn } from './turn-ending';
+import { runStopIn } from './turn-ending';
 
 export async function executeRunCode<TContext, I, O>(
   step: StepRunCode<TContext, I, O>,
@@ -81,7 +81,7 @@ export async function retryStep<TContext, O>({
       }
       // These end the turn, not the step: a retry could not help, and wrapping
       // them would hide from the harness why the turn stopped.
-      const ending = turnEndingIn(e);
+      const ending = runStopIn(e, frameworkCast<Context>(ctx));
       if (ending) {
         throw ending;
       }

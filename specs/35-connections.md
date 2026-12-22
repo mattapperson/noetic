@@ -333,7 +333,7 @@ when the scope ends:
 | `fresh` | One connection per |
 |---|---|
 | `'run'` | Run: every step in the run shares it. |
-| `'path'` | Parallel path: each `inParallel` path gets its own. |
+| `'path'` | Parallel path: each `inParallel` path gets its own, given back as that path ends, so a path that depends on it can use the pool's only connection. In `race` mode they are given back together, once the race is over. |
 
 `from` names the pool (default: the handle's name); `setup` is passed to the
 pool's provider — a start URL, a stored session, a viewport, a device model —
@@ -1206,7 +1206,9 @@ where nobody can be asked does the call fail with `connection_input_required`.
 pending entry is marked so, and any instance of the same surface picks it up:
 it listens again from the recorded cursor until the recorded deadline. This is
 what lets a parked turn (`23-durable-execution` § Parked turns) resume in
-another process, where every connection is a new instance. A wait on a `live`
+another process, where every connection is a new instance. Its recorded result
+stands on the same grounds, so a run that has finished one such wait and resumes
+in another process replays it, as long as the connection's surface is the same. A wait on a `live`
 event follows the rule for a replaced connection below. An interrupted
 live-only wait without a saved event that passes its filter reports
 `connection_outcome_unknown`.

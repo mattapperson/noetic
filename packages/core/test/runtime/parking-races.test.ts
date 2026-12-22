@@ -790,6 +790,8 @@ describe('abort() on a thread whose turn is parked', () => {
         mailbox,
         storage: disk,
         m: model('remote'),
+        // The replies are there already: the turns answer rather than park before one is read.
+        graceMs: 1e3,
       });
       mailbox.push('answer');
       expect(await second.wake(THREAD)).toEqual([

@@ -746,6 +746,8 @@ export type {
   CustomStreamingItem,
   DeclaredItems,
   DeepReadonly,
+  DependentPath,
+  DependentPathInput,
   DocumentCustomItems,
   EmitHook,
   EmitHookResult,

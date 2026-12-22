@@ -48,6 +48,7 @@ import { REPLAY_KEY_PREFIX } from '../runtime/durable/step-ledger';
 import { harnessInternal } from '../util/harness-internals';
 import { allowCustomItems, appendReplayed, beginEmitItems, emitStepItems } from './emit-items';
 import { retryStep } from './execute-run-code';
+import type { RecordedCleanup } from './step-kind-dispatch';
 import { dispatchStepKind, executeLocally } from './step-kind-dispatch';
 import { isMutableContext } from './typeguards';
 import { pinAroundStep, replayAroundStep } from './wait-around';
@@ -605,7 +606,7 @@ async function runStep<TContext, I, O>(
     const hookStep = frameworkCast<Step>(step);
     const hookCtx = frameworkCast<Context>(stepCtx);
     let result: O;
-    let cleanup: ((stored: boolean) => Promise<void>) | undefined;
+    let cleanup: RecordedCleanup | undefined;
     let undo: (() => Promise<void>) | undefined;
     try {
       if (namespace !== undefined && lane) {
@@ -625,9 +626,9 @@ async function runStep<TContext, I, O>(
           onRecorded: (release) => {
             const prior = cleanup;
             cleanup = prior
-              ? async (stored) => {
-                  await prior(stored);
-                  await release(stored);
+              ? async (stored, failed) => {
+                  await prior(stored, failed);
+                  await release(stored, failed);
                 }
               : release;
           },
@@ -639,7 +640,7 @@ async function runStep<TContext, I, O>(
         lane,
         dispatch,
         async release() {
-          await cleanup?.(false);
+          await cleanup?.(false, true);
           cleanup = undefined;
         },
       });
@@ -657,7 +658,7 @@ async function runStep<TContext, I, O>(
         publishStepOutput(step, baseCtx, result);
       }
     } catch (error) {
-      await cleanup?.(false);
+      await cleanup?.(false, true);
       await undo?.();
       throw error;
     } finally {
@@ -701,7 +702,7 @@ async function runStep<TContext, I, O>(
       }
       throw error;
     } finally {
-      await cleanup?.(stored);
+      await cleanup?.(stored, false);
     }
     if (namespace !== undefined) {
       assertNamedRunning(lane);

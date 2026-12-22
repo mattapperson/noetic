@@ -32,6 +32,7 @@ import type {
 } from '@noetic-tools/types';
 import { WAIT_BUFFER_LIMIT } from '@noetic-tools/types';
 import { z } from 'zod';
+import { startLongTimer } from '../util/long-timer';
 import { nextCronRun, parseCronSchedule } from './cron-schedule';
 import { invalidConnectionError } from './errors';
 import type { Listener } from './in-memory-connection';
@@ -90,18 +91,18 @@ function sleep(ms: number, signal: AbortSignal): Promise<boolean> {
       resolve(false);
       return;
     }
-    const timer = setTimeout(
+    const cancel = startLongTimer(
+      ms,
       () => {
         signal.removeEventListener('abort', onAbort);
         resolve(true);
       },
-      Math.max(0, ms),
+      {
+        unref: true,
+      },
     );
-    if (typeof timer === 'object' && timer !== null && 'unref' in timer) {
-      timer.unref();
-    }
     const onAbort = (): void => {
-      clearTimeout(timer);
+      cancel();
       resolve(false);
     };
     signal.addEventListener('abort', onAbort, {

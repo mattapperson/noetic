@@ -48,10 +48,12 @@ No user instrumentation needed. Because child contexts carry their own spans, ev
 | `noetic.node.id` | string | both | `spawn`: the spawn step's id. `inParallel.path`: the path step's id |
 | `noetic.parallel.id` | string | `inParallel.path` | Id of the `inParallel` step |
 | `noetic.parallel.index` | number | `inParallel.path` | Zero-based position of the path among its siblings |
+| `noetic.parallel.depends_on` | string | `inParallel.path` | JSON array of the path ids this path waits for; only on a path that declares `dependsOn` |
+| `noetic.parallel.failed_dependency` | string | `inParallel.path` | Id of the failed path that kept this one from starting, in `settle` mode |
 | `noetic.error.kind` | string | both | `NoeticError` kind the child failed with; absent on success |
 | `error` | boolean | both | `true` when the child failed for any reason but cancellation |
 
-A cancelled child — a race loser, a sibling aborted by fail-fast, a parent abort — gets `noetic.error.kind: "cancelled"` and no `error`, since cancellation is not a fault. An `inParallel` path that never starts (queued behind the concurrency limit when fail-fast aborts it, or still queued when a race settles) has its span ended the same way when the `inParallel` settles.
+A cancelled child — a race loser, a sibling aborted by fail-fast, a parent abort — gets `noetic.error.kind: "cancelled"` and no `error`, since cancellation is not a fault. An `inParallel` path that never starts (queued behind the concurrency limit or waiting for a dependency when fail-fast aborts it, skipped because a dependency failed, or still queued when a race settles) has its span ended the same way when the `inParallel` settles.
 
 ---
 
@@ -153,7 +155,7 @@ A harness constructed without a `traceExporter` uses a `NoopExporter`, so emissi
 | `noetic.workflow.version` | number | Workflow document schema version |
 | `noetic.workflow.node_count` | number | Count of declared nodes |
 | `noetic.workflow.nodes` | string | JSON array of `{ id, kind }` for every declared node |
-| `noetic.workflow.edges` | string | JSON array of `{ from, to }` parent→child edges |
+| `noetic.workflow.edges` | string | JSON array of `{ from, to, kind? }` edges: parent→child, or `kind: 'dependency'` when the `inParallel` path `to` waits for the path `from` |
 
 ---
 

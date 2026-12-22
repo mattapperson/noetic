@@ -117,6 +117,38 @@ describe('toFlow', () => {
     expect(node(nodes, 'fan~join').chips).toContain('merge concat');
   });
 
+  it('hangs a path with dependsOn off the paths it waits for', () => {
+    const { edges } = toFlow(
+      doc({
+        kind: 'inParallel',
+        id: 'tasks',
+        mode: 'settle',
+        paths: [
+          callModel('a'),
+          callModel('c'),
+          {
+            ...callModel('d'),
+            dependsOn: [
+              'c',
+            ],
+          },
+        ],
+      }),
+    );
+
+    expect(targets(edges, 'tasks')).toEqual([
+      'a',
+      'c',
+    ]);
+    expect(sources(edges, 'd')).toEqual([
+      'c',
+    ]);
+    expect(sources(edges, 'tasks~join')).toEqual([
+      'a',
+      'd',
+    ]);
+  });
+
   it('marks a dynamic inParallel node as one path standing for many', () => {
     const { nodes, edges } = toFlow(
       doc({

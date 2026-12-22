@@ -61,5 +61,6 @@ export * from './util/content-hash';
 export * from './util/framework-cast';
 export * from './util/harness-facade';
 export * from './util/message-helpers';
+export * from './util/path-dependencies';
 export * from './util/semver';
 export * from './util/tool-presentation';

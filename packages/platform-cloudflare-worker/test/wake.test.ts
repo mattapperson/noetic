@@ -19,7 +19,7 @@ import {
   turnInstanceId,
   wakeTurn,
 } from '../src/workflow-turn';
-import type { Clock, Mailbox, Model } from './_helpers';
+import type { Clock, FakeInstance, Mailbox, Model } from './_helpers';
 import {
   DAY,
   fakeAlarm,
@@ -89,8 +89,11 @@ const turn = {
   input: 'hello',
 };
 
-async function settled(): Promise<void> {
-  await new Promise((resolve) => setTimeout(resolve, 20));
+/** Resolves once the instance sleeps in its `count`th wait, however slow the machine is. */
+async function asleep(instance: FakeInstance, count = 1): Promise<void> {
+  while (instance.waits.length < count) {
+    await new Promise((resolve) => setTimeout(resolve, 1));
+  }
 }
 
 //#endregion
@@ -208,7 +211,7 @@ for (const [name, make] of Object.entries(storages)) {
         turn,
         now: () => w.clock.t,
       }).catch(() => {});
-      await settled();
+      await asleep(instance);
       expect(instance.ran).toEqual([
         'turn-0',
       ]);
@@ -258,12 +261,12 @@ describe('a turn’s Workflow instance', () => {
       turn,
       now: () => w.clock.t,
     });
-    await settled();
+    await asleep(instance);
 
     // Woken early: the reply is not there, so the turn parks again.
     w.clock.t += 6 * HOUR;
     instance.send();
-    await settled();
+    await asleep(instance, 2);
     expect(instance.ran).toEqual([
       'turn-0',
       'turn-1',
@@ -292,7 +295,7 @@ describe('a turn’s Workflow instance', () => {
       turn,
       now: () => w.clock.t,
     });
-    await settled();
+    await asleep(instance);
 
     // Something else finished the turn first: the reply came and another Worker woke it.
     w.mailbox.push('approved');
@@ -536,7 +539,7 @@ describe('a turn another Worker still holds', () => {
       turn,
       now: () => w.clock.t,
     }).catch(() => {});
-    await settled();
+    await asleep(instance);
     await first.close();
 
     // A Worker that was resuming the turn died: its lease has time left to run.

@@ -40,6 +40,7 @@ import {
 } from '../runtime/durable/cassette-policy';
 import { isBeneath } from '../runtime/durable/parking';
 import { hashStepInput, REPLAY_KEY_PREFIX } from '../runtime/durable/step-ledger';
+import { startLongTimer } from '../util/long-timer';
 import type { PendingEntry, StepConnection } from './connection-steps';
 import {
   evaluateTarget,
@@ -278,7 +279,7 @@ function deadlineTimer(
   promise: Promise<undefined>;
   clear: () => void;
 } {
-  let timer: ReturnType<typeof setTimeout> | undefined;
+  let stopTimer: (() => void) | undefined;
   let onAbort: (() => void) | undefined;
   const promise = new Promise<undefined>((resolve) => {
     onAbort = () => {
@@ -286,7 +287,7 @@ function deadlineTimer(
       resolve(undefined);
     };
     if (remainingMs !== undefined) {
-      timer = setTimeout(onAbort, Math.max(0, remainingMs));
+      stopTimer = startLongTimer(remainingMs, onAbort);
     }
     if (signal.aborted) {
       onAbort();
@@ -298,7 +299,7 @@ function deadlineTimer(
   return {
     promise,
     clear: () => {
-      clearTimeout(timer);
+      stopTimer?.();
       if (onAbort) {
         signal.removeEventListener('abort', onAbort);
       }

@@ -621,7 +621,7 @@ export class CassetteTurnSession {
   readonly replayedConnections = new Set<string>();
   readonly replayedAcpSessions = new Set<string>();
   readonly refusedPrefixes = new Set<string>();
-  readonly activeParallels = new Set<string>();
+  readonly activeParallels = new Map<string, (segment: string, on: string) => boolean>();
   readonly pendingBlobs = new Map<string, CassetteBlobDocument>();
   readonly pendingEmbeds = new Map<string, number[]>();
   readonly idFactory: CassetteIdFactory;
@@ -798,9 +798,15 @@ export class CassetteTurnSession {
     return dropped;
   }
 
-  /** Register an active `inParallel` prefix so sibling legs don't block each other on `replayedEffects`. */
-  registerActiveParallel(parPath: string): void {
-    this.activeParallels.add(parPath);
+  /**
+   * Register an active `inParallel` prefix so sibling legs don't block each other on
+   * `replayedEffects`. A leg that `waitsFor` another runs after it, so that one still blocks it.
+   */
+  registerActiveParallel(
+    parPath: string,
+    waitsFor: (segment: string, on: string) => boolean = () => false,
+  ): void {
+    this.activeParallels.set(parPath, waitsFor);
   }
 
   /** Unregister a finished `inParallel` prefix so its replayed effects guard subsequent steps. */
@@ -821,15 +827,15 @@ export class CassetteTurnSession {
       }
       let onDifferentParallelSibling = false;
       if (!key.startsWith('prior:')) {
-        for (const parPrefix of this.activeParallels) {
+        for (const [parPrefix, waitsFor] of this.activeParallels) {
           const bracketPrefix = `${parPrefix}[`;
           if (effPath.startsWith(bracketPrefix) && path.startsWith(bracketPrefix)) {
             const effEnd = effPath.indexOf(']', bracketPrefix.length);
             const pathEnd = path.indexOf(']', bracketPrefix.length);
             if (effEnd !== -1 && pathEnd !== -1) {
-              const effIdx = effPath.slice(bracketPrefix.length, effEnd);
-              const pathIdx = path.slice(bracketPrefix.length, pathEnd);
-              if (effIdx !== pathIdx) {
+              const effSegment = effPath.slice(bracketPrefix.length - 1, effEnd + 1);
+              const pathSegment = path.slice(bracketPrefix.length - 1, pathEnd + 1);
+              if (effSegment !== pathSegment && !waitsFor(pathSegment, effSegment)) {
                 onDifferentParallelSibling = true;
                 break;
               }

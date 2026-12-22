@@ -409,7 +409,9 @@ export function harnessOver(opts: {
           waitMs: 0,
         },
         park: {
-          graceMs: 0,
+          // A woken turn must have time to read a reply already in the mailbox before it
+          // may park again; with none, a busy machine parks it first.
+          graceMs: 100,
           autoWake: false,
         },
       },

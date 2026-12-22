@@ -28,7 +28,9 @@ const fastest = inParallel({
 
 `inParallel` runs multiple steps concurrently and combines the results. There are three modes that determine how results are collected.
 
-Every path receives the same input. This differs from an array of steps elsewhere in Noetic, such as a `loop`'s `steps`, which runs sequentially and passes each step's output to the next (see [Running Steps in Order](/docs/framework/steps#running-steps-in-order)). `inParallel` is the only operator that runs steps concurrently.
+Every path receives the same input. This differs from an array of steps elsewhere in Noetic, such as a `loop`'s `steps`, which runs sequentially and passes each step's output to the next (see [Running Steps in Order](/docs/framework/steps#running-steps-in-order)). `inParallel` is the only operator that runs steps concurrently. When some paths need the output of others, give them [dependencies](#path-dependencies).
+
+`paths` is an array of steps, or a function of the input that returns one.
 
 ## Modes
 
@@ -118,14 +120,59 @@ const settleExample = inParallel({
 });
 ```
 
+## Path Dependencies
+
+When some paths need others, list the paths as an array and write the dependent ones as `{ step, dependsOn }`. Each path starts as soon as the paths it names have completed, whatever the rest are doing:
+
+```ts
+import { inParallel, runCode, type ContextData, type DependentPathInput } from '@noetic-tools/core';
+
+const task = (id: string) =>
+  runCode<ContextData, string, string>({
+    id,
+    execute: async (request) => `${id} done for ${request}`,
+  });
+
+const deploy = runCode<ContextData, DependentPathInput<string, string>, string>({
+  id: 'deploy',
+  execute: async ({ input, outputs }) => `deployed ${input} with ${outputs.build}`,
+});
+
+const tasks = inParallel<ContextData, string, string>({
+  id: 'tasks',
+  mode: 'settle',
+  concurrency: 4,
+  paths: [
+    task('docs'),
+    task('build'),
+    task('benchmarks'),
+    { step: deploy, dependsOn: ['build'] }, // does not wait for docs or benchmarks
+  ],
+  merge: (results) =>
+    results
+      .map((r) => (r.status === 'skipped' ? `${r.stepId}: skipped, ${r.failedDependency} failed` : `${r.stepId}: ${r.status}`))
+      .join('\n'),
+});
+```
+
+- **Input.** A path with `dependsOn` takes `{ input, outputs }`: the `inParallel` input, and the outputs of the paths it names, by id. Its conversation history and state are the parent's; what its dependencies said reaches it only through `outputs`. Context layers do carry over: what a dependency merged back with `onReturn` is there when the dependent starts.
+- **Ids.** A path's id is its step's id. An array of steps used as a path has its step ids joined by ` > `.
+- **Failure.** In `settle` mode a failed path skips only the paths that depend on it, directly or through others. Those have status `skipped`, and `failedDependency` names the path that failed (behind the first listed dependency that did not complete, if there are several). In `all` mode any failure still cancels everything.
+- **Concurrency.** `concurrency` counts running paths. A path that is waiting takes no place.
+- **Checks.** A cycle, a self-reference, an unknown id, a repeated path id, or `dependsOn` in a `race` throws [`INVALID_PATH_DEPENDENCY`](/docs/framework/errors#invalid_path_dependency) when the step is built.
+- **Resume.** Completed paths replay by id, so a resumed run starts only what had not finished. A path that failed in `settle` mode stays failed. See [Durability](/docs/framework/durability#parallel-paths).
+
+[JSON workflows](/docs/framework/json-runtime#inparallel) put `dependsOn` on the path's own node.
+
 ## SettleResult Type
 
 | Property | Type | Description |
 | --- | --- | --- |
 | `stepId` | `string` | The id of the step that produced this result |
-| `status` | `'fulfilled' \| 'rejected'` | Whether the step succeeded or failed |
+| `status` | `'fulfilled' \| 'rejected' \| 'skipped'` | Whether the step succeeded, failed, or never ran because a path it [depends on](#path-dependencies) failed |
 | `value` | `O \| undefined` | The output value (present when fulfilled) |
 | `error` | `NoeticError \| undefined` | The error (present when rejected) |
+| `failedDependency` | `string \| undefined` | The id of the failed path that caused the skip (present when skipped) |
 
 ## API Reference
 
@@ -141,7 +188,7 @@ import type { InParallelOpts, MergeFn } from '@noetic-tools/core';
 | --- | --- | --- | --- |
 | `id` | `string` | Yes | Unique step identifier |
 | `mode` | `'race' \| 'all' \| 'settle'` | Yes | Execution mode |
-| `paths` | `(input: I, ctx: Context<TContext>) => Step<TContext, I, O>[]` | Yes | Function returning the steps to run |
+| `paths` | `Step<TContext, I, O>[] \| ((input: I, ctx: Context<TContext>) => Step<TContext, I, O>[])` | Yes | The steps to run, or a function returning them. In `all` and `settle`, an array may also hold [`{ step, dependsOn }`](#path-dependencies) entries |
 | `concurrency` | `number` | No | Max parallel executions |
 
 ### Mode-Specific Options
@@ -186,7 +233,7 @@ Every path's tokens and cost are charged to the parent context as they are spent
 
 ## Tracing
 
-Each path runs under its own `inParallel.path` span, a child of the enclosing span, stamped with the path id (`noetic.node.id`), the `inParallel` id (`noetic.parallel.id`), and the path index (`noetic.parallel.index`). A path's model calls, tool calls, and loop verdicts land on its span. A failed path gets `error: true` and `noetic.error.kind`; a cancelled or never-started path gets `noetic.error.kind: 'cancelled'` only. See [Observability](/docs/framework/observability#child-context-spans).
+Each path runs under its own `inParallel.path` span, a child of the enclosing span, stamped with the path id (`noetic.node.id`), the `inParallel` id (`noetic.parallel.id`), and the path index (`noetic.parallel.index`). A path with dependencies also carries their ids (`noetic.parallel.depends_on`), and a skipped one the path that failed (`noetic.parallel.failed_dependency`). A path's model calls, tool calls, and loop verdicts land on its span. A failed path gets `error: true` and `noetic.error.kind`; a cancelled or never-started path gets `noetic.error.kind: 'cancelled'` only. See [Observability](/docs/framework/observability#child-context-spans).
 
 ## Related
 

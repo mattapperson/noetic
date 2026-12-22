@@ -695,6 +695,30 @@ describe('a hold with a deadline', () => {
     ]);
   });
 
+  it('waits for a deadline further off than one timer reaches without spinning', async () => {
+    const { harness } = setup(LOOKUP_THEN_REFUND);
+    const h = harness({
+      approveToolCall: () => ({
+        action: SteeringAction.Hold,
+        dueAt: Date.now() + 30 * 864e5,
+      }),
+    });
+    const timers = spyOn(globalThis, 'setTimeout');
+    try {
+      await h.execute('refund A1', THREAD);
+      const held = await heldCall(h);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(timers.mock.calls.filter(([, delay]) => (delay ?? 0) >= 2 ** 31)).toEqual([]);
+      await decide(h, THREAD, {
+        callId: held.callId,
+        action: 'allow',
+      });
+      expect((await h.getAgentResponse(THREAD)).text).toContain('refunded 420');
+    } finally {
+      timers.mockRestore();
+    }
+  });
+
   it('stays held past its deadline when told to keep', async () => {
     const { harness } = setup(LOOKUP_THEN_REFUND);
     const h = harness({

@@ -12,6 +12,7 @@
 
 import type { Context } from '@noetic-tools/types';
 import { frameworkCast } from '@noetic-tools/types';
+import { stepMark } from '../util/step-mark';
 import { readInput } from './jsonata';
 
 //#region State
@@ -26,7 +27,7 @@ interface Store {
 const stores = new WeakMap<object, WeakMap<object, Store>>();
 
 /** Steps whose outputs are recorded — those hydrated from a JSON workflow — and the document each belongs to. */
-const recorded = new WeakMap<object, object>();
+const recorded = stepMark<object>('noetic.documentScope');
 
 //#endregion
 
@@ -85,7 +86,7 @@ export function markRecorded(step: object, scope: object): void {
 
 /** The document scope a step's output is recorded under, when the interpreter records it for `$steps`. */
 export function recordedScopeOf(step: object): object | undefined {
-  return recorded.get(step);
+  return recorded.of(step);
 }
 
 /** Records a completed node's output under its id for later `$steps` reads in its document. A later run of the same id replaces it. */
@@ -111,7 +112,7 @@ export function recordLoopRuns(
   },
   runs: number,
 ): void {
-  const scope = recorded.get(loop);
+  const scope = recorded.of(loop);
   if (scope) {
     storeOf(ctx, scope).runs.set(loop.id, runs);
   }
@@ -137,7 +138,7 @@ export function loopRuns(
     readonly id: string;
   },
 ): number | undefined {
-  const scope = recorded.get(loop);
+  const scope = recorded.of(loop);
   return scope ? stores.get(runKey(ctx))?.get(scope)?.runs.get(loop.id) : undefined;
 }
 

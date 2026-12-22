@@ -119,12 +119,17 @@ export function resumeDecision(params: {
   readonly recorded: ConnectionIdentity;
   readonly current: ConnectionIdentity;
   readonly determinism: Determinism | undefined;
+  /** What was recorded holds for any instance of the surface. */
+  readonly anyInstance?: boolean;
   /** `harness.restore(id, { rerun })` named this connection. */
   readonly rerunAllowed: boolean;
   /** The connection can be reset. */
   readonly canReset: boolean;
 }): ResumeDecision {
-  if (sameInstance(params.recorded, params.current)) {
+  if (
+    sameInstance(params.recorded, params.current) ||
+    (params.anyInstance && params.recorded.surface === params.current.surface)
+  ) {
     return 'keep';
   }
   if (params.rerunAllowed) {

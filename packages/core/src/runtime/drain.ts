@@ -1,5 +1,6 @@
 import type { Context, DrainCall, DrainReport, RoundUsage } from '@noetic-tools/types';
 import { realHarnessOf } from '../util/harness-internals';
+import { MAX_TIMER_MS } from '../util/long-timer';
 import { emitFrameworkEvent, getBroadcaster } from './broadcaster-utils';
 import { ContextImpl } from './context-impl';
 
@@ -246,9 +247,6 @@ export function drainsOf(ctx: Context | undefined): Drains | undefined {
 
 //#region Helpers
 
-/** Timers round longer delays down to 1 ms; the longest a timer can wait. */
-const MAX_TIMEOUT_MS = 2 ** 31 - 1;
-
 function openDrain(root: Context, ms: number): Drain {
   const startedAt = Date.now();
   let end: (reason: DrainEnd) => void = () => {};
@@ -259,7 +257,7 @@ function openDrain(root: Context, ms: number): Drain {
   const over = new Promise<void>((resolve) => {
     wake = resolve;
   });
-  const timer = setTimeout(() => end('deadline'), Math.min(ms, MAX_TIMEOUT_MS));
+  const timer = setTimeout(() => end('deadline'), Math.min(ms, MAX_TIMER_MS));
   // Someone else aborting the tree ends the wait: there is nothing left to drain into.
   const signal = root instanceof ContextImpl ? root.abortSignal : undefined;
   const onAbort = (): void => end('stopped');

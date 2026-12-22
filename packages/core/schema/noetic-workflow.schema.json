@@ -355,6 +355,13 @@
                 "additionalProperties": false
               }
             },
+            "dependsOn": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
             "context": {
               "type": "string",
               "pattern": "\\S"
@@ -810,6 +817,13 @@
                 "additionalProperties": false
               }
             },
+            "dependsOn": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
             "toolName": {
               "type": "string",
               "minLength": 1
@@ -947,6 +961,13 @@
                   "output"
                 ],
                 "additionalProperties": false
+              }
+            },
+            "dependsOn": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
               }
             },
             "execute": {
@@ -1115,6 +1136,13 @@
                 "additionalProperties": false
               }
             },
+            "dependsOn": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
             "expr": {
               "$ref": "#/$defs/Expression"
             }
@@ -1245,6 +1273,13 @@
                   "output"
                 ],
                 "additionalProperties": false
+              }
+            },
+            "dependsOn": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
               }
             },
             "fields": {
@@ -1750,6 +1785,13 @@
                 "additionalProperties": false
               }
             },
+            "dependsOn": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
             "routes": {
               "minItems": 1,
               "type": "array",
@@ -1905,6 +1947,13 @@
                   "output"
                 ],
                 "additionalProperties": false
+              }
+            },
+            "dependsOn": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
               }
             },
             "context": {
@@ -2262,6 +2311,13 @@
                 "additionalProperties": false
               }
             },
+            "dependsOn": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
             "decide": {
               "type": "object",
               "properties": {
@@ -2383,6 +2439,13 @@
                       "output"
                     ],
                     "additionalProperties": false
+                  }
+                },
+                "dependsOn": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1
                   }
                 },
                 "context": {
@@ -2774,6 +2837,13 @@
                 "additionalProperties": false
               }
             },
+            "dependsOn": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
             "mode": {
               "type": "string",
               "enum": [
@@ -2813,7 +2883,8 @@
               "enum": [
                 "last",
                 "first",
-                "concat"
+                "concat",
+                "results"
               ]
             },
             "concurrency": {
@@ -2946,6 +3017,13 @@
                   "output"
                 ],
                 "additionalProperties": false
+              }
+            },
+            "dependsOn": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
               }
             },
             "child": {
@@ -3101,6 +3179,13 @@
                 "additionalProperties": false
               }
             },
+            "dependsOn": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
             "child": {
               "$ref": "#/$defs/WorkflowNode"
             },
@@ -3240,6 +3325,13 @@
                   "output"
                 ],
                 "additionalProperties": false
+              }
+            },
+            "dependsOn": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
               }
             },
             "inbox": {
@@ -3435,6 +3527,13 @@
                 "additionalProperties": false
               }
             },
+            "dependsOn": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
             "steps": {
               "minItems": 1,
               "type": "array",
@@ -3597,6 +3696,13 @@
                   "output"
                 ],
                 "additionalProperties": false
+              }
+            },
+            "dependsOn": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
               }
             },
             "step": {
@@ -3772,6 +3878,13 @@
                   "output"
                 ],
                 "additionalProperties": false
+              }
+            },
+            "dependsOn": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
               }
             },
             "document": {
@@ -3972,6 +4085,13 @@
                   "output"
                 ],
                 "additionalProperties": false
+              }
+            },
+            "dependsOn": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
               }
             },
             "context": {
@@ -4500,6 +4620,13 @@
                 "additionalProperties": false
               }
             },
+            "dependsOn": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
             "connection": {
               "anyOf": [
                 {
@@ -4670,6 +4797,13 @@
                   "output"
                 ],
                 "additionalProperties": false
+              }
+            },
+            "dependsOn": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
               }
             },
             "connection": {
@@ -4904,6 +5038,13 @@
                   "output"
                 ],
                 "additionalProperties": false
+              }
+            },
+            "dependsOn": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
               }
             },
             "subject": {
@@ -5682,6 +5823,13 @@
                   "output"
                 ],
                 "additionalProperties": false
+              }
+            },
+            "dependsOn": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
               }
             },
             "context": {

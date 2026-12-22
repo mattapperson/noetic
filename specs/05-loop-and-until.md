@@ -38,7 +38,7 @@ prepareNext: (output, verdict, ctx) => {
 - `'skip'` — move to the next iteration using the last successful output
 - `'abort'` — propagate the error (default behavior if `onError` is not specified)
 
-`onError` is never consulted for a `cancelled` error — cancellation is not a retriable error and always terminates the loop immediately (see `09-error-model`, Cancellation Propagation Semantics).
+`onError` is never consulted for a `cancelled` error — cancellation is not a retriable error and always terminates the loop immediately (see `09-error-model`, Cancellation Propagation Semantics). Nor is it consulted for an error that ends the turn, or for a connection that `harness.close()` took away: the loop rethrows it. A `schedule`'s `'continue'` and a step's `retry` let the same errors through.
 
 ### Iteration Cap
 

@@ -15,6 +15,7 @@
  */
 
 import type { ConnectionEventInit, EventStream, ExecuteOptions } from '@noetic-tools/types';
+import { MAX_TIMER_MS } from '../util/long-timer';
 
 //#region Types
 
@@ -76,8 +77,6 @@ interface Watcher {
 export const DEFAULT_WAKE_DEBOUNCE_MS = 250;
 /** @public How often auto-wake reads the state of a long operation a parked turn waits on. */
 export const DEFAULT_TASK_POLL_MS = 5e3;
-/** The longest delay a timer takes; a later deadline is reached in several steps. */
-const MAX_TIMER_MS = 2 ** 31 - 1;
 /** How many times a wake is tried while the runner is still closing the parked turn out. */
 const WAKE_ATTEMPTS = 100;
 const WAKE_RETRY_MS = 20;

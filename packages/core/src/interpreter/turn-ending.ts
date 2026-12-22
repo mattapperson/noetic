@@ -5,9 +5,12 @@
  * reads the kind to know why the turn stopped, and a retry could not help.
  */
 
-import type { NoeticError, TurnCutReason } from '@noetic-tools/types';
+import type { Context, NoeticError, TurnCutReason } from '@noetic-tools/types';
 import { isNoeticError, NoeticErrorImpl } from '@noetic-tools/types';
 import { TURN_CUT_ABORT } from '../runtime/durable/parking';
+import { harnessInternal } from '../util/harness-internals';
+import { rootOf } from '../util/root-context';
+import { isContextImpl } from './typeguards';
 
 /** @internal The kinds that end a turn. */
 export const TURN_ENDING_KINDS: ReadonlySet<string> = new Set([
@@ -21,13 +24,26 @@ export const TURN_ENDING_KINDS: ReadonlySet<string> = new Set([
   'replay_diverged',
 ]);
 
-function endingIn(error: NoeticError): NoeticError | undefined {
-  if (TURN_ENDING_KINDS.has(error.kind)) {
+/** Why paths are aborted when a sibling's error ends the turn, or closing the harness cut it off. */
+const TURN_ENDED_ABORT: string = 'parallel path failed';
+
+type ErrorTest = (error: NoeticError) => boolean;
+
+const endsTurn: ErrorTest = (error) => TURN_ENDING_KINDS.has(error.kind);
+
+/** The connection was gone, or went away while the provider served the request. */
+const lostConnection: ErrorTest = (error) =>
+  error.kind === 'connection_unavailable' ||
+  (error.kind === 'connection_failed' && error.error.code === 'unavailable');
+
+/** `error`, or the first error it wraps, that passes `test`. */
+function findWrapped(error: NoeticError, test: ErrorTest): NoeticError | undefined {
+  if (test(error)) {
     return error;
   }
   if (error.kind === 'fork_partial') {
     for (const failure of error.failed) {
-      const found = endingIn(failure.error);
+      const found = findWrapped(failure.error, test);
       if (found) {
         return found;
       }
@@ -35,9 +51,20 @@ function endingIn(error: NoeticError): NoeticError | undefined {
     return undefined;
   }
   if (error.kind === 'step_failed') {
-    return isNoeticError(error.cause) ? endingIn(error.cause.noeticError) : undefined;
+    return isNoeticError(error.cause) ? findWrapped(error.cause.noeticError, test) : undefined;
   }
   return undefined;
+}
+
+function findError(error: unknown, test: ErrorTest): NoeticErrorImpl | undefined {
+  if (!isNoeticError(error)) {
+    return undefined;
+  }
+  const found = findWrapped(error.noeticError, test);
+  if (!found) {
+    return undefined;
+  }
+  return found === error.noeticError ? error : new NoeticErrorImpl(found);
 }
 
 /**
@@ -46,14 +73,36 @@ function endingIn(error: NoeticError): NoeticError | undefined {
  * cause of a `step_failed`, or a path's failure folded into a `fork_partial`.
  */
 export function turnEndingIn(error: unknown): NoeticErrorImpl | undefined {
-  if (!isNoeticError(error)) {
-    return undefined;
+  return findError(error, endsTurn);
+}
+
+/** The lost connection inside `error`, when `harness.close()` is what took it away. */
+function closeCutIn(error: unknown, ctx: Context): NoeticErrorImpl | undefined {
+  return harnessInternal<true>(ctx.harness, 'closing')
+    ? findError(error, lostConnection)
+    : undefined;
+}
+
+/**
+ * @internal
+ * The error no step may retry, skip or take as a path's result: one that ends the turn, or
+ * a connection that `harness.close()` took away while the step used it.
+ */
+export function runStopIn(error: unknown, ctx: Context): NoeticErrorImpl | undefined {
+  return turnEndingIn(error) ?? closeCutIn(error, ctx);
+}
+
+/** What step `stepId` failed with, as a Noetic error: anything else thrown becomes a `step_failed`. */
+export function toNoeticError(err: unknown, stepId: string): NoeticError {
+  if (isNoeticError(err)) {
+    return err.noeticError;
   }
-  const found = endingIn(error.noeticError);
-  if (!found) {
-    return undefined;
-  }
-  return found === error.noeticError ? error : new NoeticErrorImpl(found);
+  return {
+    kind: 'step_failed',
+    stepId,
+    cause: err instanceof Error ? err : new Error(String(err)),
+    retriesExhausted: false,
+  };
 }
 
 /** A cut is an interruption the harness can resume from its ledger. */
@@ -69,7 +118,32 @@ export function cutReasonOf(error: unknown): TurnCutReason | undefined {
   }
 }
 
-/** Leave live external work for the next owner when its sibling cuts the turn. */
-export function recoverableAbort(error: unknown, fallback: string): string {
-  return cutReasonOf(error) ? TURN_CUT_ABORT : fallback;
+/** True when a later process can go on with the run. An invocation ends as failed with its turn. */
+function isResumable(ctx: Context): boolean {
+  const root = rootOf(ctx);
+  return isContextImpl(root) && root.ledger !== undefined && root.invocationId === undefined;
+}
+
+/**
+ * Why the siblings of a path that failed with `error` are aborted: `failed` when the error
+ * is the path's own and the run may go on. Live external work is left for the next owner when
+ * the error cuts the turn, or when the harness closes on a run a later process can resume.
+ */
+export function siblingAbort(error: unknown, ctx: Context, failed = TURN_ENDED_ABORT): string {
+  if (cutReasonOf(error) || (isResumable(ctx) && closeCutIn(error, ctx))) {
+    return TURN_CUT_ABORT;
+  }
+  return runStopIn(error, ctx) ? TURN_ENDED_ABORT : failed;
+}
+
+/**
+ * True when the whole run was aborted (parked, interrupted, cancelled) or a sibling's error
+ * ends it, false when only `ctx` was, as by a sibling's own failure.
+ */
+export function isRunStopping(ctx: Context): boolean {
+  return (
+    rootOf(ctx).aborted ||
+    ctx.abortReason === TURN_CUT_ABORT ||
+    ctx.abortReason === TURN_ENDED_ABORT
+  );
 }

@@ -26,6 +26,7 @@ import type {
 import { NoeticErrorImpl } from '@noetic-tools/types';
 import { z } from 'zod';
 import { realHarnessOf } from '../util/harness-internals';
+import { MAX_TIMER_MS } from '../util/long-timer';
 import { emitFrameworkEvent, getBroadcaster } from './broadcaster-utils';
 import { ContextImpl, rootIdOf } from './context-impl';
 import { hashStepInput } from './durable/step-ledger';
@@ -934,7 +935,8 @@ export async function waitOnHeldCalls(opts: {
       listening.changed,
       new Promise<void>((resolve) => {
         if (Number.isFinite(wakeIn)) {
-          timer = setTimeout(resolve, Math.max(0, wakeIn));
+          // The caller waits again when this ends before the deadline.
+          timer = setTimeout(resolve, Math.min(Math.max(0, wakeIn), MAX_TIMER_MS));
         }
       }),
     ]);

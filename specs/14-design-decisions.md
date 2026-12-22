@@ -19,6 +19,10 @@ We chose explicit variants (see `02-step-variants`) because the agent harness tr
 
 We chose to keep `O` as the business value and put execution metadata on the context (see `07-context-and-event-log`). The alternative — returning `LLMResult<O>` from callModel steps — breaks the composability contract because `Step<I, O>` would lie about its output type. The tradeoff: accessing metadata requires reading `ctx.lastStepMeta` instead of destructuring the return value, which is slightly less ergonomic for single-step scripts but dramatically simpler for multi-step compositions.
 
+## Path dependencies on `inParallel` vs. a graph step
+
+We chose to let `inParallel` paths declare `dependsOn` (see `03-control-flow` § Path Dependencies). The alternative — a `graph` step with nodes and edges — would have repeated what `inParallel` already owns: child contexts, layer merges, the concurrency limit, `all` and `settle` failure handling, the merge function, tracing and resume. The two would also overlap: a graph without edges is an `inParallel`, and a graph that is a chain is a `sequence`. Edges are therefore an option of the step that already runs things at once. `sequence` stays because it says something `dependsOn` does not: each step takes the previous step's output as its whole input, on one context whose history accumulates. The tradeoff: a dependent path's input differs from its siblings', so a step written for one place does not drop into the other without reading `input` from the wrapper.
+
 ## Mandatory `merge` for inParallel vs. optional with `ForkResult<O>[]` default
 
 We chose mandatory `merge` for `all` and `settle` modes (see `03-control-flow`) to keep the `Step<I, O>` contract honest. The alternative — returning `ForkResult<O>[]` — leaks parallel-execution semantics into downstream steps that shouldn't need to know they're consuming parallel output. The tradeoff: every `inParallel` requires a merge function, even when the merge is trivial.

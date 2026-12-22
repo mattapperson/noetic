@@ -761,6 +761,9 @@ export class AgentHarness<
     if (this.cassetteManager) {
       await this.drainCassetteForClose();
     }
+    setHarnessInternals(this, {
+      closing: true,
+    });
     this.storedSessions.parkWatchers?.stopAll();
     await closeHarness(this, [
       ...[

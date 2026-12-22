@@ -73,9 +73,11 @@ The `merge` function is mandatory for `all` and `settle` modes — this eliminat
 
 ```typescript
 type InParallelOpts<I, O> =
-  | { id: string; mode: 'race';   paths: (input: I, ctx: Context) => Step<I, O>[]; concurrency?: number }
-  | { id: string; mode: 'all';    paths: (input: I, ctx: Context) => Step<I, O>[]; merge: MergeFn<O>; concurrency?: number }
-  | { id: string; mode: 'settle'; paths: (input: I, ctx: Context) => Step<I, O>[]; merge: MergeFn<O, SettleResult<O>>; concurrency?: number }
+  | { id: string; mode: 'race';   paths: PathFactory<I, O> | Step<I, O>[]; concurrency?: number }
+  | { id: string; mode: 'all';    paths: PathFactory<I, O> | (Step<I, O> | DependentPath<I, O>)[]; merge: MergeFn<O>; concurrency?: number }
+  | { id: string; mode: 'settle'; paths: PathFactory<I, O> | (Step<I, O> | DependentPath<I, O>)[]; merge: MergeFn<O, SettleResult<O>>; concurrency?: number }
+
+type PathFactory<I, O> = (input: I, ctx: Context) => Step<I, O>[];
 
 // `R` is the element type of `results`: `O` in `all` mode, `SettleResult<O>` in `settle` mode.
 type MergeFn<O, R = O> = (results: R[], ctx: Context) => O;
@@ -84,15 +86,57 @@ type MergeFn<O, R = O> = (results: R[], ctx: Context) => O;
 ```typescript
 interface SettleResult<O> {
   stepId: string;
-  status: 'fulfilled' | 'rejected';
+  status: 'fulfilled' | 'rejected' | 'skipped';
   value?: O;
   error?: NoeticError;
+  failedDependency?: string; // with 'skipped': the failed path behind the skip
 }
 ```
 
+`skipped` only appears when paths declare dependencies.
+
+### Path Dependencies
+
+Paths given as an array can wait for each other. An entry `{ step, dependsOn }` starts as soon as every path named in `dependsOn` has completed, whatever its other siblings are doing:
+
+```typescript
+interface DependentPath<I, O> {
+  step: Step<DependentPathInput<I, O>, O>;
+  dependsOn: ReadonlyArray<string>;
+}
+
+interface DependentPathInput<I, O> {
+  input: I;                               // the inParallel's own input
+  outputs: Readonly<Record<string, O>>;   // by the id of each path in dependsOn
+}
+```
+
+```typescript
+inParallel({
+  id: 'tasks',
+  mode: 'settle',
+  concurrency: 4,
+  paths: [
+    a,
+    c,
+    e,
+    { step: d, dependsOn: ['c'] },  // starts when c completes; e may still be running
+  ],
+  merge: (results) => results,
+});
+```
+
+- **Ids.** A path's id is its step's id. An array of steps used as a path has the id its sequence gets: its step ids joined by ` > `.
+- **Input.** A path that declares `dependsOn`, an empty list included, takes `DependentPathInput`. Every other path takes the `inParallel` input unchanged. A dependent's item log and state are seeded from the parent, as for any path, so what its dependencies said reaches it only in `outputs`. Its layer state is seeded from the parent's when it starts, by when its dependencies have merged theirs back (§ Context Layers).
+- **Validation.** `inParallel()` throws `INVALID_PATH_DEPENDENCY` when a `dependsOn` names its own path or one that is not in the array, when the dependencies form a cycle, when two paths share an id, or when the mode is `race`. Ids are only required to be unique when some path declares `dependsOn`.
+- **Order.** Ready paths start in array order. `concurrency` counts running paths only; a path that is waiting takes no place under it.
+- **Failure in `settle`.** A failed path skips the paths that depend on it, at any distance, and nothing else. Each is reported as `skipped`, and `failedDependency` names the path that failed, not the skipped one in between. When several of its dependencies did not complete, the first one in `dependsOn` order counts, whichever ended first.
+- **Failure in `all`.** Fail-fast, as without dependencies. Paths that had not started appear in `fork_partial.failed` as `cancelled`.
+- **Resume.** Paths are keyed by id in the step ledger, so completed paths replay when the turn resumes (`23a-step-level-resume` § The execution path). A turn whose running paths are all waiting can park (`23-durable-execution` § Parked turns).
+
 ### Dynamic Fan-Out
 
-The `paths` parameter is a function, not a static array. This enables LangGraph-style `Send` without a separate API:
+`paths` can be a function of the input instead of an array. This enables LangGraph-style `Send` without a separate API:
 
 ```typescript
 const dynamicSearch = inParallel({
@@ -139,10 +183,10 @@ Every path's token and cost usage is charged to the parent context as it is spen
 
 ### Tracing
 
-Each path's context carries an `inParallel.path` span, a child of the parent's `ctx.span`, stamped with the path id, the `inParallel` id, and the path index. A path's model calls, tool calls, and loop verdicts land on its own span, so sibling traces never interleave. Every path span ends when its path settles; a path that never starts ends as cancelled (see `10-observability`, Child Context Spans).
+Each path's context carries an `inParallel.path` span, a child of the parent's `ctx.span`, stamped with the path id, the `inParallel` id, and the path index. A path's model calls, tool calls, and loop verdicts land on its own span, so sibling traces never interleave. A path that declares `dependsOn` is also stamped with the ids it waits for. Every path span ends when its path settles; a path that never starts ends as cancelled (see `10-observability`, Child Context Spans).
 
 ### Error Behavior
 
-- **`mode: 'all'`** — If any path fails, cancel remaining paths and throw `fork_partial` (see `09-error-model`) with both succeeded and failed results. Cancellation is cooperative: paths still queued behind the `concurrency` limit are skipped, in-flight siblings are aborted and awaited (they stop at their next step boundary or blocked channel operation), and cancelled paths appear in `failed` with `{ kind: 'cancelled' }`. If the parent context itself is aborted mid-execution, the `inParallel` throws `cancelled`, not `fork_partial`.
-- **`mode: 'settle'`** — Never throws. Failed paths appear as `{ status: 'rejected' }` in the merge function's `SettleResult[]`. If ALL paths reject, the merge function still runs with an array of all-rejected `SettleResult` entries — it is the merge function's responsibility to handle this case (e.g., by throwing).
+- **`mode: 'all'`** — If any path fails, cancel remaining paths and throw `fork_partial` (see `09-error-model`) with both succeeded and failed results. Cancellation is cooperative: paths still queued behind the `concurrency` limit or waiting for a dependency are not started, in-flight siblings are aborted and awaited (they stop at their next step boundary or blocked channel operation), and cancelled paths appear in `failed` with `{ kind: 'cancelled' }`. If the parent context itself is aborted mid-execution, the `inParallel` throws `cancelled`, not `fork_partial`.
+- **`mode: 'settle'`** — A path's failure never throws. Failed paths appear as `{ status: 'rejected' }` in the merge function's `SettleResult[]`, and paths that depend on one as `{ status: 'skipped' }`. A path that failed stays failed when the turn stops and resumes (`23a-step-level-resume` § Failed parallel paths). If ALL paths reject, the merge function still runs with an array of all-rejected `SettleResult` entries — it is the merge function's responsibility to handle this case (e.g., by throwing).
 - **`mode: 'race'`** — First success wins. If all fail, throw `fork_partial`.

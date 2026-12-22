@@ -36,7 +36,10 @@ export const NoeticAttr = {
   WORKFLOW_NODE_COUNT: 'noetic.workflow.node_count',
   /** JSON array of `{ id, kind }` for every declared node (flattened graph). */
   WORKFLOW_NODES: 'noetic.workflow.nodes',
-  /** JSON array of `{ from, to }` parent→child edges between declared nodes. */
+  /**
+   * JSON array of `{ from, to, kind? }` edges between declared nodes: parent→child, or
+   * `kind: 'dependency'` when the `inParallel` path `to` waits for the path `from`.
+   */
   WORKFLOW_EDGES: 'noetic.workflow.edges',
   /**
    * Id of the step a span belongs to: the `callModel` step of an
@@ -48,6 +51,10 @@ export const NoeticAttr = {
   PARALLEL_ID: 'noetic.parallel.id',
   /** Zero-based position of the path among its `inParallel` siblings. */
   PARALLEL_INDEX: 'noetic.parallel.index',
+  /** JSON array of the path ids an `inParallel` path waits for, when it declares `dependsOn`. */
+  PARALLEL_DEPENDS_ON: 'noetic.parallel.depends_on',
+  /** Id of the failed path that kept a `settle` path from running. */
+  PARALLEL_FAILED_DEPENDENCY: 'noetic.parallel.failed_dependency',
   /** `NoeticError` kind a `spawn`/`inParallel.path` span failed with. */
   ERROR_KIND: 'noetic.error.kind',
   /**

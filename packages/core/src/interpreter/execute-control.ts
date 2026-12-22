@@ -6,6 +6,7 @@ import type { ContextData } from '@noetic-tools/context';
 import type {
   Channel,
   Context,
+  DependentPathInput,
   ExecuteStepFn,
   NoeticError,
   SettleResult,
@@ -59,7 +60,10 @@ import { closeUnstartedSpan, openChildSpan, traceChild } from './child-span';
 import { cloneWithGuard } from './clone-guard';
 import { releasePathLeases } from './connection-steps';
 import { forgetAnswers } from './execute-decide';
-import { recoverableAbort, turnEndingIn } from './turn-ending';
+import { dropFailures, keepFailures } from './path-failures';
+import type { PathOutcome } from './path-schedule';
+import { runPaths } from './path-schedule';
+import { isRunStopping, runStopIn, siblingAbort, toNoeticError, turnEndingIn } from './turn-ending';
 import { getContextChannelStore, isContextImpl, isMutableContext } from './typeguards';
 
 //#region conditional
@@ -83,62 +87,97 @@ export async function executeConditional<TContext, I, O>(
 
 //#region inParallel
 
-function createChildContexts(
-  ctx: Context,
+function createChildContexts({
+  ctx,
+  paths,
+  segments,
+  stepId,
+  dependsOn,
+}: {
+  ctx: Context;
   paths: ReadonlyArray<{
     id: string;
-  }>,
-  stepId: string,
-): ContextImpl[] {
+  }>;
+  /** Each path's place in the execution path. */
+  segments: ReadonlyArray<string>;
+  stepId: string;
+  dependsOn: PathDependsOn;
+}): ContextImpl[] {
   const threadId = isContextImpl(ctx) ? ctx.threadId : crypto.randomUUID();
   const resourceId = isContextImpl(ctx) ? ctx.resourceId : undefined;
   const channelStore = getContextChannelStore(ctx);
   const parentLedger = isContextImpl(ctx) ? ctx.ledger : undefined;
 
-  return paths.map(
-    (path, index) =>
-      new ContextImpl({
-        harness: ctx.harness,
-        parent: ctx,
-        span: openPathSpan(ctx, {
-          stepId,
-          pathId: path.id,
-          index,
-        }),
-        /* Ledger paths must stay unique across sibling paths: a child ContextImpl
-         * starts with an empty frontier, so without a prefix every path would
-         * restart at the root and collide with its siblings. */
-        path: isContextImpl(ctx)
-          ? ctx.branchPath(`[${index}]`)
-          : new PathNode(undefined, `[${index}]`),
-        ledger: parentLedger,
-        // A path's steps checkpoint the root: its usage, state, and layer folds roll
-        // into what a resumed root restores.
-        checkpointFn: () => ctx.checkpoint(),
-        items: [
-          ...ctx.itemLog.items,
-        ],
-        state: cloneWithGuard(ctx.state, `Fork '${stepId}'`),
-        threadId,
-        resourceId,
-        channelStore,
-        cwdState: snapshotCwdState(ctx),
-        // Layers and the harness tool pool cross the inParallel boundary: without
-        // them a `callModel` step inside a path would run with no context
-        // projection and no layer tools, and a nested `spawn` would have no
-        // parent layers to inherit. Per-path layer STATE is still isolated —
-        // see `createForkLayerBridge`.
-        layers: ctx.layers,
-        unifiedTools: ctx.unifiedTools,
-        ...(isContextImpl(ctx) && ctx.cassetteTurn
-          ? {
-              id: ctx.cassetteTurn.idFactory('fork', `${ctx.currentPath()}[${index}]`),
-              cassetteTurn: ctx.cassetteTurn,
-              cassetteCollector: ctx.cassetteCollector,
-            }
-          : {}),
+  return paths.map((path, index) => {
+    const segment = segments[index];
+    return new ContextImpl({
+      harness: ctx.harness,
+      parent: ctx,
+      span: openPathSpan(ctx, {
+        stepId,
+        pathId: path.id,
+        index,
+        dependsOn: dependsOn?.[index]?.map((dependency) => paths[dependency].id),
       }),
-  );
+      /* Ledger paths must stay unique across sibling paths: a child ContextImpl
+       * starts with an empty frontier, so without a prefix every path would
+       * restart at the root and collide with its siblings. */
+      path: isContextImpl(ctx) ? ctx.branchPath(segment) : new PathNode(undefined, segment),
+      ledger: parentLedger,
+      // A path's steps checkpoint the root: its usage, state, and layer folds roll
+      // into what a resumed root restores.
+      checkpointFn: () => ctx.checkpoint(),
+      items: [
+        ...ctx.itemLog.items,
+      ],
+      state: cloneWithGuard(ctx.state, `Fork '${stepId}'`),
+      threadId,
+      resourceId,
+      channelStore,
+      cwdState: snapshotCwdState(ctx),
+      // Layers and the harness tool pool cross the inParallel boundary: without
+      // them a `callModel` step inside a path would run with no context
+      // projection and no layer tools, and a nested `spawn` would have no
+      // parent layers to inherit. Per-path layer STATE is still isolated —
+      // see `createForkLayerBridge`.
+      layers: ctx.layers,
+      unifiedTools: ctx.unifiedTools,
+      ...(isContextImpl(ctx) && ctx.cassetteTurn
+        ? {
+            id: ctx.cassetteTurn.idFactory('fork', `${ctx.currentPath()}${segment}`),
+            cassetteTurn: ctx.cassetteTurn,
+            cassetteCollector: ctx.cassetteCollector,
+          }
+        : {}),
+    });
+  });
+}
+
+/** Per path, the indices of the paths it depends on. Absent when no path declares any. */
+type PathDependsOn = ReadonlyArray<ReadonlyArray<number> | undefined> | undefined;
+
+/**
+ * A path's place in the execution path. Paths with dependencies have unique ids,
+ * so they are keyed by id and a resumed run finds them in whatever order they
+ * are listed; other paths are keyed by position. Characters that delimit an
+ * execution path are escaped.
+ */
+function pathSegment(id: string, index: number, dependsOn: PathDependsOn): string {
+  return dependsOn ? `[${id.replace(/[%/[\]]/g, encodeURIComponent)}]` : `[${index}]`;
+}
+
+/** Whether path `index` waits, at any distance, for path `on`. */
+function waitsFor(dependsOn: PathDependsOn, index: number, on: number): boolean {
+  const reached = new Set([
+    index,
+  ]);
+  // A set visits what is added to it while it is being walked.
+  for (const path of reached) {
+    for (const dependency of dependsOn?.[path] ?? []) {
+      reached.add(dependency);
+    }
+  }
+  return index !== on && reached.has(on);
 }
 
 function openPathSpan(
@@ -147,15 +186,20 @@ function openPathSpan(
     stepId,
     pathId,
     index,
+    dependsOn,
   }: {
     stepId: string;
     pathId: string;
     index: number;
+    dependsOn: ReadonlyArray<string> | undefined;
   },
 ): Span {
   const span = openChildSpan(ctx, 'inParallel.path', pathId);
   span.setAttribute(NoeticAttr.PARALLEL_ID, stepId);
   span.setAttribute(NoeticAttr.PARALLEL_INDEX, index);
+  if (dependsOn) {
+    span.setAttribute(NoeticAttr.PARALLEL_DEPENDS_ON, JSON.stringify(dependsOn));
+  }
   return span;
 }
 
@@ -354,10 +398,66 @@ function withForkLayers({
   };
 }
 
+/**
+ * Keeps the turn from parking while a path does anything but run its step. A
+ * turn parks once every step in flight is waiting, and between a path's step
+ * finishing and the paths that depend on it starting, no step stands for the
+ * work still to do (spec 23 § Parked turns).
+ */
+interface PathHolds {
+  begin(index: number): void;
+  end(index: number): void;
+  /** `executeStep`, letting go of the hold while a path's own step runs. */
+  around(executeStep: ExecuteStepFn): ExecuteStepFn;
+}
+
+function createPathHolds(childContexts: ContextImpl[]): PathHolds {
+  const releases = new Map<Context, () => void>();
+  const hold = (child: ContextImpl): void => {
+    if (child.ledger) {
+      releases.set(child, child.ledger.parking.enter(undefined));
+    }
+  };
+  const release = (child: Context): void => {
+    releases.get(child)?.();
+    releases.delete(child);
+  };
+  return {
+    begin: (index) => hold(childContexts[index]),
+    end: (index) => release(childContexts[index]),
+    around: (executeStep) => {
+      const children = new Map<Context, ContextImpl>(
+        childContexts.map((child) => [
+          child,
+          child,
+        ]),
+      );
+      return async <TContext, I, O>(
+        step: Step<TContext, I, O>,
+        input: I,
+        childCtx: Context<TContext>,
+      ): Promise<O> => {
+        const child = children.get(frameworkCast<Context>(childCtx));
+        if (!child || !releases.has(child)) {
+          return executeStep<TContext, I, O>(step, input, childCtx);
+        }
+        release(child);
+        try {
+          return await executeStep<TContext, I, O>(step, input, childCtx);
+        } finally {
+          hold(child);
+        }
+      };
+    },
+  };
+}
+
 /** Layer-boundary wiring supplied by the interpreter (see `buildSpawnOpts`). */
 export interface ExecuteForkOpts {
   layerStore?: LayerStateStore;
   itemSchemas?: ItemSchemaRegistry;
+  /** Registers what to do once the step has been recorded, or has not (see `StepKindScope`). */
+  onRecorded?(cleanup: (stored: boolean, failed: boolean) => Promise<void>): void;
 }
 
 export async function executeInParallel<TContext, I, O>(
@@ -385,8 +485,17 @@ export async function executeInParallel<TContext, I, O>(
     });
   }
 
-  const childContexts = createChildContexts(baseCtx, paths, step.id);
+  const dependsOn = step.mode === 'race' ? undefined : step._dependsOn;
+  const segments = paths.map(({ id }, index) => pathSegment(id, index, dependsOn));
+  const childContexts = createChildContexts({
+    ctx: baseCtx,
+    paths,
+    segments,
+    stepId: step.id,
+    dependsOn,
+  });
   const concurrency = step.concurrency ?? paths.length;
+  const holds = createPathHolds(childContexts);
   const cassette = openParallelCassette({
     ctx: baseCtx,
     stepId: step.id,
@@ -394,37 +503,43 @@ export async function executeInParallel<TContext, I, O>(
     concurrency,
     paths: frameworkCast<readonly Step<unknown, unknown, unknown>[]>(paths),
     childContexts,
+    dependsOn,
+    waitsFor: (segment, on) => waitsFor(dependsOn, segments.indexOf(segment), segments.indexOf(on)),
+  });
+  const pathStep = withForkLayers({
+    executeStep: holds.around(rawExecuteStep),
+    childContexts,
+    bridge: createForkLayerBridge({
+      stepId: step.id,
+      ctx: baseCtx,
+      childContexts,
+      opts,
+    }),
+    cassette,
   });
   const traced = tracePaths(
     baseCtx,
-    withForkLayers({
-      executeStep: rawExecuteStep,
-      childContexts,
-      bridge: createForkLayerBridge({
-        stepId: step.id,
-        ctx: baseCtx,
-        childContexts,
-        opts,
-      }),
-      cassette,
-    }),
+    step.mode === 'settle' ? keepFailures(pathStep, childContexts) : pathStep,
     childContexts,
   );
   const executeStep = traced.executeStep;
 
+  const run = {
+    paths,
+    input,
+    ctx,
+    childContexts,
+    executeStep,
+    concurrency,
+    cassette,
+    holds,
+    onRecorded: opts?.onRecorded,
+  };
+
   try {
     switch (step.mode) {
       case 'all':
-        return await executeAll(
-          step,
-          paths,
-          input,
-          ctx,
-          childContexts,
-          executeStep,
-          concurrency,
-          cassette,
-        );
+        return await executeAll(step, run);
       case 'race':
         return await executeRace(
           step,
@@ -437,15 +552,7 @@ export async function executeInParallel<TContext, I, O>(
           cassette,
         );
       case 'settle':
-        return await executeSettle(
-          step,
-          paths,
-          input,
-          ctx,
-          childContexts,
-          executeStep,
-          concurrency,
-        );
+        return await executeSettle(step, run);
       default: {
         const _exhaustive: never = step;
         throw new NoeticErrorImpl({
@@ -469,39 +576,86 @@ export async function executeInParallel<TContext, I, O>(
   }
 }
 
-async function runWithConcurrency<T>(
-  tasks: (() => Promise<T>)[],
-  concurrency: number,
-): Promise<PromiseSettledResult<T>[]> {
-  const results: PromiseSettledResult<T>[] = new Array(tasks.length);
-  let nextIndex = 0;
+/** What running the paths of an `all` or `settle` step takes. */
+interface PathRun<TContext, I, O> {
+  paths: Step<TContext, I, O>[];
+  input: I;
+  ctx: Context<TContext>;
+  childContexts: ContextImpl[];
+  executeStep: ExecuteStepFn;
+  concurrency: number;
+  cassette: ParallelCassetteController | undefined;
+  holds: PathHolds;
+  onRecorded: ExecuteForkOpts['onRecorded'];
+}
 
-  async function runNext(): Promise<void> {
-    while (nextIndex < tasks.length) {
-      const index = nextIndex++;
-      try {
-        const value = await tasks[index]();
-        results[index] = {
-          status: 'fulfilled',
-          value,
-        };
-      } catch (reason) {
-        results[index] = {
-          status: 'rejected',
-          reason,
-        };
-      }
-    }
+/** What path `index` takes as input: the step's own, or with `dependsOn` its dependencies' outputs too. */
+function pathInput<TContext, I, O>(
+  step: StepInParallelAll<TContext, I, O> | StepInParallelSettle<TContext, I, O>,
+  { paths, input }: PathRun<TContext, I, O>,
+  outcomes: ReadonlyArray<PathOutcome<O> | undefined>,
+  index: number,
+): I {
+  const dependencies = step._dependsOn?.[index];
+  if (!dependencies) {
+    return input;
   }
+  const dependent: DependentPathInput<I, O> = {
+    input,
+    outputs: Object.fromEntries(
+      dependencies.flatMap((dependency) => {
+        const outcome = outcomes[dependency];
+        return outcome?.status === 'fulfilled'
+          ? [
+              [
+                paths[dependency].id,
+                outcome.value,
+              ],
+            ]
+          : [];
+      }),
+    ),
+  };
+  return frameworkCast<I>(step._dependentInput?.(dependent) ?? dependent);
+}
 
-  const workers = Array.from(
-    {
-      length: Math.min(concurrency, tasks.length),
+/** Runs the paths at `indices`, each once its dependencies have completed, into `outcomes`. */
+function runPathsOf<TContext, I, O>(
+  step: StepInParallelAll<TContext, I, O> | StepInParallelSettle<TContext, I, O>,
+  run: PathRun<TContext, I, O>,
+  opts: {
+    indices: ReadonlyArray<number>;
+    outcomes: Array<PathOutcome<O> | undefined>;
+    runPath: (index: number, input: I) => Promise<O>;
+  },
+): Promise<void> {
+  const { childContexts, cassette, holds } = run;
+  const dependsOn = step._dependsOn;
+  return runPaths<O>({
+    indices: opts.indices,
+    concurrency: run.concurrency,
+    dependsOn,
+    outcomes: opts.outcomes,
+    run: async (index, yieldSlot) => {
+      holds.begin(index);
+      if (dependsOn) {
+        // On replay a finished path may wait for one that has not started yet.
+        cassette?.gate?.onBlocked(index, yieldSlot);
+        if (dependsOn[index]?.some((dependency) => childContexts[dependency].cassetteTainted)) {
+          childContexts[index].cassetteTainted = true;
+        }
+      }
+      try {
+        return await opts.runPath(index, pathInput(step, run, opts.outcomes, index));
+      } finally {
+        // A path's `fresh: 'path'` connections go back now: a path waiting for it may need one.
+        await releasePathLeases([
+          childContexts[index],
+        ]);
+      }
     },
-    () => runNext(),
-  );
-  await Promise.all(workers);
-  return results;
+    ended: holds.end,
+  });
 }
 
 interface StepResult<T> {
@@ -513,25 +667,13 @@ interface StepError {
   error: NoeticError;
 }
 
-function toNoeticError(err: unknown, stepId: string): NoeticError {
-  if (isNoeticError(err)) {
-    return err.noeticError;
-  }
-  return {
-    kind: 'step_failed',
-    stepId,
-    cause: err instanceof Error ? err : new Error(String(err)),
-    retriesExhausted: false,
-  };
-}
-
 /**
  * A path whose error ends the turn ends it for every path: it is not folded into
  * `fork_partial`, handed to a `settle` merge, or lost to a race.
  *
  * @throws The turn-ending error of the first path that has one.
  */
-function throwTurnEnding(settled: ReadonlyArray<PromiseSettledResult<unknown>>): void {
+function throwTurnEnding(settled: ReadonlyArray<PathOutcome<unknown>>): void {
   for (const result of settled) {
     const ending = result.status === 'rejected' ? turnEndingIn(result.reason) : undefined;
     if (ending) {
@@ -574,54 +716,52 @@ function classifyResults<T>(
 
 async function executeAll<TContext, I, O>(
   step: StepInParallelAll<TContext, I, O>,
-  paths: Step<TContext, I, O>[],
-  _input: I,
-  ctx: Context<TContext>,
-  childContexts: ContextImpl[],
-  executeStep: ExecuteStepFn,
-  concurrency: number,
-  cassette?: ParallelCassetteController,
+  run: PathRun<TContext, I, O>,
 ): Promise<O> {
+  const { paths, ctx, childContexts, executeStep, cassette } = run;
   // Fail-fast (specs 03/09): the first genuine path failure aborts every
   // sibling child context. Cancellation is cooperative — in-flight siblings
   // are still awaited (they stop at their next step boundary / blocked
   // channel op) so fork_partial's succeeded/failed stay accurate; paths
-  // still queued behind the concurrency limit are skipped outright. Skipped
-  // and aborted paths appear in `failed` with kind 'cancelled'.
+  // still queued behind the concurrency limit, or waiting for a dependency, are
+  // skipped outright. Skipped and aborted paths appear in `failed` with kind
+  // 'cancelled'.
   let firstFailureSeen = false;
   const recordedOutcomes = cassette?.recorded?.outcomes;
-  const deferredIndices: number[] = [];
-  const initialIndices: number[] = [];
-  for (let i = 0; i < paths.length; i++) {
-    if (recordedOutcomes?.[i] === 'cancelled' && !childContexts[i]!.cassetteTainted) {
-      deferredIndices.push(i);
-    } else {
-      initialIndices.push(i);
-    }
-  }
+  const allIndices = paths.map((_path, i) => i);
+  // A path the recording cancelled is left for last: a failure should cancel it again.
+  const initialIndices = allIndices.filter(
+    (i) => recordedOutcomes?.[i] !== 'cancelled' || childContexts[i]!.cassetteTainted,
+  );
+  const siblingFailed = (): NoeticErrorImpl =>
+    new NoeticErrorImpl({
+      kind: 'cancelled',
+      reason: `inParallel '${step.id}' sibling failed`,
+    });
 
-  const makeTask = (i: number) => async (): Promise<O> => {
+  const runPath = async (i: number, input: I): Promise<O> => {
     const recOutcome = recordedOutcomes?.[i];
     if (
       firstFailureSeen &&
       (!recOutcome || recOutcome === 'cancelled' || childContexts[i]!.cassetteTainted)
     ) {
-      throw new NoeticErrorImpl({
-        kind: 'cancelled',
-        reason: `inParallel '${step.id}' sibling failed`,
-      });
+      throw siblingFailed();
     }
     try {
       return await executeStep<TContext, I, O>(
         paths[i],
-        _input,
+        input,
         frameworkCast<Context<TContext>>(childContexts[i]),
       );
     } catch (e) {
       const isCancellation = isNoeticError(e) && e.noeticError.kind === 'cancelled';
       if (!isCancellation && !firstFailureSeen) {
         firstFailureSeen = true;
-        const reason = recoverableAbort(e, `inParallel '${step.id}' sibling failed`);
+        const reason = siblingAbort(
+          e,
+          frameworkCast<Context>(ctx),
+          `inParallel '${step.id}' sibling failed`,
+        );
         for (let j = 0; j < childContexts.length; j++) {
           if (j !== i) {
             const sibOutcome = recordedOutcomes?.[j];
@@ -635,27 +775,16 @@ async function executeAll<TContext, I, O>(
     }
   };
 
-  const settled: PromiseSettledResult<O>[] = new Array<PromiseSettledResult<O>>(paths.length);
-  const initialSettled = await runWithConcurrency(
-    initialIndices.map((i) => makeTask(i)),
-    concurrency,
-  );
-  for (let k = 0; k < initialIndices.length; k++) {
-    settled[initialIndices[k]!] = initialSettled[k]!;
-  }
+  const outcomes = new Array<PathOutcome<O> | undefined>(paths.length);
+  await runPathsOf(step, run, {
+    indices: initialIndices,
+    outcomes,
+    runPath,
+  });
 
-  if (deferredIndices.length > 0) {
-    if (firstFailureSeen) {
-      for (const i of deferredIndices) {
-        settled[i] = {
-          status: 'rejected',
-          reason: new NoeticErrorImpl({
-            kind: 'cancelled',
-            reason: `inParallel '${step.id}' sibling failed`,
-          }),
-        };
-      }
-    } else if (cassette?.turn.strict) {
+  const deferredIndices = allIndices.filter((i) => outcomes[i] === undefined);
+  if (deferredIndices.length > 0 && !firstFailureSeen) {
+    if (cassette?.turn.strict) {
       throw cassette.turn.latchStrict(
         replayDivergedError({
           threadId: cassette.turn.threadId,
@@ -668,26 +797,33 @@ async function executeAll<TContext, I, O>(
           },
         }),
       );
-    } else {
-      taintCassette(ctx, {
-        path: cassette?.path,
-        stepId: step.id,
-        reason: 'request_changed',
-        expected: recordedOutcomes,
-        actual: 'deferred_legs_needed',
-      });
-      for (const i of deferredIndices) {
-        childContexts[i]!.cassetteTainted = true;
-      }
-      const deferredSettled = await runWithConcurrency(
-        deferredIndices.map((i) => makeTask(i)),
-        concurrency,
-      );
-      for (let k = 0; k < deferredIndices.length; k++) {
-        settled[deferredIndices[k]!] = deferredSettled[k]!;
-      }
     }
+    taintCassette(ctx, {
+      path: cassette?.path,
+      stepId: step.id,
+      reason: 'request_changed',
+      expected: recordedOutcomes,
+      actual: 'deferred_legs_needed',
+    });
+    for (const i of deferredIndices) {
+      childContexts[i]!.cassetteTainted = true;
+    }
+    await runPathsOf(step, run, {
+      indices: deferredIndices,
+      outcomes,
+      runPath,
+    });
   }
+  // A path that never started, for a failure behind it or beside it, was cancelled.
+  const settled = allIndices.map((i): PromiseSettledResult<O> => {
+    const outcome = outcomes[i];
+    return outcome === undefined || outcome.status === 'skipped'
+      ? {
+          status: 'rejected',
+          reason: siblingFailed(),
+        }
+      : outcome;
+  });
   throwTurnEnding(settled);
   const { succeeded, failed } = classifyResults(settled, paths);
 
@@ -883,7 +1019,7 @@ async function executeRace<TContext, I, O>(
             const ending = turnEndingIn(err);
             if (ending && !settled) {
               settled = true;
-              const reason = recoverableAbort(ending, 'parallel path failed');
+              const reason = siblingAbort(ending, frameworkCast<Context>(ctx));
               for (let j = 0; j < childContexts.length; j++) {
                 if (j !== i) {
                   childContexts[j].abort(reason);
@@ -924,38 +1060,49 @@ async function executeRace<TContext, I, O>(
 
 async function executeSettle<TContext, I, O>(
   step: StepInParallelSettle<TContext, I, O>,
-  paths: Step<TContext, I, O>[],
-  input: I,
-  ctx: Context<TContext>,
-  childContexts: ContextImpl[],
-  executeStep: ExecuteStepFn,
-  concurrency: number,
+  run: PathRun<TContext, I, O>,
 ): Promise<O> {
+  const { paths, ctx, childContexts, executeStep } = run;
   let ending: NoeticErrorImpl | undefined;
-  const tasks = paths.map((path, i) => async () => {
+  // A path's failure outlives this attempt only when the turn stops to go on later
+  // from here. An attempt that failed, or that a sibling's failure cancelled, made no
+  // result of it: a retry runs the path again.
+  run.onRecorded?.(async (_stored, failed) => {
+    if (failed && !ending && !isRunStopping(frameworkCast<Context>(ctx))) {
+      await dropFailures(childContexts);
+    }
+  });
+
+  const runPath = async (i: number, input: I): Promise<O> => {
     if (ending) {
       throw ending;
     }
     try {
       return await executeStep<TContext, I, O>(
-        path,
+        paths[i],
         input,
         frameworkCast<Context<TContext>>(childContexts[i]),
       );
     } catch (error) {
-      const failure = turnEndingIn(error);
+      const failure = runStopIn(error, frameworkCast<Context>(ctx));
       if (failure && !ending) {
         ending = failure;
         for (let j = 0; j < childContexts.length; j++) {
           if (j !== i) {
-            childContexts[j].abort(recoverableAbort(failure, 'parallel path failed'));
+            childContexts[j].abort(siblingAbort(failure, frameworkCast<Context>(ctx)));
           }
         }
       }
       throw error;
     }
+  };
+
+  const outcomes = new Array<PathOutcome<O> | undefined>(paths.length);
+  await runPathsOf(step, run, {
+    indices: paths.map((_path, i) => i),
+    outcomes,
+    runPath,
   });
-  const settled = await runWithConcurrency(tasks, concurrency);
   if (ending) {
     throw ending;
   }
@@ -969,25 +1116,50 @@ async function executeSettle<TContext, I, O>(
     });
   }
 
-  const results: SettleResult<O>[] = settled.map((result, i) => {
-    if (result.status === 'fulfilled') {
-      return {
-        stepId: paths[i].id,
-        status: 'fulfilled' as const,
-        value: result.value,
-      };
-    }
-    return {
-      stepId: paths[i].id,
-      status: 'rejected' as const,
-      error: toNoeticError(result.reason, paths[i].id),
-    };
-  });
+  const results = outcomes.flatMap((outcome, i) =>
+    outcome
+      ? [
+          settleResult(outcome, i, paths, childContexts),
+        ]
+      : [],
+  );
 
   if (childContexts.some((c) => c.cassetteTainted)) {
     taintCassette(ctx);
   }
   return step.merge(results, ctx);
+}
+
+function settleResult<O>(
+  outcome: PathOutcome<O>,
+  index: number,
+  paths: ReadonlyArray<{
+    id: string;
+  }>,
+  childContexts: ContextImpl[],
+): SettleResult<O> {
+  const stepId = paths[index].id;
+  if (outcome.status === 'fulfilled') {
+    return {
+      stepId,
+      status: 'fulfilled',
+      value: outcome.value,
+    };
+  }
+  if (outcome.status === 'rejected') {
+    return {
+      stepId,
+      status: 'rejected',
+      error: toNoeticError(outcome.reason, stepId),
+    };
+  }
+  const failedDependency = paths[outcome.failedDependency].id;
+  childContexts[index].span.setAttribute(NoeticAttr.PARALLEL_FAILED_DEPENDENCY, failedDependency);
+  return {
+    stepId,
+    status: 'skipped',
+    failedDependency,
+  };
 }
 
 //#endregion
@@ -1163,8 +1335,9 @@ export async function executeLoop<TContext, I, O>(
       if (e.noeticError.kind === 'cancelled') {
         throw e;
       }
-      // Nor is an error that ends the turn something a loop retries or skips.
-      const ending = turnEndingIn(e);
+      // Nor is an error that ends the turn, or the harness closing, something a loop retries
+      // or skips.
+      const ending = runStopIn(e, frameworkCast<Context>(ctx));
       if (ending) {
         throw ending;
       }
@@ -1481,7 +1654,7 @@ export async function executeSchedule<TContext, I, O>(
       if (onError === 'fail') {
         throw e;
       }
-      const ending = turnEndingIn(e);
+      const ending = runStopIn(e, frameworkCast<Context>(ctx));
       if (ending) {
         throw ending;
       }

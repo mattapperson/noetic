@@ -69,7 +69,7 @@ Authoring documents by hand or reviewing LLM-generated ones, reference the schem
 
 ## WorkflowNode Union
 
-`WorkflowNode` is a discriminated union on `kind`. Each variant maps to an existing `Step` builder. All nodes share a required `id`, optional `fromParams` (§ Options from params), optional `execution` settings for durability, replay identity and retry, optional `emitItems` (§ Emitting items), and optional `customItems` (spec 34). The hydrator compiles declarative replay keys into functions (§ Replay keys). An existing top-level durability or replay key field still applies when its equivalent is absent from `execution`. The `acp-agent` node kind is specified in `27-acp-agent-steps`.
+`WorkflowNode` is a discriminated union on `kind`. Each variant maps to an existing `Step` builder. All nodes share a required `id`, optional `fromParams` (§ Options from params), optional `execution` settings for durability, replay identity and retry, optional `emitItems` (§ Emitting items), optional `dependsOn` on an `inParallel` path (§ Path dependencies), and optional `customItems` (spec 34). The hydrator compiles declarative replay keys into functions (§ Replay keys). An existing top-level durability or replay key field still applies when its equivalent is absent from `execution`. The `acp-agent` node kind is specified in `27-acp-agent-steps`.
 
 In a host-supplied workflow, `callModel`, `decide`, and `acp-agent` can select a namespace with `context`. Each namespace has its own message log and layer state. The harness supplies the same layer definitions to every namespace, including the unnamed one. Durable named context writes and checkpoints use the turn's lease and guarded storage. Ordinary `spawn` gives its child temporary namespaces seeded with the child's `onSpawn` items.
 
@@ -421,6 +421,25 @@ interface InParallelWorkflowNode {
 | `merge`       | No       | How to combine results. Default: `last`.                    |
 | `concurrency` | No       | Maximum number of paths running simultaneously.             |
 
+#### Path dependencies
+
+A node in `paths` may carry `dependsOn`, the ids of sibling paths that must complete before it starts:
+
+```json
+{
+  "kind": "inParallel", "id": "tasks", "mode": "settle", "merge": "results",
+  "paths": [
+    { "kind": "callModel", "id": "a", "instructions": "Do task A." },
+    { "kind": "callModel", "id": "c", "instructions": "Do task C." },
+    { "kind": "callModel", "id": "d", "instructions": "Do task D.", "dependsOn": ["c"] }
+  ]
+}
+```
+
+Scheduling, skipping and fail-fast are those of `03-control-flow` § Path Dependencies. A node takes text, so a path that declares `dependsOn` gets its `{ input, outputs }` as JSON text, with `input` and each output read as JSON when it parses. `outputs` is keyed by the ids the document wrote.
+
+`dependsOn` is only valid on a node directly in the `paths` of an `all` or `settle` `inParallel`. It is refused anywhere else, `race` and an `each` template included. A cycle, a path that names itself, an unknown id, and two paths with one id when any path declares `dependsOn` are refused too. All fail with `WORKFLOW_VALIDATION_FAILED`, before anything runs.
+
 ### `spawn`
 
 Child execution with a fresh context boundary.
@@ -665,7 +684,7 @@ const UntilPredicateSchema: z.ZodType<UntilPredicate> = z.lazy(() =>
 `inParallel` nodes use a `MergeStrategy` to combine results from parallel paths. A named strategy stands in for the common cases of the native `inParallel()` builder's `MergeFn<O>`; a node that needs its own function names it in `fromParams.merge` (§ Options from params).
 
 ```typescript
-type MergeStrategy = 'last' | 'first' | 'concat';
+type MergeStrategy = 'last' | 'first' | 'concat' | 'results';
 ```
 
 | Strategy | Behavior                                                                 |
@@ -673,9 +692,10 @@ type MergeStrategy = 'last' | 'first' | 'concat';
 | `last`   | Return the result of the last-completed path. This is the default.       |
 | `first`  | Return the result of the first-completed path. Equivalent to `race`.     |
 | `concat` | Concatenate all results into a single string (joined with newlines).     |
+| `results` | Return a JSON array in path order. In `all`, the outputs. In `settle`, one `{ stepId, status, value?, error?: { kind, message }, failedDependency? }` per path. |
 
 ```typescript
-const MergeStrategySchema = z.enum(['last', 'first', 'concat']);
+const MergeStrategySchema = z.enum(['last', 'first', 'concat', 'results']);
 ```
 
 ---
@@ -909,6 +929,18 @@ const result = await parseAndRunWorkflow({
   input: userPrompt,
 });
 ```
+
+#### Parking
+
+A workflow's waits park with the turn it runs in (`23-durable-execution` § Parked turns), so where the document runs decides whether it can give up its process:
+
+| Run as | On a durable wait |
+|---|---|
+| `agentGraph: workflow({ document })`, driven by `execute()` | The turn parks. Any harness over the same storage resumes it, and finished nodes replay. |
+| `parseAndRunWorkflow({ ctx })` inside a step of such a turn, with that step's `ctx` | The same: the document's steps are the turn's steps. |
+| `parseAndRunWorkflow({ ctx: harness.createContext() })` | It never parks: the context belongs to no turn, so nothing could wake it. The call holds its process until the event comes or the deadline passes. |
+
+A wait lasts at most its `timeoutMs`, which is required and has no upper limit.
 
 ### Tools
 

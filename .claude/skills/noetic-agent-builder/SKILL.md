@@ -18,7 +18,7 @@ All agent patterns compose through a single `Step<TContext, I, O>` type. Steps a
 - **`decide`** -- typed questions (boolean, choice, score) answered with probabilities; reads the conversation but never joins it. Pass it no type arguments (annotate the `context` selector's `ctx` instead). `routeSwitch` builds a `conditional` that routes by a decision; its key form needs one case per outcome plus `uncertain`
 - **`invokeTool`** -- direct tool execution with schema-validated I/O (Zod by default; any Standard Schema v1 validator accepted)
 - **`conditional`** -- conditional routing (returns a step or null)
-- **`inParallel`** -- parallel execution (race, all, or settle)
+- **`inParallel`** -- parallel execution (race, all, or settle); a path written `{ step, dependsOn }` starts once the paths it names complete
 - **`spawn`** -- new context boundary with optional context layers
 - **`loop`** -- iteration with termination predicates
 - **`acp-agent`** -- delegate one turn to an external coding agent over the Agent Client Protocol via `step.acpAgent` (adapter from `@noetic-tools/acp`: `claudeCode()`, `codex()`, `gemini()`, `customAcpAgent()`; the harness must name a subprocess adapter with `open` — `environment: { subprocess: createLocalSubprocessAdapter() }` from `@noetic-tools/platform-node` — or the step fails with `SUBPROCESS_CANNOT_OPEN`); the reverse direction — serving a harness AS an ACP agent for editors like Zed — is `serveAcp()` / `toAcpAgent()`; see `references/api-reference.md`
@@ -145,6 +145,7 @@ It is all separate from the `emit` event filter on `callModel`/`decide`/`acpAgen
 | LLM with tools, stop when done | ReAct | `loop({ steps: [callModel({ ...tools })], until: any(until.noToolCalls(), until.maxSteps(n)) })` |
 | Multi-attempt with verification | Ralph Wiggum | outer `loop` + `until.verified(fn)` around a fresh-context `spawn` of the inner ReAct loop |
 | Parallel perspectives, merged | Parallel Research | `inParallel(all)` + `spawn` |
+| Tasks that need each other's results | Path Dependencies | `inParallel(settle)` with `{ step, dependsOn: [...] }` paths; a failure skips only its dependents |
 | Background sub-agents | Async Delegation | `detachedSpawn` + inbox channel |
 | Sequential pipeline | Phase Router | `conditional` + `loop` + `prepareNext` |
 | Classify input, then route by the answer | Decide and Route | `decide` + `routeSwitch` + `decisionsHistoryLayer()` |
@@ -261,7 +262,7 @@ Observability:
 6. **Placement picks the band, slot orders within it** -- anchored layer output renders before history, live output after it; lower slots come first inside a band. Use `Slot` constants, and set `placement: 'live'` on any layer whose `recall()` mutates state
 7. **Parallel paths get cloned state** -- mutations in one `inParallel` path don't affect siblings
 8. **SubprocessAdapter precedence is `detachedSpawn-overrides.subprocess ?? step.subprocess ?? harness.subprocess`** -- reach for a per-step override to run one specific spawn out-of-process while keeping the rest in-process, or a per-call override on `detachedSpawn` to do the same without touching the step definition
-9. **An array of steps runs in order; only `inParallel` paths run concurrently** -- `loop` steps and JSON `sequence` steps each wait for the one before and take its output. `inParallel` paths all start together on the same input
+9. **An array of steps runs in order; only `inParallel` paths run concurrently** -- `loop` steps and JSON `sequence` steps each wait for the one before and take its output. `inParallel` paths all start together on the same input, except a path with `dependsOn`, which starts when the paths it names complete and takes `{ input, outputs }`. Prefer that over a `sequence` of `inParallel` layers, which makes every task wait for the slowest one of the layer before
 10. **Durability follows storage and is composed of three surfaces** -- the checkpoint store + step ledger (parent execution state and finished steps; defaults to a store over `environment.storage.adapter`; the harness option `durability: false` turns it off), `subprocess` adapter durability (live-child manifests), and durable IPC (`DurableOutboundQueue`). With a storage adapter, a run cut off on one harness resumes on a new harness over the same storage: `harness.restore(id)` then re-run the same step on the same input, and finished steps and model-loop rounds replay for free. Storage is the only record: a failed run retried on the same context rebuilds from storage, and sessions read their history from storage every turn. Replayed work keeps its `cost` but reports `billedCost: 0`. Absent surfaces are no-ops and the harness degrades gracefully
 
 ## API Reference
