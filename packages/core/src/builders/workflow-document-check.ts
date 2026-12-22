@@ -282,7 +282,7 @@ function manifestErrorOf(
   return new NoeticConfigError({
     code: 'CONNECTION_INVALID',
     message: `The document's connections map is malformed: ${detail}`,
-    hint: 'Each entry is { "profile": "<profile>@<range>", "extensions"?, "from"?, "fresh"?, "setup"? } or { "events": [...] }.',
+    hint: 'Each entry is { "profile": "<profile>@<range>", "extensions"?, "from"?, "fresh"?, "setup"? } or { "events": [...] }, with "mcp": { ... } for an inline server, or {} for a server with no profile.',
   });
 }
 

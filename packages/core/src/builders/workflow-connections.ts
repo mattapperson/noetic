@@ -617,7 +617,7 @@ export function checkDocumentConnections(doc: WorkflowDocument): ConnectionUses 
               ].join(', ')} on it`
             : `waits for ${undeclared.join(', ')}`
         }.`,
-        hint: `List every event the document waits for in "events", or give '${name}' a "profile" whose operations it calls.`,
+        hint: `List every event the document waits for in "events", or give '${name}' a "profile" whose operations it calls. For a server with no profile, leave "events" out: { "${name}": {} }.`,
       });
     }
   }
