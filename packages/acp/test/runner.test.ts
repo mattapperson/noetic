@@ -7,11 +7,12 @@
 import { afterAll, beforeAll, describe, expect, it } from 'bun:test';
 import assert from 'node:assert';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { AgentHarness, execute, step, tool } from '@noetic-tools/core';
-import type { Item, SubprocessAdapter } from '@noetic-tools/types';
+import type { FrameLink, Item, SubprocessAdapter } from '@noetic-tools/types';
 import { isNoeticConfigError } from '@noetic-tools/types';
 import { z } from 'zod';
 import {
@@ -21,7 +22,7 @@ import {
 import { codex, customAcpAgent } from '../src/agents';
 import { defineAcpAgent } from '../src/define';
 import type { AcpRunnerListener } from '../src/remote';
-import { listenAcpRunner } from '../src/remote';
+import { listenAcpRunner, serveAcpRunner } from '../src/remote';
 import { claudeToolWiring } from '../src/tool-wiring';
 
 const FIXTURE = join(import.meta.dir, 'fixtures', 'tool-agent.ts');
@@ -252,6 +253,97 @@ describe('remote runner over stdio', () => {
       'echo: over the runner',
     ]);
   });
+});
+
+describe.skipIf(process.platform === 'win32')('a keeper that never answers a runner', () => {
+  it.each([
+    [
+      'is told to stop its agent when the host has it killed',
+      'kill',
+      'stop',
+    ],
+    [
+      'is let go of when the channel closes',
+      'close',
+      'release',
+    ],
+  ])(
+    '%s',
+    async (_name, how, last) => {
+      // A runner connects only to sockets in its user's own keeper directory.
+      const home = join(tmpdir(), `noetic-acp-${process.getuid?.()}`);
+      mkdirSync(home, {
+        recursive: true,
+        mode: 0o700,
+      });
+      const address = join(home, `silent-${how}-${process.pid}.sock`);
+      const lines: string[] = [];
+      const greeted = Promise.withResolvers<void>();
+      const dropped = Promise.withResolvers<void>();
+      const keeper = net.createServer((socket) => {
+        socket.on('data', (chunk) => {
+          for (const line of chunk.toString().trim().split('\n')) {
+            lines.push(JSON.parse(line).keeper);
+          }
+          greeted.resolve();
+        });
+        socket.on('close', () => dropped.resolve());
+      });
+      await new Promise<void>((resolve) => keeper.listen(address, resolve));
+      let receive: (frame: unknown) => void = () => undefined;
+      let drop: () => void = () => undefined;
+      const link: FrameLink = {
+        send: () => undefined,
+        onFrame: (listener) => {
+          receive = listener;
+        },
+        onClose: (listener) => {
+          drop = listener;
+        },
+        close: async () => drop(),
+      };
+      try {
+        const served = serveAcpRunner(link);
+        receive({
+          t: 'keep',
+          id: 'h1',
+          whenHostExits: 'keep',
+        });
+        receive({
+          t: 'attach',
+          id: 'h2',
+          handle: {
+            kind: 'noetic-acp-keeper',
+            version: 1,
+            address,
+            token: 'x'.repeat(72),
+          },
+        });
+        await greeted.promise;
+        if (how === 'kill') {
+          receive({
+            t: 'kill',
+            id: 'h2',
+          });
+        } else {
+          drop();
+        }
+        await dropped.promise;
+        expect(lines).toEqual([
+          'hello',
+          last,
+        ]);
+        drop();
+        await served;
+      } finally {
+        keeper.close();
+        rmSync(address, {
+          force: true,
+        });
+      }
+    },
+    15e3,
+  );
 });
 
 describe('attached transports', () => {

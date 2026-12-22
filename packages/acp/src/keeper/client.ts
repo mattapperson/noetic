@@ -239,7 +239,8 @@ export class KeeperLink {
   private readonly early: Uint8Array[] = [];
   private readonly encoder = new TextEncoder();
   private closed = false;
-  private stopping?: Promise<void>;
+  /** Settles once this host has stopped the agent or let go of it, whichever it did first. */
+  private ending?: Promise<void>;
   /** Where the agent's stderr goes. Default: this process's stderr. */
   onStderr: (chunk: string) => void = (chunk) => {
     process.stderr.write(chunk);
@@ -349,10 +350,13 @@ export class KeeperLink {
     };
   }
 
-  /** Stop the agent's tree and the keeper. Shared by every caller. */
+  /**
+   * Stop the agent's tree and the keeper. Shared by every caller; an agent already let go
+   * of is not stopped.
+   */
   stop(): Promise<void> {
-    this.stopping ??= this.shutdown();
-    return this.stopping;
+    this.ending ??= this.shutdown();
+    return this.ending;
   }
 
   /** Let go of the keeper without stopping it, as a host that goes away does. */
@@ -364,7 +368,12 @@ export class KeeperLink {
    * Let go of an agent this host did not adopt: the keeper keeps it running
    * whatever exit policy this host's hello set, then the connection drops.
    */
-  async release(): Promise<void> {
+  release(): Promise<void> {
+    this.ending ??= this.letGo();
+    return this.ending;
+  }
+
+  private async letGo(): Promise<void> {
     if (this.closed) {
       return;
     }
@@ -564,7 +573,14 @@ export function keeperIsGone(cause: unknown): boolean {
 export async function attachKeeper(
   agentId: string,
   handle: KeeperHandle,
-  whenHostExits: AcpWhenHostExits,
+  {
+    whenHostExits,
+    onConnected,
+  }: {
+    whenHostExits: AcpWhenHostExits;
+    /** Called with the link before the keeper has welcomed this host, which it may never do. */
+    onConnected?: (link: KeeperLink) => void;
+  },
 ): Promise<KeeperLink> {
   let socket: net.Socket;
   try {
@@ -580,7 +596,9 @@ export async function attachKeeper(
     });
   }
   const link = new KeeperLink(socket, handle, agentId);
-  const agent = await link.hello(whenHostExits);
+  const welcomed = link.hello(whenHostExits);
+  onConnected?.(link);
+  const agent = await welcomed;
   if (agent !== 'running') {
     await link.stop();
     throw new AcpConnectError({

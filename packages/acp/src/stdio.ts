@@ -218,19 +218,22 @@ export async function openLocalLink(
       env: wrapped.env ?? env,
     };
   };
-  signal?.addEventListener(
-    'abort',
-    () => {
-      // Let go of, the agent is the next host's: the connection detaches from it,
-      // or closes it when no host can reach it again.
-      if (!letsGoOfAgent(signal.reason)) {
-        void keeper?.then((link) => link?.stop());
-      }
-    },
-    {
+  const onAbort = (end: () => void): void => {
+    if (signal?.aborted) {
+      end();
+      return;
+    }
+    signal?.addEventListener('abort', end, {
       once: true,
-    },
-  );
+    });
+  };
+  onAbort(() => {
+    // Let go of, a running agent is the next host's: the connection detaches from
+    // it, or closes it when no host can reach it again.
+    if (!letsGoOfAgent(signal?.reason)) {
+      void keeper?.then((link) => link?.stop()).catch(() => undefined);
+    }
+  });
   const start = async (
     command: SpawnCommand,
     env: Record<string, string | undefined>,
@@ -285,9 +288,26 @@ export async function openLocalLink(
           message: `ACP agent '${agentId}' cannot be reattached: its handle names no keeper.`,
         });
       }
-      const link = attachKeeper(agentId, named, whenHostExits);
+      let isWelcome = false;
+      const link = attachKeeper(agentId, named, {
+        whenHostExits,
+        onConnected: (connected) =>
+          onAbort(() => {
+            if (!letsGoOfAgent(signal?.reason)) {
+              void connected.stop();
+              return;
+            }
+            // Its keeper may never answer. Once it has, the connection decides, as above.
+            if (!isWelcome) {
+              void connected.release();
+            }
+          }),
+      });
       keeper = link.then(withStderr);
+      // Reported by the attach itself; nobody else may be waiting on it.
+      keeper.catch(() => undefined);
       const transport = (await link).transport();
+      isWelcome = true;
       started.add(transport);
       return transport;
     },

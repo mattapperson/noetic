@@ -739,6 +739,10 @@ export interface AcpResumeTurnOptions {
 export interface AcpConnectOptions {
   /** The runtime surface backing client-side ACP methods. */
   host: AcpClientHost;
+  /**
+   * Aborting it ends the connection. When its reason only lets go of the
+   * agent (`letsGoOfAgent`), one reached with {@link reattach} keeps running for another host.
+   */
   signal?: AbortSignal;
   /**
    * The MCP servers the step will attach. Agents that must declare servers at

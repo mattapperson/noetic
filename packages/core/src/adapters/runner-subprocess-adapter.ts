@@ -135,21 +135,13 @@ class RunnerPeer {
   ) {
     link.onFrame((raw) => this.receive(raw));
     link.onClose((reason) => this.drop(reason ?? new Error('The runner closed the connection.')));
-    signal?.addEventListener(
-      'abort',
-      () => {
-        // Let go of, an agent is the next host's: whoever holds this link
-        // detaches from it, or closes it. What cannot outlive the link stops.
-        if (letsGoOfAgent(signal.reason) && !this.isStarting()) {
-          void this.stopStreams('spawn');
-          return;
-        }
-        void this.close();
-      },
-      {
-        once: true,
-      },
-    );
+    const onAbort = (): void => this.end(signal?.reason);
+    if (signal?.aborted) {
+      onAbort();
+    }
+    signal?.addEventListener('abort', onAbort, {
+      once: true,
+    });
   }
 
   subprocessLink(): SubprocessLink {
@@ -162,12 +154,25 @@ class RunnerPeer {
     };
   }
 
-  /** The runner owes an answer, and this link has no agent yet that a later host could reach. */
-  private isStarting(): boolean {
-    const hasAgent = [
+  /** What an abort for `reason` does to this link. */
+  private end(reason: unknown): void {
+    if (!letsGoOfAgent(reason)) {
+      void this.close();
+      return;
+    }
+    const streams = [
       ...this.streams,
-    ].some(([id, { kind }]) => kind === 'attach' || (kind === 'launch' && !this.waiters.has(id)));
-    return this.waiters.size > 0 && !hasAgent;
+    ];
+    if (streams.some(([id, { kind }]) => kind === 'attach' && this.waiters.has(id))) {
+      // The runner may never answer. Whatever the host asked for at first: this agent is not to stop.
+      this.keep('keep');
+      void this.hangUp();
+      return;
+    }
+    // A running agent is the next host's: whoever holds this link detaches from it, or
+    // closes it. What cannot outlive the link stops.
+    const hasAgent = streams.some(([id, { kind }]) => kind !== 'spawn' && !this.waiters.has(id));
+    void (hasAgent ? this.stopStreams('spawn') : this.close());
   }
 
   /**
@@ -176,8 +181,19 @@ class RunnerPeer {
    * the agent running. Shared by every caller.
    */
   private close(): Promise<void> {
-    this.closing ??= this.stopStreams().then(() => this.link.close());
+    this.closing ??= this.stopStreams().then(() => this.hangUp());
     return this.closing;
+  }
+
+  /** Close the channel. What still waits for the runner fails, also when the channel says nothing. */
+  private hangUp(): Promise<void> {
+    this.drop(
+      new AcpConnectError({
+        agentId: 'runner',
+        message: 'The connection to the remote runner was closed.',
+      }),
+    );
+    return this.link.close();
   }
 
   /** Stop the streams of `kind` (default: all) and wait, bounded, for the runner to say so. */

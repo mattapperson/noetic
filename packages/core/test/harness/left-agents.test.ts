@@ -17,6 +17,7 @@ import type {
 } from '@noetic-tools/types';
 import { AcpConnectError } from '@noetic-tools/types';
 import { createInMemorySubprocessAdapter } from '../../src/adapters/in-memory-subprocess-adapter';
+import { inParallel } from '../../src/builders/control-flow-builders';
 import { runCode, step } from '../../src/builders/step-builders';
 import { AgentHarness } from '../../src/harness/agent-harness';
 import { leaseKey } from '../../src/runtime/durable/turn-lease';
@@ -159,8 +160,17 @@ function hostOn(
     before?: (ctx: Context) => Promise<void>;
     /** How often a turn may be cut before it fails. */
     attempts?: number;
+    /** A path beside the agent's, in a race with it. */
+    rival?: () => Promise<string>;
   } = {},
 ): AgentHarness {
+  const { rival } = opts;
+  const code = step.acpAgent<ContextData, string, string>({
+    id: 'code',
+    agent: agentOn(machine, opts.prompted),
+    prompt: 'Work.',
+    session: opts.session,
+  });
   return new AgentHarness({
     name: 'left',
     params: {},
@@ -173,12 +183,19 @@ function hostOn(
           return input;
         },
       }),
-      step.acpAgent<ContextData, string, string>({
-        id: 'code',
-        agent: agentOn(machine, opts.prompted),
-        prompt: 'Work.',
-        session: opts.session,
-      }),
+      rival
+        ? inParallel<ContextData, string, string>({
+            id: 'race',
+            mode: 'race',
+            paths: [
+              code,
+              runCode<ContextData, string, string>({
+                id: 'rival',
+                execute: rival,
+              }),
+            ],
+          })
+        : code,
     ],
     environment: {
       subprocess: adapterOn(machine),
@@ -213,6 +230,17 @@ function send(harness: AgentHarness, text: string, deliveryMode?: DeliveryMode):
   });
 }
 
+/** What is on `storage` now, for a host that starts after this one died. */
+async function copyOf(storage: StorageAdapter, swap = true): Promise<StorageAdapter> {
+  const disk = createInMemoryStorage({
+    swap,
+  });
+  for (const key of await storage.list('')) {
+    await disk.set(key, structuredClone(await storage.get(key)));
+  }
+  return disk;
+}
+
 /** The disk of a host that died while its agent worked on `go`. */
 async function crashedOnGo(swap = true, session?: AcpSessionPolicy): Promise<StorageAdapter> {
   const storage = createInMemoryStorage({
@@ -225,13 +253,7 @@ async function crashedOnGo(swap = true, session?: AcpSessionPolicy): Promise<Sto
   });
   await send(dying, 'go');
   await prompted.promise;
-  const disk = createInMemoryStorage({
-    swap,
-  });
-  for (const key of await storage.list('')) {
-    await disk.set(key, structuredClone(await storage.get(key)));
-  }
-  return disk;
+  return await copyOf(storage, swap);
 }
 
 /** Mark the disk's turn stuck, as a host with another flow version leaves it. */
@@ -628,4 +650,103 @@ describe('the agent a crashed turn left running', () => {
       HANDLE,
     ]);
   });
+
+  /** Each way a turn can end while its step reattaches, and what becomes of the agent. */
+  const endings: Array<{
+    name: string;
+    end(host: AgentHarness, win: () => void): unknown;
+    agent: 'closed' | 'detached';
+    hasRival?: true;
+  }> = [
+    {
+      name: 'is aborted',
+      end: (host) => host.abort(scope),
+      agent: 'closed',
+    },
+    {
+      name: 'is interrupted',
+      end: (host) => send(host, 'z', 'interrupt'),
+      agent: 'closed',
+    },
+    {
+      name: 'loses a race',
+      end: (_host, win) => win(),
+      agent: 'closed',
+      hasRival: true,
+    },
+    {
+      name: 'is cut off by close()',
+      end: (host) => host.close(),
+      agent: 'detached',
+    },
+  ];
+
+  it.each(
+    endings.flatMap(({ name, agent, end, hasRival }) =>
+      [
+        true,
+        false,
+      ].map(
+        (isLate) =>
+          [
+            `${agent}, answering ${isLate ? 'too late' : 'in time'}, when the turn ${name}`,
+            {
+              agent,
+              end,
+              hasRival,
+              isLate,
+            },
+          ] as const,
+      ),
+    ),
+  )(
+    'is, while it is reattached, %s',
+    async (_name, { agent, end, hasRival, isLate }) => {
+      const machine = newMachine();
+      const attached = Promise.withResolvers<void>();
+      const rival = Promise.withResolvers<string>();
+      machine.reattaching = attached.promise;
+      const prompted = Promise.withResolvers<void>();
+      const storage = createInMemoryStorage({
+        swap: true,
+      });
+      // A path beside the agent's holds the turn, so only the race has one.
+      const withRival = hasRival
+        ? {
+            rival: () => rival.promise,
+          }
+        : {};
+      const dying = hostOn(storage, newMachine(), {
+        ...withRival,
+        prompted: prompted.resolve,
+      });
+      await send(dying, 'go');
+      await prompted.promise;
+      const disk = await copyOf(storage);
+
+      const host = hostOn(disk, machine, withRival);
+      await send(host, 'go');
+      while (machine.reattached.length === 0) {
+        await sleep(5);
+      }
+      const ended = host.getAgentResponse(scope).catch(() => undefined);
+      const ending = Promise.resolve(end(host, () => rival.resolve('won')));
+      if (!isLate) {
+        await sleep(20);
+        attached.resolve();
+      }
+      // An agent that stays silent holds nobody for much longer than it has to answer.
+      await Promise.all([
+        ending,
+        ended,
+      ]);
+      attached.resolve();
+      await sleep(50);
+      expect(machine.ended).toEqual([
+        agent,
+      ]);
+      await host.close();
+    },
+    15e3,
+  );
 });

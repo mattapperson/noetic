@@ -423,3 +423,139 @@ describe('bridgeTarget', () => {
     expect(bridgeTarget(bridges, '/other')).toBeUndefined();
   });
 });
+
+describe('a turn that ends while it reattaches through a runner', () => {
+  /** A channel that takes every frame and says nothing, not even that it closed. */
+  function silentLink(): {
+    link: FrameLink;
+    closed(): number;
+  } {
+    let closed = 0;
+    return {
+      closed: () => closed,
+      link: {
+        send: () => undefined,
+        onFrame: () => undefined,
+        onClose: () => undefined,
+        close: async () => {
+          closed += 1;
+        },
+      },
+    };
+  }
+
+  const HANDLE = {
+    kind: 'kept',
+    address: 'agent',
+  };
+
+  it('drops the channel and fails the attach at once', async () => {
+    const { link, closed } = silentLink();
+    const turn = new AbortController();
+    const opened = await createRunnerSubprocessAdapter(async () => link).open({
+      signal: turn.signal,
+    });
+    const attached = opened.attach?.(HANDLE);
+    turn.abort('turn_cut');
+    await expect(attached).rejects.toMatchObject({
+      name: 'AcpConnectError',
+      gone: false,
+    });
+    expect(closed()).toBe(1);
+  });
+
+  it.each([
+    [
+      'lets go of the agent when the host lost its lease',
+      'lease_lost: another host took it',
+      [
+        'keep',
+        'attach',
+        'keep',
+      ],
+    ],
+    [
+      'has the agent stopped when the turn is aborted',
+      'aborted',
+      [
+        'keep',
+        'attach',
+        'kill',
+      ],
+    ],
+  ])(
+    '%s, also when the runner is silent',
+    async (_name, reason, sent) => {
+      const { link, closed } = silentLink();
+      const frames: string[] = [];
+      const turn = new AbortController();
+      const opened = await createRunnerSubprocessAdapter(async () => ({
+        ...link,
+        send: (frame) => {
+          frames.push(HostFrameSchema.parse(frame).t);
+        },
+      })).open({
+        signal: turn.signal,
+        whenHostExits: 'stop',
+      });
+      const attached = opened.attach?.(HANDLE);
+      turn.abort(reason);
+      await expect(attached).rejects.toMatchObject({
+        name: 'AcpConnectError',
+        gone: false,
+      });
+      expect(frames).toEqual(sent);
+      expect(closed()).toBe(1);
+    },
+    10e3,
+  );
+
+  it('leaves an agent it has reached, and the channel, to whoever holds the link', async () => {
+    const { link, closed } = silentLink();
+    const frames: string[] = [];
+    let answer: (frame: unknown) => void = () => undefined;
+    const turn = new AbortController();
+    const opened = await createRunnerSubprocessAdapter(async () => ({
+      ...link,
+      onFrame: (listener) => {
+        answer = listener;
+      },
+      send: (raw) => {
+        const frame = HostFrameSchema.parse(raw);
+        frames.push(frame.t);
+        if (frame.t === 'attach') {
+          answer({
+            t: 'started',
+            id: frame.id,
+          });
+        }
+      },
+    })).open({
+      signal: turn.signal,
+    });
+    const transport = await opened.attach?.(HANDLE);
+    assert(transport);
+    turn.abort('turn_cut');
+    expect(closed()).toBe(0);
+    expect(frames).not.toContain('kill');
+    // Its step was over: no host comes back for the agent.
+    const closing = transport.close();
+    expect(frames.at(-1)).toBe('kill');
+    await closing;
+  }, 10e3);
+
+  it('drops a channel that comes up after it ended', async () => {
+    const { link, closed } = silentLink();
+    const turn = new AbortController();
+    const opened = await createRunnerSubprocessAdapter(async () => {
+      turn.abort('turn_cut');
+      return link;
+    }).open({
+      signal: turn.signal,
+    });
+    await expect(opened.attach?.(HANDLE)).rejects.toMatchObject({
+      name: 'AcpConnectError',
+    });
+    expect(closed()).toBe(1);
+  });
+});

@@ -147,7 +147,6 @@ import {
   isTurnOf,
   keepForLater,
   LEASE_WAIT_MARGIN_MS,
-  markClosing,
   OutputStore,
   queuedInvocation,
   readDecision,
@@ -648,9 +647,8 @@ export class AgentHarness<
         sessions: this.#sessions,
       });
     }
-    markClosing(this);
-    this.storedSessions.parkWatchers?.stopAll();
     await closeHarness(this, [
+      async () => this.storedSessions.parkWatchers?.stopAll(),
       ...[
         ...this.outputs.values(),
       ].map((output) => () => output.flush()),

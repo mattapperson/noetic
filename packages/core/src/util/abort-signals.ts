@@ -7,21 +7,14 @@ export const ABORT_ANSWER_MS = 5e3;
 export interface FollowingSignal {
   readonly signal: AbortSignal;
   /** Abort it, whatever it follows. */
-  stop(): void;
+  stop(reason?: string): void;
   release(): void;
 }
 
-/** Follow `source`, except when it aborts for a reason in `ignored`. */
-export function followAbort(
-  source: AbortSignal | undefined,
-  ignored: readonly string[] = [],
-): FollowingSignal {
+/** Follow `source`. */
+export function followAbort(source: AbortSignal | undefined): FollowingSignal {
   const controller = new AbortController();
-  const onAbort = (): void => {
-    if (!ignored.includes(source?.reason)) {
-      controller.abort(source?.reason);
-    }
-  };
+  const onAbort = (): void => controller.abort(source?.reason);
   if (source?.aborted) {
     onAbort();
   }
@@ -30,7 +23,7 @@ export function followAbort(
   });
   return {
     signal: controller.signal,
-    stop: () => controller.abort(),
+    stop: (reason) => controller.abort(reason),
     release: () => source?.removeEventListener('abort', onAbort),
   };
 }

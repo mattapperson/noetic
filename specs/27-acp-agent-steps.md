@@ -330,7 +330,8 @@ on elsewhere: a lost lease (`lease_lost: …`), a turn cut to be resumed
 (`turn_cut`) and a lost link (`acp_link_lost`). `letsGoOfAgent(signal.reason)`
 from `@noetic-tools/types` tells the two apart. On those a link leaves the
 agents that can be reattached to alone and stops everything else; the
-step then decides. It detaches from an agent the next host can reattach to:
+step then decides. Only an `attach` that still waits lets go of its agent and
+closes the link by itself, since the far end may never answer. It detaches from an agent the next host can reattach to:
 the step's session is on record with a handle, and the session is not shared
 (`reuse`) or tracked (`activity`). Any other agent the step started is closed,
 whatever its `keepAlive`, since no host could find it again. On a shared
@@ -1165,12 +1166,14 @@ the real answer.
 moment `harness.close()` begins (on a harness with a `cassette`, once its turns in
 flight have settled), whatever the `keepAlive`:
 
+- Every agent whose session is open is stopped, at work or not, started here or
+  reattached. All of them go at once and before anything else `close()` waits for, so
+  a turn it cuts off lets go of none of them.
 - An agent still starting is stopped. `close()` waits 5 seconds at most for that,
   and one that comes up later is closed then.
 - No step is given a session, new or kept: not a queued message's, a later step's,
   a child run's or a parallel path's, nor that of a turn waiting on a session
   `close()` ends.
-
 - No prompt goes to an agent this harness started, also one that is up and whose
   step still recalls context for it. The stored session no longer counts the
   message as sent.
@@ -1185,9 +1188,20 @@ so on durable storage the turn is like any other that lost a connection to
 steps that are on record. A step that was reattaching to the agent an earlier
 host left running, or was about to, lets go of it without stopping it. It ends
 with `acp_link_lost`, so another host can take the turn (§ Resuming a step). A
-parallel path that this ends while it still reattaches lets go of its agent too;
-only an abort of the turn, or a race won by another path, stops the agent of a step
-that is reattaching.
+parallel path that this ends while it still reattaches lets go of its agent too.
+
+**A turn that ends does not wait for the agent it reattaches to.** The signal the
+connection is opened with (`AcpConnectOptions.signal`, `SubprocessOpenOptions.signal`)
+aborts with the turn, and its reason says what becomes of the agent. When it only lets
+go of the agent (`letsGoOfAgent`: another path cut the turn, the harness closes, or the
+host lost its lease) the step lets go of the agent it is still reattaching to, and
+leaves it running for the next host. With any other reason, such as an
+abort, an interrupt or a race won by another path, the link stops the agent, and waits up
+to 5 seconds for it. Either way the link closes, also when the far end says nothing. The
+step waits 5 seconds at most for a connection that does not hear the signal. One that
+comes up all the same is let go of or closed by the same rule. A later abort does not
+change a cut: the agent stays with the turn's record, and is stopped when that turn is
+dropped.
 
 **A session is on one set of adapters.** A connection is one agent process,
 served by one filesystem and one shell, so the adapters a step resolves to —

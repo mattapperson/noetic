@@ -452,7 +452,7 @@ async function runOnSession<TContext, I, O>(
     tools,
   });
   const bridge = turnHost.openBridge();
-  const opening = openingSignal(baseCtx, recorded?.reattach !== undefined);
+  const opening = openingSignal(baseCtx);
   // Only a connection kept for the run follows its opener past the step.
   let runOwned = false;
   scope.onRecorded(async () => {

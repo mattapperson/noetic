@@ -1,12 +1,19 @@
 /**
  * A durable harness whose turn works with two keeper agents on parallel paths. Run as a
- * script (`<dir> <mode> <b>`), it is a host to crash: it sends `slow`, which its agents
- * finish on their own. With `b` = `waits` the second path never gets to its agent.
+ * script (`<dir> <mode> <b> [prompt]`), it is a host to crash: it sends `slow`, which its agents
+ * finish on their own, or `prompt`. With `b` = `waits` the second path never gets to its agent.
  */
 
 import { fileURLToPath } from 'node:url';
 import { AgentHarness, inParallel, runCode, step } from '@noetic-tools/core';
-import type { ContextData, Step, SubprocessAdapter } from '@noetic-tools/types';
+import type {
+  AcpSessionPolicy,
+  ConnectionProvider,
+  ContextData,
+  Step,
+  StorageAdapter,
+  SubprocessAdapter,
+} from '@noetic-tools/types';
 import { createLocalSubprocessAdapter } from '../../../platform-node/src/local-subprocess-adapter';
 import { customAcpAgent } from '../../src/agents';
 import { fileStorage } from './file-storage';
@@ -15,7 +22,18 @@ export type ParallelMode = 'all' | 'settle' | 'race';
 
 const AGENT = fileURLToPath(new URL('./keeper-agent.ts', import.meta.url));
 
-function agentStep(dir: string, id: string): Step<ContextData, string, string> {
+function agentStep(
+  {
+    dir,
+    prompt,
+    session,
+  }: {
+    dir: string;
+    prompt: string;
+    session?: AcpSessionPolicy;
+  },
+  id: string,
+): Step<ContextData, string, string> {
   return step.acpAgent<ContextData, string, string>({
     id,
     agent: customAcpAgent({
@@ -29,7 +47,8 @@ function agentStep(dir: string, id: string): Step<ContextData, string, string> {
       },
     }),
     tools: [],
-    prompt: 'slow',
+    prompt,
+    session,
   });
 }
 
@@ -68,23 +87,41 @@ export function parallelHost(
   mode: ParallelMode,
   {
     subprocess = createLocalSubprocessAdapter(),
+    storage = fileStorage(dir),
     beforeB = Promise.resolve(),
+    prompt = 'slow',
+    session,
+    connection,
   }: {
     subprocess?: SubprocessAdapter;
+    storage?: StorageAdapter;
     beforeB?: Promise<void>;
+    prompt?: string;
+    session?: AcpSessionPolicy;
+    connection?: ConnectionProvider;
   } = {},
 ): AgentHarness {
+  const agents = {
+    dir,
+    prompt,
+    session,
+  };
   return new AgentHarness({
     name: 'parallel',
     params: {},
+    connections: connection && {
+      app: {
+        provider: connection,
+      },
+    },
     environment: {
       storage: {
-        adapter: fileStorage(dir),
+        adapter: storage,
       },
       subprocess,
     },
     agentGraph: parallel(mode, [
-      agentStep(dir, 'a'),
+      agentStep(agents, 'a'),
       [
         runCode<ContextData, string, string>({
           id: 'before-b',
@@ -94,16 +131,17 @@ export function parallelHost(
             return input;
           },
         }),
-        agentStep(dir, 'b'),
+        agentStep(agents, 'b'),
       ],
     ]),
   });
 }
 
 if (import.meta.main) {
-  const [dir = '', mode, b] = process.argv.slice(2);
+  const [dir = '', mode, b, prompt] = process.argv.slice(2);
   await parallelHost(dir, mode === 'all' || mode === 'race' ? mode : 'settle', {
     beforeB: b === 'waits' ? new Promise(() => undefined) : undefined,
+    prompt,
   }).execute('go', {
     threadId: 't',
     messageId: 'go',

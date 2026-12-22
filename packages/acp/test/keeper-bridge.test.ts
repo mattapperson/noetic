@@ -6,10 +6,16 @@
 
 import { afterEach, describe, expect, it } from 'bun:test';
 import assert from 'node:assert';
+import { mkdtempSync, rmSync } from 'node:fs';
 import type { Server } from 'node:http';
 import { createServer } from 'node:http';
+import net from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { AcpReattachHandle } from '@noetic-tools/types';
 import type { KeeperLink } from '../src/keeper/client';
 import { attachKeeper, startKeeper } from '../src/keeper/client';
+import { openLocalLink } from '../src/stdio';
 
 const POSIX = process.platform !== 'win32';
 
@@ -133,7 +139,9 @@ async function keptAgent(): Promise<{
     link,
     reach: (target) => link.reach('/mcp/abc', target),
     next: async () => {
-      const next = await attachKeeper('hand-over-test', link.handle, 'keep');
+      const next = await attachKeeper('hand-over-test', link.handle, {
+        whenHostExits: 'keep',
+      });
       cleanups.push(() => next.stop());
       return next;
     },
@@ -189,7 +197,9 @@ describe.skipIf(!POSIX)('the keeper bridge port', () => {
 
     // A new host reattaches and serves the bridge again at the same path.
     const second = await bridge('second');
-    const next = await attachKeeper('bridge-test', link.handle, 'keep');
+    const next = await attachKeeper('bridge-test', link.handle, {
+      whenHostExits: 'keep',
+    });
     try {
       expect(await next.reach('/mcp/abc', second.url)).toBe(url);
       const answered = await waiting;
@@ -444,7 +454,9 @@ describe.skipIf(!POSIX)('the keeper bridge port', () => {
           ...link.handle,
           token: 'x'.repeat(72),
         },
-        'keep',
+        {
+          whenHostExits: 'keep',
+        },
       ).then(
         () => undefined,
         (e: unknown) => e,
@@ -473,7 +485,9 @@ describe.skipIf(!POSIX)('the keeper bridge port', () => {
     });
     link.detach();
     await Bun.sleep(800);
-    const error = await attachKeeper('timeout-test', link.handle, 'keep').then(
+    const error = await attachKeeper('timeout-test', link.handle, {
+      whenHostExits: 'keep',
+    }).then(
       () => undefined,
       (e: unknown) => e,
     );
@@ -519,6 +533,72 @@ describe.skipIf(!POSIX)('the keeper bridge port', () => {
     }
     expect(left).toBe('');
   });
+
+  it.each([
+    [
+      'lets go of an agent whose keeper is silent when the turn is cut',
+      'turn_cut',
+      'release',
+    ],
+    [
+      'lets go of an agent whose keeper is silent when the host lost its lease',
+      'lease_lost: another host took it',
+      'release',
+    ],
+    [
+      'tells a silent keeper to stop when the turn is aborted',
+      'aborted',
+      'stop',
+    ],
+  ])(
+    '%s',
+    async (_name, reason, last) => {
+      const dir = mkdtempSync(join(tmpdir(), 'keeper-silent-'));
+      const address = join(dir, 'k.sock');
+      const lines: string[] = [];
+      const dropped = Promise.withResolvers<void>();
+      const server = net.createServer((socket) => {
+        socket.on('data', (chunk) => {
+          for (const line of chunk.toString().trim().split('\n')) {
+            lines.push(JSON.parse(line).keeper);
+          }
+        });
+        socket.on('close', () => dropped.resolve());
+      });
+      await new Promise<void>((resolve) => server.listen(address, resolve));
+      const turn = new AbortController();
+      try {
+        const link = await openLocalLink(
+          {},
+          {
+            signal: turn.signal,
+          },
+        );
+        const handle: AcpReattachHandle = {
+          kind: 'noetic-acp-keeper',
+          version: 1,
+          address,
+          token: 'x'.repeat(72),
+        };
+        const attached = link.attach?.(handle).catch((error: unknown) => String(error));
+        await Bun.sleep(100);
+        turn.abort(reason);
+        expect(await attached).toContain('closed the connection');
+        await dropped.promise;
+        expect(lines).toEqual([
+          'hello',
+          last,
+        ]);
+      } finally {
+        server.close();
+        rmSync(dir, {
+          recursive: true,
+          force: true,
+        });
+      }
+    },
+    15e3,
+  );
 });
 
 describe.skipIf(!POSIX)('an agent no host comes back for', () => {
@@ -567,7 +647,9 @@ describe.skipIf(!POSIX)('an agent no host comes back for', () => {
 
   /** Whether the keeper still runs its agent; it is stopped either way. */
   async function isKept(link: KeeperLink): Promise<boolean> {
-    const next = await attachKeeper('abandoned-test', link.handle, 'stop').catch(() => undefined);
+    const next = await attachKeeper('abandoned-test', link.handle, {
+      whenHostExits: 'stop',
+    }).catch(() => undefined);
     await next?.stop();
     return next !== undefined;
   }

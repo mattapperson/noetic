@@ -3,28 +3,25 @@ import { acpSessionsOf } from '../runtime/acp-session-store';
 import { heldCallsOf } from '../runtime/held-calls';
 import { isHarnessClosing, setHarnessInternals } from '../util/harness-internals';
 
-/**
- * Record that `harness` is closing: a connection lost from here on was lost to it, and it
- * starts no agent.
- */
-export function markClosing(harness: object): void {
-  setHarnessInternals(harness, {
-    closing: true,
-  });
-  acpSessionsOf(harness).stopOpening();
-}
-
 export { isHarnessClosing };
 
-/** Stop external work in every scope, even when one close fails. */
+/**
+ * Stop external work in every scope, even when one close fails. A connection lost from here
+ * on was lost to it. Every agent goes at once, before `cleanup` takes its time: a turn this
+ * cuts off would leave its agent running for another host, and out of reach here.
+ */
 export async function closeHarness(
   harness: Parameters<typeof heldCallsOf>[0],
   cleanup: ReadonlyArray<() => Promise<void>>,
 ): Promise<void> {
+  setHarnessInternals(harness, {
+    closing: true,
+  });
+  const agentsClosed = acpSessionsOf(harness).closeAll();
   heldCallsOf(harness).releaseWatches();
   await runEvery([
     ...cleanup,
-    () => acpSessionsOf(harness).closeAll(),
+    () => agentsClosed,
   ]);
 }
 

@@ -91,6 +91,8 @@ interface Session {
   keeper?: Promise<KeeperLink | undefined>;
   /** Streams of kept agents, by stream id. */
   readonly kept: Map<string, KeptStream>;
+  /** Links to keepers that have not welcomed this channel yet, by stream id. */
+  readonly attaching: Map<string, Promise<KeeperLink>>;
 }
 
 interface KeptStream {
@@ -127,6 +129,7 @@ export function serveAcpRunner(link: FrameLink, options: AcpRunnerOptions = {}):
     launching: 0,
     released: false,
     kept: new Map(),
+    attaching: new Map(),
   };
   return new Promise<void>((resolve) => {
     link.onFrame((raw) => {
@@ -237,6 +240,7 @@ const handlers: { [F in HostFrame['t']]: Handler<F> } = {
       await kept.transport.close();
       return;
     }
+    void session.attaching.get(frame.id)?.then((link) => link.stop());
     session.children.get(frame.id)?.kill();
   },
   keep: (session, frame) => {
@@ -491,7 +495,12 @@ async function attachKept(
   if (!handle || !isKeeperAddress(handle.address)) {
     throw new Error('The handle names no keeper on this runner.');
   }
-  const link = await attachKeeper('runner', handle, session.keep ?? 'keep');
+  const connected = Promise.withResolvers<KeeperLink>();
+  session.attaching.set(frame.id, connected.promise);
+  const link = await attachKeeper('runner', handle, {
+    whenHostExits: session.keep ?? 'keep',
+    onConnected: connected.resolve,
+  }).finally(() => session.attaching.delete(frame.id));
   if (session.released) {
     await letGoOf(session, link);
     return;
@@ -519,6 +528,9 @@ function release(session: Session): void {
   }
   session.responses.clear();
   session.kept.clear();
+  for (const connected of session.attaching.values()) {
+    void connected.then((link) => letGoOf(session, link));
+  }
   void session.keeper?.then((link) => letGoOf(session, link)).catch(() => undefined);
 }
 

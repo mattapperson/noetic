@@ -14,7 +14,6 @@ export {
   closeHarness,
   closeThreadAgents,
   isHarnessClosing,
-  markClosing,
 } from '../harness-lifetime';
 export { buildItemSchemaRegistry, harnessItemSchemas } from '../model-schema';
 export type { ReadDecision } from '../read-decision';
