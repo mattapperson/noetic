@@ -221,6 +221,8 @@ class RunnerPeer {
       waited.promise,
     ]);
     clearTimeout(timer);
+    // One that never said so is given up: closing the link does not wait for it again.
+    this.ended(id, null);
   }
 
   private kill(id: string): void {

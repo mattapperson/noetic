@@ -542,7 +542,12 @@ describe('a turn that ends while it reattaches through a runner', () => {
     const closing = transport.close();
     expect(frames.at(-1)).toBe('kill');
     await closing;
-  }, 10e3);
+    // The runner had its time to answer: closing the link does not wait for it again.
+    const started = Date.now();
+    await opened.close();
+    expect(Date.now() - started).toBeLessThan(1e3);
+    expect(frames.filter((frame) => frame === 'kill')).toHaveLength(1);
+  }, 15e3);
 
   it('drops a channel that comes up after it ended', async () => {
     const { link, closed } = silentLink();
