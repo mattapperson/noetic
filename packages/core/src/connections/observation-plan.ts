@@ -20,7 +20,7 @@ import type {
 import { hashString, OBSERVED_RECORD, ObservationPlanSchema } from '@noetic-tools/types';
 import { isForModel } from '../util/model-visibility';
 import { evaluatePolicy } from './policy';
-import { isPlainRecord } from './values';
+import { isPlainRecord, ownValue } from './values';
 
 //#region Types
 
@@ -194,7 +194,7 @@ export function unmatchedBy(pattern: string, plan: ObservationPlan): string | un
  */
 export function refusalOf(op: string, on: ReadCheck): string | undefined {
   const { policy, origin } = on;
-  const info = on.manifest.operations[op];
+  const info = ownValue(on.manifest.operations, op);
   if (!info) {
     return `the connection has no operation '${op}'`;
   }

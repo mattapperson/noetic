@@ -27,6 +27,7 @@ import { AnomalyKind, OvpChannelIdSchema, VerifyConfigErrorCode } from '@noetic-
 import { z } from 'zod';
 import { stepPathOf } from '../connections/durability';
 import type { ResolvedConnection } from '../connections/registry-types';
+import { ownValue } from '../connections/values';
 import { createInMemoryArtifactStore } from '../runtime/in-memory-artifact-store';
 import { harnessInternal, realHarnessOf } from '../util/harness-internals';
 import { idempotencyKeyFor, runRootOf } from './connection-steps';
@@ -230,7 +231,7 @@ export function verifyConnectionOf(opts: {
     },
   ): Promise<unknown> => {
     if (role === 'witness') {
-      refuseWitnessEffects(resolved.name, op, resolved.manifest.operations[op]);
+      refuseWitnessEffects(resolved.name, op, ownValue(resolved.manifest.operations, op));
     }
     calls += 1;
     return resolved.call(op, args, {

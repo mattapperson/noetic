@@ -118,12 +118,15 @@ describe('connections manifest', () => {
     ]);
   });
 
-  it('rejects an entry that names nothing', () => {
-    expect(
-      WorkflowConnectionRequirementSchema.safeParse({
+  it('takes an entry that names no profile, extension or event: it needs only the connection', () => {
+    for (const entry of [
+      {},
+      {
         from: 'browsers',
-      }).success,
-    ).toBe(false);
+      },
+    ]) {
+      expect(WorkflowConnectionRequirementSchema.safeParse(entry).success).toBe(true);
+    }
   });
 
   it('rejects a malformed profile requirement', () => {
@@ -195,14 +198,28 @@ describe('call and wait nodes', () => {
     });
   });
 
-  it('rejects an op without a dot', () => {
-    expect(
+  it('takes an op with or without a dot, and rejects a malformed one', () => {
+    const accepts = (op: string) =>
       WorkflowNodeSchema.safeParse({
         kind: 'call',
         id: 'c',
-        op: 'tap',
-      }).success,
-    ).toBe(false);
+        op,
+      }).success;
+    expect(
+      [
+        'ui.tap',
+        'create_issue',
+        '',
+        'create issue',
+        'ui.',
+      ].map(accepts),
+    ).toEqual([
+      true,
+      true,
+      false,
+      false,
+      false,
+    ]);
   });
 
   it('parses a wait with around, filter and timeout', () => {

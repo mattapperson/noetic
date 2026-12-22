@@ -27,6 +27,7 @@ import { checkMcpServers, mcpEntry, mcpPrompt } from '../../src/builders/workflo
 import { createInMemoryConnection } from '../../src/connections/in-memory-connection';
 import { AgentHarness } from '../../src/harness/agent-harness';
 import { createInMemoryArtifactStore } from '../../src/runtime/in-memory-artifact-store';
+import { WorkflowDocumentSchema } from '../../src/schemas/workflow';
 import { makeLLMResponse, makeMessage } from '../_helpers';
 
 //#region Helpers
@@ -1327,6 +1328,53 @@ describe("a document's own connections", () => {
       },
     };
   }
+
+  it("calls a plain server's tool by its own name in a call node, but not in the shorthand", async () => {
+    const document = (steps: unknown): WorkflowDocument =>
+      frameworkCast({
+        version: 1,
+        connections: {
+          remote: {
+            mcp: http('https://mcp.example.com/v1'),
+          },
+        },
+        root: {
+          kind: 'sequence',
+          id: 'main',
+          steps,
+        },
+      });
+    const run = await runDoc(
+      document([
+        {
+          kind: 'call',
+          id: 'look',
+          connection: 'remote',
+          op: 'lookup',
+        },
+      ]),
+      {
+        mcp: {
+          urls: [
+            {
+              url: 'https://mcp.example.com/*',
+            },
+          ],
+          provider: recordingHost().provider,
+        },
+      },
+    );
+    expect(run.output).toBe('found');
+    expect(
+      WorkflowDocumentSchema.safeParse(
+        document([
+          {
+            lookup: {},
+          },
+        ]),
+      ).success,
+    ).toBe(false);
+  });
 
   it('attaches an { "mcp" } entry for the run, which a node picks by name', async () => {
     const host = recordingHost();

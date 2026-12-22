@@ -261,7 +261,7 @@ function requireConnection(builder: string, id: string, connection: unknown): vo
   });
 }
 
-const OP_NAME_RE = /^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)+$/;
+const OP_NAME_RE = /^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*$/;
 
 function requireOpName(id: string, op: string): void {
   if (OP_NAME_RE.test(op)) {
@@ -270,7 +270,7 @@ function requireOpName(id: string, op: string): void {
   throw new NoeticConfigError({
     code: 'CONNECTION_INVALID',
     message: `step.call(${JSON.stringify(id)}) has operation ${JSON.stringify(op)}, which is not an operation name.`,
-    hint: "An operation name has at least one dot, e.g. 'ui.tap' or 'chat.reply'.",
+    hint: "An operation name is letters, digits, _ and -, in parts joined by dots: 'ui.tap', or a server's own tool name such as 'create_issue'.",
   });
 }
 

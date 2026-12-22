@@ -3288,7 +3288,7 @@ callModel({ id: 'turn', model, instructions, tools: [connectionTools(app, { ops:
 - `connectionTools(nameOrHandleOrEntry, { ops? })` returns a `ConnectionPick`, not tools: it narrows the turn's tool set to that connection's tools under their harness names (`<name>_<op>`, `<name>_ops` / `<name>_call`, merged `ui_tap` with `target`). Each tool is cut to the pick: a merged tool's `target` enum and routing reach only picked connections, and `<name>_ops` / `<name>_call` only the operations and `'ask'` reads matching `ops`. A pick from an entry attaches it to the step; a `fresh` handle, an unnamed entry or a malformed name is `CONNECTION_INVALID`.
 
 - `connection(name, profile?, { from?, fresh?: 'run' | 'path', setup?, extensions? })`. `setup` without `fresh` throws `CONNECTION_INVALID`.
-- `step.call({ id, connection, op, args? })` — `connection` is a handle or a harness connection name; `op` must contain a dot (`CONNECTION_INVALID` otherwise). `args` is a value or `(input, ctx) => value`. Long upstream operations (SEP-2663 tasks) are awaited.
+- `step.call({ id, connection, op, args? })` — `connection` is a handle or a harness connection name; `op` is a profile operation (`'ui.tap'`) or a plain server's tool name (`'create_issue'`); a malformed name is `CONNECTION_INVALID`. The JSON by-name shorthand (`{ "ui.tap": … }`) needs a dot; write other names as a `call` node. `args` is a value or `(input, ctx) => value`. Long upstream operations (SEP-2663 tasks) are awaited.
 - `step.wait({ id, connection, event, filter?, around?, timeoutMs })` — `timeoutMs` must be positive. `around` is a step or an array of steps (runs in sequence — there is no `step.sequence`).
 - Values: locators (`'button "Pay"'`, resolved to exactly one element or refused `ambiguous`), refs (`Ref` with `connection`/`kind`/`id`, sealed; `refId(ref)`), blobs (`{ $blob: { uri, mimeType, bytes, sha256 } }` in the artifact store), secrets (`secret(name)`, only in `sensitive` fields; resolved by `environment.secrets`; redacted everywhere as `"<redacted>"`).
 - Gates, in order: operation declared → args match schema → refs issued to this thread → `policy` / `guarded` approval → `beforeToolCall` + approver → secrets filled, sent. A refusal fails a step with `steering_denied`.
@@ -3357,7 +3357,7 @@ With a list subject, write `act: (subject) => step.call({ id: 'open-' + subject,
       "act": [{ "ui.tap": { "element": "button \"Pay\"" } }] } ] } }
 ```
 
-Values: `{ "$expr" }` (with `$steps.<id>`, `$refId(x)`, `$item`), `{ "$literal" }`, `{ "$secret" }`, refs/blobs as returned; `$`-prefixed keys are reserved. An op written by name (`{ "ui.tap": {…} }`) in any step array is a `call` on the enclosing connection. `wait` filter expressions read `{ event, input }`. Fan-out: `inParallel` with `over: ["ios","android"]` and `"connection": { "$expr": "$item" }`.
+Values: `{ "$expr" }` (with `$steps.<id>`, `$refId(x)`, `$item`), `{ "$literal" }`, `{ "$secret" }`, refs/blobs as returned; `$`-prefixed keys are reserved. An op written by name (`{ "ui.tap": {…} }`) in any step array is a `call` on the enclosing connection. A server with no profile is declared `"tracker": {}`, and a `call` node names its operation as the server does (`"op": "create_issue"`). `wait` filter expressions read `{ event, input }`. Fan-out: `inParallel` with `over: ["ios","android"]` and `"connection": { "$expr": "$item" }`.
 
 ### Errors
 

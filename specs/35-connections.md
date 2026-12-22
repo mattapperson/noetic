@@ -303,8 +303,10 @@ const login = [
   version (`^1.2.0`); `browser.range('^1.1')` overrides it. The handle binds to
   the harness connection of the same name, or to `options.from`.
 - **`step.call({ id, connection, op, args })`** runs one operation and
-  returns its result. Operations that run long upstream (an app install, a
-  test run) are waited for automatically.
+  returns its result. `op` is a profile's operation (`'ui.tap'`) or the name a
+  server with no profile gives its tool (`'create_issue'`): letters, digits,
+  `_` and `-`, in parts joined by dots. Operations that run long upstream (an
+  app install, a test run) are waited for automatically.
 - **`step.wait({ id, connection, event, filter?, around?, timeoutMs })`**
   waits for an event. With `around`, it starts listening, runs `around`, then
   waits — so the event an action causes cannot slip past:
@@ -819,7 +821,8 @@ A document lists the connections it needs, each with a version range:
 
 - **The manifest.** Each entry names a `profile` with a range, `extensions`
   with ranges, or for a source the `events` it needs; plus `from`, `fresh` and
-  `setup` for pooled connections. Every operation and event a node uses must
+  `setup` for pooled connections. An entry for a server with no profile names
+  none of them: `"tracker": {}`. Every operation and event a node uses must
   come from what its entry declares; anything else fails validation. The
   optional operations a document uses are worked out from its nodes, so they
   are never listed twice.
@@ -835,7 +838,8 @@ A document lists the connections it needs, each with a version range:
   TypeScript builders. Inside `around`, `act` or any array of steps, an
   operation can be written by name: `{ "ui.tap": { "element": "button \"Pay\"" } }`
   is a `call` on the enclosing connection (the `verify` subject, or the
-  document's only connection).
+  document's only connection). A name with no dot takes the full `call` node:
+  as a bare key it could not be told from a node's own fields.
 - **Values.** `{ "$expr": "…" }` is an expression (`33-expressions`),
   evaluated against the node's input with `$steps` holding the outputs of
   earlier nodes by id; `{ "$literal": … }` passes an object through untouched;

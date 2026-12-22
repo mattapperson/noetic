@@ -98,7 +98,7 @@ function unknownConnection(
     hint:
       declared.length > 0
         ? `Use one of ${declared.join(', ')}, or add '${name}' to the document's "connections".`
-        : `Declare it in the document: "connections": { "${name}": { "profile": "<profile>@<range>" } }.`,
+        : `Declare it in the document: "connections": { "${name}": { "profile": "<profile>@<range>" } }, or { "${name}": {} } for a server with no profile.`,
   });
 }
 
@@ -638,7 +638,7 @@ export function checkDocumentConnections(doc: WorkflowDocument): ConnectionUses 
               ].join(', ')} on it`
             : `waits for ${undeclared.join(', ')}`
         }.`,
-        hint: `List every event the document waits for in "events", or give '${name}' a "profile" whose operations it calls.`,
+        hint: `List every event the document waits for in "events", or give '${name}' a "profile" whose operations it calls. For a server with no profile, leave "events" out: { "${name}": {} }.`,
       });
     }
   }

@@ -18,6 +18,7 @@ import type {
 import { ConnectionUnsatisfiedError, satisfiesRange } from '@noetic-tools/types';
 import type { DocumentRequirement } from '../util/model-visibility';
 import { isForModel } from '../util/model-visibility';
+import { ownValue } from './values';
 
 //#region Types
 
@@ -122,7 +123,7 @@ function checkParts(
   requirement: CheckedRequirement,
 ): void {
   for (const op of requirement.operations ?? []) {
-    if (!manifest.operations[op]) {
+    if (!ownValue(manifest.operations, op)) {
       throw new ConnectionUnsatisfiedError({
         connection: name,
         missing: {
@@ -133,7 +134,7 @@ function checkParts(
     }
   }
   for (const op of requirement.documentOperations ?? []) {
-    const info = manifest.operations[op];
+    const info = ownValue(manifest.operations, op);
     if (info && !isForModel(info)) {
       throw new ConnectionUnsatisfiedError({
         connection: name,
@@ -146,7 +147,7 @@ function checkParts(
     }
   }
   for (const event of requirement.events ?? []) {
-    if (!manifest.events[event]) {
+    if (!ownValue(manifest.events, event)) {
       throw new ConnectionUnsatisfiedError({
         connection: name,
         missing: {
