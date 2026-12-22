@@ -202,6 +202,16 @@ That turn has no `session/prompt` to collect it or to say when it ends, so:
 A steer takes the session for the host that sends it, as a prompt does, so that
 host follows a turn it starts even when the keeper had no turn to hand over.
 
+**A host that dies before the answer.** `steer({ content, steerId })` names the
+message, under `_meta['noetic/steer-id']`, and the keeper keeps the agent's last
+answer to each id (`failed` for an error). It tells a reattached host in its
+`_noetic/keeper/session` answer, and in the `_noetic/keeper/steers` one for a
+steer that was still unanswered. Steering again with the same id on the
+reattached session, turn running or not, then answers for the first sending:
+`taken: true` with nothing sent when a turn took it, a rejection when the agent
+failed on it. One the agent did not take, or the keeper never saw, is sent as a
+new steer is.
+
 Steers of one session go one at a time, in order. A second one sent behind a
 steer that started a turn would be `injected` into that turn, not the caller's.
 

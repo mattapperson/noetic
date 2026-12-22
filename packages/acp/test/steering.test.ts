@@ -544,7 +544,18 @@ describe('a started turn that does not stop', () => {
     const { steering, cancels } = lane();
     steering.observe(threadStatus('s', 'active').update);
     const isRunning = () => true;
-    expect(isAcpConnectError(await rejection(steering.steer(text('x'), isRunning)))).toBe(true);
+    expect(
+      isAcpConnectError(
+        await rejection(
+          steering.steer(
+            {
+              content: text('x'),
+            },
+            isRunning,
+          ),
+        ),
+      ),
+    ).toBe(true);
     expect(steering.isClear).toBe(false);
     expect(isAcpConnectError(await rejection(steering.clear()))).toBe(true);
     expect(cancels()).toBe(2);
@@ -559,7 +570,14 @@ describe('a started turn that does not stop', () => {
     const speaking = setInterval(() => steering.observe(textChunk('s', '.').update), 5);
     const began = Date.now();
     setTimeout(() => clearInterval(speaking), 50);
-    expect(await steering.steer(text('x'), () => true)).toEqual(NOT_TAKEN);
+    expect(
+      await steering.steer(
+        {
+          content: text('x'),
+        },
+        () => true,
+      ),
+    ).toEqual(NOT_TAKEN);
     expect(Date.now() - began).toBeGreaterThanOrEqual(50);
     expect(steering.isClear).toBe(true);
   });

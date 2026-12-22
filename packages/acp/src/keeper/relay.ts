@@ -23,7 +23,8 @@
  *   once there is one).
  * - Cancels a turn a steer (`_session/steering`) started for a host that went
  *   away, and tells a later host of it: `_noetic/keeper/steers` answers once
- *   the agent has answered every steer an earlier host left.
+ *   the agent has answered every steer an earlier host left, with what became
+ *   of each sent with an id.
  * - Follows the agent's subagents: a child session announced on a session it
  *   knows (`subagent_update`, or codex-acp's draft `subagent_spawned`) belongs
  *   to that session's root, so the child's updates and requests — and a
@@ -39,6 +40,8 @@ type Id = string | number;
 type Json = Record<string, unknown>;
 
 export const KEEPER_PROMPT_ID = 'noetic/prompt-id';
+
+export const KEEPER_STEER_ID = 'noetic/steer-id';
 
 /** Where a host request's response goes. */
 interface Asked {
@@ -95,6 +98,8 @@ interface SessionState {
   statusLine?: string;
   /** A steer started a turn no prompt collects, and no prompt was sent since. */
   strayed?: boolean;
+  /** What the agent answered each steer sent with an id, by that id. */
+  steers?: Map<string, string>;
   /** A reattached host waiting for the steers an earlier one left. */
   steersWaiter?: {
     epoch: number;
@@ -121,6 +126,8 @@ export interface KeeperSessionInfo {
   turn: 'running' | 'finished' | 'idle';
   /** An earlier host left a steer unanswered, or a turn one started: see `_noetic/keeper/steers`. */
   steersLeft?: true;
+  /** What became of each answered steer sent with an id. */
+  steers?: Record<string, string>;
 }
 
 //#endregion
@@ -222,10 +229,24 @@ function reportsStatus(update: Json): boolean {
   return isRecord(codex) && codex.threadStatus !== undefined;
 }
 
-function startedNewTurn(answer: Answer): boolean {
-  return (
-    'result' in answer && isRecord(answer.result) && answer.result.outcome === 'startedNewTurn'
-  );
+/** What the agent says became of a steer; `failed`, codex-acp's word, for an error. */
+function steerOutcome(answer: Answer): string {
+  const outcome = 'result' in answer && isRecord(answer.result) ? answer.result.outcome : undefined;
+  return typeof outcome === 'string' ? outcome : 'failed';
+}
+
+/** The id a request's `_meta` carries under `key`. */
+function metaId(params: Json, key: string): string | undefined {
+  const id = isRecord(params._meta) ? params._meta[key] : undefined;
+  return typeof id === 'string' ? id : undefined;
+}
+
+function steersOf(session: SessionState): Pick<KeeperSessionInfo, 'steers'> {
+  return session.steers?.size
+    ? {
+        steers: Object.fromEntries(session.steers),
+      }
+    : {};
 }
 
 function line(message: Json): string {
@@ -351,9 +372,13 @@ export class AcpRelay {
     if (sessionId && CLAIMING_METHODS.has(method)) {
       const session = this.session(sessionId);
       this.claim(sessionId, session, false);
+      if (method === STEERING_METHOD) {
+        // Sent again: what the first sending came to no longer holds.
+        session.steers?.delete(metaId(params, KEEPER_STEER_ID) ?? '');
+      }
       if (method === 'session/prompt') {
-        const id = isRecord(params._meta) ? params._meta[KEEPER_PROMPT_ID] : undefined;
-        if (typeof id === 'string' && session.prompts?.has(id)) {
+        const id = metaId(params, KEEPER_PROMPT_ID);
+        if (id !== undefined && session.prompts?.has(id)) {
           this.asked.delete(keeperId);
           this.answerHost(hostId, {
             error: {
@@ -364,7 +389,7 @@ export class AcpRelay {
           return;
         }
         session.turn = keeperId;
-        session.promptId = typeof id === 'string' ? id : undefined;
+        session.promptId = id;
         if (session.promptId !== undefined) {
           session.prompts ??= new Set();
           session.prompts.add(session.promptId);
@@ -406,6 +431,7 @@ export class AcpRelay {
             steersLeft: true,
           }
         : {}),
+      ...steersOf(session),
     };
   }
 
@@ -473,6 +499,7 @@ export class AcpRelay {
     this.answerHost(waiter.hostId, {
       result: {
         strayed: session.strayed === true,
+        ...steersOf(session),
       },
     });
   }
@@ -656,7 +683,13 @@ export class AcpRelay {
     if (!sessionId || !session) {
       return;
     }
-    if (startedNewTurn(answer)) {
+    const outcome = steerOutcome(answer);
+    const steerId = metaId(asked.params, KEEPER_STEER_ID);
+    if (steerId !== undefined) {
+      session.steers ??= new Map();
+      session.steers.set(steerId, outcome);
+    }
+    if (outcome === 'startedNewTurn') {
       session.strayed = true;
       if (!this.isLive(asked.epoch)) {
         this.cancelTurn(sessionId);

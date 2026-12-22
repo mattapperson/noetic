@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'bun:test';
-import { AcpRelay, KEEPER_METHODS, KEEPER_PROMPT_ID } from '../src/keeper/relay';
+import { AcpRelay, KEEPER_METHODS, KEEPER_PROMPT_ID, KEEPER_STEER_ID } from '../src/keeper/relay';
 
 type Message = Record<string, unknown>;
 
@@ -221,6 +221,84 @@ describe('AcpRelay', () => {
     r.relay.detach();
     expect(r.toAgent.at(-1)).toMatchObject({
       method: 'session/prompt',
+    });
+  });
+
+  it('remembers what became of each steer sent with an id', () => {
+    const r = rig();
+    openSession(r);
+    const steer = (steerId: string) => {
+      r.host({
+        jsonrpc: '2.0',
+        id: steerId,
+        method: '_session/steering',
+        params: {
+          sessionId: 's1',
+          prompt: [],
+          _meta: {
+            [KEEPER_STEER_ID]: steerId,
+          },
+        },
+      });
+      return r.toAgent.at(-1)?.id;
+    };
+    const ask = (method: string) => {
+      r.host({
+        jsonrpc: '2.0',
+        id: 'q',
+        method,
+        params: {
+          sessionId: 's1',
+        },
+      });
+      return r.toHost.at(-1);
+    };
+    const answer = (id: unknown, outcome: string) =>
+      r.agent({
+        jsonrpc: '2.0',
+        id,
+        result: {
+          outcome,
+        },
+      });
+    answer(steer('a'), 'injected');
+    answer(steer('b'), 'promptRequired');
+    r.agent({
+      jsonrpc: '2.0',
+      id: steer('c'),
+      error: {
+        code: -32600,
+        message: 'no',
+      },
+    });
+    const again = steer('b');
+    r.relay.detach();
+    r.relay.attach();
+
+    // `b` was sent again: what the first sending came to no longer holds.
+    expect(ask(KEEPER_METHODS.session)).toMatchObject({
+      result: {
+        steersLeft: true,
+        steers: {
+          a: 'injected',
+          c: 'failed',
+        },
+      },
+    });
+    expect(r.toHost.at(-1)).not.toHaveProperty('result.steers.b');
+
+    ask(KEEPER_METHODS.steers);
+    answer(again, 'injected');
+    expect(r.toHost.at(-1)).toMatchObject({
+      id: 'q',
+      result: {
+        strayed: false,
+        steers: {
+          a: 'injected',
+          b: 'injected',
+          c: 'failed',
+        },
+      },
     });
   });
 

@@ -1100,6 +1100,8 @@ async function say(session: AcpSession, text: string): Promise<void> {
 
 If the turn ends just as the message arrives, Codex starts a new turn for it, which nothing would collect. The session cancels that turn, waits for it to stop, keeps its output out of your next turn, and reports `taken: false`. The message stays in the agent's history, so it appears there twice after you prompt with it.
 
+If your host may die before the answer arrives, pass a `steerId` of your own and keep the message until you have an answer. On the reattached session, collect the turn with `resumeTurn()` and steer again with the same id: `taken: true` means a turn already took it, and nothing is sent twice.
+
 ### From `@noetic-tools/core`
 
 | Export | What it is |

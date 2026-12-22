@@ -236,7 +236,7 @@ const CONTENT = {
 };
 
 /** A first host that has prompted and steered; the steer is unanswered. */
-async function unansweredSteer(opts?: KeptAgentOptions) {
+async function unansweredSteer(opts?: KeptAgentOptions, steerId?: string) {
   const agent = keptAgent(opts);
   const first = await agent.attach(false);
   const session = await first.connection.newSession({
@@ -244,7 +244,12 @@ async function unansweredSteer(opts?: KeptAgentOptions) {
   });
   void session.prompt(CONTENT).catch(() => undefined);
   await Bun.sleep(5);
-  void session.steer?.(CONTENT).catch(() => undefined);
+  void session
+    .steer?.({
+      ...CONTENT,
+      steerId,
+    })
+    .catch(() => undefined);
   await agent.steered;
   return {
     agent,
@@ -253,8 +258,8 @@ async function unansweredSteer(opts?: KeptAgentOptions) {
 }
 
 /** That host, dead with the steer unanswered. */
-async function abandonedSteer(opts?: KeptAgentOptions) {
-  const { agent, first } = await unansweredSteer(opts);
+async function abandonedSteer(opts?: KeptAgentOptions, steerId?: string) {
+  const { agent, first } = await unansweredSteer(opts, steerId);
   first.die();
   return agent;
 }
@@ -460,5 +465,87 @@ describe('a steer an earlier host left', () => {
       'steer',
       'prompt',
     ]);
+  });
+});
+
+describe('a steer with an id, sent again by the next host', () => {
+  const STEER = {
+    ...CONTENT,
+    steerId: 'm1',
+  };
+
+  test('is not sent twice when the turn took it, though that turn is over', async () => {
+    const agent = await abandonedSteer({}, 'm1');
+    agent.answer('injected');
+    agent.finishFirst();
+    await Bun.sleep(20);
+    const { session } = await takeOver(agent);
+    assert(session.resumeTurn && session.steer);
+    expect((await session.resumeTurn({}))?.text).toBe('first');
+    expect(await session.steer(STEER)).toEqual({
+      taken: true,
+    });
+    expect(agent.received).toEqual([
+      'prompt',
+      'steer',
+    ]);
+  });
+
+  test('waits for the answer the first host never got', async () => {
+    const agent = await abandonedSteer({}, 'm1');
+    const { session } = await takeOver(agent);
+    assert(session.resumeTurn && session.steer);
+    const turn = session.resumeTurn({});
+    await Bun.sleep(5);
+    const steered = session.steer(STEER);
+    await Bun.sleep(5);
+    agent.answer('injected');
+    expect(await steered).toEqual({
+      taken: true,
+    });
+    agent.finishFirst();
+    expect((await turn)?.text).toBe('first');
+    expect(agent.received).toEqual([
+      'prompt',
+      'steer',
+    ]);
+  });
+
+  test('is not taken when it came too late, once the turn it started has stopped', async () => {
+    const agent = await abandonedSteer({}, 'm1');
+    agent.finishFirst();
+    await Bun.sleep(5);
+    agent.answer('startedNewTurn');
+    const { session } = await takeOver(agent);
+    assert(session.resumeTurn && session.steer);
+    await session.resumeTurn({});
+    expect(await session.steer(STEER)).toEqual({
+      taken: false,
+    });
+    expect((await session.prompt(CONTENT)).text).toBe('answer');
+  });
+
+  test('rejects when the agent failed on it, as it did for the first host', async () => {
+    const agent = await abandonedSteer({}, 'm1');
+    agent.answer('failed');
+    agent.finishFirst();
+    await Bun.sleep(20);
+    const { session } = await takeOver(agent);
+    assert(session.resumeTurn && session.steer);
+    await session.resumeTurn({});
+    await expect(session.steer(STEER)).rejects.toThrow('does not say whether');
+  });
+
+  test('that the keeper never saw is not taken once the turn is over', async () => {
+    const agent = await abandonedSteer({}, 'other');
+    agent.answer('injected');
+    agent.finishFirst();
+    await Bun.sleep(20);
+    const { session } = await takeOver(agent);
+    assert(session.resumeTurn && session.steer);
+    await session.resumeTurn({});
+    expect(await session.steer(STEER)).toEqual({
+      taken: false,
+    });
   });
 });

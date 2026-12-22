@@ -538,6 +538,12 @@ export interface AcpPromptOptions {
 export interface AcpSteerOptions {
   /** Content blocks, held to the same `promptCapabilities` as {@link AcpPromptOptions.content}. */
   content: ReadonlyArray<acp.ContentBlock>;
+  /**
+   * The keeper's identity for this message. Steer again with it on a reattached
+   * session, turn running or not, to learn what became of the message an
+   * earlier host sent; one its turn took is not sent twice.
+   */
+  steerId?: string;
 }
 
 /** @public What became of a message given to {@link AcpSession.steer}. */

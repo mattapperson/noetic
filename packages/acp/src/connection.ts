@@ -152,6 +152,7 @@ const KeeperSessionSchema = z.object({
   modes: z.custom<acp.SessionModeState>((value) => isRecord(value)).optional(),
   configOptions: z.custom<acp.SessionConfigOption[]>((value) => Array.isArray(value)).optional(),
   steersLeft: z.boolean().optional(),
+  steers: z.record(z.string(), z.string()).optional(),
 });
 
 const StopReasonSchema = z.enum([
@@ -358,14 +359,14 @@ class AcpSessionImpl implements AcpSession {
   async steer(opts: AcpSteerOptions): Promise<AcpSteerResult> {
     assertPromptContentSupported(this.agentId, opts.content, this.promptCapabilities);
     const turn = this.activeTurn;
-    if (!turn || !this.steerable) {
+    if (!this.steerable || (!turn && !this.steering.mayHaveSent(opts.steerId))) {
       return {
         taken: false,
       };
     }
     return await this.steering.steer(
-      opts.content,
-      () => this.activeTurn === turn && this.cancelledTurn !== turn,
+      opts,
+      () => turn !== undefined && this.activeTurn === turn && this.cancelledTurn !== turn,
     );
   }
 
@@ -418,10 +419,8 @@ class AcpSessionImpl implements AcpSession {
    * previous host left running through the keeper, and the steers it left are
    * settled before anything is sent.
    */
-  enableResume(steersLeft: boolean): void {
-    if (steersLeft) {
-      this.steering.takeOver();
-    }
+  enableResume(left: Parameters<SessionSteering['takeOver']>[0]): void {
+    this.steering.takeOver(left);
     this.resumeTurn = async (opts: AcpResumeTurnOptions) => {
       const ours = this.queue.then(
         () => this.collectKept(opts),
@@ -784,7 +783,7 @@ class AcpAgentConnectionImpl implements AcpAgentConnection {
       this.watch.death,
       this.agentCapabilities.promptCapabilities,
     );
-    session.enableResume(info.steersLeft === true);
+    session.enableResume(info);
     return this.track(session);
   }
 

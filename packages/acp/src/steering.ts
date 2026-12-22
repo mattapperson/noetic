@@ -12,10 +12,15 @@
  */
 
 import type * as acp from '@agentclientprotocol/sdk';
-import type { AcpContentBlock, AcpSessionNotification, AcpSteerResult } from '@noetic-tools/types';
+import type {
+  AcpContentBlock,
+  AcpSessionNotification,
+  AcpSteerOptions,
+  AcpSteerResult,
+} from '@noetic-tools/types';
 import { AcpConnectError } from '@noetic-tools/types';
 import { z } from 'zod';
-import { KEEPER_METHODS, STEERING_METHOD } from './keeper/relay';
+import { KEEPER_METHODS, KEEPER_STEER_ID, STEERING_METHOD } from './keeper/relay';
 
 //#region Types
 
@@ -64,6 +69,7 @@ const AnswerSchema = z.object({
 /** How the keeper answers `_noetic/keeper/steers`. */
 const SteersLeftSchema = z.object({
   strayed: z.boolean(),
+  steers: z.record(z.string(), z.string()).optional(),
 });
 
 /**
@@ -105,6 +111,8 @@ export class SessionSteering {
   private hasStray = false;
   /** An earlier host left a steer behind, whose outcome only the keeper has. */
   private hasSteersLeft = false;
+  /** What the agent answered the steers of earlier hosts, by the id each was sent with. */
+  private readonly answered = new Map<string, string>();
   /** The agent's last word on whether it is working; undefined if it gives none. */
   private isBusy?: boolean;
   private lastUpdateAt = 0;
@@ -123,9 +131,18 @@ export class SessionSteering {
     return !this.hasStray && !this.hasSteersLeft;
   }
 
-  /** The keeper says an earlier host left a steer unanswered, or a turn one started. */
-  takeOver(): void {
-    this.hasSteersLeft = true;
+  /**
+   * What the keeper says of earlier hosts' steers: whether one is unanswered or
+   * started a turn, and what the agent answered those sent with an id.
+   */
+  takeOver(left: { steersLeft?: boolean; steers?: Record<string, string> }): void {
+    this.hasSteersLeft = left.steersLeft === true;
+    this.keepAnswers(left.steers);
+  }
+
+  /** Whether an earlier host may have sent the steer `steerId`. */
+  mayHaveSent(steerId: string | undefined): boolean {
+    return steerId !== undefined && (this.hasSteersLeft || this.answered.has(steerId));
   }
 
   get isStoppingStray(): boolean {
@@ -144,10 +161,12 @@ export class SessionSteering {
   /**
    * Send `content` to the running turn. Steers go one at a time: one sent
    * behind another that started a turn would be `injected` into that turn, not
-   * the caller's. `isRunning` is asked right before it is sent.
+   * the caller's. `isRunning` is asked right before it is sent. One an earlier
+   * host sent under the same id is answered as that was, unless the agent is
+   * known not to have taken it.
    */
   async steer(
-    content: ReadonlyArray<AcpContentBlock>,
+    { content, steerId }: AcpSteerOptions,
     isRunning: () => boolean,
   ): Promise<AcpSteerResult> {
     return await this.enqueue(async () => {
@@ -155,7 +174,7 @@ export class SessionSteering {
         await this.settle();
       }
       return {
-        taken: isRunning() && (await this.send(content)),
+        taken: this.wasTaken(steerId) || (isRunning() && (await this.send(content, steerId))),
       };
     });
   }
@@ -229,6 +248,29 @@ export class SessionSteering {
     return ours;
   }
 
+  private keepAnswers(steers: Record<string, string> = {}): void {
+    for (const [steerId, outcome] of Object.entries(steers)) {
+      this.answered.set(steerId, outcome);
+    }
+  }
+
+  /** Whether a turn took the steer an earlier host sent under `steerId`; throws if the agent cannot say. */
+  private wasTaken(steerId: string | undefined): boolean {
+    const outcome = steerId === undefined ? undefined : this.answered.get(steerId);
+    if (steerId === undefined || outcome === undefined) {
+      return false;
+    }
+    if (outcome !== 'injected') {
+      // Told once: steering with it again sends it.
+      this.answered.delete(steerId);
+    }
+    return (
+      this.outcomeOf({
+        outcome,
+      }) === 'injected'
+    );
+  }
+
   /** Learn what became of an earlier host's steers, and stop a turn left running. */
   private async settle(): Promise<void> {
     if (this.hasSteersLeft) {
@@ -238,7 +280,9 @@ export class SessionSteering {
         }),
         this.link.death,
       ]);
-      this.hasStray = SteersLeftSchema.parse(answer).strayed;
+      const { strayed, steers } = SteersLeftSchema.parse(answer);
+      this.hasStray = strayed;
+      this.keepAnswers(steers);
       this.hasSteersLeft = false;
     }
     if (this.hasStray) {
@@ -246,7 +290,10 @@ export class SessionSteering {
     }
   }
 
-  private async send(content: ReadonlyArray<AcpContentBlock>): Promise<boolean> {
+  private async send(
+    content: ReadonlyArray<AcpContentBlock>,
+    steerId: string | undefined,
+  ): Promise<boolean> {
     const raw = await Promise.race([
       this.link.request(STEERING_METHOD, {
         sessionId: this.link.sessionId,
@@ -257,10 +304,23 @@ export class SessionSteering {
           steering: {
             idleBehavior: 'promptRequired',
           },
+          ...(steerId === undefined
+            ? {}
+            : {
+                [KEEPER_STEER_ID]: steerId,
+              }),
         },
       }),
       this.link.death,
     ]);
+    const outcome = this.outcomeOf(raw);
+    if (outcome === 'startedNewTurn') {
+      await this.stopStray();
+    }
+    return outcome === 'injected';
+  }
+
+  private outcomeOf(raw: unknown): z.infer<typeof AnswerSchema>['outcome'] {
     const answer = AnswerSchema.safeParse(raw);
     if (!answer.success) {
       // Codex's bridge answers `failed` for an error inside it.
@@ -268,10 +328,7 @@ export class SessionSteering {
         `answered a steering request with ${JSON.stringify(raw)}, which does not say whether the turn took the message.`,
       );
     }
-    if (answer.data.outcome === 'startedNewTurn') {
-      await this.stopStray();
-    }
-    return answer.data.outcome === 'injected';
+    return answer.data.outcome;
   }
 
   /** Cancel a turn no prompt asked for, and wait until it has stopped. */
