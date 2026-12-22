@@ -76,7 +76,7 @@ const harness = new AgentHarness({
 | `registryEntry` | none | The module a step child imports to find your steps. Without it a step runs in this process. |
 | `activity` | none | A `createLiveHandles()` table for ACP terminal and child-agent events. Tracked connections end with the run and cannot reattach. Use `activity.subscribe(listener)` for these events; `adapter.subscribe?.(listener)` observes native spawns. |
 | `keeper` | `true` | Run each agent `open` launches through a keeper. Recoverable agents can outlive the host. `false` launches a direct child instead. `{ args }` runs your own executable with those arguments as the keeper, for a host [compiled into a single file](/docs/framework/acp-agents). |
-| `detachedTimeoutMs` | `0` (no limit) | How long a kept agent may run with no host attached. |
+| `detachedTimeoutMs` | none | How long a kept agent may run with no host attached; `0` for no limit. Without it, an agent with no host is stopped once it has sent nothing for a day, or after ten minutes if it was never prompted. |
 | `wrap` | none | Rewrite an agent's command just before it starts: wrap it in a sandbox, swap in a binary you ship. |
 | `onStderr` | this process's stderr | Receives an agent's stderr. |
 | `onLaunch` | none | Told of each agent started as this process's own child (`keeper: false`): `{ pid, exited }`. |

@@ -41,8 +41,13 @@ export interface KeeperStartOptions {
   /** Run this in place of the keeper script beside this module. */
   entry?: KeeperEntry;
   whenHostExits: AcpWhenHostExits;
-  /** How long the agent may run with no host attached; 0 = no limit. */
-  detachedTimeoutMs: number;
+  /**
+   * How long the agent may run with no host attached; 0 = no limit. Left out, it is
+   * stopped once it is abandoned.
+   */
+  detachedTimeoutMs?: number;
+  /** @internal When it counts as abandoned. Shortened by tests. */
+  abandonedAfter?: KeeperConfig['abandonedAfter'];
 }
 
 interface Waiter {
@@ -74,6 +79,15 @@ export function keeperHandleOf(handle: AcpReattachHandle): KeeperHandle | undefi
 
 //#region Constants
 
+/**
+ * When an agent with no host is abandoned. One never prompted is most often on nobody's
+ * record, so a host that keeps dying as it starts one must not pile them up. One that
+ * was may still be collected, by a redelivered message or a host that comes back.
+ */
+const ABANDONED_AFTER = {
+  unpromptedMs: 6e5,
+  silentMs: 8.64e7,
+};
 /** How long a keeper may take to start listening. */
 const START_TIMEOUT_MS = 1e4;
 /** How long `stop` waits for the keeper to close its end. */
@@ -490,6 +504,7 @@ export async function startKeeper(
     token: handle.token,
     log,
     detachedTimeoutMs: opts.detachedTimeoutMs,
+    abandonedAfter: opts.abandonedAfter ?? ABANDONED_AFTER,
   };
   // Its own process group and session: the host's Ctrl-C or crash does not
   // reach it, so it can keep the agent for the next host.

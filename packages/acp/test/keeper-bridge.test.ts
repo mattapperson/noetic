@@ -520,3 +520,98 @@ describe.skipIf(!POSIX)('the keeper bridge port', () => {
     expect(left).toBe('');
   });
 });
+
+describe.skipIf(!POSIX)('an agent no host comes back for', () => {
+  const abandonedAfter = {
+    unpromptedMs: 200,
+    silentMs: 1200,
+  };
+
+  /** Start an agent that says something every 100 ms for `talksForMs`, then let go of it. */
+  async function leave(opts: {
+    prompted: boolean;
+    talksForMs?: number;
+    detachedTimeoutMs?: number;
+  }): Promise<KeeperLink> {
+    const link = await startKeeper('abandoned-test', {
+      whenHostExits: 'keep',
+      detachedTimeoutMs: opts.detachedTimeoutMs,
+      abandonedAfter,
+    });
+    assert(link);
+    const transport = await link.launch({
+      command: process.execPath,
+      args: [
+        '-e',
+        `const until = Date.now() + ${opts.talksForMs ?? 0};
+         setInterval(() => {
+           if (Date.now() < until) console.log('{"jsonrpc":"2.0","method":"_test/busy"}');
+         }, 100);`,
+      ],
+      env: {
+        PATH: process.env.PATH,
+      },
+    });
+    if (opts.prompted) {
+      const writer = transport.writable.getWriter();
+      await writer.write(
+        new TextEncoder().encode(
+          '{"jsonrpc":"2.0","id":1,"method":"session/prompt","params":{"sessionId":"s","prompt":[]}}\n',
+        ),
+      );
+      await Bun.sleep(50);
+    }
+    link.detach();
+    return link;
+  }
+
+  /** Whether the keeper still runs its agent; it is stopped either way. */
+  async function isKept(link: KeeperLink): Promise<boolean> {
+    const next = await attachKeeper('abandoned-test', link.handle, 'stop').catch(() => undefined);
+    await next?.stop();
+    return next !== undefined;
+  }
+
+  it('is stopped soon when it was never prompted, even if it talks', async () => {
+    const link = await leave({
+      prompted: false,
+      talksForMs: 1e4,
+    });
+    await Bun.sleep(1200);
+    expect(await isKept(link)).toBe(false);
+  });
+
+  it('is kept longer once it was prompted', async () => {
+    const link = await leave({
+      prompted: true,
+    });
+    await Bun.sleep(350);
+    expect(await isKept(link)).toBe(true);
+  });
+
+  it('is stopped once it was prompted and has gone silent', async () => {
+    const link = await leave({
+      prompted: true,
+    });
+    await Bun.sleep(2500);
+    expect(await isKept(link)).toBe(false);
+  });
+
+  it('is kept while it works', async () => {
+    const link = await leave({
+      prompted: true,
+      talksForMs: 1e4,
+    });
+    await Bun.sleep(2500);
+    expect(await isKept(link)).toBe(true);
+  });
+
+  it('is kept without limit when its host said so', async () => {
+    const link = await leave({
+      prompted: false,
+      detachedTimeoutMs: 0,
+    });
+    await Bun.sleep(1200);
+    expect(await isKept(link)).toBe(true);
+  });
+});

@@ -15,6 +15,7 @@ import type {
   DeliveryMode,
   SubprocessAdapter,
 } from '@noetic-tools/types';
+import { AcpConnectError } from '@noetic-tools/types';
 import { createInMemorySubprocessAdapter } from '../../src/adapters/in-memory-subprocess-adapter';
 import { runCode, step } from '../../src/builders/step-builders';
 import { AgentHarness } from '../../src/harness/agent-harness';
@@ -43,6 +44,8 @@ interface Machine {
   readonly ended: Array<'closed' | 'detached'>;
   /** Holds a host that reattaches until it resolves. */
   reattaching?: Promise<void>;
+  /** Set while no host can reach the machine. */
+  unreachable?: boolean;
 }
 
 function adapterOn(machine: Machine): SubprocessAdapter {
@@ -116,6 +119,12 @@ function agentOn(machine: Machine, prompted?: () => void): AcpAgent {
     agentId: 'left',
     async connect({ reattach }) {
       if (reattach) {
+        if (machine.unreachable) {
+          throw new AcpConnectError({
+            agentId: 'left',
+            message: 'cannot be reached',
+          });
+        }
         machine.reattached.push(reattach);
         await machine.reattaching;
       }
@@ -148,6 +157,8 @@ function hostOn(
     prompted?: () => void;
     session?: AcpSessionPolicy;
     before?: (ctx: Context) => Promise<void>;
+    /** How often a turn may be cut before it fails. */
+    attempts?: number;
   } = {},
 ): AgentHarness {
   return new AgentHarness({
@@ -176,6 +187,9 @@ function hostOn(
         lease: {
           ttlMs: TTL,
           waitMs: TTL * 5,
+          cut: {
+            attempts: opts.attempts,
+          },
         },
       },
     },
@@ -378,6 +392,26 @@ describe('the agent a crashed turn left running', () => {
         HANDLE,
       ],
     });
+  });
+
+  it('is left alone when the turn fails for good, and collected when its message comes again', async () => {
+    const disk = await crashedOnGo();
+    const machine = newMachine();
+    machine.unreachable = true;
+    const failing = hostOn(disk, machine, {
+      attempts: 0,
+    });
+    await send(failing, 'go');
+    await expect(failing.getAgentResponse(scope)).rejects.toThrow();
+    await failing.close();
+    expect(machine.stopped).toEqual([]);
+
+    machine.unreachable = false;
+    const next = hostOn(disk, machine);
+    await send(next, 'go');
+    expect((await next.getAgentResponse(scope)).text).toBe('collected');
+    await next.close();
+    expect(machine.stopped).toEqual([]);
   });
 
   it('is left running for another host when the harness closes while it reattaches', async () => {

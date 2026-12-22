@@ -452,9 +452,16 @@ request stays open, and the next host is given it, marked as one an earlier
 host may already have acted on (`38-acp-tools` § Handing a call over). A host
 that serves the bridge while an earlier one still holds a request, its process
 stalled, takes that request over. A kept agent
-with no host is stopped after `detachedTimeoutMs` only when one is set; by
-default (`0`) there is no limit, and it runs until a host reattaches and closes
-it, or it exits. Under `'stop'` the keeper stops the agent's whole tree as soon as the
+with no host is stopped once it is abandoned: ten minutes after its host went away
+when it was never prompted, else when it has sent nothing for a day, neither ACP nor a
+tool call. The first is an agent whose host died as it started it, most often on nobody's
+record; the second one whose turn failed for good and whose message was not delivered
+again, or that no record names (A dropped turn's agent is stopped, below). An agent waiting for a person is silent
+too, so a hold outlives its host by a day unless the limit is lifted. So a host
+that dies between storing the step's session record and sending its first prompt, and is
+not replaced within the ten minutes, leaves a turn that ends with `acp_outcome_unknown`:
+the record cannot tell that the prompt never went out. A `detachedTimeoutMs` replaces both with one
+limit from when the host went away, whatever the agent does, and `0` with none. Under `'stop'` the keeper stops the agent's whole tree as soon as the
 host's connection drops, whatever ended the host. Closing the connection
 (`close()`, a step's `keepAlive: 'step'` ending, `harness.close()`)
 always stops it, also one the keeper has only begun to start, and so does aborting the
@@ -484,7 +491,7 @@ record (§ Resuming a step). With adapter `activity`, the harness requests
 `acp_outcome_unknown` on link loss after dispatch instead of scheduling recovery.
 
 **A dropped turn's agent is stopped.** A thread's turn that ended unfinished keeps its
-agent for as long as the turn may resume. The host that drops the turn for good stops
+agent while the turn may resume, until it is abandoned (Agents outlive the host, above). The host that drops the turn for good stops
 the agent: different messages abandon it, an `interrupt` replaces it, a wake or a
 delivery ends it after an `abort()`, a decision settles it with `abandon` or `restart`
 (which starts new agents), or the thread is forgotten. An `abort()` of a turn no host
@@ -500,8 +507,11 @@ stored subprocess adapter's `open` and `attach`, and closes that stream.
   left to its own lifetime.
 - Only an agent with a stored handle can be found. One shared under `session.reuse`,
   one kept past a step that had already finished, and one the agent definition runs
-  through a transport of its own are not: `detachedTimeoutMs` bounds those.
-  `clearCheckpoint()` stops nothing.
+  through a transport of its own are not: their keeper stops them once abandoned.
+- The agent of a turn that failed, one cut as often as it may be included, is not stopped
+  at once: its message delivered again resumes the turn (`23a-step-level-resume`) and can
+  collect its answer. A turn with an invocation receipt ends for good, and its agent with it.
+- `clearCheckpoint()` stops nothing.
 
 **`killAgentsOnExit`** on the harness asks every agent it starts for
 `whenHostExits: 'stop'`: a kept agent stops when its host's connection drops,
@@ -607,7 +617,8 @@ the new channel. From there it is the local reattach: `attachSession`, then
 keeper directory, and the keeper still demands its token. A runner that keeps
 no agents never answers `attach`; the host gives up after ten seconds with
 `AcpConnectError`. `--detached-timeout <ms>` (`AcpRunnerOptions.detachedTimeoutMs`)
-bounds how long a kept agent may run with no host; the default is no limit.
+bounds how long a kept agent may run with no host, as `detachedTimeoutMs` does on this
+machine; by default only an abandoned one is stopped.
 
 The runner listens on `127.0.0.1` by default; any other address needs
 `--tls-cert` and `--tls-key`. Its token comes from `NOETIC_ACP_RUNNER_TOKEN`
@@ -1115,7 +1126,9 @@ session would wait for itself, and fails with `ACP_REUSE_NESTED`. One started on
 run (a layer hook or a tool calling `harness.execute()`) cannot be told apart from any
 other turn: it waits until one of the two is aborted. A turn aborted while it waits leaves at once, and the agent
 never hears of it. An agent that does not answer a mode or model selection holds up the
-turns behind it until that turn is aborted.
+turns behind it until that turn is aborted; they then get a new agent. Two shared
+sessions can wait on each other as any two locks can: a step that has one must not wait
+for the other while a step that has the other waits for it.
 
 **An abort ends a turn, not a kept session.** A connection kept with
 `'harness'` follows the turn that opens it only until it is open: an abort or
@@ -1130,7 +1143,7 @@ it is aborted.
 
 **No turn is given a session it cannot use.** A kept connection is replaced
 when its agent's stream ended, when the agent answered neither a cancelled
-prompt nor, with no other turn on the session, a cancelled mode or model
+prompt nor a cancelled mode or model
 selection within 5 seconds, or when its host let go of a prompt still running
 (a cut turn, a lost lease). The next turn that asks for the session closes what
 is left of the old connection and opens a new one, whose first prompt carries

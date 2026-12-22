@@ -88,8 +88,18 @@ export const KeeperConfigSchema = z.object({
   token: z.string().min(16),
   /** Where the keeper logs, and the agent's stderr goes while no host is attached. */
   log: z.string(),
-  /** How long the agent may run with no host attached; 0 = no limit. */
-  detachedTimeoutMs: z.number().int().min(0),
+  /**
+   * How long the agent may run with no host attached; 0 = no limit. Left out, only an
+   * agent nobody is likely to come back for is stopped: see `abandonedAfter`.
+   */
+  detachedTimeoutMs: z.number().int().min(0).optional(),
+  /** When an agent with no host counts as abandoned, unless `detachedTimeoutMs` is given. */
+  abandonedAfter: z.object({
+    /** It was never prompted: its host died as it started it. */
+    unpromptedMs: z.number().int().min(1),
+    /** It was, and has sent nothing for this long. */
+    silentMs: z.number().int().min(1),
+  }),
 });
 
 /** @public */

@@ -48,7 +48,9 @@ export interface AcpRunnerOptions {
   cwd?: string;
   /**
    * How long an agent a host keeps may run with no host attached before its
-   * keeper stops it. Default `0`: until a host reattaches or it exits.
+   * keeper stops it; `0` for no limit. By default only an abandoned agent is stopped: one
+   * that was prompted once it has sent nothing for a day, one that never was after ten
+   * minutes.
    */
   detachedTimeoutMs?: number;
 }
@@ -439,7 +441,7 @@ function openKeeper(session: Session): Promise<KeeperLink | undefined> {
   }
   session.keeper ??= startKeeper('runner', {
     whenHostExits,
-    detachedTimeoutMs: session.options.detachedTimeoutMs ?? 0,
+    detachedTimeoutMs: session.options.detachedTimeoutMs,
   });
   return session.keeper;
 }

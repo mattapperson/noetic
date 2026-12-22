@@ -85,8 +85,8 @@ export interface LocalLinkOptions {
   keeper?: boolean | KeeperEntry;
   /**
    * How long a kept agent may run with no host attached before its keeper
-   * stops it. Default `0`: no limit — it runs until a host reattaches and
-   * closes it, or it exits.
+   * stops it; `0` for no limit. By default only an abandoned agent is stopped: one that
+   * was prompted once it has sent nothing for a day, one that never was after ten minutes.
    */
   detachedTimeoutMs?: number;
   /**
@@ -175,7 +175,7 @@ export async function openLocalLink(
   const keeperOptions = {
     whenHostExits,
     entry: typeof options.keeper === 'object' ? options.keeper : undefined,
-    detachedTimeoutMs: options.detachedTimeoutMs ?? 0,
+    detachedTimeoutMs: options.detachedTimeoutMs,
   };
   const withStderr = (link: KeeperLink | undefined): KeeperLink | undefined => {
     if (link && options.onStderr) {

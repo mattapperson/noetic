@@ -210,6 +210,7 @@ export class AcpRelay {
   /** Updates for sessions not placed yet, held until one is announced. */
   private readonly provisional = new Map<string, string[]>();
   private initialized?: unknown;
+  private prompted = false;
 
   constructor(private readonly send: RelaySenders) {}
 
@@ -225,6 +226,11 @@ export class AcpRelay {
   detach(): void {
     this.attached = false;
     this.epoch += 1;
+  }
+
+  /** Whether a host ever prompted the agent. */
+  get wasPrompted(): boolean {
+    return this.prompted;
   }
 
   get isAttached(): boolean {
@@ -298,6 +304,7 @@ export class AcpRelay {
           });
           return;
         }
+        this.prompted = true;
         session.turn = keeperId;
         session.promptId = typeof id === 'string' ? id : undefined;
         if (session.promptId !== undefined) {

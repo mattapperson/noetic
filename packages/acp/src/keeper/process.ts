@@ -12,7 +12,8 @@
  * When the attached host's connection drops without a `stop`, the keeper
  * either stops the agent (`whenHostExits: 'stop'`) or keeps it working and
  * holds what it sends until a host attaches again, for at most
- * `detachedTimeoutMs`. It exits when the agent does.
+ * `detachedTimeoutMs`, or, without one, until the agent counts as abandoned
+ * (`abandonedAfter`). It exits when the agent does.
  */
 
 import type { ChildProcess } from 'node:child_process';
@@ -323,12 +324,33 @@ class Keeper {
       return;
     }
     this.log('host gone; keeping the agent');
-    if (this.config.detachedTimeoutMs > 0) {
-      this.detachedTimer = setTimeout(() => {
-        this.log('no host reattached in time; stopping');
-        void this.stop();
-      }, this.config.detachedTimeoutMs);
+    this.limitDetached();
+  }
+
+  /** Bound how long the agent runs on with no host. Again whenever it sends something. */
+  private limitDetached(): void {
+    clearTimeout(this.detachedTimer);
+    if (this.stopping) {
+      return;
     }
+    const { detachedTimeoutMs, abandonedAfter } = this.config;
+    const { unpromptedMs, silentMs } = abandonedAfter;
+    const limit = detachedTimeoutMs ?? (this.relay.wasPrompted ? silentMs : unpromptedMs);
+    if (limit === 0) {
+      return;
+    }
+    this.detachedTimer = setTimeout(() => {
+      this.log('no host reattached in time; stopping');
+      void this.stop();
+    }, limit);
+  }
+
+  /** The agent sent something with no host attached: it is at work, not abandoned. */
+  private heardFromAgent(): void {
+    if (this.host || this.config.detachedTimeoutMs !== undefined || !this.relay.wasPrompted) {
+      return;
+    }
+    this.limitDetached();
   }
 
   private send(line: KeeperLine): void {
@@ -380,6 +402,7 @@ class Keeper {
     this.agent = agent;
     const out = new LineSplitter();
     agent.stdout?.on('data', (chunk: Buffer) => {
+      this.heardFromAgent();
       for (const agentLine of out.push(chunk)) {
         this.relay.fromAgent(agentLine);
       }
@@ -554,6 +577,14 @@ class Keeper {
     }
   }
 
+  /** Keep a request for the next host. A GET only reopens a stream, so it is no sign of work. */
+  private hold(port: Port, request: BridgeRequest): void {
+    if (request.req.method === 'POST') {
+      this.heardFromAgent();
+    }
+    port.held.push(request);
+  }
+
   /**
    * Send one request to the host's bridge. A request whose host goes away before
    * it answered waits for the next host's bridge instead of failing.
@@ -566,7 +597,7 @@ class Keeper {
     }
     const target = port.target;
     if (!target) {
-      port.held.push(request);
+      this.hold(port, request);
       return;
     }
     const headers: Record<string, string | string[]> = {};
