@@ -644,7 +644,7 @@ jobs:
         run: npx --yes -p semantic-release@25 -p semantic-release-monorepo@8 -p @semantic-release/changelog@6 -p @semantic-release/git@10 -p conventional-changelog-conventionalcommits@7 semantic-release --extends semantic-release-monorepo
 
   platform-browser:
-    name: Release @noetic/platform-browser
+    name: Release @noetic-tools/platform-browser
     runs-on: ubuntu-latest
     timeout-minutes: 15
     needs: [platform-node, core]

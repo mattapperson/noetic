@@ -8,9 +8,9 @@ description: The runtime-specific adapters — local filesystem, shell, subproce
 | Package | Runtime | Provides |
 |---|---|---|
 | `@noetic-tools/platform-node` | Node.js ≥ 20 (and Bun) | Local filesystem, shell, and subprocess adapters; subprocess adapters that reach a remote runner; file-backed storage; the durable outbound queue; agent IPC; the file artifact store; the webhook receiver. |
-| `@noetic/platform-browser` | Browsers, Cloudflare Workers, Vercel Edge | Core's runtime-neutral in-memory adapters, with no `node:*` imports. |
+| `@noetic-tools/platform-browser` | Browsers, Cloudflare Workers, Vercel Edge | Core's runtime-neutral in-memory adapters, with no `node:*` imports. |
 
-No platform package depends on another, and core depends on none, so a bundle carries only what its runtime needs. `@noetic-tools/platform-node` also depends on `@noetic-tools/acp`, for the keeper its local subprocess adapter runs ACP agents through. Importing `@noetic-tools/core` or `@noetic/platform-browser` into a browser bundle produces no `node:*` references.
+No platform package depends on another, and core depends on none, so a bundle carries only what its runtime needs. `@noetic-tools/platform-node` also depends on `@noetic-tools/acp`, for the keeper its local subprocess adapter runs ACP agents through. Importing `@noetic-tools/core` or `@noetic-tools/platform-browser` into a browser bundle produces no `node:*` references.
 
 ## `@noetic-tools/platform-node`
 
@@ -118,16 +118,16 @@ The contract `mcp()` consumes is transport only: `register(handler)` opens an en
 
 The receiver also accepts `register({ onDelivery, secret?, signal? })` for your own webhooks, in which case it verifies each delivery — [Standard Webhooks](https://www.standardwebhooks.com) signature, five-minute timestamp window, duplicate ids — before calling `onDelivery`. Either way it refuses methods other than POST (405), oversized bodies (413), and unknown or closed endpoints (404). `signStandardWebhook()` and `verifyStandardWebhook()` are exported for senders and tests.
 
-`@noetic/platform-browser` provides no receiver; a serverless host implements the contract over its own routing.
+`@noetic-tools/platform-browser` provides no receiver; a serverless host implements the contract over its own routing.
 
-## `@noetic/platform-browser`
+## `@noetic-tools/platform-browser`
 
 ```ts
 import {
   createInMemoryFsAdapter,
   createInMemoryShellAdapter,
   createInMemorySubprocessAdapter,
-} from '@noetic/platform-browser';
+} from '@noetic-tools/platform-browser';
 ```
 
 It re-exports core's runtime-neutral in-memory adapters for ergonomic imports, and uses web platform APIs only.
