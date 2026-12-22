@@ -206,11 +206,12 @@ host follows a turn it starts even when the keeper had no turn to hand over.
 message, under `_meta['noetic/steer-id']`, and the keeper keeps the agent's last
 answer to each id (`failed` for an error). It tells a reattached host in its
 `_noetic/keeper/session` answer, and in the `_noetic/keeper/steers` one for a
-steer that was still unanswered. Steering again with the same id on the
-reattached session, turn running or not, then answers for the first sending:
-`taken: true` with nothing sent when a turn took it, a rejection when the agent
-failed on it. One the agent did not take, or the keeper never saw, is sent as a
-new steer is.
+steer that was still unanswered. Once that host has called `resumeTurn()`,
+steering again with the same id, during the turn or after it, answers for the
+first sending: `taken: true` with nothing sent when a turn took it, a rejection
+when the agent failed on it. One the agent did not take, or the keeper never
+saw, is sent as a new steer is. A keeper started by a release that kept no
+answers reports none, so there a message can be sent twice.
 
 Steers of one session go one at a time, in order. A second one sent behind a
 steer that started a turn would be `injected` into that turn, not the caller's.

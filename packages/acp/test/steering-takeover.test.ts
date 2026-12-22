@@ -495,8 +495,8 @@ describe('a steer with an id, sent again by the next host', () => {
     const agent = await abandonedSteer({}, 'm1');
     const { session } = await takeOver(agent);
     assert(session.resumeTurn && session.steer);
+    // In the same tick: the turn is not claimed from the keeper yet.
     const turn = session.resumeTurn({});
-    await Bun.sleep(5);
     const steered = session.steer(STEER);
     await Bun.sleep(5);
     agent.answer('injected');

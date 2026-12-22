@@ -272,6 +272,8 @@ class AcpSessionImpl implements AcpSession {
   /** Set by the connection: whether the agent advertised steering. */
   steerable = false;
   private readonly steering: SessionSteering;
+  /** Settles once `resumeTurn()` has asked the keeper for the turn it left. */
+  private claiming?: Promise<void>;
   /** The turn a `session/cancel` was sent for: it takes no more messages. */
   private cancelledTurn?: AcpTurnAccumulator;
   /** Set by the connection: whether `child` is a subagent below this session the agent lets a client stop. */
@@ -358,6 +360,8 @@ class AcpSessionImpl implements AcpSession {
 
   async steer(opts: AcpSteerOptions): Promise<AcpSteerResult> {
     assertPromptContentSupported(this.agentId, opts.content, this.promptCapabilities);
+    // The keeper says nothing of an earlier host's steers until its turn is claimed.
+    await this.claiming;
     const turn = this.activeTurn;
     if (!this.steerable || (!turn && !this.steering.mayHaveSent(opts.steerId))) {
       return {
@@ -422,10 +426,10 @@ class AcpSessionImpl implements AcpSession {
   enableResume(left: Parameters<SessionSteering['takeOver']>[0]): void {
     this.steering.takeOver(left);
     this.resumeTurn = async (opts: AcpResumeTurnOptions) => {
-      const ours = this.queue.then(
-        () => this.collectKept(opts),
-        () => this.collectKept(opts),
-      );
+      const claimed = Promise.withResolvers<void>();
+      this.claiming = claimed.promise;
+      const collect = () => this.collectKept(opts, claimed.resolve).finally(claimed.resolve);
+      const ours = this.queue.then(collect, collect);
       this.queue = ours.catch(() => undefined);
       const result = await ours;
       return (
@@ -437,9 +441,16 @@ class AcpSessionImpl implements AcpSession {
     };
   }
 
-  private async collectKept(opts: AcpResumeTurnOptions): Promise<AcpTurnResult | undefined> {
+  private async collectKept(
+    opts: AcpResumeTurnOptions,
+    onAsked: () => void,
+  ): Promise<AcpTurnResult | undefined> {
     await this.steering.quiesce(opts.signal);
-    const result = await this.collectTurn(opts.signal, () => this.keeperTurn(opts.promptId));
+    const result = await this.collectTurn(opts.signal, () => {
+      const answer = this.keeperTurn(opts.promptId);
+      onAsked();
+      return answer;
+    });
     // Now, not at the next prompt: a turn an earlier host's steer started may
     // follow this one, and its output is nobody's. The next prompt settles
     // again, and reports a failure.

@@ -170,7 +170,7 @@ export class SessionSteering {
     isRunning: () => boolean,
   ): Promise<AcpSteerResult> {
     return await this.enqueue(async () => {
-      if (!this.isSettled) {
+      if (!this.isSettled && !this.isKnownTaken(steerId)) {
         await this.settle();
       }
       return {
@@ -252,6 +252,10 @@ export class SessionSteering {
     for (const [steerId, outcome] of Object.entries(steers)) {
       this.answered.set(steerId, outcome);
     }
+  }
+
+  private isKnownTaken(steerId: string | undefined): boolean {
+    return steerId !== undefined && this.answered.get(steerId) === 'injected';
   }
 
   /** Whether a turn took the steer an earlier host sent under `steerId`; throws if the agent cannot say. */
