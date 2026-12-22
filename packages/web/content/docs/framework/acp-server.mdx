@@ -32,6 +32,8 @@ The returned handle is `{ closed, close() }`: `closed` resolves when the client 
 
 Each `session/new` from the client becomes a harness thread: the minted session id is used verbatim as the `threadId`, so per-session conversation state is ordinary harness session state. A single harness is shared across sessions by default.
 
+A prompt becomes one user message: its images and audio as `input_image` and `input_audio` parts, its text and embedded resources as text parts.
+
 Because `cwd` and platform adapters are constructor-level on `AgentHarness`, per-session isolation is a factory — called once per session with the session's context:
 
 ```ts

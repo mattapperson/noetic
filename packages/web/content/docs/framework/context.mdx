@@ -86,12 +86,15 @@ interface TokenUsage {
   output: number;
   total: number;
   cached?: number;
+  reasoning?: number;
 }
 ```
 
 `cached` accumulates the prompt tokens providers served from their cache across the execution. Per-round counts live on `ctx.lastStepMeta.usage`, which also carries `cacheWriteTokens` — the tokens written *into* the cache — whenever the provider reports it.
 
 Both cache fields are `undefined` — not `0` — when nothing was reported, and the two mean different things: absent is "the provider said nothing", zero is "the provider said nothing was cached". The re-anchor logic reads the distinction, so keep it if you write an adapter. Treat a missing `cacheWriteTokens` as no answer rather than no write: the streaming path used for ordinary calls does not surface writes today, so it is `undefined` there even on a turn that wrote the cache.
+
+`reasoning` accumulates the output tokens models spent on reasoning. They are already part of `output`, so do not add them to `total`. It is `undefined` until a provider reports a figure.
 
 ### Usage roll-up
 
@@ -292,9 +295,29 @@ Content arrays use these discriminated variants:
 | `input_image` | `imageUrl: string`, `detail?: 'auto' \| 'low' \| 'high'` | User-provided image |
 | `input_file` | `fileData?: string`, `fileId?: string \| null`, `fileUrl?: string`, `filename?: string` | User-provided file |
 | `input_video` | `videoUrl: string` | User-provided video |
+| `input_audio` | `inputAudio: { data: string; format: string }` | User-provided audio |
 | `refusal` | `refusal: string` | Model refusal message |
 
 Use an HTTPS URL or a base64 data URL in `videoUrl`. Choose an OpenRouter model that accepts video input. Direct URL support varies by provider.
+
+Put raw base64, not a data URL, in `inputAudio.data`, and name its format (`wav`, `mp3`) in `inputAudio.format`. Choose a model that accepts audio input:
+
+```ts
+import type { InputMessageItem } from '@noetic-tools/core';
+
+declare const wavBase64: string;
+
+const question: InputMessageItem = {
+  id: 'question-1',
+  type: 'message',
+  role: 'user',
+  status: 'completed',
+  content: [
+    { type: 'input_text', text: 'What is said in this recording?' },
+    { type: 'input_audio', inputAudio: { data: wavBase64, format: 'wav' } },
+  ],
+};
+```
 
 ## Per-Layer Usage Breakdown
 

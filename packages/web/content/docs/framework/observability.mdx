@@ -219,6 +219,7 @@ Noetic defines constants following the OpenTelemetry GenAI semantic conventions.
 | `GenAI.USAGE_OUTPUT_TOKENS` | `'gen_ai.usage.output_tokens'` | Output token count. |
 | `GenAI.USAGE_CACHED_INPUT_TOKENS` | `'gen_ai.usage.cached_input_tokens'` | Prompt tokens served from the provider's cache. Set only when the provider reports it. |
 | `GenAI.USAGE_CACHE_WRITE_TOKENS` | `'gen_ai.usage.cache_write_tokens'` | Prompt tokens written into the provider's cache. Set only when the provider reports it. |
+| `GenAI.USAGE_REASONING_TOKENS` | `'gen_ai.usage.reasoning.output_tokens'` | Output tokens spent on reasoning, already in the output count. Set only when the provider reports it. |
 | `GenAI.COST` | `'gen_ai.cost'` | Estimated cost. |
 
 The two cache attributes are **absent**, not zero, when the provider reports nothing — an exporter must not read a missing attribute as "nothing was cached". OpenRouter reports reads only, so `cache_write_tokens` is usually absent there.

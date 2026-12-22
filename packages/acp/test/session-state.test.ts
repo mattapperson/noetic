@@ -10,7 +10,7 @@ import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test';
 import type * as acp from '@agentclientprotocol/sdk';
 import { frameworkCast, isAcpCapabilityError } from '@noetic-tools/types';
 import { rawInputRecord } from '../src/permission-channel';
-import { turnUsage } from '../src/turn-usage';
+import { codexTurnUsage, turnUsage } from '../src/turn-usage';
 import { createAcpTestRig, textChunk } from './_helpers';
 
 const TEXT_PROMPT: acp.ContentBlock[] = [
@@ -257,6 +257,46 @@ describe('preset turn usage', () => {
       outputTokens: 50,
       cachedTokens: 800,
       cacheWriteTokens: 100,
+    });
+  });
+
+  test('reports thought tokens as reasoning, inside the output', () => {
+    expect(
+      turnUsage(
+        answer({
+          inputTokens: 10,
+          outputTokens: 50,
+          totalTokens: 60,
+          thoughtTokens: 30,
+        }),
+      ),
+    ).toEqual({
+      inputTokens: 10,
+      outputTokens: 50,
+      reasoningTokens: 30,
+    });
+  });
+
+  test("reads Codex's quota counts, reasoning included, when the answer has no usage", () => {
+    expect(
+      codexTurnUsage({
+        stopReason: 'end_turn',
+        _meta: {
+          quota: {
+            token_count: {
+              inputTokens: 100,
+              cachedInputTokens: 80,
+              outputTokens: 50,
+              reasoningOutputTokens: 30,
+            },
+          },
+        },
+      }),
+    ).toEqual({
+      inputTokens: 100,
+      outputTokens: 50,
+      cachedTokens: 80,
+      reasoningTokens: 30,
     });
   });
 

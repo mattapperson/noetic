@@ -85,6 +85,7 @@ export const SessionRecordSchema = z.object({
       inputTokens: z.number(),
       outputTokens: z.number(),
       cachedTokens: z.number().optional(),
+      reasoningTokens: z.number().optional(),
       cost: z.number().optional(),
       billedCost: z.number().optional(),
     })

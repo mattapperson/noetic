@@ -38,7 +38,7 @@ import type {
 import { frameworkCast, isConnectionEntry } from '@noetic-tools/types';
 import { z } from 'zod';
 import { rootIdOf } from '../runtime/context-impl';
-import { keyScopeOf } from '../runtime/tool-context';
+import { callHoldOf, keyScopeOf } from '../runtime/tool-context';
 import { harnessInternal } from '../util/harness-internals';
 import { orderedCallId, toolIdempotencyKey } from './durability';
 import { entryName } from './entries';
@@ -184,6 +184,7 @@ async function callThrough(
     // tells apart two calls a provider gave one id.
     idempotencyKey: toolIdempotencyKey(rootIdOf(ctx), toolCallId, keyScopeOf(request.toolCtx)),
     toolCallId,
+    hold: callHoldOf(request.toolCtx),
     ctx,
   });
   // The model never sees a sensitive blob (spec 35 § Refs and blobs).

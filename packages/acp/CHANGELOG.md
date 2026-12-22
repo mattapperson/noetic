@@ -1,3 +1,7 @@
+## @noetic-tools/acp-v2.0.0-next.15 (2026-12-22)
+
+* feat: audio input parts (#205) ([b08b89c](https://github.com/mattapperson/noetic/commit/b08b89c)), closes [#205](https://github.com/mattapperson/noetic/issues/205)
+
 ## @noetic-tools/acp-v2.0.0-next.14 (2026-12-12)
 
 * feat(core): track job-owned activity through harness subprocess adapters (#195) ([6b4e14d](https://github.com/mattapperson/noetic/commit/6b4e14d)), closes [#195](https://github.com/mattapperson/noetic/issues/195) [hi#fan-out](https://github.com/hi/issues/fan-out)

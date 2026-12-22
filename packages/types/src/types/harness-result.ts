@@ -96,6 +96,8 @@ export interface HarnessResponse<TItem = Item> {
      * was cached" and "this provider says nothing about caching".
      */
     readonly cachedTokens?: number;
+    /** Output tokens spent on reasoning, already in `outputTokens`. `undefined` while unreported. */
+    readonly reasoningTokens?: number;
   };
   /** USD the turn's work cost, including steps and rounds replayed from a recorded run. */
   readonly cost?: number;

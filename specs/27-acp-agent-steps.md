@@ -412,6 +412,12 @@ token. It also owns the loopback port the agent reaches the tool bridge on
 valid when a later host serves the bridge. The agent's stderr reaches the
 attached host's stderr, and the keeper's log while none is attached.
 
+A host built into a single-file executable has no `keeper/main` on disk to run.
+It is its own keeper instead: `keeper: { args }` names the arguments that make
+the host's executable (`process.execPath`) import `@noetic-tools/acp/keeper`,
+whose import runs the keeper, and nothing else. Without it such a host starts
+agents as plain child processes, which end with it.
+
 **What the keeper relays.** Between the agent and the attached host it is an
 ACP relay: it rewrites every host request id to its own, so an answer meant
 for a host that went away is never delivered to the next one; answers
@@ -1059,7 +1065,7 @@ for how that replay is told apart from the new turn.
 
 The host can set `session.transcript` on a TypeScript ACP step. Its binding names the adapter placement, host, worktree, execution mode, and effective access and model policy. Core adds the resolved adapter, cwd, selection, capabilities, and instructions to the match. The host supplies a typed projection of allowed history and changes its generation on compaction or redaction. A provider cursor stores the ordered prefix length and its digest, and becomes eligible only when the session commits the invocation's completed outcome.
 
-Core consumes the prior cursor before load. A step-owned keeper can use `loadCompletedSession()` to restore an eligible transcript and prompt with the unseen suffix. The method returns undefined only for a safe pre-dispatch cold start. The first implementation reuses plain-text turns with no attached media, bridged tools, or rendered recall. The host owns the provider-approved transcript namespace, its revocation and expiry, and cleanup of job credentials and scratch.
+Core consumes the prior cursor before load. A step-owned keeper can use `loadCompletedSession()` to restore an eligible transcript and prompt with the unseen suffix. The method returns undefined only for a safe pre-dispatch cold start. `connect()` receives the same session as `completedSessionId`, so an adapter whose agent starts on a clean disk can put the transcript in place before the agent starts; core checks the cursor before `connect()` and again before the load. The first implementation reuses plain-text turns with no attached media, bridged tools, or rendered recall. The host owns the provider-approved transcript namespace, its revocation and expiry, and cleanup of job credentials and scratch.
 
 A recoverable in-flight prompt keeps the keeper handle, prompt ID, and policy binding. Recovery collects that prompt through reattach. If the keeper or binding can no longer establish its outcome, core reports `acp_outcome_unknown`. Completed transcript reuse does not enable reattachment for tracked agents.
 
@@ -1226,11 +1232,12 @@ none; every attempt's spend is charged all the same:
   model call's. The protocol specifies the `usage` a `session/prompt` answer
   reports as the session's running total, so the runtime charges nothing from
   it on its own; an adapter whose bridge reports each turn's own figures reads
-  them with `usageOf` (`defineAcpAgent`), as a `RoundUsage`. `claudeCode()`
-  and `codex()` do, with `turnUsage`: claude-agent-acp 0.93 and codex-acp
-  2.2.2 each tally the turn alone, and both leave cache reads and writes out
-  of `inputTokens`, so the turn's input is all three, with `cachedTokens` and
-  `cacheWriteTokens` as the bridge reports them. A preset's `usageOf` option
+  them with `usageOf` (`defineAcpAgent`), as a `RoundUsage`. `claudeCode()`,
+  `codex()` and `antigravity()` do, with `turnUsage`: claude-agent-acp 0.93,
+  codex-acp 2.2.2 and `agy acp` each tally the turn alone, and leave cache reads
+  and writes out of `inputTokens`, so the turn's input is all three, with `cachedTokens` and
+  `cacheWriteTokens` as the bridge reports them. `thoughtTokens` become
+  `reasoningTokens`, which the turn's output already counts. A preset's `usageOf` option
   replaces its reader, or with `false` charges no turn — for a bridge that
   reports the session's running total.
 - `model` — the model the turn ran with: the current value of the session's

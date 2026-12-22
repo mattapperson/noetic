@@ -1237,12 +1237,21 @@ function addUsage(total: SessionUsage, spent: TurnUsage): SessionUsage {
     spent.cachedTokens === undefined
       ? total.cachedTokens
       : (total.cachedTokens ?? 0) + spent.cachedTokens;
+  const reasoningTokens =
+    spent.reasoningTokens === undefined
+      ? total.reasoningTokens
+      : (total.reasoningTokens ?? 0) + spent.reasoningTokens;
   return {
     inputTokens: total.inputTokens + spent.inputTokens,
     outputTokens: total.outputTokens + spent.outputTokens,
     ...(cachedTokens !== undefined
       ? {
           cachedTokens,
+        }
+      : {}),
+    ...(reasoningTokens !== undefined
+      ? {
+          reasoningTokens,
         }
       : {}),
     ...(cost > 0

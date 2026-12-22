@@ -11,6 +11,7 @@ import type {
   InputContentPart,
   LLMResponse,
   MissingDecisionFields,
+  RoundUsage,
   ScoreQuestion,
 } from '@noetic-tools/types';
 import {
@@ -33,6 +34,7 @@ import { Result, TaggedError } from 'better-result';
 import { z } from 'zod';
 import { answersSchema } from '../util/decide-answers';
 import { isErrorStatus, statusOf } from '../util/status-code';
+import { sumUsage } from './call-spend';
 import type { Spend } from './spend';
 
 //#region Types
@@ -134,7 +136,7 @@ export async function callDecide(
   if (!canEstimate(request)) {
     throw new NoeticConfigError({
       code: 'NATIVE_DECISION_REQUIRED',
-      message: 'Box questions, audio, and image assets require a native decision model.',
+      message: 'Box questions and image assets require a native decision model.',
       hint: 'Choose a native decision model that supports the requested question and media types.',
     });
   }
@@ -187,6 +189,20 @@ async function lookupDecisionModel(
 
 //#region Native path
 
+/** A native reply's usage. The Decisions API reports cache reads and no reasoning. */
+function nativeUsage(usage: NativeResponse['usage']): RoundUsage {
+  const cachedTokens = usage.inputTokensDetails?.cachedTokens;
+  return {
+    inputTokens: usage.inputTokens,
+    outputTokens: usage.outputTokens,
+    ...(cachedTokens === undefined
+      ? {}
+      : {
+          cachedTokens,
+        }),
+  };
+}
+
 async function callNative(request: DecideRequest, route: NativeRoute): Promise<DecideResponse> {
   const decisionsRequest = {
     model: request.model,
@@ -206,10 +222,7 @@ async function callNative(request: DecideRequest, route: NativeRoute): Promise<D
     decisionsRequest,
     request,
   });
-  const usage = {
-    inputTokens: response.usage.inputTokens,
-    outputTokens: response.usage.outputTokens,
-  };
+  const usage = nativeUsage(response.usage);
   const schema = answersSchema(request.questions);
   const result = readNative(request, response, schema);
   if (result.isErr()) {
@@ -321,7 +334,7 @@ async function sendNative({
           raw: e.body,
           schema: DecisionsResponse$inboundSchema,
           zodError: parsed.error,
-          usage: usage.success ? usage.data : undefined,
+          usage: usage.success ? nativeUsage(usage.data) : undefined,
           cost: usage.success ? usage.data.cost : undefined,
         });
       }
@@ -706,10 +719,7 @@ async function callEstimated(
     throw failed.reason;
   }
 
-  const usage = {
-    inputTokens: sum(runs.map((r) => r.usage.inputTokens)),
-    outputTokens: sum(runs.map((r) => r.usage.outputTokens)),
-  };
+  const usage = sumUsage(runs.map((r) => r.usage));
   const cost = runs.some((r) => r.cost !== undefined)
     ? sum(runs.map((r) => r.cost ?? 0))
     : undefined;
@@ -838,9 +848,7 @@ function describeLevels(question: ScoreQuestion): string {
 
 function canEstimate(request: DecideRequest): request is EstimateRequest {
   return (
-    !request.assets &&
-    request.state.every((part) => part.type !== 'audio') &&
-    Object.values(request.questions).every((question) => question.type !== 'box')
+    !request.assets && Object.values(request.questions).every((question) => question.type !== 'box')
   );
 }
 
@@ -873,7 +881,13 @@ function stateMessage(parts: ReadonlyArray<DecideStatePart>) {
       };
     }
     if (part.type === 'audio') {
-      throw new Error('Audio reached the estimated decisions path.');
+      return {
+        type: 'input_audio',
+        inputAudio: {
+          data: part.data,
+          format: part.format,
+        },
+      };
     }
     return {
       type: 'input_text',

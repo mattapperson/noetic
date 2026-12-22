@@ -1,7 +1,13 @@
 import { describe, expect, it } from 'bun:test';
 import type { InputMessageItem, Item, MessageItem } from '../src/types/items';
 import { frameworkCast } from '../src/util/framework-cast';
-import { collectOutputText, isAssistantMessage, isUserMessage } from '../src/util/message-helpers';
+import {
+  collectOutputText,
+  estimateItemTokens,
+  estimateTokens,
+  isAssistantMessage,
+  isUserMessage,
+} from '../src/util/message-helpers';
 
 function userMessage(text: string): InputMessageItem {
   return {
@@ -123,5 +129,41 @@ describe('collectOutputText', () => {
         functionCallOutput(),
       ]),
     ).toEqual([]);
+  });
+});
+
+describe('estimateItemTokens', () => {
+  /** A user message with one audio part that serializes to exactly `length` characters. */
+  function audioOf(length: number): InputMessageItem {
+    const part = {
+      type: 'input_audio' as const,
+      inputAudio: {
+        data: '',
+        format: 'wav',
+      },
+    };
+    part.inputAudio.data = 'A'.repeat(length - JSON.stringify(part).length);
+    return {
+      ...userMessage(''),
+      content: [
+        part,
+      ],
+    };
+  }
+
+  it('prices an item without media by its serialized length', () => {
+    const item = userMessage('x'.repeat(1e5));
+    expect(estimateItemTokens(item)).toBe(estimateTokens(JSON.stringify(item)));
+  });
+
+  it('prices media by its length up to 4,096 tokens, and no higher', () => {
+    const atCap = audioOf(4 * 4096);
+    const capped = estimateItemTokens(atCap);
+    expect(capped).toBe(estimateTokens(JSON.stringify(atCap)));
+    expect(estimateItemTokens(audioOf(4 * 4095))).toBe(capped - 1);
+    // Past the cap the part and the rest of the item are rounded up apart: one token.
+    const overCap = estimateItemTokens(audioOf(4 * 4097));
+    expect(overCap).toBe(capped + 1);
+    expect(estimateItemTokens(audioOf(4e6))).toBe(overCap);
   });
 });
