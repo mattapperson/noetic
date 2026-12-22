@@ -48,6 +48,18 @@ const InvocationSchema = z.object({
     'withdrawn',
   ]),
   text: z.string().optional(),
+  /** What the run spent, once it ended. */
+  usage: z
+    .object({
+      input: z.number(),
+      output: z.number(),
+      total: z.number(),
+      cached: z.number().optional(),
+      reasoning: z.number().optional(),
+    })
+    .optional(),
+  /** The kind of the `NoeticError` that failed the run, when one did. */
+  failure: z.string().optional(),
 });
 
 /** @internal A durable handoff and its receipt. */

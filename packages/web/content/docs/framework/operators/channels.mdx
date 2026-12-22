@@ -34,6 +34,15 @@ const ask = (ctx: Context, entry: ChannelAsk) => mailbox.ask(ctx, entry);
 const reply = (ctx: Context, id: string, value: string) => mailbox.reply(ctx, id, value);
 ```
 
+`contextInvocations(destination, ensureWake).receipt({ threadId, id })` reads how an accepted message is going. `status` says whether it ended, and `text`, `usage` (the tokens it spent) and `failure` (the kind of the `NoeticError` that failed it) say how. `waiting: true` means the run is parked with nothing to do yet, so skip it in a sweep. Start or resume a run by naming it, and a late wake never starts the message behind it:
+
+```ts validate=none
+const receipt = (await invocations.receipt({ threadId, id })).unwrap();
+if (receipt.status === 'queued' || (receipt.status === 'running' && !receipt.waiting)) {
+  await destination.wake({ threadId, executionId: receipt.executionId });
+}
+```
+
 ## Quick Example
 
 ```ts

@@ -1226,7 +1226,8 @@ async function failTurn({
     await host.holds.clear(ctx.id);
   }
   if (record && !replaced && ctx.abortReason !== INTERRUPT_REASON) {
-    if (await record.endFailedInvocation(ctx)) {
+    const failure = isNoeticError(error) ? error.noeticError.kind : undefined;
+    if (await record.endFailedInvocation(ctx, failure)) {
       await host.announceWakeTimeQuietly();
       throw error;
     }

@@ -1,18 +1,23 @@
 import { expect, test } from 'bun:test';
+import assert from 'node:assert';
 import { z } from 'zod';
-import type { Context, ContextData, StorageAdapter } from '../../src/index';
+import type { Context, ContextData, Step, StorageAdapter } from '../../src/index';
 import {
   AgentHarness,
+  callModel,
   channel,
   contextInvocations,
   contextThread,
   createInMemoryStorage,
   createMessage,
   DurableChannel,
+  invokeTool,
   runCode,
   spawn,
+  tool,
 } from '../../src/index';
 import { rootIdOf } from '../../src/runtime/context-impl';
+import { makeLLMResponse } from '../_helpers';
 
 const revision = 'r1';
 const address = {
@@ -1015,3 +1020,228 @@ function peerRoute(harness: AgentHarness, storage: StorageAdapter, from: string)
     destinations: () => mailbox.destinations(),
   };
 }
+
+/** A harness over `storage` that answers with `run`, and its invocation journal. */
+function hostOver(
+  storage: StorageAdapter,
+  agentGraph: Step<ContextData, string, string>,
+  opts: Partial<ConstructorParameters<typeof AgentHarness>[0]> = {},
+) {
+  const harness = new AgentHarness({
+    name: 'context',
+    params: {},
+    version: revision,
+    agentGraph,
+    ...opts,
+    environment: {
+      storage: {
+        adapter: storage,
+        park: {
+          graceMs: 0,
+          autoWake: false,
+        },
+      },
+    },
+  });
+  return {
+    harness,
+    journal: contextInvocations(harness, async () => true),
+  };
+}
+
+async function queue(journal: ReturnType<typeof contextInvocations>, id: string) {
+  const next = {
+    ...ticket,
+    id,
+  };
+  await journal.prepare(next, revision, [
+    createMessage(id, 'user'),
+  ]);
+  return (await journal.accept(next)).unwrap();
+}
+
+test('wake({ executionId }) runs that invocation and no other', async () => {
+  const runs: string[] = [];
+  const { harness, journal } = hostOver(
+    createInMemoryStorage({
+      swap: true,
+    }),
+    runCode({
+      id: 'work',
+      execute: async (input: string) => {
+        runs.push(input);
+        return input;
+      },
+    }),
+  );
+  const first = await queue(journal, 'first');
+  const second = await queue(journal, 'second');
+
+  // The second waits behind the first, so naming it starts nothing.
+  expect(
+    await harness.wake({
+      threadId,
+      executionId: second.executionId,
+    }),
+  ).toEqual([]);
+  expect((await journal.next(threadId))?.status).toBe('queued');
+
+  const wakeFirst = () =>
+    harness.wake({
+      threadId,
+      executionId: first.executionId,
+    });
+  expect(await wakeFirst()).toEqual([
+    threadId,
+  ]);
+  await harness.waitForIdle();
+  expect(
+    (
+      await journal.receipt({
+        threadId,
+        id: 'first',
+      })
+    ).unwrap().status,
+  ).toBe('completed');
+  // A late wake for the finished run leaves the next invocation queued.
+  expect(await wakeFirst()).toEqual([]);
+  expect(runs).toHaveLength(1);
+  await harness.close();
+});
+
+test('a receipt says when its run waits for a person, and stops saying so once answered', async () => {
+  const { harness, journal } = hostOver(
+    createInMemoryStorage({
+      swap: true,
+    }),
+    invokeTool({
+      id: 'refund-step',
+      tool: tool({
+        name: 'refund',
+        description: 'Refund.',
+        input: z.string(),
+        output: z.string(),
+        needsApproval: true,
+        execute: async () => 'refunded',
+      }),
+    }),
+  );
+  const { executionId } = await queue(journal, 'refund');
+  const receipt = async () =>
+    (
+      await journal.receipt({
+        threadId,
+        id: 'refund',
+      })
+    ).unwrap();
+  expect((await receipt()).waiting).toBeUndefined();
+  await harness.wake({
+    threadId,
+    executionId,
+  });
+  await harness.waitForIdle();
+  expect(await receipt()).toMatchObject({
+    status: 'running',
+    waiting: true,
+  });
+  expect((await journal.next(threadId))?.waiting).toBe(true);
+
+  const [held] = await harness.pending({
+    threadId,
+  });
+  assert(held);
+  await harness.execute(
+    {
+      type: 'noetic:decision',
+      callId: held.callId,
+      action: 'allow',
+    },
+    {
+      threadId,
+    },
+  );
+  await harness.waitForIdle();
+  expect(await receipt()).toMatchObject({
+    status: 'completed',
+    text: 'refunded',
+  });
+  expect((await receipt()).waiting).toBeUndefined();
+  await harness.close();
+});
+
+test('a receipt keeps what the run spent and the kind of error that ended it, until pruned', async () => {
+  let output = '"done"';
+  const { harness, journal } = hostOver(
+    createInMemoryStorage({
+      swap: true,
+    }),
+    callModel<ContextData, string, string>({
+      id: 'agent',
+      model: 'test/model',
+      output: z.literal('done'),
+    }),
+    {
+      _testCallModel: async () =>
+        makeLLMResponse(output, {
+          usage: {
+            inputTokens: 10,
+            outputTokens: 5,
+            cachedTokens: 4,
+          },
+        }),
+    },
+  );
+  const usage = {
+    input: 10,
+    output: 5,
+    total: 15,
+    cached: 4,
+  };
+  const run = async (id: string) => {
+    const { executionId } = await queue(journal, id);
+    await harness.wake({
+      threadId,
+      executionId,
+    });
+    await harness.waitForIdle();
+    return (
+      await journal.receipt({
+        threadId,
+        id,
+      })
+    ).unwrap();
+  };
+
+  const completed = await run('ok');
+  expect(completed).toMatchObject({
+    status: 'completed',
+    usage,
+  });
+  expect(completed.failure).toBeUndefined();
+
+  output = 'a private answer';
+  const failed = await run('bad');
+  expect(failed).toMatchObject({
+    status: 'failed',
+    failure: 'model_parse_error',
+    usage,
+  });
+  expect(JSON.stringify(failed)).not.toContain('private');
+
+  for (const receipt of [
+    completed,
+    failed,
+  ]) {
+    const pruned = (
+      await journal.prune({
+        threadId,
+        id: receipt.id,
+        fence: receipt.fence,
+      })
+    ).unwrap();
+    expect(pruned.status).toBe(receipt.status);
+    expect(pruned.usage).toBeUndefined();
+    expect(pruned.failure).toBeUndefined();
+  }
+  await harness.close();
+});

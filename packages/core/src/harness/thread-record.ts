@@ -13,6 +13,7 @@ import type {
   ExecuteInput,
   FlowRebuildFailure,
   Item,
+  NoeticError,
   SessionUsage,
   StorageGuard,
 } from '@noetic-tools/types';
@@ -677,16 +678,17 @@ export class ThreadRecord {
           const completedAt = this.host.now();
           return {
             ...withoutTurn(record),
-            ...finishInvocation(
-              record,
-              answer === undefined ? 'withdrawn' : 'completed',
-              answer === undefined
-                ? undefined
+            ...finishInvocation(record, answer === undefined ? 'withdrawn' : 'completed', {
+              ...(answer === undefined
+                ? {}
                 : {
                     text: answer,
                     completedAt,
-                  },
-            ),
+                  }),
+              usage: {
+                ...ctx.tokens,
+              },
+            }),
             ...this.withLayers(record),
             ...(ctx instanceof ContextImpl && {
               responseItems: ctx.responseHistory(),
@@ -776,8 +778,14 @@ export class ThreadRecord {
     );
   }
 
-  /** Store a terminal failure without copying the handler's private error into its receipt. */
-  async endFailedInvocation(ctx: Context): Promise<boolean> {
+  /**
+   * Store a terminal failure. Only the error's kind goes into the receipt: its message
+   * is the handler's own and may be private.
+   */
+  async endFailedInvocation(
+    ctx: Context,
+    failure: NoeticError['kind'] | undefined,
+  ): Promise<boolean> {
     const turn = await this.turn();
     if (!turn?.invocationId || turn.executionId !== ctx.id) {
       return false;
@@ -788,7 +796,16 @@ export class ThreadRecord {
         record.turn?.executionId === ctx.id
           ? {
               ...withoutTurn(record),
-              ...finishInvocation(record, ctx.aborted ? 'withdrawn' : 'failed'),
+              ...finishInvocation(record, ctx.aborted ? 'withdrawn' : 'failed', {
+                usage: {
+                  ...ctx.tokens,
+                },
+                ...(ctx.aborted
+                  ? {}
+                  : {
+                      failure,
+                    }),
+              }),
             }
           : record,
       {

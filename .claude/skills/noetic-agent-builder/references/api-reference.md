@@ -2037,7 +2037,7 @@ Cancellation reaches inside the work in flight: blocked `recv` / parked `send` r
 - In a host workflow, set `context` on `callModel`, `decide`, or `acp-agent` to select a named message log and layer state. Define the layers once in `AgentHarness.contextLayers`. Use `withContext` to scope layers within a turn. A named step inside ordinary `spawn` uses its child's local history and state. Call `harness.execute()` as usual.
 - `StorageAdapter.swapGuarded` is optional. Durable named contexts use it to fence writes against the current turn lease. A custom checkpoint store must implement `saveGuarded` under the same storage owner. Core's in-memory adapter with `swap` enabled and Durable Object SQLite support guarded writes.
 - In a leased, named step, a layer hook can use `ctx.layerStorage` for raw writes under the active writer's fence. The storage passed to `init` accepts writes during initialization. Return updated hook state for changes that should commit with the step.
-- For durable channel routes, `contextInvocations(harness, ensureWake)` accepts stable `InvocationTicket` values and returns receipts. Keep the mailbox, recipient lease and invocation under one storage owner.
+- For durable channel routes, `contextInvocations(harness, ensureWake)` accepts stable `InvocationTicket` values and returns receipts. A receipt has `status`, `executionId`, and, once the run ends, `text`, `usage` and `failure` (a `NoeticError` kind); `waiting: true` marks a parked run with nothing to do yet. Start or resume exactly that run with `harness.wake({ threadId, executionId: receipt.executionId })`. Keep the mailbox, recipient lease and invocation under one storage owner.
 - `new DurableChannel(channel, options)` adds durable intake to a queue. `publish` installs a pinned host-authorized route, `send(entry, ctx)` fences workflow admission against the caller's lease and cancellation, and `dispatch` hands accepted work to a persistent peer. `revoke` fences further admissions. Native `ask`, `reply`, `cancel`, and `deliverReplies` use the same mailbox and the held-call ledger.
 - `session.transcript` enables a completed ACP transcript cursor on a named context when the connection supports `loadCompletedSession` in a step-owned keeper.
 
@@ -2413,7 +2413,7 @@ Each tool call in a model round is recorded as it finishes, so a resumed round r
 ```typescript
 // environment.storage.park?: boolean | { graceMs?: number }   (needs swap storage)
 // AgentHarness({ now?: () => number })
-harness.wake(scope?: { threadId?: string; options?: ExecuteOptions }): Promise<string[]>;
+harness.wake(scope?: { threadId?: string; executionId?: string; options?: ExecuteOptions }): Promise<string[]>;
 // AgentHarness({ turnOptions?: (turn: StoredTurn) => ExecuteOptions | Promise<ExecuteOptions> }) — options for a woken turn when wake() names none
 // ExecuteOptions.tools?: Tool[] — tools for one turn, ahead of the harness's own
 // ExecuteOptions.keptSteers?: 'apply' | 'drop' — 'drop': the turn removes steers its stored record kept (fenced) and emits steer_dropped { messageId, reason: 'kept_steers' } per steer

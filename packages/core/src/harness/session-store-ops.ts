@@ -1,7 +1,12 @@
 import { isNoeticError, NoeticConfigError } from '@noetic-tools/types';
 import { pendingTasksOf, resumableWaitsOf } from '../interpreter/connection-steps';
 import type { EnsureContextWake } from '../runtime/durable/invocations';
-import { ContextInvocations, isPeer, runnableInvocation } from '../runtime/durable/invocations';
+import {
+  ContextInvocations,
+  isParkDue,
+  isPeer,
+  runnableInvocation,
+} from '../runtime/durable/invocations';
 import { DEFAULT_PARK_GRACE_MS } from '../runtime/durable/parking';
 import type { SessionStore } from '../runtime/durable/session-store';
 import { createSessionStore } from '../runtime/durable/session-store';
@@ -40,6 +45,8 @@ interface WakeThreads {
 
 type WakeScope = {
   threadId?: string;
+  /** Wake only this run: the thread's turn in flight, or the invocation it runs next. */
+  executionId?: string;
   options?: ExecuteOptions;
 };
 
@@ -181,8 +188,12 @@ export class SessionStoreOps {
     }
     const row = await this.store?.load(id);
     const context = isPeer(row);
+    const only = scope?.executionId;
     const turn =
-      row?.turn ?? (context && this.leaseOptions ? await this.nextInvocation(id) : undefined);
+      row?.turn ?? (context && this.leaseOptions ? await this.nextInvocation(id, only) : undefined);
+    if (only !== undefined && turn?.executionId !== only) {
+      return false;
+    }
     if (turn) {
       return this.wakeTurn({
         id,
@@ -200,14 +211,18 @@ export class SessionStoreOps {
       : false;
   }
 
-  /** The invocation a recipient thread runs next, when one is ready. */
-  private async nextInvocation(threadId: string): Promise<StoredTurnRecord | undefined> {
+  /** The invocation a recipient thread runs next, when one is ready and is `executionId`, if given. */
+  private async nextInvocation(
+    threadId: string,
+    executionId: string | undefined,
+  ): Promise<StoredTurnRecord | undefined> {
     return (
       this.store &&
       (await runnableInvocation({
         store: this.store,
         threadId,
         revision: this.#host.version(),
+        executionId,
       }))
     );
   }
@@ -344,15 +359,14 @@ export class SessionStoreOps {
     options?: ExecuteOptions,
   ): boolean {
     if (turn.parked) {
-      const { until } = turn.parked;
-      if (turn.answerReady || (until !== undefined && until <= now)) {
+      if (isParkDue(turn, now)) {
         return false;
       }
       // A parked turn found in storage, as at boot, is watched from this host.
       if (this.parkWatchers && !this.parkWatchers.has(id)) {
         this.parkWatchers.watch(id, {
           executionId: turn.executionId,
-          until,
+          until: turn.parked.until,
           options,
         });
       }

@@ -64,7 +64,10 @@ export interface InvocationTicket {
 }
 
 /** @public Receipt kept across executor restarts. */
-export type InvocationReceipt = Omit<Invocation, 'input' | 'digest'>;
+export type InvocationReceipt = Omit<Invocation, 'input' | 'digest'> & {
+  /** The run is parked with nothing to do yet: no answer has come and its time has not. */
+  waiting?: true;
+};
 
 /** @public A refused or unavailable durable handoff. */
 export class InvocationError extends TaggedError('InvocationError')<{
@@ -111,7 +114,7 @@ export class ContextInvocations {
     const next = record?.invocations?.find((row) =>
       active ? row.id === active : row.status === 'queued',
     );
-    return next && receiptOf(next);
+    return next && this.read(next, record?.turn);
   }
 
   /** Save resolved route input and revision before attempting intake. */
@@ -220,7 +223,7 @@ export class ContextInvocations {
     return read.andThen((record) => {
       const invocation = record?.invocations?.find((row) => row.id === ticket.id);
       return invocation
-        ? Result.ok(receiptOf(invocation))
+        ? Result.ok(this.read(invocation, record?.turn))
         : refused(record?.retired ? 'retired' : 'missing');
     });
   }
@@ -237,8 +240,23 @@ export class ContextInvocations {
       return Result.ok({
         ...prior,
         text: undefined,
+        usage: undefined,
+        failure: undefined,
       });
     });
+  }
+
+  /** The receipt as it stands against the thread's turn. */
+  private read(invocation: Invocation, turn: SessionRecord['turn']): InvocationReceipt {
+    const receipt = receiptOf(invocation);
+    const waits =
+      turn?.invocationId === invocation.id && turn.parked && !isParkDue(turn, this.now());
+    return waits
+      ? {
+          ...receipt,
+          waiting: true,
+        }
+      : receipt;
   }
 
   private async change(
@@ -335,6 +353,12 @@ export class ContextInvocations {
   }
 }
 
+/** True once a parked turn has something to do: its answer came, or its time did. */
+export function isParkDue(turn: NonNullable<SessionRecord['turn']>, now: number): boolean {
+  const until = turn.parked?.until;
+  return turn.answerReady === true || (until !== undefined && until <= now);
+}
+
 /** Promote one invocation only while the thread is idle. Wake replays the saved input. */
 export function queuedInvocation(
   record: SessionRecord | undefined,
@@ -352,15 +376,21 @@ export async function runnableInvocation({
   store,
   threadId,
   revision,
+  executionId,
 }: {
   store: SessionStore;
   threadId: string;
   revision: string | undefined;
+  /** Promote the next invocation only when it is this run. */
+  executionId?: string;
 }): Promise<SessionRecord['turn']> {
   const { raw, record } = await store.read(threadId);
   const ready = queuedInvocation(record, revision);
   if (!record || !ready || !store.swap) {
     return record?.turn;
+  }
+  if (executionId !== undefined && ready.executionId !== executionId) {
+    return undefined;
   }
   const turn = {
     executionId: ready.executionId,
@@ -390,10 +420,7 @@ export async function runnableInvocation({
 export function finishInvocation(
   record: SessionRecord,
   status: 'completed' | 'failed' | 'withdrawn',
-  answer?: {
-    text: string;
-    completedAt: number;
-  },
+  outcome?: Pick<Invocation, 'text' | 'completedAt' | 'usage' | 'failure'>,
 ): Pick<SessionRecord, 'invocations'> {
   const id = record.turn?.invocationId;
   return id === undefined
@@ -404,7 +431,7 @@ export function finishInvocation(
             ? {
                 ...row,
                 status,
-                ...answer,
+                ...outcome,
               }
             : row,
         ),
