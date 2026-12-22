@@ -384,12 +384,13 @@ export class HeldCalls {
     );
   }
 
-  /** Note that the run read an answer whose record is kept. */
-  take(executionId: string, callId: string): Promise<void> {
+  /** Note that the run read `answered`, whose record is kept. */
+  take(executionId: string, answered: HeldRecord): Promise<void> {
+    const { callId } = answered;
     return this.exclusive(executionId, callId, async () => {
       const key = `${heldPrefix(executionId)}${callId}`;
       const { raw, record } = await this.read(key);
-      if (record?.resolution === undefined || record.taken) {
+      if (record?.resolution === undefined || record.taken || !sameQuestion(answered, record)) {
         return;
       }
       const next: HeldRecord = {
@@ -1050,12 +1051,12 @@ export async function holdAndWait(opts: {
   for (;;) {
     const current = await holds.load(executionId, callId);
     const settled = current?.resolution !== undefined;
-    if (settled && opts.keepAnswer) {
+    if (current && settled && opts.keepAnswer) {
       if (mayWriteHolds(opts.ctx)) {
-        await holds.take(executionId, callId);
+        await holds.take(executionId, current);
       }
       return {
-        resolution: current?.resolution,
+        resolution: current.resolution,
       };
     }
     if (!current || settled || isOverdue(current, holds.now())) {
