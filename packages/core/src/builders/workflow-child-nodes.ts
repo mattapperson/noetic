@@ -5,9 +5,26 @@
  */
 
 import type { ContextData, ContextLayer } from '@noetic-tools/context';
-import type { Context, Step } from '@noetic-tools/types';
-import { frameworkCast, NoeticConfigError, walkWorkflow } from '@noetic-tools/types';
-import type { SubflowWorkflowNode, WorkflowDocument, WorkflowNode } from '../schemas/workflow';
+import type {
+  Context,
+  DependentPath,
+  DependentPathInput,
+  SettleResult,
+  Step,
+} from '@noetic-tools/types';
+import {
+  frameworkCast,
+  NoeticConfigError,
+  NoeticErrorImpl,
+  walkWorkflow,
+} from '@noetic-tools/types';
+import { readInput } from '../expression/jsonata';
+import type {
+  InParallelWorkflowNode,
+  SubflowWorkflowNode,
+  WorkflowDocument,
+  WorkflowNode,
+} from '../schemas/workflow';
 import { inParallel } from './control-flow-builders';
 import { outputText } from './output-text';
 import { withContext } from './provide-builder';
@@ -32,54 +49,51 @@ export function hydrateInParallelNode(
   // Static inParallel: paths are known at hydration time and feed the optimizer.
   // Dynamic inParallel (`each`): paths are produced per inParallel-input at runtime, one
   // child per array item, so they cannot be pre-computed or optimized.
-  const dynamic = node.each !== undefined;
   const eachTemplate = node.each;
   if (Array.isArray(node.over)) {
     for (const name of node.over) {
       checkManifestName(name, `over of inParallel node '${node.id}'`, ctx);
     }
   }
-  const staticPaths = dynamic ? [] : (node.paths ?? []).map((p) => hydrateNode(p, ctx));
 
-  const pathsFactory = (input: string): Step<ContextData, string, string>[] => {
-    if (!dynamic || !eachTemplate) {
-      return staticPaths;
-    }
-    if (Array.isArray(node.over)) {
-      return node.over.map((name, i) =>
-        buildConnectionPathStep({
-          forkId: node.id,
-          eachTemplate,
-          name,
-          index: i,
-          ctx,
-        }),
-      );
-    }
-    const items = selectArray(input, node.over, node.id);
-    return items.map((item, i) =>
-      buildPerItemStep({
-        forkId: node.id,
-        eachTemplate,
-        item,
-        index: i,
-        ctx,
-      }),
-    );
-  };
-  const optimizable = dynamic ? undefined : frameworkCast<Step<ContextData>[]>(staticPaths);
+  const paths = !eachTemplate
+    ? staticPaths(node, ctx)
+    : (input: string): Step<ContextData, string, string>[] => {
+        if (Array.isArray(node.over)) {
+          return node.over.map((name, i) =>
+            buildConnectionPathStep({
+              forkId: node.id,
+              eachTemplate,
+              name,
+              index: i,
+              ctx,
+            }),
+          );
+        }
+        const items = selectArray(input, node.over, node.id);
+        return items.map((item, i) =>
+          buildPerItemStep({
+            forkId: node.id,
+            eachTemplate,
+            item,
+            index: i,
+            ctx,
+          }),
+        );
+      };
 
   if (node.mode === 'race') {
     return inParallel({
       id: node.id,
       mode: 'race',
-      paths: pathsFactory,
+      // Validation refuses "dependsOn" in a race, and so does the builder.
+      paths: frameworkCast<Step<ContextData, string, string>[]>(paths),
       concurrency: node.concurrency,
-      _optimizable: optimizable,
     });
   }
 
-  const mergeFn = buildMerge(node.merge ?? 'last');
+  const mergeFn =
+    node.merge === 'results' ? resultsMerge(node.mode, ctx) : buildMerge(node.merge ?? 'last');
   const mergeParam = paramFor(node, 'merge');
   // A merge function gets what a TypeScript one does: the results, or the settled results.
   const merged = (results: ReadonlyArray<unknown>, execCtx: Context): string =>
@@ -90,33 +104,104 @@ export function hydrateInParallelNode(
             execCtx,
           ]),
         )
-      : mergeFn(frameworkCast<string[]>(results));
+      : mergeFn(frameworkCast<never[]>(results));
 
   if (node.mode === 'settle') {
     return inParallel({
       id: node.id,
       mode: 'settle',
-      paths: pathsFactory,
+      paths,
       merge: (results, execCtx) =>
         merged(
-          mergeParam
+          mergeParam || node.merge === 'results'
             ? results
             : results.filter((r) => r.status === 'fulfilled').map((r) => r.value ?? ''),
           execCtx,
         ),
       concurrency: node.concurrency,
-      _optimizable: optimizable,
+      _dependentInput: dependentInput(ctx),
     });
   }
 
   return inParallel({
     id: node.id,
     mode: 'all',
-    paths: pathsFactory,
+    paths,
     merge: merged,
     concurrency: node.concurrency,
-    _optimizable: optimizable,
+    _dependentInput: dependentInput(ctx),
   });
+}
+
+/** The static paths, as the builder takes them: a node, or an entry when it declares `dependsOn`. */
+function staticPaths(
+  node: InParallelWorkflowNode,
+  ctx: HydrationContext,
+): Array<Step<ContextData, string, string> | DependentPath<ContextData, string, string>> {
+  return (node.paths ?? []).map((path) => {
+    const step = hydrateNode(path, ctx);
+    return path.dependsOn
+      ? {
+          // `dependentInput` writes the entry's input as the text a node takes.
+          step: frameworkCast<DependentPath<ContextData, string, string>['step']>(step),
+          dependsOn: path.dependsOn,
+        }
+      : step;
+  });
+}
+
+/** The id the document wrote for a node hydrated under `ctx`'s suffix. */
+function writtenId(id: string, ctx: HydrationContext): string {
+  const suffix = ctx.idSuffix ?? '';
+  return suffix !== '' && id.endsWith(suffix) ? id.slice(0, -suffix.length) : id;
+}
+
+/**
+ * Writes a dependent path's input as JSON text: the node's input and the outputs
+ * by the ids the document wrote, each read as JSON when it parses.
+ */
+function dependentInput(
+  ctx: HydrationContext,
+): (dependent: DependentPathInput<string, string>) => string {
+  return ({ input, outputs }) =>
+    outputText({
+      input: readInput(input),
+      outputs: Object.fromEntries(
+        Object.entries(outputs).map(([id, output]) => [
+          writtenId(id, ctx),
+          readInput(output),
+        ]),
+      ),
+    });
+}
+
+/** Merge `results`: the outputs, or in `settle` mode how each path ended, as JSON. */
+function resultsMerge(
+  mode: InParallelWorkflowNode['mode'],
+  ctx: HydrationContext,
+): (results: ReadonlyArray<unknown>) => string {
+  if (mode !== 'settle') {
+    return (results) => outputText(results.map(readInput));
+  }
+  return (results) =>
+    outputText(
+      frameworkCast<ReadonlyArray<SettleResult<unknown>>>(results).map((result) => ({
+        stepId: writtenId(result.stepId, ctx),
+        status: result.status,
+        ...(result.status === 'fulfilled' && {
+          value: readInput(result.value),
+        }),
+        ...(result.error && {
+          error: {
+            kind: result.error.kind,
+            message: new NoeticErrorImpl(result.error).message,
+          },
+        }),
+        ...(result.failedDependency !== undefined && {
+          failedDependency: writtenId(result.failedDependency, ctx),
+        }),
+      })),
+    );
 }
 
 /** Paths may return objects (a `decide` node's answers): `concat` writes them as JSON, `first`/`last` pass them through. */
@@ -227,13 +312,14 @@ function suffixed(ctx: HydrationContext, suffix: string): HydrationContext {
 
 /**
  * A copy of a workflow node template with `suffix` on the `id` of every node in
- * it, so each instantiation has step ids of its own. Only nodes are touched:
+ * it, so each instantiation has step ids of its own, and on the ids `dependsOn` names. Only nodes are touched:
  * data that happens to hold a `kind` and an `id` is left as written.
  */
 function suffixNodeIds(node: WorkflowNode, suffix: string): WorkflowNode {
   const clone = structuredClone(node);
   for (const child of walkWorkflow(clone)) {
     child.id = `${child.id}${suffix}`;
+    child.dependsOn = child.dependsOn?.map((id) => `${id}${suffix}`);
   }
   return clone;
 }

@@ -192,6 +192,7 @@ export class FakeRegistry implements ConnectionRegistry {
     readonly executionId: string;
     readonly name: string;
     readonly recorded: ConnectionIdentity;
+    readonly anyInstance?: boolean;
   }): Promise<ResumeDecision> {
     const config = this.connections[params.name];
     const current = config?.identity ?? {
@@ -202,6 +203,7 @@ export class FakeRegistry implements ConnectionRegistry {
       recorded: params.recorded,
       current,
       determinism: config?.determinism,
+      anyInstance: params.anyInstance,
       rerunAllowed: this.reruns.has(params.name),
       canReset: config?.onReset !== undefined,
     });

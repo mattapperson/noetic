@@ -399,7 +399,7 @@ Run steps one at a time, in array order: each child starts only after the one be
 
 ### inParallel
 
-Run multiple paths concurrently with configurable merge strategy. Unlike `sequence`, and every other array of steps (see [Running Steps in Order](/docs/framework/steps#running-steps-in-order)), the paths all start together and each gets the same input. Nodes inside one path still run in order. A fork is either **static** (a fixed `paths` array) or **dynamic** (`each`: one child per item of a runtime-produced array). Supply exactly one of `paths` or `each`.
+Run multiple paths concurrently with configurable merge strategy. Unlike `sequence`, and every other array of steps (see [Running Steps in Order](/docs/framework/steps#running-steps-in-order)), the paths all start together and each gets the same input, except a path with [`dependsOn`](#paths-that-need-others). Nodes inside one path still run in order. A fork is either **static** (a fixed `paths` array) or **dynamic** (`each`: one child per item of a runtime-produced array). Supply exactly one of `paths` or `each`.
 
 ```json
 {
@@ -435,8 +435,44 @@ Dynamic fan-out — one child per array item (data-dependent N):
 | `paths` | `WorkflowNode[]` | — | Static child nodes to execute concurrently. Mutually exclusive with `each`. |
 | `each` | `WorkflowNode` | — | Dynamic body template instantiated once per input array item. Each item is injected as that child's input; template node ids are suffixed `-<i>` for uniqueness. Mutually exclusive with `paths`. |
 | `over` | `string \| string[]` | `undefined` | With `each`: selector key into the input JSON object locating the array. When omitted, the input string is parsed as a JSON array directly. A list of connection names instead fans `each` out over those connections, binding each name to `$item` (see [Fan-out over connections](#fan-out-over-connections)). |
-| `merge` | `'last' \| 'first' \| 'concat'` | `'last'` | How to combine results. `concat` writes object results (such as a `decide` node's answers) as JSON. Ignored in `race` mode. |
+| `merge` | `'last' \| 'first' \| 'concat' \| 'results'` | `'last'` | How to combine results. `concat` writes object results (such as a `decide` node's answers) as JSON. `results` gives a JSON array in path order: the outputs in `all` mode, or each path's status in `settle` mode. Ignored in `race` mode. |
 | `concurrency` | `number` | `undefined` | Maximum concurrent paths. |
+
+#### Paths that need others
+
+A node in `paths` can carry `dependsOn`, the ids of the sibling paths it needs. It starts as soon as those complete, without waiting for the rest:
+
+```json
+{
+  "kind": "inParallel",
+  "id": "tasks",
+  "mode": "settle",
+  "merge": "results",
+  "concurrency": 4,
+  "paths": [
+    { "kind": "callModel", "id": "docs", "instructions": "Write the docs." },
+    { "kind": "callModel", "id": "build", "instructions": "Build the service." },
+    {
+      "kind": "callModel",
+      "id": "deploy",
+      "dependsOn": ["build"],
+      "instructions": "Deploy the build described in outputs.build."
+    }
+  ]
+}
+```
+
+A path with `dependsOn` gets JSON text as its input: `{ "input": <the node's input>, "outputs": { "build": <its output> } }`. In `settle` mode a failed path skips only the paths that need it. With `build` failing, `merge: "results"` gives:
+
+```json
+[
+  { "stepId": "docs", "status": "fulfilled", "value": "…" },
+  { "stepId": "build", "status": "rejected", "error": { "kind": "step_failed", "message": "…" } },
+  { "stepId": "deploy", "status": "skipped", "failedDependency": "build" }
+]
+```
+
+`dependsOn` works only on nodes directly in the `paths` of an `all` or `settle` `inParallel`. Anywhere else, or with a cycle, an unknown id or a repeated path id, the document fails with `WORKFLOW_VALIDATION_FAILED`. See [Path Dependencies](/docs/framework/operators/in-parallel#path-dependencies) for the full rules.
 
 To key the results by path, follow the fork with a `compute` that reads each path's output from [`$steps`](/docs/framework/expressions#the-input):
 
@@ -1143,6 +1179,23 @@ const result = await parseAndRunWorkflow({
 Returns `Promise<string>` -- the string output of the executed workflow.
 
 Throws `NoeticConfigError` with code `WORKFLOW_VALIDATION_FAILED` if the JSON does not match `WorkflowDocumentSchema`. Throws `NoeticConfigError` with code `UNKNOWN_TOOL_REFERENCE` if a tool name cannot be resolved. Throws `CONNECTION_UNKNOWN` if a node uses a connection the document does not declare (or the allowlist names one the harness does not have), `CONNECTION_NOT_ALLOWED` if the document asks for more than `connections`, `acp`, `runCode` or `mcp` grants, and `CONNECTION_INVALID` if an MCP server uses a `$secret` on a harness without `environment.secrets`.
+
+### Waiting for days
+
+A document with a long [`wait`](/docs/framework/connections) can [park](/docs/framework/durability#parked-turns) and resume in another process only as part of a harness turn. `parseAndRunWorkflow` called with `harness.createContext()` has no turn: it holds the process until the event comes or `timeoutMs` passes. To park, run the document as the harness's `agentGraph` and start it with `execute()`:
+
+```ts validate=none
+const harness = new AgentHarness({
+  name: 'tasks',
+  params: {},
+  agentGraph: workflow({ id: 'tasks', document }),
+  connections: { inbox },
+  environment: { storage: { adapter, park: true } },
+});
+await harness.execute(text, { threadId, messageId });
+```
+
+Calling `parseAndRunWorkflow` inside a step of a harness turn, with the `ctx` that step was given, parks too.
 
 ### What a document may ask of an agent
 

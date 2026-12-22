@@ -8,17 +8,18 @@
  */
 
 import type { ConnectionPick, Step } from '@noetic-tools/types';
+import { stepMark } from '../util/step-mark';
 
-const CEILINGS = new WeakMap<object, ReadonlyArray<ConnectionPick>>();
+const ceiling = stepMark<ReadonlyArray<ConnectionPick>>('noetic.connectionCeiling');
 
 /** Records `picks` as the most of the turn's connections `step` may be offered. */
 export function setConnectionCeiling(step: object, picks: ReadonlyArray<ConnectionPick>): void {
-  CEILINGS.set(step, picks);
+  ceiling.set(step, picks);
 }
 
 /** The ceiling recorded on `step`, when a document node built it. */
 export function connectionCeilingOf(
   step: Step | object,
 ): ReadonlyArray<ConnectionPick> | undefined {
-  return CEILINGS.get(step);
+  return ceiling.of(step);
 }

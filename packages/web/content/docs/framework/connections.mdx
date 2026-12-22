@@ -277,7 +277,7 @@ const login = [
 
 - **`connection(name, profile?, options?)`** declares a connection a workflow needs and returns a handle. With a profile, `op`, `args`, and outputs are typed by it, and the profile's range defaults to the installed package's version (`^1.2.0`); `browser.range('^1.1')` overrides it. The handle binds to the harness connection of the same name, or to `options.from`. `options.extensions` lists the extensions it requires.
 - **`step.call({ id, connection, op, args })`** runs one operation and returns its result. Operations that run long upstream (an app install, a test run) are waited for automatically. `connection` may also be a harness connection name, in which case the call is untyped.
-- **`step.wait({ id, connection, event, filter?, around?, timeoutMs })`** waits for an event. With `around`, it starts listening, runs `around`, then waits — so the event an action causes cannot slip past. Its output is `{ event, around }`. If no matching event arrives within `timeoutMs`, the step fails with `step_failed`.
+- **`step.wait({ id, connection, event, filter?, around?, timeoutMs })`** waits for an event. With `around`, it starts listening, runs `around`, then waits — so the event an action causes cannot slip past. Its output is `{ event, around }`. If no matching event arrives within `timeoutMs`, the step fails with `step_failed`. `timeoutMs` has no upper limit, so a wait may last weeks; to not hold a process that long, let the turn [park](/docs/framework/durability#parked-turns).
 - **[`step.verify`](/docs/framework/verification)** checks claims about what a connection shows.
 - `args` may be a value or a function of the step's input; `around` and `act` take a step or an array of steps. As in the [other places that accept an array of steps](/docs/framework/steps#running-steps-in-order), such as `harness.run`, an array runs its steps in sequence, so there is no `step.sequence`.
 
@@ -308,7 +308,7 @@ A handle with `fresh` gets its own connection from a pool, and gives it back whe
 | `fresh` | One connection per |
 |---|---|
 | `'run'` | Run: every step in the run shares it. |
-| `'path'` | Parallel path: each `inParallel` path gets its own. |
+| `'path'` | Parallel path: each `inParallel` path gets its own and gives it back as that path ends (in `race` mode, once the race is over). |
 
 `from` names the pool (default: the handle's name); `setup` is passed to the pool's provider — a start URL, a stored session, a viewport, a device model — and is validated against the profile's setup schema. A pool that is full queues the request until a connection is free or `waitMs` passes.
 

@@ -18,6 +18,8 @@ export interface HarnessInternalSlots {
   verifier: unknown;
   /** Runs an extraction under the harness’s provider and replay policy. */
   extract: unknown;
+  /** Set when `close()` starts to take connections away: one lost from here on was lost to it. */
+  closing: true;
   /** Whether the planner may offer extraction on this turn. */
   planExtract: unknown;
   /** The harness's `environment.secrets` resolver (spec 35 § Secrets). */

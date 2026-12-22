@@ -353,14 +353,19 @@ conditional({
 Parallel execution with three modes.
 
 ```typescript
+// `paths` is an array of steps, or a function (input, ctx) => Step[]
+
 // Race: first to complete wins
-inParallel<I, O>({ id, mode: 'race', paths: () => Step[] })
+inParallel<I, O>({ id, mode: 'race', paths })
 
 // All: wait for all, merge results
-inParallel<I, O>({ id, mode: 'all', paths: () => Step[], merge: (results) => O })
+inParallel<I, O>({ id, mode: 'all', paths, merge: (results) => O })
 
 // Settle: wait for all (including failures), merge
-inParallel<I, O>({ id, mode: 'settle', paths: () => Step[], merge: (results: SettleResult[]) => O })
+inParallel<I, O>({ id, mode: 'settle', paths, merge: (results: SettleResult[]) => O })
+
+// Dependencies ('all' and 'settle', array form): d starts when c completes, not when a and e do
+inParallel<I, O>({ id, mode: 'settle', paths: [a, c, e, { step: d, dependsOn: ['c'] }], merge })
 ```
 
 Option types are exported for building options apart from the call:
@@ -373,6 +378,8 @@ type MergeFn<TContext = ContextData, O = unknown, R = O> = (results: R[], ctx: C
 // MergeFn<TContext, O, SettleResult<O>> for 'settle', and absent for 'race'.
 // ConditionalOpts<TContext, I, O>: { id, route }
 ```
+
+**Path dependencies.** A path with `dependsOn` takes `DependentPathInput<I, O>` = `{ input, outputs }`, with `outputs` keyed by dependency id (its item log does not include the dependencies' items; layer state they returned is there). In `settle`, a failed path skips its dependents only, transitively: `SettleResult` is `{ stepId, status: 'fulfilled' | 'rejected' | 'skipped', value?, error?, failedDependency? }`, `failedDependency` being the path that failed. In `all`, failure stays fail-fast. A cycle, self-reference, unknown id, repeated path id, or `dependsOn` in `race` throws `INVALID_PATH_DEPENDENCY` at build time. `concurrency` counts running paths only. On resume, completed paths replay by id and a failed `settle` path stays failed.
 
 **Paths run concurrently -- the one exception to array order.** Every other array of steps in Noetic (`loop`'s `steps`, a JSON `sequence`) runs one step at a time, in order, each on the previous step's output. `inParallel` starts all its paths together (up to `concurrency`), and every path gets the same input. Steps *inside* one path still run in order.
 
@@ -3053,6 +3060,15 @@ const step = hydrateWorkflow(doc, ctx);
 
 A `callModel` node opts into a generative-UI codec with `output: { codec: 'openui', library: '<ref>' }`; the hydrator resolves `<ref>` from `ctx.uiLibraries` to a live `OutputCodec` and throws `UNKNOWN_UI_LIBRARY_REFERENCE` if it is unregistered. See [Generative UI](#generative-ui-openui).
 
+**`inParallel` path dependencies.** A node in the `paths` of an `all` or `settle` `inParallel` may carry `"dependsOn": ["<path id>", ...]`. Its input is then the JSON text `{ "input", "outputs" }`. `"merge": "results"` gives a JSON array in path order: outputs in `all`, `{ stepId, status, value?, error?: { kind, message }, failedDependency? }` in `settle`. Bad or misplaced `dependsOn` fails with `WORKFLOW_VALIDATION_FAILED`.
+
+```json
+{ "kind": "inParallel", "id": "tasks", "mode": "settle", "merge": "results", "paths": [
+  { "kind": "callModel", "id": "build", "instructions": "Build it." },
+  { "kind": "callModel", "id": "deploy", "dependsOn": ["build"], "instructions": "Deploy outputs.build." }
+] }
+```
+
 **Named context layers.** Both `withContext` (`layers`, required) and `spawn` (`layers`, optional) node kinds resolve layer names from `ctx.layers` (a `ReadonlyMap<string, ContextLayer>`); an unregistered name throws `UNKNOWN_LAYER_REFERENCE`. A `spawn` node with no `layers` inherits the parent's layers — the default spawn behaviour; naming them replaces the inherited set for the child. Without `ctx.layers` supplied, named layers resolve to `[]` and the harness defaults apply.
 
 ### dynamicWorkflow
@@ -3086,6 +3102,8 @@ const result = await parseAndRunWorkflow({
   tools: [searchTool],
 });
 ```
+
+On its own `harness.createContext()` a run never parks: a durable `wait` holds the process. To wait for days, run the document as `agentGraph: workflow({ id, document })` with `park` on, or call this inside a turn's step with that step's `ctx`.
 
 Emits a root `workflow.run` trace span carrying the static DAG (`NoeticAttr.WORKFLOW_DOCUMENT`, `.WORKFLOW_NODES`, `.WORKFLOW_EDGES`). Per-call `llm.call` and `tool.call` spans (`invokeTool` steps open a `tool.call` too), and the `spawn` / `inParallel.path` spans of child contexts, nest under it. Each `callModel` step's first `llm.call` span carries its `noetic.context.*` anchoring attributes. All are flushed to the harness `traceExporter` (default `NoopExporter`).
 

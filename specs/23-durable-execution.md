@@ -171,7 +171,7 @@ A turn that reaches a `wait` step holds its process until the event comes. What 
 
 Parking is on when `environment.storage.park` is set and the turn runs under a lease.
 
-**When a turn parks.** The harness tracks the steps in flight. A turn parks once every innermost one has been a resumable wait for `graceMs` (default 100): a `wait` on an event whose manifest says `replay: 'durable'`, with its deadline still ahead; a `call` waiting on a long operation whose id is on record; or a held tool call. A step doing anything else — a model call, user code, a tool, a wait on an event that cannot be replayed — keeps the turn live. So does a step between two children.
+**When a turn parks.** The harness tracks the steps in flight. A turn parks once every innermost one has been a resumable wait for `graceMs` (default 100): a `wait` on an event whose manifest says `replay: 'durable'`, with its deadline still ahead; a `call` waiting on a long operation whose id is on record; or a held tool call. A step doing anything else — a model call, user code, a tool, a wait on an event that cannot be replayed — keeps the turn live. So does a step between two children, and an `inParallel` path that has finished until the paths waiting for it have started.
 
 **What parking does.**
 
@@ -199,6 +199,8 @@ A woken turn replays its ledger, so no finished model call is made again, and it
 - A parking turn waits for the listener before it answers. If the listener throws, the turn's response rejects with that error: a turn nothing will wake does not look safely parked. The turn's record stays parked, so a later `wake()` still resumes it.
 - Anywhere else, a listener that throws is logged and the harness goes on.
 - The listener is told; it does not take over. Auto-wake, below, is unchanged by it.
+
+**Long waits.** A wait's deadline may be further away than one platform timer can count (2^31 − 1 ms, about 24.8 days). A live wait and an auto-wake watcher both set another timer when the first runs out, so the deadline is the only limit on a wait's length.
 
 **The clock.** `AgentHarness({ now })` is the clock wait deadlines, leases and wake times are read from. It defaults to `Date.now`.
 

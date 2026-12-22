@@ -47,7 +47,7 @@ A model call (`callModel`, `decide`) never lets a raw provider error reach the c
 ### inParallel (see `03-control-flow`)
 
 - **`mode: 'all'`** — If any path fails, cancel remaining paths and throw `fork_partial` with both succeeded and failed results. The caller decides whether to use partial results or propagate.
-- **`mode: 'settle'`** — Never throws. Failed paths appear as `{ status: 'rejected' }` in the merge function's `SettleResult[]`.
+- **`mode: 'settle'`** — A path's failure never throws. Failed paths appear as `{ status: 'rejected' }` in the merge function's `SettleResult[]`, and the paths that depend on one as `{ status: 'skipped', failedDependency }` (`03-control-flow` § Path Dependencies).
 - **`mode: 'race'`** — First success wins. If all fail, throw `fork_partial`.
 
 ### Loop Body Failure (see `05-loop-and-until`)

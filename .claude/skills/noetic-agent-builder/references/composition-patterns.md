@@ -1029,6 +1029,43 @@ for (const live of await harness.subprocess.listLive()) {
 - A restored context stands where the interrupted run began. Resume by running the same step on the same input: finished steps (and finished model-loop rounds) replay with their history, and the run continues live. `execute()` sessions resume a cut-off turn when its messages are re-delivered with the same `messageId`s.
 - The default in-memory adapter also accepts a `storage` option for tests that want manifest round-trip behaviour without launching real OS children.
 
+## Pattern: Tasks That Need Each Other
+
+Run a set of tasks where some need others' results, each as early as it can, and keep one failure from stopping unrelated work:
+
+```typescript
+import { inParallel, runCode, type ContextData, type DependentPathInput } from '@noetic-tools/core';
+
+const task = (id: string) =>
+  runCode<ContextData, string, string>({ id, execute: async (request) => run(id, request) });
+
+const tasks = inParallel<ContextData, string, string>({
+  id: 'tasks',
+  mode: 'settle',
+  concurrency: 4,
+  paths: [
+    task('a'),
+    task('c'),
+    task('e'),
+    {
+      step: runCode<ContextData, DependentPathInput<string, string>, string>({
+        id: 'd',
+        execute: async ({ input, outputs }) => run('d', `${input}\n${outputs.c}`),
+      }),
+      dependsOn: ['c'],
+    },
+  ],
+  merge: (results) => JSON.stringify(results.map(({ stepId, status, failedDependency }) => ({ stepId, status, failedDependency }))),
+});
+```
+
+**Key points**:
+
+- `d` starts when `c` completes, even while `e` is running. A `sequence` of `inParallel` layers would hold it until the whole layer ends.
+- If `a` fails, `d` still runs. If `c` fails, `d` is `skipped` with `failedDependency: 'c'`.
+- Use mode `all` for fail-fast.
+- In JSON, put `"dependsOn": ["c"]` on the path's node and use `"merge": "results"`.
+
 ## Pattern: Concurrent Workers with Content-Keyed Replay
 
 Replay identity is positional by default: a resumed step gets the output recorded at the same execution path. With work-stealing workers, which batch a worker picks is timing-dependent, so positional replay can hand one batch's answer to another, and orchestration steps that only mutate state get skipped. Replay the expensive leaves by content and let the cheap orchestration re-run:

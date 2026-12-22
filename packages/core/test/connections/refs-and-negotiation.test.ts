@@ -645,6 +645,21 @@ describe('durability', () => {
     ).toBe('keep');
   });
 
+  test('a result that holds for any instance is kept on the same surface only', () => {
+    const decide = (surface: string) =>
+      resumeDecision({
+        ...base,
+        current: {
+          ...replaced,
+          surface,
+        },
+        anyInstance: true,
+        determinism: undefined,
+      });
+    expect(decide(a.surface)).toBe('keep');
+    expect(decide('another')).toBe('refuse');
+  });
+
   test('free discards, costly with reset resets, unsafe refuses', () => {
     const determinism = {
       reset: 'cheap',

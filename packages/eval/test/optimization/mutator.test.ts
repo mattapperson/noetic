@@ -1,6 +1,14 @@
 import { describe, expect, test } from 'bun:test';
-import type { AcpAgent, Step } from '@noetic-tools/core';
-import { spawn, step } from '@noetic-tools/core';
+import type { AcpAgent, ContextData, Step, WorkflowNode } from '@noetic-tools/core';
+import {
+  AgentHarness,
+  callModel,
+  hydrateWorkflow,
+  inParallel,
+  spawn,
+  step,
+} from '@noetic-tools/core';
+import { frameworkCast } from '@noetic-tools/core/unstable';
 import { applyCandidate } from '../../src/optimization/mutator';
 
 function mockAcpAgent(agentId: string): AcpAgent {
@@ -161,5 +169,233 @@ describe('applyCandidate', () => {
       expect(result).toBeDefined();
       expect(result.kind).toBe('spawn');
     });
+  });
+});
+
+test('a fixed list of inParallel paths runs the steps the candidate changed', () => {
+  const root = inParallel<ContextData, unknown, unknown>({
+    id: 'both',
+    mode: 'settle',
+    paths: [
+      callModel({
+        id: 'a',
+        model: 'm',
+        instructions: 'old',
+      }),
+      {
+        step: callModel({
+          id: 'b',
+          model: 'm',
+          instructions: 'old',
+        }),
+        dependsOn: [
+          'a',
+        ],
+      },
+    ],
+    merge: () => '',
+  });
+  const changed = applyCandidate(root, {
+    'both.b.instructions': 'new',
+  });
+  if (changed.kind !== 'inParallel' || changed.mode === 'race') {
+    throw new Error('expected a settle inParallel');
+  }
+  const ctx = new AgentHarness({
+    name: 'h',
+    params: {},
+  }).createContext();
+  expect(changed.paths('', ctx).map(getCallModelInstructions)).toEqual([
+    'old',
+    'new',
+  ]);
+  expect(changed._dependsOn).toEqual([
+    undefined,
+    [
+      0,
+    ],
+  ]);
+});
+
+test('a hydrated inParallel keeps the options its node declares', () => {
+  const execution = {
+    durable: false,
+    retry: {
+      maxAttempts: 3,
+      backoff: 'fixed',
+      initialDelay: 1,
+    },
+  } as const;
+  const root = hydrateWorkflow(
+    {
+      version: 1,
+      root: {
+        kind: 'inParallel',
+        id: 'both',
+        mode: 'all',
+        merge: 'concat',
+        emitItems: true,
+        execution,
+        paths: [
+          {
+            kind: 'callModel',
+            id: 'a',
+            model: 'm',
+            instructions: 'old',
+          },
+        ],
+      },
+    },
+    {
+      tools: new Map(),
+      executeStep: () => Promise.reject(new Error('nothing runs')),
+    },
+  );
+  const changed = applyCandidate(frameworkCast<Step>(root), {
+    'both.a.instructions': 'new',
+  });
+  if (changed.kind !== 'inParallel') {
+    throw new Error('expected an inParallel');
+  }
+  const ctx = new AgentHarness({
+    name: 'h',
+    params: {},
+  }).createContext();
+  expect(changed.paths('', ctx).map(getCallModelInstructions)).toEqual([
+    'new',
+  ]);
+  expect(changed.execution).toEqual(execution);
+  expect(changed.emitItems).toBe(true);
+});
+
+/** A loop that ends once node `a` or `sw` is on record for `$steps`. */
+function untilRecorded(id: string, body: WorkflowNode): Step {
+  return frameworkCast<Step>(
+    hydrateWorkflow(
+      {
+        version: 1,
+        root: {
+          kind: 'loop',
+          id: 'l',
+          maxIterations: 3,
+          until: {
+            kind: 'any',
+            predicates: [
+              {
+                kind: 'expr',
+                expr: `$steps.${id} = "A"`,
+              },
+            ],
+          },
+          body,
+        },
+      },
+      {
+        tools: new Map(),
+        executeStep: () => Promise.reject(new Error('nothing runs')),
+      },
+    ),
+  );
+}
+
+const A: WorkflowNode = {
+  kind: 'compute',
+  id: 'a',
+  expr: '"A"',
+};
+
+test.each([
+  [
+    'inParallel path',
+    'a',
+    {
+      kind: 'inParallel',
+      id: 'p',
+      mode: 'all',
+      merge: 'concat',
+      paths: [
+        A,
+      ],
+    } satisfies WorkflowNode,
+  ],
+  [
+    'routeSwitch',
+    'sw',
+    {
+      kind: 'routeSwitch',
+      id: 'sw',
+      decide: {
+        kind: 'decide',
+        id: 'pick',
+        questions: {
+          team: {
+            type: 'choice',
+            instructions: 'Which team?',
+            choices: {
+              x: 'X',
+              y: 'Y',
+            },
+          },
+        },
+      },
+      on: 'team',
+      cases: {
+        x: A,
+        y: A,
+      },
+      uncertain: A,
+    } satisfies WorkflowNode,
+  ],
+])('a changed %s of a document is still recorded for $steps', async (_name, id, body) => {
+  const harness = new AgentHarness({
+    name: 'h',
+    params: {},
+    decisionModel: 'm',
+    _testDecide: async (request) => ({
+      answers: {
+        team: {
+          type: 'choice',
+          value: 'x',
+          confidence: 1,
+          probabilities: {
+            x: 1,
+            y: 0,
+          },
+        },
+      },
+      source: 'native',
+      modelId: request.model,
+      usage: {
+        inputTokens: 1,
+        outputTokens: 0,
+      },
+    }),
+  });
+  const changed = applyCandidate(untilRecorded(id, body), {});
+  expect(await harness.run(changed, 'go', harness.createContext())).toBe('A');
+});
+
+test('a fixed inParallel keeps what a copy of it changed', () => {
+  const root = {
+    ...inParallel<ContextData, unknown, unknown>({
+      id: 'p',
+      mode: 'race',
+      paths: [
+        callModel({
+          id: 'a',
+          model: 'm',
+          instructions: 'old',
+        }),
+      ],
+    }),
+    id: 'mine',
+    concurrency: 1,
+  };
+  const changed = applyCandidate(root, {
+    'mine.a.instructions': 'new',
+  });
+  expect(changed).toMatchObject({
+    id: 'mine',
+    concurrency: 1,
   });
 });

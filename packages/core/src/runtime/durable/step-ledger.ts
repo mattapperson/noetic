@@ -119,6 +119,8 @@ export const StepLedgerEntrySchema = z.object({
         name: z.string(),
         surface: z.string(),
         instance: z.string(),
+        /** The result holds for any instance of the surface: a `wait` that replays from a cursor. */
+        anyInstance: z.literal(true).optional(),
       }),
     )
     .optional(),
@@ -1355,7 +1357,12 @@ export class StepLedger {
 }
 
 function sameUse(a: StepLedgerConnectionUse, b: StepLedgerConnectionUse): boolean {
-  return a.name === b.name && a.surface === b.surface && a.instance === b.instance;
+  return (
+    a.name === b.name &&
+    a.surface === b.surface &&
+    a.instance === b.instance &&
+    a.anyInstance === b.anyInstance
+  );
 }
 
 function matches(entry: StepLedgerEntry, step: StepLedgerMatch): boolean {

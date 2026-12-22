@@ -152,7 +152,7 @@ const draftThenPolish = loop({
 ```
 
 <Callout>
-Concurrency is never implicit. Steps run at the same time only inside [`inParallel`](/docs/framework/operators/in-parallel), whose `paths` function also returns an array -- but each of those paths runs concurrently, against the same input.
+Concurrency is never implicit. Steps run at the same time only inside [`inParallel`](/docs/framework/operators/in-parallel), whose `paths` are also an array -- but those paths run concurrently, against the same input, except one with [`dependsOn`](/docs/framework/operators/in-parallel#path-dependencies).
 </Callout>
 
 ## Replay on Resume

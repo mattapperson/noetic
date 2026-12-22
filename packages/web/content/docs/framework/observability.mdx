@@ -275,10 +275,12 @@ const last = verdicts.at(-1)?.attributes?.reason; // e.g. 'Reached max steps (20
 | `NoeticAttr.NODE_ID` | `'noetic.node.id'` | both | The spawn step's id, or the path step's id. |
 | `NoeticAttr.PARALLEL_ID` | `'noetic.parallel.id'` | `inParallel.path` | Id of the `inParallel` step. |
 | `NoeticAttr.PARALLEL_INDEX` | `'noetic.parallel.index'` | `inParallel.path` | Zero-based position of the path among its siblings. |
+| `NoeticAttr.PARALLEL_DEPENDS_ON` | `'noetic.parallel.depends_on'` | `inParallel.path` | JSON array of the path ids this path waits for. Only on a path that declares `dependsOn`. |
+| `NoeticAttr.PARALLEL_FAILED_DEPENDENCY` | `'noetic.parallel.failed_dependency'` | `inParallel.path` | Id of the failed path that kept this one from starting, in `settle` mode. |
 | `NoeticAttr.ERROR_KIND` | `'noetic.error.kind'` | both | `NoeticError` kind the child failed with; absent on success. |
 | — | `'error'` | both | `true` when the child failed for any reason but cancellation. |
 
-A cancelled child (a race loser, a sibling stopped by fail-fast, a parent abort) gets `noetic.error.kind: 'cancelled'` and no `error`. A path that never starts — still queued when fail-fast or a race win ends the `inParallel` — has its span ended as cancelled too.
+A cancelled child (a race loser, a sibling stopped by fail-fast, a parent abort) gets `noetic.error.kind: 'cancelled'` and no `error`. A path that never starts — still queued when fail-fast or a race win ends the `inParallel`, or skipped because a dependency failed — has its span ended as cancelled too.
 
 ```ts validate=none
 import { NoeticAttr, NoeticEvent } from '@noetic-tools/core';
@@ -305,7 +307,7 @@ When a context layer's `onReturn` hook fails at a `spawn` or `inParallel` bounda
 | `NoeticAttr.WORKFLOW_VERSION` | `'noetic.workflow.version'` | Workflow document schema version. |
 | `NoeticAttr.WORKFLOW_NODE_COUNT` | `'noetic.workflow.node_count'` | Count of declared nodes. |
 | `NoeticAttr.WORKFLOW_NODES` | `'noetic.workflow.nodes'` | JSON array of `{ id, kind }` for every node. |
-| `NoeticAttr.WORKFLOW_EDGES` | `'noetic.workflow.edges'` | JSON array of `{ from, to }` parent→child edges. |
+| `NoeticAttr.WORKFLOW_EDGES` | `'noetic.workflow.edges'` | JSON array of `{ from, to, kind? }` edges: parent→child, or `kind: 'dependency'` when the parallel path `to` waits for the path `from`. |
 
 ```ts validate=none
 import { NoeticAttr } from '@noetic-tools/core';

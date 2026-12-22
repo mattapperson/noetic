@@ -8,17 +8,18 @@
 
 import type { Step } from '@noetic-tools/types';
 import type { AttachedEntry } from '../types/connection-entry';
+import { stepMark } from '../util/step-mark';
 
-const ENTRIES = new WeakMap<Step, ReadonlyArray<AttachedEntry>>();
+const documentEntries = stepMark<ReadonlyArray<AttachedEntry>>('noetic.documentEntries');
 
 /** Records the entries a document declares on the step built for it. */
 export function setDocumentEntries(step: Step, entries: ReadonlyArray<AttachedEntry>): void {
   if (entries.length > 0) {
-    ENTRIES.set(step, entries);
+    documentEntries.set(step, entries);
   }
 }
 
 /** The entries a document declares, when `step` is the one built for it. */
 export function documentEntriesOf(step: Step): ReadonlyArray<AttachedEntry> {
-  return ENTRIES.get(step) ?? [];
+  return documentEntries.of(step) ?? [];
 }

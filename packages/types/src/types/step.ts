@@ -104,12 +104,38 @@ export type StepToolEntry = Tool | ServerToolSpec | ConnectionEntry | Connection
 export interface SettleResult<O> {
   /** Id of the step that produced this result. */
   stepId: string;
-  /** Whether the path completed successfully or threw. */
-  status: 'fulfilled' | 'rejected';
+  /**
+   * Whether the path completed, threw, or never ran because a path it depends on
+   * did not complete. `skipped` only appears when paths declare dependencies.
+   */
+  status: 'fulfilled' | 'rejected' | 'skipped';
   /** The path's return value (present when `status` is `'fulfilled'`). */
   value?: O;
   /** The error that caused rejection (present when `status` is `'rejected'`). */
   error?: NoeticError;
+  /** Id of the path whose failure caused the skip (present when `status` is `'skipped'`). */
+  failedDependency?: string;
+}
+
+/**
+ * Input of a path that declares `dependsOn`: the `inParallel` input, and the
+ * outputs of the paths it depends on, by path id.
+ * @public
+ */
+export interface DependentPathInput<I = unknown, O = unknown> {
+  input: I;
+  outputs: Readonly<Record<string, O>>;
+}
+
+/**
+ * An `inParallel` path that starts once every path in `dependsOn` has completed
+ * (spec 03 § Path dependencies). A path's id is its step's id; an array of steps
+ * has the id its sequence gets, its step ids joined by ` > `.
+ * @public
+ */
+export interface DependentPath<TContext = ContextData, I = unknown, O = unknown> {
+  step: Steps<TContext, DependentPathInput<I, O>, O>;
+  dependsOn: ReadonlyArray<string>;
 }
 
 /**
@@ -770,6 +796,14 @@ export interface StepConditional<TContext = ContextData, I = unknown, O = unknow
   _rebuild?: (children: Step<TContext>[]) => StepConditional<TContext, I, O>;
 }
 
+/** What the builder and the hydrator set on a step whose paths declare dependencies. */
+interface PathDependencyFields<I, O> {
+  /** Per path: the indices of the paths it depends on, or `undefined` for a path that declares none. */
+  _dependsOn?: ReadonlyArray<ReadonlyArray<number> | undefined>;
+  /** Turns a dependent path's input into what its step takes; a JSON workflow node takes text. */
+  _dependentInput?: (input: DependentPathInput<I, O>) => unknown;
+}
+
 /** @public Union of inParallel step variants (`race`, `all`, `settle`) for concurrent path execution. */
 export type StepInParallel<TContext = ContextData, I = unknown, O = unknown> =
   | StepInParallelRace<TContext, I, O>
@@ -786,12 +820,15 @@ export interface StepInParallelRace<TContext = ContextData, I = unknown, O = unk
   paths: (input: I, ctx: Context<TContext>) => Step<TContext, I, O>[];
   concurrency?: number;
   _optimizable?: Step<TContext>[];
+  /** @internal The paths are a fixed list, `_optimizable`: the optimizer replaces both. */
+  _fixedPaths?: true;
 }
 
 /** @public An inParallel step that runs all paths and merges their results. */
 export interface StepInParallelAll<TContext = ContextData, I = unknown, O = unknown>
   extends StepReplay<TContext, I>,
-    StepEmitItems<TContext, I, O> {
+    StepEmitItems<TContext, I, O>,
+    PathDependencyFields<I, O> {
   kind: 'inParallel';
   id: string;
   mode: 'all';
@@ -799,12 +836,15 @@ export interface StepInParallelAll<TContext = ContextData, I = unknown, O = unkn
   merge: MergeFn<TContext, O>;
   concurrency?: number;
   _optimizable?: Step<TContext>[];
+  /** @internal The paths are a fixed list, `_optimizable`: the optimizer replaces both. */
+  _fixedPaths?: true;
 }
 
-/** @public An inParallel step that runs all paths and collects fulfilled/rejected outcomes. */
+/** @public An inParallel step that lets every path end and collects fulfilled/rejected/skipped outcomes. */
 export interface StepInParallelSettle<TContext = ContextData, I = unknown, O = unknown>
   extends StepReplay<TContext, I>,
-    StepEmitItems<TContext, I, O> {
+    StepEmitItems<TContext, I, O>,
+    PathDependencyFields<I, O> {
   kind: 'inParallel';
   id: string;
   mode: 'settle';
@@ -812,6 +852,8 @@ export interface StepInParallelSettle<TContext = ContextData, I = unknown, O = u
   merge: MergeFn<TContext, O, SettleResult<O>>;
   concurrency?: number;
   _optimizable?: Step<TContext>[];
+  /** @internal The paths are a fixed list, `_optimizable`: the optimizer replaces both. */
+  _fixedPaths?: true;
 }
 
 /**

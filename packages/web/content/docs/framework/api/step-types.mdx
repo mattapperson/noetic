@@ -363,9 +363,28 @@ A step that runs a body step on a fixed-interval schedule, optionally woken soon
 | Field | Type | Description |
 |---|---|---|
 | `stepId` | `string` | Step that produced this result |
-| `status` | `'fulfilled' \| 'rejected'` | Outcome |
+| `status` | `'fulfilled' \| 'rejected' \| 'skipped'` | Outcome. `skipped`: a path it depends on failed |
 | `value` | `O` | Present if fulfilled |
 | `error` | `NoeticError` | Present if rejected |
+| `failedDependency` | `string` | Present if skipped: the id of the failed path |
+
+### DependentPath
+
+`DependentPath<TContext, I, O>` is an entry of `inParallel()`'s `paths` array that waits for other paths. See [Path Dependencies](/docs/framework/operators/in-parallel#path-dependencies).
+
+| Field | Type | Description |
+|---|---|---|
+| `step` | `Step<TContext, DependentPathInput<I, O>, O>` or an array of steps | The path |
+| `dependsOn` | `ReadonlyArray<string>` | Ids of the paths that must complete first |
+
+### DependentPathInput
+
+`DependentPathInput<I, O>` is what a path with `dependsOn` takes as its input.
+
+| Field | Type | Description |
+|---|---|---|
+| `input` | `I` | The input of the `inParallel` |
+| `outputs` | `Readonly<Record<string, O>>` | Outputs of the paths in `dependsOn`, by path id |
 
 ### MergeFn
 

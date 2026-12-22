@@ -197,6 +197,8 @@ export interface ConnectionRuntime extends ConnectionRegistry {
     readonly executionId: string;
     readonly name: string;
     readonly recorded: ConnectionIdentity;
+    /** What was recorded holds for any instance of the surface. */
+    readonly anyInstance?: boolean;
     readonly signal: AbortSignal;
   }): Promise<ResumeDecision>;
   /** The state of a long operation on a harness connection, without waiting on it. */
@@ -387,6 +389,10 @@ class Runtime implements ConnectionRuntime {
   async resolve(request: RuntimeResolveRequest): Promise<ResolvedConnection> {
     const target = request.from ?? request.name;
     const entry = this.lookupFor(request, target);
+    if (!entry && this.controller.signal.aborted) {
+      // `close()` forgot the turn's own connections: say that, not that there was none.
+      throw unavailableError(target, 'the harness closed');
+    }
     if (!entry) {
       throw unknownConnectionError(target, this.names());
     }
@@ -707,6 +713,8 @@ class Runtime implements ConnectionRuntime {
     readonly executionId: string;
     readonly name: string;
     readonly recorded: ConnectionIdentity;
+    /** What was recorded holds for any instance of the surface. */
+    readonly anyInstance?: boolean;
     readonly signal: AbortSignal;
   }): Promise<ResumeDecision> {
     const entry = this.lookup(params.name, params.executionId);
@@ -723,6 +731,7 @@ class Runtime implements ConnectionRuntime {
         instance: '(lease no longer held)',
       },
       determinism: connection?.manifest.determinism,
+      anyInstance: params.anyInstance,
       rerunAllowed: this.rerunAllowed(params.executionId, params.name),
       canReset: connection?.reset !== undefined,
     });

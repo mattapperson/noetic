@@ -20,6 +20,7 @@ import type { ExtractOptions, ExtractTurnSource } from '../types/extract';
 import { checkExtractSource, ExtractInputSchema } from '../types/extract';
 import { isSenseId, parseProfileRequirement } from '../types/profile';
 import type { DecideView } from '../types/step';
+import { pathDependencyProblem } from '../util/path-dependencies';
 import { isValidRange } from '../util/semver';
 import type { Claim, Constraint } from '../verify/ovp';
 import { OvpClaimSchema, OvpConstraintSchema } from '../verify/schemas';
@@ -182,6 +183,7 @@ export const MergeStrategy = {
   Last: 'last',
   First: 'first',
   Concat: 'concat',
+  Results: 'results',
 } as const;
 
 /** @public Named merge strategy for inParallel nodes. */
@@ -192,6 +194,7 @@ export const MergeStrategySchema = z.enum([
   'last',
   'first',
   'concat',
+  'results',
 ]);
 
 //#endregion
@@ -452,6 +455,11 @@ interface WorkflowNodeBase {
   emitItems?: WorkflowEmitItems;
   /** Custom items only this node may emit. See spec 34 § On a step. */
   customItems?: Record<string, WorkflowCustomItem>;
+  /**
+   * On a path of an `inParallel`: the ids of the paths that must complete before
+   * this one starts. Its input is then `{ input, outputs }`. See spec 26 § `inParallel`.
+   */
+  dependsOn?: string[];
 }
 
 /**
@@ -1207,6 +1215,7 @@ const SHARED_FIELDS = {
   replayKey: WorkflowReplayKeySchema.optional(),
   emitItems: WorkflowEmitItemsSchema.optional(),
   customItems: CustomItemsSchema.optional(),
+  dependsOn: z.array(z.string().min(1)).optional(),
 } as const;
 
 const OutputCodecRefSchema = z.object({
@@ -1335,7 +1344,7 @@ const DecideNodeSchema = z.object({
 
 /** A decide node that ends a loop: exactly one question, and a boolean one. */
 const UntilDeciderSchema = DecideNodeSchema.superRefine((node, issue) => {
-  checkFromParams(node, issue);
+  checkNode(node, issue);
   const questions = Object.values(node.questions);
   if (questions.length === 1 && questions[0]?.type === 'boolean') {
     return;
@@ -1945,7 +1954,7 @@ export const WorkflowNodeSchema: z.ZodType<WorkflowNode> = z
     WaitNodeSchema,
     VerifyNodeSchema,
   ])
-  .superRefine(checkFromParams)
+  .superRefine(checkNode)
   .meta({
     id: 'WorkflowNode',
     title: 'WorkflowNode',
@@ -1991,12 +2000,13 @@ function checkEmitHooks(node: WorkflowNode, issue: z.RefinementCtx): void {
  * An option is written on the node or read from a param, never both, and a
  * node whose work is an option still has that work one way or the other.
  */
-function checkFromParams(node: WorkflowNode, issue: z.RefinementCtx): void {
+function checkNode(node: WorkflowNode, issue: z.RefinementCtx): void {
   checkGivenOnce(node, issue);
   checkEmitHooks(node, issue);
   checkNodeWork(node, issue);
+  checkPathDependencies(node, issue);
   if (node.kind === 'routeSwitch') {
-    checkFromParams(node.decide, issue);
+    checkNode(node.decide, issue);
   }
   if (node.kind === 'conditional') {
     checkRouteTests(node, issue);
@@ -2018,6 +2028,36 @@ function checkGivenOnce(node: WorkflowNode, issue: z.RefinementCtx): void {
         option,
       ],
       message: `'${option}' is set on the node and read from a param: give one.`,
+    });
+  }
+}
+
+const MISPLACED_DEPENDS_ON =
+  "'dependsOn' only goes on a node in the 'paths' of an 'all' or 'settle' inParallel.";
+
+/** Only a path of an `all` or `settle` `inParallel` has dependencies, and they must be able to run. */
+function checkPathDependencies(node: WorkflowNode, issue: z.RefinementCtx): void {
+  if (node.kind !== 'inParallel' || node.each || node.mode === 'race') {
+    for (const child of childNodes(node)) {
+      if (child.dependsOn !== undefined) {
+        issue.addIssue({
+          code: 'custom',
+          message: `Node '${child.id}': ${MISPLACED_DEPENDS_ON}`,
+        });
+      }
+    }
+    return;
+  }
+  const problem = pathDependencyProblem(node.paths ?? []);
+  if (problem) {
+    issue.addIssue({
+      code: 'custom',
+      path: [
+        'paths',
+        problem.index,
+        'dependsOn',
+      ],
+      message: problem.message,
     });
   }
 }
@@ -2088,6 +2128,13 @@ export const WorkflowDocumentSchema: z.ZodType<WorkflowDocument> = z
     customItems: CustomItemsSchema.optional(),
     connections: ConnectionsManifestSchema.optional(),
     root: WorkflowNodeSchema,
+  })
+  .refine((doc) => doc.root.dependsOn === undefined, {
+    path: [
+      'root',
+      'dependsOn',
+    ],
+    message: MISPLACED_DEPENDS_ON,
   })
   .meta({
     id: 'WorkflowDocument',
@@ -2301,7 +2348,7 @@ export function* walkWorkflow(node: WorkflowNode): Iterable<WorkflowNode> {
   }
 }
 
-/** A flattened, JSON-safe view of a workflow tree: its nodes and parent→child edges. */
+/** A flattened, JSON-safe view of a workflow tree: its nodes, parent→child edges and dependencies between parallel paths. */
 export interface WorkflowGraph {
   nodes: Array<{
     id: string;
@@ -2310,6 +2357,8 @@ export interface WorkflowGraph {
   edges: Array<{
     from: string;
     to: string;
+    /** `dependency` when `to` is a parallel path that waits for path `from`; absent on a parent→child edge. */
+    kind?: 'dependency';
   }>;
 }
 
@@ -2332,6 +2381,13 @@ export function workflowGraph(root: WorkflowNode): WorkflowGraph {
         from: node.id,
         to: child.id,
       });
+      for (const dependency of child.dependsOn ?? []) {
+        edges.push({
+          from: dependency,
+          to: child.id,
+          kind: 'dependency',
+        });
+      }
     }
   }
   return {

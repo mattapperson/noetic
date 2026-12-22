@@ -446,7 +446,10 @@ export async function resolveStepConnection(opts: {
         }
       : {}),
   });
-  noteConnectionUse(ctx, ledgerKey, resolved);
+  noteConnectionUse(ctx, ledgerKey, {
+    resolved,
+    event: use.event,
+  });
   return {
     resolved,
     scope,
@@ -762,7 +765,13 @@ function resumesFromCursor(entry: PendingEntry): boolean {
 function noteConnectionUse(
   ctx: Context,
   ledgerKey: string | undefined,
-  resolved: ResolvedConnection,
+  {
+    resolved,
+    event,
+  }: {
+    resolved: ResolvedConnection;
+    event: string | undefined;
+  },
 ): void {
   if (!(ctx instanceof ContextImpl) || !ctx.ledger || ledgerKey === undefined) {
     return;
@@ -772,6 +781,11 @@ function noteConnectionUse(
     name: resolved.name,
     surface: identity.surface,
     instance: identity.instance,
+    // An event that replays from a cursor is the same whichever instance delivered it.
+    ...(event !== undefined &&
+      resolved.manifest.events[event]?.replay === 'durable' && {
+        anyInstance: true,
+      }),
   });
 }
 
@@ -781,6 +795,7 @@ export interface ResumeChecker {
     readonly executionId: string;
     readonly name: string;
     readonly recorded: ConnectionIdentity;
+    readonly anyInstance?: boolean;
     readonly signal: AbortSignal;
   }): Promise<ResumeDecision>;
 }
@@ -805,7 +820,12 @@ export async function reconcileResumedConnections(opts: {
   const { ctx, registry, storage, signal } = opts;
   const ledger = ctx instanceof ContextImpl ? ctx.ledger : undefined;
   const decided = new Map<string, ResumeDecision>();
-  const decide = async (name: string, recorded: ConnectionIdentity): Promise<ResumeDecision> => {
+  const decide = async (
+    name: string,
+    recorded: ConnectionIdentity & {
+      readonly anyInstance?: boolean;
+    },
+  ): Promise<ResumeDecision> => {
     const replaced = decided.get(name);
     if (replaced !== undefined && replaced !== 'keep') {
       return replaced;
@@ -814,6 +834,7 @@ export async function reconcileResumedConnections(opts: {
       executionId: ctx.id,
       name,
       recorded,
+      anyInstance: recorded.anyInstance,
       signal,
     });
     decided.set(name, decision);

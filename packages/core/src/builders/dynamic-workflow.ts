@@ -127,7 +127,7 @@ A WorkflowNode is one of:
 - { "kind": "runCode", "id": "<unique>", "execute": "<source code>" } (runs the code in a subprocess with the step input on stdin; only emit if the task needs deterministic computation AND a subprocess adapter is available)
 - { "kind": "compute", "id": "<unique>", "expr": "<JSONata expression>" } (computes a value from the input, read as JSON, with no LLM; e.g. "{ 'n': n - 1, 'sum': sum + n }")
 ${extract ? `${EXTRACT_NODE}\n` : ''}- { "kind": "sequence", "id": "<unique>", "steps": [<WorkflowNode>, ...] } (run children in order, threading each output into the next)
-- { "kind": "inParallel", "id": "<unique>", "mode": "all"|"race"|"settle", "paths": [<WorkflowNode>, ...], "merge": "last"|"first"|"concat" } (fan out; supply exactly one of "paths" or "each": <WorkflowNode> — with "each", add "over": "<key>" to fan out over an array in the input JSON)
+- { "kind": "inParallel", "id": "<unique>", "mode": "all"|"race"|"settle", "paths": [<WorkflowNode>, ...], "merge": "last"|"first"|"concat"|"results" } (fan out; supply exactly one of "paths" or "each": <WorkflowNode> — with "each", add "over": "<key>" to fan out over an array in the input JSON. A node in "paths" may carry "dependsOn": ["<id of another path>", ...] to start as soon as those paths complete, in mode "all" or "settle"; its input is then { "input": <this node's input>, "outputs": { "<path id>": <its output> } }. Use this rather than a sequence of inParallel nodes when some tasks need others. With mode "settle" a failed path only skips the paths that depend on it, and merge "results" gives every path's status as JSON)
 - { "kind": "loop", "id": "<unique>", "body": <WorkflowNode>, "until": <UntilPredicate>, "maxIterations": <optional positive int, or "infinity" for no cap> } (repeat the body until the predicate holds)
 - { "kind": "conditional", "id": "<unique>", "routes": [{ "match": "<substring>", "target": <WorkflowNode> }], "default": <WorkflowNode> } (route on a substring of the input; a route may carry "expr": "<JSONata test, e.g. n > 3>" instead of "match", taken if the test gives true)
 - { "kind": "spawn", "id": "<unique>", "child": <WorkflowNode>, "timeout": <optional ms> } (run the child in an isolated sub-context)
@@ -715,7 +715,8 @@ function inputChildren(node: WorkflowNode): WorkflowNode[] {
           : []),
       ];
     case 'inParallel':
-      return node.paths ?? [];
+      // A path with `dependsOn` reads its dependencies' outputs too, not this node's input alone.
+      return (node.paths ?? []).filter((path) => path.dependsOn === undefined);
     default:
       return [];
   }

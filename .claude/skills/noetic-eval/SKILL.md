@@ -211,7 +211,7 @@ interface GepaConfig {
 
 ### Annotating Dynamic Steps
 
-`conditional` and `inParallel` steps have dynamic children (functions). Annotate them for the optimizer:
+A `conditional`, and an `inParallel` whose `paths` is a function, have dynamic children. Annotate them for the optimizer (an `inParallel` with an array of `paths` needs nothing):
 
 ```typescript
 const router = conditional({

@@ -437,9 +437,30 @@ function projectInParallel(builder: FlowBuilder, node: InParallelNode): Ports {
     : (node.paths ?? []);
   const label = node.each ? 'per item' : undefined;
 
-  for (const path of paths) {
-    const ports = builder.project(path);
-    builder.connect(fork, ports.entry, label);
+  const awaited = new Set(paths.flatMap((path) => path.dependsOn ?? []));
+  const projected = paths.map((path) => ({
+    path,
+    ports: builder.project(path),
+  }));
+  const exitsOf = new Map(
+    projected.map(({ path, ports }) => [
+      path.id,
+      ports.exits,
+    ]),
+  );
+  for (const { path, ports } of projected) {
+    // A path that waits for others hangs off them; the split reaches it through them.
+    const before = (path.dependsOn ?? []).flatMap((id) => exitsOf.get(id) ?? []);
+    for (const from of before.length > 0
+      ? before
+      : [
+          fork,
+        ]) {
+      builder.connect(from, ports.entry, label);
+    }
+    if (awaited.has(path.id)) {
+      continue;
+    }
     for (const exit of ports.exits) {
       builder.connect(exit, join);
     }

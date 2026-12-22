@@ -513,6 +513,12 @@ The invocation is pinned to another compiled entry revision. Select the matching
 
 **Fix:** Pass a `merge` function that combines the path results into one output.
 
+#### INVALID_PATH_DEPENDENCY
+
+**Cause:** The `paths` of an `inParallel()` declare [dependencies](/docs/framework/operators/in-parallel#path-dependencies) that cannot run: a `dependsOn` names its own path or one that is not in the array, the dependencies form a cycle, two paths share an id, or the mode is `'race'`. A JSON workflow with the same mistake fails with `WORKFLOW_VALIDATION_FAILED`.
+
+**Fix:** Correct the path the message names. Each `dependsOn` lists step ids of other paths of the same `inParallel`, in mode `'all'` or `'settle'`.
+
 #### MISSING_ROUTE_FUNCTION
 
 **Cause:** `conditional()` was called without a `route` function.

@@ -32,6 +32,12 @@ import { dispatchViaAdapter } from './step-subprocess';
 
 //#region Types
 
+/**
+ * Runs once a step's result has been recorded, or has not. `failed` tells an attempt
+ * that threw from one that succeeded without being stored.
+ */
+export type RecordedCleanup = (stored: boolean, failed: boolean) => Promise<void>;
+
 /** What a kind handler needs beyond the step and its input. */
 export interface StepKindScope<TContext> {
   /** The step's own lane — the context its body runs in. */
@@ -43,7 +49,7 @@ export interface StepKindScope<TContext> {
   /** The ledger key `execute()` resolved for this dispatch. */
   ledgerKey: string | undefined;
   /** Release a handler's recovery resources once its result has been recorded, or it failed. */
-  onRecorded(cleanup: (stored: boolean) => Promise<void>): void;
+  onRecorded(cleanup: RecordedCleanup): void;
   /** Re-enters `execute()` for nested steps. */
   executeStep: ExecuteStepFn;
 }
@@ -152,6 +158,7 @@ export async function dispatchStepKind<TContext, I, O>(
           stepCtx,
         ),
         itemSchemas: baseCtx.itemSchemas,
+        onRecorded: scope.onRecorded,
       });
     case 'spawn': {
       // Allocated here so the adapter request names the child it runs.
