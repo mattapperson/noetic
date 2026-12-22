@@ -40,6 +40,7 @@ import { acpRecovery, wasCut } from './acp-resume';
 import type { SessionResolution } from './acp-session';
 import {
   applySessionSelection,
+  assertMayPrompt,
   assertReuseIsKeptAlive,
   detachSession,
   finalizeSession,
@@ -239,8 +240,9 @@ async function runAcpStep<TContext, I, O>(params: AcpStepRun<TContext, I, O>): P
         throw error;
       }
       // The record says the prompt was sent, which would block a retry. Under
-      // guidance it also says the step's own message was, which is true.
-      if (progress.prompt.guidance === undefined) {
+      // guidance it also says the step's own message was, which is true, and so it is
+      // of a record an earlier host left.
+      if (progress.prompt.guidance === undefined && resuming === undefined) {
         await sessions?.clear();
       }
       if (progress.opened >= MAX_OPENED || !mayMove(error, prepared.baseCtx)) {
@@ -375,7 +377,7 @@ async function runOnSession<TContext, I, O>(
     tools,
   });
   const bridge = turnHost.openBridge();
-  const opening = openingSignal(baseCtx);
+  const opening = openingSignal(baseCtx, recorded?.reattach !== undefined);
   // Only a connection kept for the run follows its opener past the step.
   let runOwned = false;
   scope.onRecorded(async () => {
@@ -417,7 +419,6 @@ async function runOnSession<TContext, I, O>(
     cwd,
     host,
     opening,
-    replaces: progress.session !== undefined,
     rebind: (host) => turnHost.bind(host, bridge),
     tools,
     resumeId,
@@ -477,6 +478,7 @@ async function runOnSession<TContext, I, O>(
   const beforePrompt = async (prompt: PromptAttempt): Promise<void> => {
     isAnswered = false;
     checkTranscript(policy);
+    await assertMayPrompt(resolution, baseCtx, step.id);
     await sessions?.write({
       sessionId: session.sessionId,
       agentId: agent.agentId,
@@ -492,6 +494,7 @@ async function runOnSession<TContext, I, O>(
     });
     await ledger?.verifyHeld();
     checkTranscript(policy);
+    await assertMayPrompt(resolution, baseCtx, step.id);
   };
 
   return promptAgent({

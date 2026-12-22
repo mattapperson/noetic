@@ -11,9 +11,17 @@ export interface FollowingSignal {
   release(): void;
 }
 
-export function followAbort(source: AbortSignal | undefined): FollowingSignal {
+/** Follow `source`, except when it aborts for a reason in `ignored`. */
+export function followAbort(
+  source: AbortSignal | undefined,
+  ignored: readonly string[] = [],
+): FollowingSignal {
   const controller = new AbortController();
-  const onAbort = (): void => controller.abort(source?.reason);
+  const onAbort = (): void => {
+    if (!ignored.includes(source?.reason)) {
+      controller.abort(source?.reason);
+    }
+  };
   if (source?.aborted) {
     onAbort();
   }

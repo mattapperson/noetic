@@ -21,6 +21,7 @@ import {
 import { ContextImpl } from '../runtime/context-impl';
 import { TURN_CUT_ABORT } from '../runtime/durable/parking';
 import { isRpcError, RpcFailure } from '../util/error-message';
+import { isHarnessClosing } from '../util/harness-internals';
 import { modelOf } from './acp-activity';
 import type { AcpEventBridge } from './acp-events';
 import type { AcpToolRunner } from './acp-tools';
@@ -261,6 +262,8 @@ export async function runTurn<TContext, I, O>(params: {
   collectId?: string;
   promptId?: string;
   recovery?: 'reattach' | 'unavailable';
+  /** Whether an earlier host started the agent. */
+  isReattached: boolean;
   collectRequired: boolean;
   bridge: AcpEventBridge;
   tools: AcpToolRunner | undefined;
@@ -329,6 +332,7 @@ export async function runTurn<TContext, I, O>(params: {
       session,
       cause: turnError.error ?? e,
       recovery: params.recovery,
+      isReattached: params.isReattached,
     });
     if (
       baseCtx.abortReason === TURN_CUT_ABORT ||
@@ -377,6 +381,7 @@ interface TurnFailure {
   session: AcpSession;
   cause: unknown;
   recovery?: 'reattach' | 'unavailable';
+  isReattached?: boolean;
 }
 
 /** A failure before the prompt was handed to the session. */
@@ -386,12 +391,14 @@ function setupFailure({ step, cause, ctx }: TurnFailure): NoeticErrorImpl | Noet
 
 /**
  * A failure once it was. A prompt the session never sent can go to another one,
- * unless a later attempt can reattach to the agent and prompt it there.
+ * unless a later attempt can reattach to the agent and prompt it there. None can once
+ * the harness that started the agent is closing.
  */
 function sendFailure(failure: TurnFailure): NoeticErrorImpl | NoeticConfigError {
-  return isUnsent(failure.cause) && failure.recovery !== 'reattach'
-    ? setupFailure(failure)
-    : promptFailure(failure);
+  const canReattach =
+    failure.recovery === 'reattach' &&
+    (failure.isReattached || !isHarnessClosing(failure.ctx.harness));
+  return isUnsent(failure.cause) && !canReattach ? setupFailure(failure) : promptFailure(failure);
 }
 
 /** A failure after dispatch leaves the agent's effects in doubt. */

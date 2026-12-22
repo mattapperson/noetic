@@ -39,6 +39,10 @@ interface Machine {
   readonly reattached: AcpReattachHandle[];
   /** What becomes of a host that connects to stop an agent. Default: it gets through. */
   answer?: () => Promise<void>;
+  /** What the hosts did with the connections they reattached. */
+  readonly ended: Array<'closed' | 'detached'>;
+  /** Holds a host that reattaches until it resolves. */
+  reattaching?: Promise<void>;
 }
 
 function adapterOn(machine: Machine): SubprocessAdapter {
@@ -113,7 +117,13 @@ function agentOn(machine: Machine, prompted?: () => void): AcpAgent {
     async connect({ reattach }) {
       if (reattach) {
         machine.reattached.push(reattach);
+        await machine.reattaching;
       }
+      const end = (how: 'closed' | 'detached') => async (): Promise<void> => {
+        if (reattach) {
+          machine.ended.push(how);
+        }
+      };
       return {
         agentCapabilities: {},
         authMethods: [],
@@ -124,8 +134,8 @@ function agentOn(machine: Machine, prompted?: () => void): AcpAgent {
         newSession: async () => session(false),
         loadSession: async () => session(false),
         attachSession: async () => session(true),
-        async close() {},
-        async detach() {},
+        close: end('closed'),
+        detach: end('detached'),
       };
     },
   };
@@ -176,6 +186,7 @@ function newMachine(answer?: () => Promise<void>): Machine {
   return {
     stopped: [],
     reattached: [],
+    ended: [],
     answer,
   };
 }
@@ -189,13 +200,14 @@ function send(harness: AgentHarness, text: string, deliveryMode?: DeliveryMode):
 }
 
 /** The disk of a host that died while its agent worked on `go`. */
-async function crashedOnGo(swap = true): Promise<StorageAdapter> {
+async function crashedOnGo(swap = true, session?: AcpSessionPolicy): Promise<StorageAdapter> {
   const storage = createInMemoryStorage({
     swap,
   });
   const prompted = Promise.withResolvers<void>();
   const dying = hostOn(storage, newMachine(), {
     prompted: prompted.resolve,
+    session,
   });
   await send(dying, 'go');
   await prompted.promise;
@@ -366,6 +378,139 @@ describe('the agent a crashed turn left running', () => {
         HANDLE,
       ],
     });
+  });
+
+  it('is left running for another host when the harness closes while it reattaches', async () => {
+    const disk = await crashedOnGo();
+    const machine = newMachine();
+    const attached = Promise.withResolvers<void>();
+    machine.reattaching = attached.promise;
+    const closing = hostOn(disk, machine);
+    await send(closing, 'go');
+    while (machine.reattached.length === 0) {
+      await sleep(5);
+    }
+    const closed = closing.close();
+    await sleep(20);
+    attached.resolve();
+    await closed;
+    expect(machine).toMatchObject({
+      stopped: [],
+      ended: [
+        'detached',
+      ],
+      reattached: [
+        HANDLE,
+      ],
+    });
+
+    const next = hostOn(disk, machine);
+    await send(next, 'go');
+    expect((await next.getAgentResponse(scope)).text).toBe('collected');
+    await next.close();
+  });
+
+  it.each([
+    true,
+    false,
+  ])('is left alone by a message queued behind its turn as the harness closes (storage with swap: %p)', async (swap) => {
+    const disk = await crashedOnGo(swap);
+    const machine = newMachine();
+    const attached = Promise.withResolvers<void>();
+    machine.reattaching = attached.promise;
+    const closing = hostOn(disk, machine);
+    await send(closing, 'go');
+    while (machine.reattached.length === 0) {
+      await sleep(5);
+    }
+    await send(closing, 'z');
+    const closed = closing.close();
+    await sleep(20);
+    attached.resolve();
+    await closed;
+    await sleep(100);
+    expect(machine.stopped).toEqual([]);
+
+    const next = hostOn(disk, machine);
+    await send(next, 'go');
+    // With `swap`, `z` was kept and is answered right after.
+    expect((await next.getAgentResponse(scope)).text).toBe(swap ? 'done' : 'collected');
+    expect(machine).toMatchObject({
+      stopped: [],
+      reattached: [
+        HANDLE,
+        HANDLE,
+      ],
+    });
+    await next.close();
+  });
+
+  it('is left alone, and its turn to another host, when the harness closes before it reattaches', async () => {
+    const disk = await crashedOnGo();
+    const machine = newMachine();
+    const reached = Promise.withResolvers<void>();
+    const go = Promise.withResolvers<void>();
+    let runs = 0;
+    const closing = hostOn(disk, machine, {
+      before: async () => {
+        runs += 1;
+        reached.resolve();
+        await go.promise;
+      },
+    });
+    await send(closing, 'go');
+    await reached.promise;
+    await closing.close();
+    go.resolve();
+    // Longer than a cut turn waits before it is due again: this host leaves it alone.
+    await sleep(1.5e3);
+    expect(runs).toBe(1);
+    expect(machine).toMatchObject({
+      stopped: [],
+      ended: [],
+      reattached: [],
+    });
+
+    const next = hostOn(disk, machine);
+    await send(next, 'go');
+    expect((await next.getAgentResponse(scope)).text).toBe('collected');
+    await next.close();
+  });
+
+  it('is still known to have the prompt after a host that cannot reach it closed', async () => {
+    // A shared session cannot be reattached to.
+    const session: AcpSessionPolicy = {
+      keepAlive: 'run',
+      reuse: 'k',
+    };
+    const disk = await crashedOnGo(true, session);
+    const reached = Promise.withResolvers<void>();
+    const go = Promise.withResolvers<void>();
+    const closing = hostOn(disk, newMachine(), {
+      session,
+      before: async () => {
+        reached.resolve();
+        await go.promise;
+      },
+    });
+    await send(closing, 'go');
+    const ended = closing.getAgentResponse(scope).catch(() => undefined);
+    await reached.promise;
+    await closing.close();
+    go.resolve();
+    await ended;
+
+    const next = hostOn(disk, newMachine(), {
+      session,
+    });
+    await send(next, 'go');
+    // Not prompted again: what the agent did with the prompt is unknown.
+    await expect(next.getAgentResponse(scope)).rejects.toMatchObject({
+      noeticError: {
+        kind: 'acp_outcome_unknown',
+      },
+    });
+    await next.close();
   });
 
   it('is left alone when this harness holds its session itself', async () => {

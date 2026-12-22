@@ -100,6 +100,8 @@ function errorCode(error: unknown): string | undefined {
 class Keeper {
   private host?: Socket;
   private agent?: ChildProcess;
+  /** Set while the agent starts. */
+  private launching?: Promise<void>;
   private whenHostExits: 'keep' | 'stop' = 'keep';
   private detachedTimer?: ReturnType<typeof setTimeout>;
   private readonly ports = new Map<string, Port>();
@@ -119,7 +121,10 @@ class Keeper {
     this.control = {
       hello: () => undefined,
       reach: (line) => this.reach(line),
-      launch: (line) => this.launch(line),
+      launch: (line) => {
+        this.launching = this.launch(line);
+        return this.launching;
+      },
       stop: () => {
         // A host that closes its agent leaves nothing to look into later.
         this.keepLog = false;
@@ -272,6 +277,9 @@ class Keeper {
     if (this.agent) {
       throw new Error('The keeper already runs an agent.');
     }
+    if (this.stopping) {
+      throw new Error('The keeper is stopping.');
+    }
     const agent = spawn(line.command, line.args, {
       cwd: line.cwd,
       env: line.env,
@@ -327,6 +335,8 @@ class Keeper {
 
   private async shutdown(): Promise<void> {
     clearTimeout(this.detachedTimer);
+    // An agent still starting is a process already: it is stopped once it can be.
+    await this.launching?.catch(() => undefined);
     const agent = this.agent;
     this.agent = undefined;
     if (agent) {

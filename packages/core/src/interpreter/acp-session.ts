@@ -30,10 +30,12 @@ import type {
 } from '../runtime/acp-session-store';
 import { acpSessionsOf } from '../runtime/acp-session-store';
 import { ContextImpl } from '../runtime/context-impl';
+import { TURN_CUT_ABORT } from '../runtime/durable/parking';
 import type { FollowingSignal } from '../util/abort-signals';
 import { ABORT_ANSWER_MS, answeredBeforeAbort, followAbort } from '../util/abort-signals';
-import { harnessInternal } from '../util/harness-internals';
+import { isHarnessClosing } from '../util/harness-internals';
 import type { SessionSettings } from './acp-request';
+import { wasCut } from './acp-resume';
 import type { AcpToolRunner } from './acp-tools';
 import { resolveLazy } from './action-tools';
 import { abortSignalOf } from './typeguards';
@@ -216,9 +218,20 @@ export interface SessionResolution {
 
 //#region Session acquisition
 
-/** The signal a session is opened with: the turn's, until the connection stops following it. */
-export function openingSignal(ctx: Context<ContextData>): FollowingSignal {
-  return followAbort(abortSignalOf(ctx));
+/**
+ * The signal a session is opened with: the turn's, until the connection stops following it.
+ * An abort stops the agent. The one a step reattaches to outlives a turn that is only cut,
+ * so another host can take it.
+ */
+export function openingSignal(ctx: Context<ContextData>, isReattaching: boolean): FollowingSignal {
+  return followAbort(
+    abortSignalOf(ctx),
+    isReattaching
+      ? [
+          TURN_CUT_ABORT,
+        ]
+      : [],
+  );
 }
 
 export async function openSession<TContext, I, O>(opts: {
@@ -235,8 +248,6 @@ export async function openSession<TContext, I, O>(opts: {
   opening: FollowingSignal;
   /** Per-turn host binding, reapplied when an existing session is reused. */
   rebind(host: AcpClientHost): void;
-  /** Whether the step lost a session before this one. */
-  replaces: boolean;
   tools?: AcpToolRunner;
   /** The session an earlier attempt of this step opened, to reload when the agent can. */
   resumeId?: string;
@@ -298,6 +309,7 @@ export async function openSession<TContext, I, O>(opts: {
       fingerprint: opts.fingerprint,
       request: sessionRequest(opts.cwd, opts.settings),
       stepId: opts.step.id,
+      isCut: () => wasCut(opts.baseCtx),
     });
     if (kept) {
       reattached = true;
@@ -381,10 +393,19 @@ export async function openSession<TContext, I, O>(opts: {
     }
   };
   const { live, fresh } = await store
-    .acquire(key, parts, open, {
+    .acquire(key, parts, {
       signal: abortSignalOf(opts.baseCtx),
-      stop: opts.opening.stop,
-      replaces: opts.replaces,
+      open,
+      // The agent an earlier host left running is only let go of: an abort would stop it.
+      ...(opts.reattach
+        ? {
+            stop: () => undefined,
+            discard: ({ connection }) => letGo(connection),
+          }
+        : {
+            stop: opts.opening.stop,
+            discard: ({ connection }) => connection.close(),
+          }),
     })
     .catch((error: unknown) => {
       throw unsentIfClosing(error, opts.baseCtx, opts.agent.agentId);
@@ -448,6 +469,8 @@ async function reattachTo(
     /** What this step would open it with. */
     request: AcpNewSessionOptions;
     stepId: string;
+    /** Whether the turn was cut meanwhile, and leaves the agent to another host. */
+    isCut(): boolean;
   },
 ): Promise<
   | {
@@ -476,6 +499,9 @@ async function reattachTo(
       return undefined;
     }
     assertSameSettings(opts, connection);
+    if (opts.isCut()) {
+      throw new Error('The turn was cut while the step reattached to its agent.');
+    }
     return {
       connection,
       session,
@@ -689,11 +715,33 @@ function unsentIfEnded(error: unknown, live: AcpLiveSession): unknown {
   return live.connection.closed && isAcpConnectError(error) ? unsent(error, live.agentId) : error;
 }
 
+/**
+ * No prompt goes to an agent this harness started once it is closing: `close()` stops the
+ * agent, and what it did with the prompt would be unknown. The agent is stopped here, for a
+ * step that fails with a record would leave it to the next host.
+ */
+export async function assertMayPrompt(
+  { live, reattached }: SessionResolution,
+  ctx: Context<ContextData>,
+  stepId: string,
+): Promise<void> {
+  const isCancelled = ctx.aborted && !wasCut(ctx);
+  if (reattached || isCancelled || !isHarnessClosing(ctx.harness)) {
+    return;
+  }
+  await live.connection.close().catch(() => undefined);
+  // A Noetic error, so a path that a sibling cut fails with this and not as cancelled.
+  throw new NoeticErrorImpl({
+    kind: 'step_failed',
+    stepId,
+    cause: unsent(new Error('The harness closed before the prompt was sent.'), live.agentId),
+    retriesExhausted: false,
+  });
+}
+
 /** Closing the harness took the session away before it had a prompt. */
 function unsentIfClosing(error: unknown, ctx: Context<ContextData>, agentId: string): unknown {
-  return harnessInternal<true>(ctx.harness, 'closing') && !isNoeticError(error)
-    ? unsent(error, agentId)
-    : error;
+  return isHarnessClosing(ctx.harness) && !isNoeticError(error) ? unsent(error, agentId) : error;
 }
 
 function unsent(error: unknown, agentId: string): AcpConnectError {

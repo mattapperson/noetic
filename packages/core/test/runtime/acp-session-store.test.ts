@@ -22,8 +22,8 @@ function sessionNoting(onClose: () => void): AcpLiveSession {
   };
 }
 
-/** Start opening a session that replaces a lost one, and hears nothing of being stopped. */
-function replacing(store: AcpSessionStore, live: Promise<AcpLiveSession>): Promise<unknown> {
+/** Start opening a session that hears nothing of being stopped. */
+function opening(store: AcpSessionStore, live: Promise<AcpLiveSession>): Promise<unknown> {
   const parts = {
     keepAlive: 'harness',
     rootId: 'root',
@@ -34,42 +34,70 @@ function replacing(store: AcpSessionStore, live: Promise<AcpLiveSession>): Promi
       shell: 'default',
     },
   } as const;
-  return store.acquire(store.keyFor(parts), parts, () => live, {
+  return store.acquire(store.keyFor(parts), parts, {
     signal: undefined,
+    open: () => live,
     stop: () => undefined,
-    replaces: true,
+    discard: ({ connection }) => connection.close(),
   });
 }
 
-describe('closeAll while a replacement opens', () => {
+describe('closeAll while a session opens', () => {
   it('stops waiting after 5 seconds, and closes a session that opens later', async () => {
     const store = new AcpSessionStore();
-    const opening = Promise.withResolvers<AcpLiveSession>();
-    const acquired = replacing(store, opening.promise);
+    const launch = Promise.withResolvers<AcpLiveSession>();
+    const acquired = opening(store, launch.promise).catch(() => 'failed');
     let closes = 0;
     const startedAt = Date.now();
     await store.closeAll();
     expect(Date.now() - startedAt).toBeWithin(4.9e3, 6e3);
 
-    opening.resolve(
+    launch.resolve(
       sessionNoting(() => {
         closes += 1;
       }),
     );
-    await acquired;
-    await Bun.sleep(1);
+    expect(await acquired).toBe('failed');
     expect(closes).toBe(1);
   }, 10e3);
 
   it('waits no longer than the open takes to fail', async () => {
     const store = new AcpSessionStore();
-    const opening = Promise.withResolvers<AcpLiveSession>();
-    const acquired = replacing(store, opening.promise).catch(() => 'failed');
+    const launch = Promise.withResolvers<AcpLiveSession>();
+    const acquired = opening(store, launch.promise).catch(() => 'failed');
     const startedAt = Date.now();
     const closing = store.closeAll();
-    opening.reject(new Error('stopped'));
+    launch.reject(new Error('stopped'));
     await closing;
     expect(Date.now() - startedAt).toBeLessThan(1e3);
     expect(await acquired).toBe('failed');
+  });
+
+  it('opens nothing after it', async () => {
+    const store = new AcpSessionStore();
+    await store.closeAll();
+    let opens = 0;
+    const live = async (): Promise<AcpLiveSession> => {
+      opens += 1;
+      return sessionNoting(() => undefined);
+    };
+    const parts = {
+      keepAlive: 'step',
+      rootId: 'root',
+      adapters: {
+        subprocess: 'default',
+        fs: 'default',
+        shell: 'default',
+      },
+    } as const;
+    await expect(
+      store.acquire(store.keyFor(parts), parts, {
+        signal: undefined,
+        open: live,
+        stop: () => undefined,
+        discard: ({ connection }) => connection.close(),
+      }),
+    ).rejects.toThrow('closing');
+    expect(opens).toBe(0);
   });
 });

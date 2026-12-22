@@ -438,7 +438,8 @@ default (`0`) there is no limit, and it runs until a host reattaches and closes
 it, or it exits. Under `'stop'` the keeper stops the agent's whole tree as soon as the
 host's connection drops, whatever ended the host. Closing the connection
 (`close()`, a step's `keepAlive: 'step'` ending, `harness.close()`)
-always stops it. The agent exiting stops the keeper.
+always stops it, also one the keeper has only begun to start. The agent exiting
+stops the keeper.
 
 **Reattaching.** A connection that can be reattached carries
 `AcpAgentConnection.reattach`: JSON naming the keeper (socket address and
@@ -1100,14 +1101,38 @@ connection ends has not reached the agent. A queued `prompt` rejects with an
 prompts there: its message, or the guidance it was on, with the conversation up
 to it. The stored session no longer counts the message as sent. A step opens at
 most two sessions this way and then fails with `step_failed`, which leaves the
-message free to be delivered again. `harness.close()` is the exception: a turn
-waiting on a session it closes is not moved to another one and fails with
-`step_failed`, which no step around it retries. A replacement still starting is
-stopped. `close()` waits 5 seconds at most for that, and one that comes up later
-is closed then. A step that can reattach to its agent does that instead
-(§ Resuming a step). A turn moved off a queued prompt emits a
+message free to be delivered again. A step that can reattach to its agent does
+that instead (§ Resuming a step). A turn moved off a queued prompt emits a
 `response.completed` with `stopReason: 'error'` for the unsent attempt before
 the real answer.
+
+**A closing harness stops the agents it starts, and starts none.** From the
+moment `harness.close()` begins (on a harness with a `cassette`, once its turns in
+flight have settled), whatever the `keepAlive`:
+
+- An agent still starting is stopped. `close()` waits 5 seconds at most for that,
+  and one that comes up later is closed then.
+- No step is given a session, new or kept: not a queued message's, a later step's,
+  a child run's or a parallel path's, nor that of a turn waiting on a session
+  `close()` ends.
+
+- No prompt goes to an agent this harness started, also one that is up and whose
+  step still recalls context for it. The stored session no longer counts the
+  message as sent.
+- A message queued behind a turn on record that is not finished does not abandon
+  it. It is refused as `cancelled`, or kept behind a cut turn (`23-durable-execution`
+  § Cut turns), and can be delivered again. An `interrupt` still replaces the turn.
+
+Such a step fails with `step_failed`, whose cause is an `AcpConnectError` with
+`unsent` true, and no step around it retries it. The agent never had the prompt,
+so on durable storage the turn is like any other that lost a connection to
+`close()`: the message can be delivered again, and another host goes on after the
+steps that are on record. A step that was reattaching to the agent an earlier
+host left running, or was about to, lets go of it without stopping it. It ends
+with `acp_link_lost`, so another host can take the turn (§ Resuming a step). A
+parallel path that this ends while it still reattaches lets go of its agent too;
+only an abort of the turn, or a race won by another path, stops the agent of a step
+that is reattaching.
 
 **A session is on one set of adapters.** A connection is one agent process,
 served by one filesystem and one shell, so the adapters a step resolves to —

@@ -538,7 +538,9 @@ try {
 
 An abort or an interrupt cancels the running turn only. The next message runs in the same live session, with its history. An abort while the agent is still starting stops the launch.
 
-If the agent has died, or does not answer the cancel within 5 seconds, the harness closes that connection. The next message then starts a new agent and gives it the thread's history. A turn from another thread that was still queued on that session moves to the new agent too. `harness.close()` does not move it: a turn waiting on a shared session then fails, and its message can be delivered again.
+If the agent has died, or does not answer the cancel within 5 seconds, the harness closes that connection. The next message then starts a new agent and gives it the thread's history. A turn from another thread that was still queued on that session moves to the new agent too.
+
+`harness.close()` stops every agent, also one that is still starting, and starts no other: a queued message, a later step, a child run or a parallel path that needs an agent then fails with `step_failed`. Nothing retries it. The agent never saw that prompt, so with durable storage you can deliver the message again and another host runs it. `close()` waits up to 5 seconds for an agent that is still starting; one that comes up later is closed then. An agent that an earlier host left running, and that a resumed turn was only reattaching to, keeps running for the next host, also when parallel paths each have one. A message queued behind a turn that `close()` cut off does not replace that turn: deliver both again, the cut-off one first.
 
 Close a connection kept across runs with `harness.close()` in a `finally` block. Otherwise its agent process can keep the host from exiting.
 
