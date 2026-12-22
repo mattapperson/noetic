@@ -15,5 +15,12 @@ interface DetachedHandle<O> {
   await(timeout?: number): Promise<O>;
 }
 
+/** What a `detachedSpawn` child runs with in place of its parent's values. */
+export interface ContextDetachedSpawnOverrides {
+  threadId?: string;
+  resourceId?: string;
+  cwdInit?: string;
+}
+
 export type { DetachedHandle };
 export { DetachedStatus };

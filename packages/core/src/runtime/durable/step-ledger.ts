@@ -38,8 +38,43 @@ import type { StorageGuard } from '@noetic-tools/types';
 import { isNoeticError, NoeticConfigError, NoeticErrorImpl } from '@noetic-tools/types';
 import { z } from 'zod';
 import { NamespaceLayersSchema } from '../../types/checkpoint';
+import { hashText } from '../../util/hash-text';
 import { isBeneath, Parking } from './parking';
-import type { LedgerFence } from './turn-lease';
+
+//#region Fence
+
+/**
+ * @internal
+ * What the step ledger needs from a lease: the term to tag entries with, and a
+ * way to stop the turn when a write proves another harness took over.
+ */
+export interface LedgerFence {
+  readonly term: number;
+  /** The holder's name in the lease, stamped on what it records. */
+  readonly holder?: string;
+  /** Throws `lease_lost` once the lease is lost or has run past `heldUntil`. */
+  assert(): void;
+  /**
+   * `assert`, after reading the lease back from storage. A holder whose clock runs
+   * slow can believe it still holds a lease another harness has taken; the stored
+   * term settles it. Costs one read, so it guards what must not be repeated.
+   */
+  verify(): Promise<void>;
+  /** Test the current stored lease inside the storage owner. */
+  owns?(
+    stored: unknown,
+    caller: {
+      executionId: string;
+      path: readonly string[];
+    },
+  ): boolean;
+  writeGuard?(executionId?: string, allowCancelled?: boolean): StorageGuard | undefined;
+  cancel?(path?: readonly string[]): Promise<void> | undefined;
+  /** Marks the lease lost and returns the error to throw. */
+  lose(reason: string): NoeticErrorImpl;
+}
+
+//#endregion
 
 //#region Entry
 
@@ -323,24 +358,6 @@ export function hashStepInput(input: unknown): string | undefined {
   return hashText(json ?? 'undefined');
 }
 
-/**
- * @internal
- * 53-bit string hash (cyrb53, public domain: https://github.com/bryc/code/blob/master/jshash/experimental/cyrb53.js).
- * Not cryptographic — it tells "same input" from "changed input", nothing more.
- */
-export function hashText(text: string): string {
-  let h1 = 0xdeadbeef;
-  let h2 = 0x41c6ce57;
-  for (let i = 0; i < text.length; i++) {
-    const ch = text.charCodeAt(i);
-    h1 = Math.imul(h1 ^ ch, 2654435761);
-    h2 = Math.imul(h2 ^ ch, 1597334677);
-  }
-  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
-  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
-  return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(36);
-}
-
 //#endregion
 
 //#region Store
@@ -434,6 +451,67 @@ function seqFromKey(executionId: string, key: string): number | null {
   return Number.isInteger(seq) && seq >= 0 ? seq : null;
 }
 
+/** Read an execution's ledger back, skipping rows that cannot be replayed. */
+async function loadLedgerWindow(
+  storage: StorageAdapter,
+  executionId: string,
+): Promise<StepLedgerWindow> {
+  const keys = await storage.list(stepLedgerPrefix(executionId));
+  /* One batch read, not one round trip per completed step. Recovery is the
+   * moment a network-backed adapter can least afford an N+1. */
+  const raws = await storageGetMany<unknown>(storage, keys);
+  const entries = new Map<string, StepLedgerEntry>();
+  /* The next sequence number comes from the KEYS, not the parsed rows: a row that
+   * fails to parse still occupies its key, so it must not be handed back out. */
+  let highestSeq = -1;
+  /* The highest lease term seen so far, in sequence order. An entry with a lower
+   * term after it came from a harness that had already been replaced. */
+  let highestTerm = -1;
+  const seqs = new Map<string, number>();
+  // Walk the keys sorted: `seqKey`'s zero-padding makes key order dispatch order,
+  // and a later entry at a path must win over an earlier one.
+  for (const key of [
+    ...keys,
+  ].sort()) {
+    const seq = seqFromKey(executionId, key);
+    if (seq !== null) {
+      highestSeq = Math.max(highestSeq, seq);
+    }
+    const raw = raws.get(key);
+    if (raw === undefined || seq === null) {
+      continue;
+    }
+    const parsed = StepLedgerEntrySchema.safeParse(raw);
+    if (!parsed.success) {
+      /* A row we cannot read is a step we cannot replay — it simply re-runs.
+       * Dropping it is safe; failing the resume over it would not be. */
+      console.warn(`StepLedger: discarding unreadable entry "${key}": ${parsed.error.message}`);
+      continue;
+    }
+    const term = parsed.data.term;
+    if (term !== undefined && term < highestTerm) {
+      continue;
+    }
+    highestTerm = Math.max(highestTerm, term ?? -1);
+    entries.set(parsed.data.path, parsed.data);
+    seqs.set(parsed.data.path, seq);
+  }
+  // Trail marks are kept under the sequence number of the entry they came
+  // from. A new entry must not take a number a mark already has, or its own
+  // mark would one day overwrite that one.
+  for (const key of await storage.list(stepTrailPrefix(executionId))) {
+    const seq = Number(key.slice(stepTrailPrefix(executionId).length));
+    if (Number.isInteger(seq)) {
+      highestSeq = Math.max(highestSeq, seq);
+    }
+  }
+  return {
+    entries,
+    seqs,
+    nextSeq: highestSeq + 1,
+  };
+}
+
 export function createStepLedgerStore(opts: { storage: StorageAdapter }): StepLedgerStore {
   const { storage } = opts;
   const swap = storage.swap?.bind(storage);
@@ -495,62 +573,7 @@ export function createStepLedgerStore(opts: { storage: StorageAdapter }): StepLe
       }
       return marks;
     },
-    load: async (executionId) => {
-      const keys = await storage.list(stepLedgerPrefix(executionId));
-      /* One batch read, not one round trip per completed step. Recovery is the
-       * moment a network-backed adapter can least afford an N+1. */
-      const raws = await storageGetMany<unknown>(storage, keys);
-      const entries = new Map<string, StepLedgerEntry>();
-      /* The next sequence number comes from the KEYS, not the parsed rows: a row that
-       * fails to parse still occupies its key, so it must not be handed back out. */
-      let highestSeq = -1;
-      /* The highest lease term seen so far, in sequence order. An entry with a lower
-       * term after it came from a harness that had already been replaced. */
-      let highestTerm = -1;
-      const seqs = new Map<string, number>();
-      // Walk the keys sorted: `seqKey`'s zero-padding makes key order dispatch order,
-      // and a later entry at a path must win over an earlier one.
-      for (const key of [
-        ...keys,
-      ].sort()) {
-        const seq = seqFromKey(executionId, key);
-        if (seq !== null) {
-          highestSeq = Math.max(highestSeq, seq);
-        }
-        const raw = raws.get(key);
-        if (raw === undefined || seq === null) {
-          continue;
-        }
-        const parsed = StepLedgerEntrySchema.safeParse(raw);
-        if (!parsed.success) {
-          /* A row we cannot read is a step we cannot replay — it simply re-runs.
-           * Dropping it is safe; failing the resume over it would not be. */
-          console.warn(`StepLedger: discarding unreadable entry "${key}": ${parsed.error.message}`);
-          continue;
-        }
-        const term = parsed.data.term;
-        if (term !== undefined && term < highestTerm) {
-          continue;
-        }
-        highestTerm = Math.max(highestTerm, term ?? -1);
-        entries.set(parsed.data.path, parsed.data);
-        seqs.set(parsed.data.path, seq);
-      }
-      // Trail marks are kept under the sequence number of the entry they came
-      // from. A new entry must not take a number a mark already has, or its own
-      // mark would one day overwrite that one.
-      for (const key of await storage.list(stepTrailPrefix(executionId))) {
-        const seq = Number(key.slice(stepTrailPrefix(executionId).length));
-        if (Number.isInteger(seq)) {
-          highestSeq = Math.max(highestSeq, seq);
-        }
-      }
-      return {
-        entries,
-        seqs,
-        nextSeq: highestSeq + 1,
-      };
-    },
+    load: (executionId) => loadLedgerWindow(storage, executionId),
     clear: async (executionId) => {
       const keys = await storage.list(stepLedgerPrefix(executionId));
       for (const key of keys) {

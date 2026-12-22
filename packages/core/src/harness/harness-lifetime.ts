@@ -1,6 +1,14 @@
 import { runEvery } from '../connections/settle';
 import { acpSessionsOf } from '../runtime/acp-session-store';
 import { heldCallsOf } from '../runtime/held-calls';
+import { setHarnessInternals } from '../util/harness-internals';
+
+/** Record that `harness` is closing: a connection lost from here on was lost to it. */
+export function markClosing(harness: object): void {
+  setHarnessInternals(harness, {
+    closing: true,
+  });
+}
 
 /** Stop external work in every scope, even when one close fails. */
 export async function closeHarness(

@@ -4,7 +4,7 @@ import type { AdapterSets } from './harness-platform';
 import type { Item } from './items';
 import type { ScopedStorage } from './scoped-storage';
 import type { ShellAdapter } from './shell-adapter';
-import type { SteeringDecision } from './steering';
+import type { SteeringDecision } from './steering-decision';
 
 /** @public Isolation scope controlling how a context layer's state is keyed and shared. */
 export type ContextScope = 'thread' | 'resource' | 'global' | 'execution';

@@ -199,6 +199,12 @@ export function createLocalSubprocessAdapter(
   const live = createLiveHandles();
   const storage = options.storage;
   const manifestWrites = new Map<string, Promise<void>>();
+  const handles: LocalHandles = {
+    live,
+    signaller,
+    storage,
+    manifestWrites,
+  };
 
   async function finishLaunch(
     spawned: SpawnedSubprocess,
@@ -219,20 +225,6 @@ export function createLocalSubprocessAdapter(
   // pidStarttime drift check) lives in `./local-subprocess/manifest-persistence.ts`.
   const clearIfDurable = (handleId: string): Promise<void> =>
     clearDurableManifest(storage, handleId);
-
-  function patch(handle: SubprocessHandle, status: SubprocessHandle['status']): SubprocessHandle {
-    const next = {
-      ...handle,
-      status,
-      updatedAt: nowIso(),
-    };
-    live.update(next);
-    return next;
-  }
-
-  function pidFor(handle: SubprocessHandle): number | null {
-    return typeof handle.metadata?.pid === 'number' ? handle.metadata.pid : null;
-  }
 
   /**
    * Starts an OS process. A request that carries `stdin` is a run-to-result call (a
@@ -334,64 +326,6 @@ export function createLocalSubprocessAdapter(
     await clearIfDurable(handleId);
   }
 
-  function spawnStepHandleInProcess(
-    request: StepSubprocessRequest,
-    executor: NonNullable<StepSubprocessRequest['_localExecutor']>,
-  ): SpawnedSubprocess {
-    const now = nowIso();
-    const spawned = live.add({
-      id: `subprocess-${crypto.randomUUID()}`,
-      status: 'running',
-      startedAt: now,
-      updatedAt: now,
-      metadata: {
-        ...(request.metadata ?? {}),
-        runtime: 'local',
-        kind: 'step',
-        stepId: request.stepId,
-        executionId: request.executionId,
-      },
-    });
-    if (live.get(spawned.handle.id)) {
-      void settleStepHandleInProcess(spawned.handle, executor);
-    }
-    return spawned;
-  }
-
-  async function settleStepHandleInProcess(
-    handle: SubprocessHandle,
-    executor: NonNullable<StepSubprocessRequest['_localExecutor']>,
-  ): Promise<void> {
-    let metadata: SubprocessHandleMetadata;
-    let status: 'completed' | 'failed';
-    try {
-      const result = await executor();
-      status = 'completed';
-      metadata = {
-        result,
-      };
-    } catch (err) {
-      status = 'failed';
-      metadata = {
-        error: serializeError(err),
-      };
-    }
-    // A stopped handle has already settled; its late outcome is dropped.
-    const latest = live.get(handle.id);
-    if (!latest) {
-      return;
-    }
-    live.settle({
-      ...latest,
-      status,
-      updatedAt: nowIso(),
-      metadata: {
-        ...(latest.metadata ?? {}),
-        ...metadata,
-      },
-    });
-  }
-
   async function spawnStepHandle(request: StepSubprocessRequest): Promise<SpawnedSubprocess> {
     // In-process fast path. When the caller supplies `_localExecutor`
     // (the interpreter always does for same-process dispatches) and no
@@ -403,7 +337,7 @@ export function createLocalSubprocessAdapter(
     if (!registryEntry) {
       const executor = request._localExecutor;
       if (executor) {
-        return spawnStepHandleInProcess(request, executor);
+        return spawnStepHandleInProcess(live, request, executor);
       }
       throw new Error(
         'Local subprocess adapter cannot dispatch step requests without a registryEntry. ' +
@@ -464,84 +398,17 @@ export function createLocalSubprocessAdapter(
     async get(handleId) {
       return live.get(handleId) ?? null;
     },
-    async stop(handleId, reason): Promise<SubprocessStopResult> {
-      const handle = live.get(handleId);
-      if (!handle) {
-        return {
-          kind: 'not_found',
-          handleId,
-        };
-      }
-      const pid = pidFor(handle);
-      if (pid !== null) {
-        try {
-          signaller.kill(handle.metadata?.detached === true ? -pid : pid, 'SIGTERM');
-        } catch {
-          /* process may already be gone */
-        }
-      }
-      const next: SubprocessHandle = {
-        ...handle,
-        status: 'stopped',
-        updatedAt: nowIso(),
-        metadata: {
-          ...(handle.metadata ?? {}),
-          stopReason: reason,
-        },
-      };
-      live.settle(next);
-      await manifestWrites.get(handleId);
-      await clearIfDurable(handleId);
-      return {
-        kind: 'stopped',
-        handleId,
-        handle: next,
-      };
-    },
-    async pause(handleId): Promise<SubprocessControlResult> {
-      const handle = live.get(handleId);
-      if (!handle) {
-        return {
-          kind: 'not_found',
-          handleId,
-        };
-      }
-      const pid = pidFor(handle);
-      if (pid === null) {
-        return {
-          kind: 'unsupported',
-          handle,
-          message: 'Subprocess handle has no pid metadata.',
-        };
-      }
-      signaller.kill(handle.metadata?.detached === true ? -pid : pid, 'SIGSTOP');
-      return {
-        kind: 'ok',
-        handle: patch(handle, 'paused'),
-      };
-    },
-    async resume(handleId): Promise<SubprocessControlResult> {
-      const handle = live.get(handleId);
-      if (!handle) {
-        return {
-          kind: 'not_found',
-          handleId,
-        };
-      }
-      const pid = pidFor(handle);
-      if (pid === null) {
-        return {
-          kind: 'unsupported',
-          handle,
-          message: 'Subprocess handle has no pid metadata.',
-        };
-      }
-      signaller.kill(handle.metadata?.detached === true ? -pid : pid, 'SIGCONT');
-      return {
-        kind: 'ok',
-        handle: patch(handle, 'running'),
-      };
-    },
+    stop: (handleId, reason) => stopHandle(handles, handleId, reason),
+    pause: (handleId) =>
+      signalHandle(handles, handleId, {
+        signal: 'SIGSTOP',
+        status: 'paused',
+      }),
+    resume: (handleId) =>
+      signalHandle(handles, handleId, {
+        signal: 'SIGCONT',
+        status: 'running',
+      }),
     async isAlive(handle) {
       const pid = pidFor(handle);
       return pid !== null && signaller.isAlive(pid);
@@ -570,32 +437,201 @@ export function createLocalSubprocessAdapter(
       }
       return live.get(handleId) ?? live.add(handle).handle;
     },
-    async listLive() {
-      // Union the running handles with any persisted manifests that
-      // still correspond to a live process by the same pidStarttime.
-      const found = new Map<string, SubprocessHandle>();
-      for (const handle of live.values()) {
-        found.set(handle.id, handle);
-      }
-      if (storage) {
-        const manifests = await listLocalManifests(storage);
-        for (const manifest of manifests) {
-          if (found.has(manifest.handleId)) {
-            continue;
-          }
-          const hydrated = hydrateFromManifest(manifest, signaller);
-          if (!hydrated) {
-            await clearIfDurable(manifest.handleId);
-            continue;
-          }
-          found.set(hydrated.id, hydrated);
-        }
-      }
-      return [
-        ...found.values(),
-      ];
+    listLive: () => listLiveHandles(handles),
+  };
+}
+
+//#endregion
+
+//#region Handle Control
+
+type LiveHandles = ReturnType<typeof createLiveHandles>;
+
+/** The handles an adapter knows, and how it reaches the processes behind them. */
+interface LocalHandles {
+  readonly live: LiveHandles;
+  readonly signaller: ProcessSignaller;
+  readonly storage: StorageAdapter | undefined;
+  /** Manifest writes under way, by handle id: a stop waits for its handle's before clearing it. */
+  readonly manifestWrites: ReadonlyMap<string, Promise<void>>;
+}
+
+function pidFor(handle: SubprocessHandle): number | null {
+  return typeof handle.metadata?.pid === 'number' ? handle.metadata.pid : null;
+}
+
+/** Asks a handle's process to end, settles the handle as stopped, then clears its manifest once any write under way has finished. */
+async function stopHandle(
+  { live, signaller, storage, manifestWrites }: LocalHandles,
+  handleId: string,
+  reason: string | undefined,
+): Promise<SubprocessStopResult> {
+  const handle = live.get(handleId);
+  if (!handle) {
+    return {
+      kind: 'not_found',
+      handleId,
+    };
+  }
+  const pid = pidFor(handle);
+  if (pid !== null) {
+    try {
+      signaller.kill(handle.metadata?.detached === true ? -pid : pid, 'SIGTERM');
+    } catch {
+      /* process may already be gone */
+    }
+  }
+  const next: SubprocessHandle = {
+    ...handle,
+    status: 'stopped',
+    updatedAt: nowIso(),
+    metadata: {
+      ...(handle.metadata ?? {}),
+      stopReason: reason,
     },
   };
+  live.settle(next);
+  await manifestWrites.get(handleId);
+  await clearDurableManifest(storage, handleId);
+  return {
+    kind: 'stopped',
+    handleId,
+    handle: next,
+  };
+}
+
+/** Sends a handle's process a signal, then marks the handle with the status it leaves it in. */
+async function signalHandle(
+  { live, signaller }: LocalHandles,
+  handleId: string,
+  control: {
+    signal: 'SIGSTOP' | 'SIGCONT';
+    status: SubprocessHandle['status'];
+  },
+): Promise<SubprocessControlResult> {
+  const handle = live.get(handleId);
+  if (!handle) {
+    return {
+      kind: 'not_found',
+      handleId,
+    };
+  }
+  const pid = pidFor(handle);
+  if (pid === null) {
+    return {
+      kind: 'unsupported',
+      handle,
+      message: 'Subprocess handle has no pid metadata.',
+    };
+  }
+  signaller.kill(handle.metadata?.detached === true ? -pid : pid, control.signal);
+  const next = {
+    ...handle,
+    status: control.status,
+    updatedAt: nowIso(),
+  };
+  live.update(next);
+  return {
+    kind: 'ok',
+    handle: next,
+  };
+}
+
+/**
+ * The running handles, with any persisted manifests that still correspond to a
+ * live process by the same pidStarttime.
+ */
+async function listLiveHandles({
+  live,
+  signaller,
+  storage,
+}: LocalHandles): Promise<SubprocessHandle[]> {
+  const found = new Map<string, SubprocessHandle>();
+  for (const handle of live.values()) {
+    found.set(handle.id, handle);
+  }
+  if (storage) {
+    const manifests = await listLocalManifests(storage);
+    for (const manifest of manifests) {
+      if (found.has(manifest.handleId)) {
+        continue;
+      }
+      const hydrated = hydrateFromManifest(manifest, signaller);
+      if (!hydrated) {
+        await clearDurableManifest(storage, manifest.handleId);
+        continue;
+      }
+      found.set(hydrated.id, hydrated);
+    }
+  }
+  return [
+    ...found.values(),
+  ];
+}
+
+//#endregion
+
+//#region In-Process Steps
+
+/** Runs a step in this process, behind a handle that settles with its outcome. */
+function spawnStepHandleInProcess(
+  live: LiveHandles,
+  request: StepSubprocessRequest,
+  executor: NonNullable<StepSubprocessRequest['_localExecutor']>,
+): SpawnedSubprocess {
+  const now = nowIso();
+  const spawned = live.add({
+    id: `subprocess-${crypto.randomUUID()}`,
+    status: 'running',
+    startedAt: now,
+    updatedAt: now,
+    metadata: {
+      ...(request.metadata ?? {}),
+      runtime: 'local',
+      kind: 'step',
+      stepId: request.stepId,
+      executionId: request.executionId,
+    },
+  });
+  if (live.get(spawned.handle.id)) {
+    void settleStepHandleInProcess(live, spawned.handle, executor);
+  }
+  return spawned;
+}
+
+async function settleStepHandleInProcess(
+  live: LiveHandles,
+  handle: SubprocessHandle,
+  executor: NonNullable<StepSubprocessRequest['_localExecutor']>,
+): Promise<void> {
+  let metadata: SubprocessHandleMetadata;
+  let status: 'completed' | 'failed';
+  try {
+    const result = await executor();
+    status = 'completed';
+    metadata = {
+      result,
+    };
+  } catch (err) {
+    status = 'failed';
+    metadata = {
+      error: serializeError(err),
+    };
+  }
+  // A stopped handle has already settled; its late outcome is dropped.
+  const latest = live.get(handle.id);
+  if (!latest) {
+    return;
+  }
+  live.settle({
+    ...latest,
+    status,
+    updatedAt: nowIso(),
+    metadata: {
+      ...(latest.metadata ?? {}),
+      ...metadata,
+    },
+  });
 }
 
 //#endregion

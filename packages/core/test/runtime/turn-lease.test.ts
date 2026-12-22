@@ -8,9 +8,9 @@ import type { CallModelRequest, ContextData, Item, LLMResponse } from '@noetic-t
 import { isNoeticError, NoeticConfigError, NoeticErrorImpl } from '@noetic-tools/types';
 import { callModel, runCode } from '../../src/builders/step-builders';
 import { AgentHarness } from '../../src/harness/agent-harness';
-import type { StepLedgerEntry } from '../../src/runtime/durable/step-ledger';
+import type { LedgerFence, StepLedgerEntry } from '../../src/runtime/durable/step-ledger';
 import { createStepLedgerStore, StepLedger } from '../../src/runtime/durable/step-ledger';
-import type { LedgerFence, TurnLeaseOptions } from '../../src/runtime/durable/turn-lease';
+import type { TurnLeaseOptions } from '../../src/runtime/durable/turn-lease';
 import { canSwap, TurnLease } from '../../src/runtime/durable/turn-lease';
 import { createInMemoryStorage } from '../../src/runtime/in-memory-storage';
 import { assistantMessage, slowStorage } from '../_helpers';

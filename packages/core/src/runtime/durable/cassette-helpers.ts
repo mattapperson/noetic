@@ -218,6 +218,27 @@ export function createCassetteToolCollector(ctx: Context): CassetteToolCollector
 
 const ROOT_EXEC_TOKEN = '$root';
 
+/** A JSON two-element tuple led by an ID, or undefined when `json` is anything else. */
+function parseIdTuple(json: string):
+  | [
+      string,
+      unknown,
+    ]
+  | undefined {
+  try {
+    const parsed = JSON.parse(json);
+    if (Array.isArray(parsed) && parsed.length === 2 && typeof parsed[0] === 'string') {
+      return [
+        parsed[0],
+        parsed[1],
+      ];
+    }
+  } catch {
+    // Not JSON, so not a tuple.
+  }
+  return undefined;
+}
+
 /**
  * Rewrite `from` to `to` across bare execution IDs, `${from}:...`/`${from}/...` prefixes,
  * `layerKey()`-encoded `context:[key, namespace]` IDs, and JSON `[rootId, dispatchPath]` tuples.
@@ -229,45 +250,26 @@ function rewriteExecIdToken(value: string, from: string, to: string): string {
   if (value.startsWith(`${from}:`) || value.startsWith(`${from}/`)) {
     return `${to}${value.slice(from.length)}`;
   }
-  if (value.startsWith('context:')) {
-    try {
-      const parsed = JSON.parse(value.slice('context:'.length));
-      if (
-        Array.isArray(parsed) &&
-        parsed.length === 2 &&
-        typeof parsed[0] === 'string' &&
-        typeof parsed[1] === 'string'
-      ) {
-        const nextKey = rewriteExecIdToken(parsed[0], from, to);
-        if (nextKey !== parsed[0]) {
-          return `context:${JSON.stringify([
-            nextKey,
-            parsed[1],
-          ])}`;
-        }
-      }
-    } catch {
-      // Non-JSON suffix: leave unchanged.
-    }
+  const prefix = value.startsWith('context:') ? 'context:' : '';
+  if (!prefix && !value.startsWith('[')) {
     return value;
   }
-  if (value.startsWith('[')) {
-    try {
-      const parsed = JSON.parse(value);
-      if (Array.isArray(parsed) && parsed.length === 2 && typeof parsed[0] === 'string') {
-        const nextHead = rewriteExecIdToken(parsed[0], from, to);
-        if (nextHead !== parsed[0]) {
-          return JSON.stringify([
-            nextHead,
-            parsed[1],
-          ]);
-        }
-      }
-    } catch {
-      // Non-JSON bracketed value: leave unchanged.
-    }
+  const tuple = parseIdTuple(value.slice(prefix.length));
+  if (!tuple) {
+    return value;
   }
-  return value;
+  const [head, tail] = tuple;
+  if (prefix && typeof tail !== 'string') {
+    return value;
+  }
+  const nextHead = rewriteExecIdToken(head, from, to);
+  if (nextHead === head) {
+    return value;
+  }
+  return `${prefix}${JSON.stringify([
+    nextHead,
+    tail,
+  ])}`;
 }
 
 /** Normalize a root context's executionId token to `$root` so `harness.run()` layerWrites replay across fresh contexts. */

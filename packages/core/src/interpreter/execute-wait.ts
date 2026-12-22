@@ -19,25 +19,9 @@ import type {
 import { frameworkCast, NoeticErrorImpl } from '@noetic-tools/types';
 import { ContextImpl } from '../runtime/context-impl';
 import {
-  artifactsOf,
-  cassetteCollectorOf,
-  cassettePathOf,
-  cassetteTurnOf,
-  collectCassetteSideChannels,
-  createCassetteToolCollector,
   enterSuppressedCassetteLane,
-  handleCassetteMiss,
-  hasCassetteStateMutated,
-  isCassetteTainted,
   reapplyCassetteSideChannels,
-  snapshotCassetteSideChannels,
 } from '../runtime/durable/cassette-helpers';
-import {
-  canonicalizeValue,
-  fingerprintRequest,
-  persistBlobsInValue,
-  restoreBlobsInValue,
-} from '../runtime/durable/cassette-policy';
 import { isBeneath } from '../runtime/durable/parking';
 import { hashStepInput, REPLAY_KEY_PREFIX } from '../runtime/durable/step-ledger';
 import { startLongTimer } from '../util/long-timer';
@@ -48,6 +32,15 @@ import {
   resolveStepConnection,
   signalOf,
 } from './connection-steps';
+import {
+  keepIfReplayable,
+  openStepCassette,
+  persistOutputBlobs,
+  recordWithSideChannels,
+  restoreOutputBlobs,
+  sideChannelsOf,
+  watchSideChannels,
+} from './step-cassette';
 import { isStepList, stepChildren } from './step-walk';
 import { guardAround } from './wait-around';
 
@@ -227,6 +220,22 @@ async function acceptsEvent<TContext, I>(
   } finally {
     busy?.();
   }
+}
+
+/** The step's output: the event, and what `around` returned when the step has one. */
+function waitOutput<TContext, I>(
+  step: StepWait<TContext, I, unknown>,
+  event: ConnectionEvent,
+  around: unknown,
+): StepWaitOutput {
+  return {
+    event,
+    ...(step.around === undefined
+      ? {}
+      : {
+          around,
+        }),
+  };
 }
 
 /** Consumes the stream until an event the filter accepts arrives, or the stream ends. */
@@ -442,14 +451,7 @@ async function waitOnStream<TContext, I>(opts: {
           accepting = false;
         },
       });
-      return {
-        event: matchedEvent(listen, outcome, runSignal),
-        ...(step.around === undefined
-          ? {}
-          : {
-              around,
-            }),
-      };
+      return waitOutput(step, matchedEvent(listen, outcome, runSignal), around);
     } finally {
       stopWaiting();
     }
@@ -519,6 +521,22 @@ function assertRunning(ctx: Context, signal: AbortSignal): void {
   }
 }
 
+/**
+ * Without an accepted receipt, a live-only wait cannot account for events it missed
+ * during the cut. A durable wait can still use the original cursor.
+ */
+function assertCursorKept<TContext, I>(
+  listen: WaitContext<TContext, I>,
+  prior: PendingEntry | undefined,
+): void {
+  if (
+    prior &&
+    (typeof prior.cursor !== 'string' || prior.durable === false || !replaysFromCursor(listen))
+  ) {
+    throw unknownWait(listen.connection, listen.step.event, prior.key);
+  }
+}
+
 function checkPendingWait<TContext, I>(
   listen: WaitContext<TContext, I>,
   entry: PendingEntry | undefined,
@@ -565,62 +583,27 @@ export async function executeWait<TContext, I, O>(
   const baseCtx = frameworkCast<Context>(ctx);
   const erased = frameworkCast<StepWait<TContext, I, unknown>>(step);
   const target = await evaluateTarget(step.connection, input, ctx, step.id);
-  const turn = cassetteTurnOf(baseCtx);
-  const collector = cassetteCollectorOf(baseCtx);
-  const targetName = target.name;
-  const stepPath = cassettePathOf(baseCtx);
-  const cassettePath = stepPath ? `${stepPath}/wait` : 'wait';
-  const cassetteActive = turn !== undefined && collector === undefined;
-  const canonicalReq = cassetteActive
-    ? canonicalizeValue({
-        connection: targetName,
-        event: step.event,
-        input,
-      })
-    : undefined;
-
-  if (collector && targetName) {
-    collector.connections.add(targetName);
-  }
-  if (cassetteActive) {
-    const lookup = turn.lookup({
-      path: cassettePath,
-      stepId: step.id,
-      kind: 'wait',
-      request: canonicalReq,
-      tainted: isCassetteTainted(baseCtx),
-    });
-    if (lookup.hit) {
-      await restoreBlobsInValue({
-        storage: turn.manager.storage,
-        artifacts: artifactsOf(baseCtx.harness),
-        threadId: turn.threadId,
-        value: lookup.entry.output,
-      });
-      reapplyCassetteSideChannels({
-        ctx: baseCtx,
-        entry: lookup.entry,
-      });
-      return frameworkCast<O>(lookup.entry.output);
-    }
-    handleCassetteMiss({
-      turn,
+  const { cassette, recorded } = openStepCassette({
+    ctx: baseCtx,
+    stepId: step.id,
+    kind: 'wait',
+    segment: 'wait',
+    connections: [
+      target.name,
+    ],
+    request: {
+      connection: target.name,
+      event: step.event,
+      input,
+    },
+  });
+  if (cassette && recorded) {
+    await restoreOutputBlobs(cassette, recorded.output);
+    reapplyCassetteSideChannels({
       ctx: baseCtx,
-      path: cassettePath,
-      stepId: step.id,
-      reason: lookup.reason,
-      expected: lookup.expected,
-      actual: canonicalReq,
-      connections: [
-        targetName,
-      ],
+      entry: recorded,
     });
-  } else if (turn && targetName) {
-    turn.checkStatefulPrefixGuard({
-      path: cassettePath,
-      stepId: step.id,
-      connection: targetName,
-    });
+    return frameworkCast<O>(recorded.output);
   }
 
   const connection = await resolveStepConnection({
@@ -633,7 +616,6 @@ export async function executeWait<TContext, I, O>(
     ledgerKey: options.ledgerKey,
   });
   const runSignal = signalOf(baseCtx);
-  const unknown = (entry: PendingEntry) => unknownWait(connection, step.event, entry.key);
   const listen = {
     step: erased,
     input,
@@ -653,30 +635,17 @@ export async function executeWait<TContext, I, O>(
   if (prior && cached && (await recheck(listen, cached, runSignal))) {
     const around =
       step.around === undefined ? undefined : await runAround(listen, prior, true, executeStep);
-    return frameworkCast<O>({
-      event: matchedEvent(
-        listen,
-        {
-          kind: 'matched',
-          event: cached,
-        },
-        runSignal,
-      ),
-      ...(step.around === undefined
-        ? {}
-        : {
-            around,
-          }),
-    });
+    const event = matchedEvent(
+      listen,
+      {
+        kind: 'matched',
+        event: cached,
+      },
+      runSignal,
+    );
+    return frameworkCast<O>(waitOutput(erased, event, around));
   }
-  // Without an accepted receipt, a live-only wait cannot account for events
-  // it missed during the cut. A durable wait can still use the original cursor.
-  if (
-    prior &&
-    (typeof prior.cursor !== 'string' || prior.durable === false || !replaysFromCursor(listen))
-  ) {
-    throw unknown(prior);
-  }
+  assertCursorKept(listen, prior);
   const listening = new AbortController();
   const stopListening = (): void => listening.abort();
   runSignal.addEventListener('abort', stopListening, {
@@ -687,78 +656,38 @@ export async function executeWait<TContext, I, O>(
     cursor: prior?.cursor ?? null,
     signal: listening.signal,
   });
-  const sideChannelSnapshot = cassetteActive ? snapshotCassetteSideChannels(baseCtx) : undefined;
-  const aroundCollector =
-    cassetteActive && baseCtx instanceof ContextImpl
-      ? createCassetteToolCollector(baseCtx)
-      : undefined;
+  const watch = cassette && watchSideChannels(cassette);
   try {
-    const suppressedListen = aroundCollector
-      ? {
-          ...listen,
-          ctx: enterSuppressedCassetteLane(ctx, aroundCollector),
-          stream,
-        }
-      : {
-          ...listen,
-          stream,
-        };
     const output = await waitOnStream({
-      listen: suppressedListen,
+      listen: {
+        ...listen,
+        ctx: watch ? enterSuppressedCassetteLane(ctx, watch.collector) : ctx,
+        stream,
+      },
       prior,
       rejected: cached,
       executeStep,
       runSignal,
     });
-    if (aroundCollector) {
-      aroundCollector.settled = true;
-    }
-    if (cassetteActive && sideChannelSnapshot) {
-      if (aroundCollector?.nonReplayable || hasCassetteStateMutated(baseCtx, sideChannelSnapshot)) {
-        turn.dropSubtree(cassettePath, true);
-      } else {
-        const blobRes = await persistBlobsInValue({
-          turn,
-          artifacts: artifactsOf(baseCtx.harness),
-          value: output,
-        });
-        if (!blobRes.sensitive) {
-          const sideChannels = collectCassetteSideChannels({
-            ctx: baseCtx,
-            snapshot: sideChannelSnapshot,
-            collector: aroundCollector,
-          });
-          const connSet = new Set<string>([
-            connection.resolved.name,
-            ...(aroundCollector?.connections ?? []),
-          ]);
-          const acpSessions = aroundCollector
-            ? [
-                ...aroundCollector.acpSessions,
-              ].sort()
-            : [];
-          turn.record({
-            path: cassettePath,
-            stepId: step.id,
-            kind: 'wait',
-            request: canonicalReq,
-            requestHash: fingerprintRequest(canonicalReq),
+    if (cassette && watch) {
+      watch.collector.settled = true;
+      if (keepIfReplayable(cassette, watch)) {
+        const { sensitive } = await persistOutputBlobs(cassette, output);
+        if (!sensitive) {
+          recordWithSideChannels(cassette, watch, {
             output,
             connections: [
-              ...connSet,
-            ].sort(),
-            ...(acpSessions.length > 0 && {
-              acpSessions,
-            }),
-            ...sideChannels,
+              connection.resolved.name,
+            ],
+            sideChannels: sideChannelsOf(baseCtx, watch),
           });
         }
       }
     }
     return frameworkCast<O>(output);
   } finally {
-    if (aroundCollector) {
-      aroundCollector.settled = true;
+    if (watch) {
+      watch.collector.settled = true;
     }
     runSignal.removeEventListener('abort', stopListening);
     listening.abort();

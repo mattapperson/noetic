@@ -1,4 +1,9 @@
-import type { ContextObservation, OutputCodec, StandardSchemaV1 } from '@noetic-tools/types';
+import type {
+  ContextCacheStore,
+  ContextObservation,
+  OutputCodec,
+  StandardSchemaV1,
+} from '@noetic-tools/types';
 import {
   createMessage,
   estimateTokens,
@@ -246,6 +251,74 @@ function buildModelRequest<TContext, I, O>(
     };
   }
   return base;
+}
+
+/** Lets an observer of the call see which layer each item of the view came from. */
+function attachObservation(
+  request: CallModelRequest,
+  banded: BandedView,
+  attempt: {
+    observation: ContextObservation;
+    retries: number;
+  },
+): void {
+  request._contextObservation = attempt.observation;
+  request._contextAttempt = attempt.retries;
+  const origins = new Map<
+    Item,
+    {
+      layerIds: string[];
+      placement: 'items' | 'delta';
+    }
+  >();
+  for (const { layerId, items } of banded.servedPerLayer) {
+    for (const item of items) {
+      const previous = origins.get(item);
+      origins.set(item, {
+        layerIds: [
+          ...new Set([
+            ...(previous?.layerIds ?? []),
+            layerId,
+          ]),
+        ],
+        placement: 'items',
+      });
+    }
+  }
+  for (const item of banded.deltaItems) {
+    origins.set(item, {
+      layerIds: banded.deltaLayers ?? [],
+      placement: 'delta',
+    });
+  }
+  request._contextOrigins = origins;
+}
+
+/**
+ * Ask the model's own token report whether the prompt prefix survived. A
+ * clear miss records a re-anchor that the next assembly picks up — pins are
+ * never touched here, so a response steering later rejects cannot leave the
+ * epoch half-rebuilt. Returns false when this response has nothing to judge.
+ */
+function judgeCache(params: {
+  ctx: Context<ContextData>;
+  store: ContextCacheStore;
+  banded: BandedView;
+  response: LLMResponse;
+  systemPromptTokens: number;
+}): boolean {
+  const { ctx, store, banded, response, systemPromptTokens } = params;
+  if (!banded.epoch || (ctx.contextNamespace !== undefined && ctx.aborted)) {
+    return false;
+  }
+  noteCacheOutcome({
+    store,
+    key: lineageKey(contextToExecCtx(ctx)),
+    response,
+    config: resolveCacheConfig(ctx.harness.config.contextCache),
+    expectedTokens: systemPromptTokens + banded.epoch.anchorTokens,
+  });
+  return true;
 }
 
 /**
@@ -550,36 +623,10 @@ async function callOnFreshView<TContext, I, O>(
       spanAttributes,
     });
     if (observation) {
-      request._contextObservation = observation;
-      request._contextAttempt = retries;
-      const origins = new Map<
-        Item,
-        {
-          layerIds: string[];
-          placement: 'items' | 'delta';
-        }
-      >();
-      for (const { layerId, items } of banded.servedPerLayer) {
-        for (const item of items) {
-          const previous = origins.get(item);
-          origins.set(item, {
-            layerIds: [
-              ...new Set([
-                ...(previous?.layerIds ?? []),
-                layerId,
-              ]),
-            ],
-            placement: 'items',
-          });
-        }
-      }
-      for (const item of banded.deltaItems) {
-        origins.set(item, {
-          layerIds: banded.deltaLayers ?? [],
-          placement: 'delta',
-        });
-      }
-      request._contextOrigins = origins;
+      attachObservation(request, banded, {
+        observation,
+        retries,
+      });
     }
     spanAttributes = undefined;
     const discardCompletions = isContextImpl(baseCtx) ? baseCtx.discardCompletions() : undefined;
@@ -594,25 +641,16 @@ async function callOnFreshView<TContext, I, O>(
     // tokens accumulate across all LLM calls).
     trackUsage(baseCtx, response);
 
-    // Ask the model's own token report whether the prompt prefix survived. A
-    // clear miss records a re-anchor that the next assembly picks up — pins are
-    // never touched here, so a response steering later rejects cannot leave the
-    // epoch half-rebuilt.
     // Judged once per assembly, not once per call: a steering retry re-sends
     // the same view, so counting its response again would reach the give-up
     // threshold inside a single turn and blind the lineage for good.
-    if (
-      banded.epoch &&
-      !cacheJudged &&
-      (baseCtx.contextNamespace === undefined || !baseCtx.aborted)
-    ) {
-      cacheJudged = true;
-      noteCacheOutcome({
+    if (!cacheJudged) {
+      cacheJudged = judgeCache({
+        ctx: baseCtx,
         store: cacheStore,
-        key: lineageKey(contextToExecCtx(baseCtx)),
+        banded,
         response,
-        config: resolveCacheConfig(baseCtx.harness.config.contextCache),
-        expectedTokens: systemPromptTokens + banded.epoch.anchorTokens,
+        systemPromptTokens,
       });
     }
 

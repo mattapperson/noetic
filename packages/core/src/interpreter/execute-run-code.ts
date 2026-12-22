@@ -40,6 +40,39 @@ export async function executeRunCode<TContext, I, O>(
   });
 }
 
+/**
+ * Decides whether a retry may follow an attempt that failed with `error`.
+ *
+ * @throws `error`, or the turn-ending error inside it, when none may.
+ */
+function assertRetryable<TContext>(
+  error: unknown,
+  ctx: Context<TContext>,
+  retry: RetryPolicy | undefined,
+): void {
+  // Rethrow cancellation immediately — retrying it would re-run side
+  // effects after abort and bury the 'cancelled' kind under step_failed.
+  if (
+    isNoeticError(error) &&
+    (error.noeticError.kind === 'cancelled' || error.noeticError.kind === 'steering_denied')
+  ) {
+    throw error;
+  }
+  // These end the turn, not the step: a retry could not help, and wrapping
+  // them would hide from the harness why the turn stopped.
+  const ending = runStopIn(error, frameworkCast<Context>(ctx));
+  if (ending) {
+    throw ending;
+  }
+  if (!retry) {
+    return;
+  }
+  const hasNestedRun = ctx instanceof ContextImpl && ctx.hasChildDispatch();
+  if (isNoeticConfigError(error) || hasNestedRun) {
+    throw error;
+  }
+}
+
 /** Retry a failed dispatch without intercepting cancellation or recovery outcomes. */
 export async function retryStep<TContext, O>({
   stepId,
@@ -71,26 +104,7 @@ export async function retryStep<TContext, O>({
     try {
       return await run(attempt);
     } catch (e) {
-      // Rethrow cancellation immediately — retrying it would re-run side
-      // effects after abort and bury the 'cancelled' kind under step_failed.
-      if (
-        isNoeticError(e) &&
-        (e.noeticError.kind === 'cancelled' || e.noeticError.kind === 'steering_denied')
-      ) {
-        throw e;
-      }
-      // These end the turn, not the step: a retry could not help, and wrapping
-      // them would hide from the harness why the turn stopped.
-      const ending = runStopIn(e, frameworkCast<Context>(ctx));
-      if (ending) {
-        throw ending;
-      }
-      if (
-        retry &&
-        (isNoeticConfigError(e) || (ctx instanceof ContextImpl && ctx.hasChildDispatch()))
-      ) {
-        throw e;
-      }
+      assertRetryable(e, ctx, retry);
       // A thrown non-Error keeps the value itself as the wrapper's cause.
       lastError =
         e instanceof Error

@@ -1,4 +1,4 @@
-import type { AcpContentBlock } from './acp';
+import type { ContentBlock } from '@agentclientprotocol/sdk';
 import type { ContextLayer } from './context-layer';
 import type { Item } from './items';
 
@@ -41,7 +41,7 @@ export type ContextRequest =
     }
   | {
       readonly target: 'acp';
-      readonly content: ReadonlyArray<AcpContentBlock>;
+      readonly content: ReadonlyArray<ContentBlock>;
       readonly layerText: Readonly<Record<string, string>>;
     };
 

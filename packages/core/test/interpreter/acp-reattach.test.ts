@@ -80,12 +80,7 @@ function result(text: string): AcpTurnResult {
   };
 }
 
-/**
- * An agent that can be reattached. A first connection's prompt never ends (its
- * host dies); a reattached one collects `collected`, or nothing (`undefined`:
- * no turn was running), and a prompt after that answers `prompted`.
- */
-function keptAgent(opts: {
+interface KeptAgentOptions {
   seen: Seen;
   collected?: string;
   collectedPromptId?: string;
@@ -103,104 +98,144 @@ function keptAgent(opts: {
   /** What its sessions are opened with, and what it would open one with now. */
   fingerprint?: string;
   loadCompleted?: (sessionId: string) => boolean;
-}): AcpAgent {
+}
+
+/** Fail a reattach the way `opts` asks for. */
+function assertReachable(opts: KeptAgentOptions, connect: AcpConnectOptions): void {
+  if (connect.reattach && opts.gone) {
+    throw new AcpConnectError({
+      agentId: 'kept',
+      message: 'the keeper is gone',
+      gone: true,
+    });
+  }
+  if (connect.reattach && opts.broken) {
+    // A connect failure that says nothing about whether the agent still runs.
+    throw new AcpConnectError({
+      agentId: 'kept',
+      message: 'the keeper socket refused this user',
+    });
+  }
+}
+
+/** What a first connection's prompt comes to before its host can commit the step. */
+async function answerFirstHost(
+  opts: KeptAgentOptions,
+  prompt: AcpPromptOptions,
+): Promise<AcpTurnResult> {
+  if (opts.cutGuidance && opts.seen.prompts.length === 2) {
+    throw new AcpConnectError({
+      agentId: 'kept',
+      message: 'runner socket dropped',
+    });
+  }
+  if (opts.first === 'link-lost') {
+    throw new AcpConnectError({
+      agentId: 'kept',
+      message: 'runner socket dropped',
+    });
+  }
+  if (opts.first === 'rpc-error') {
+    throw {
+      code: -32603,
+      message: 'lost result after writing',
+    };
+  }
+  if (opts.first === 'answered') {
+    return result('original answer');
+  }
+  // The host dies mid-turn: the turn ends only when the test lets go.
+  return await new Promise<AcpTurnResult>((resolve) => {
+    prompt.signal?.addEventListener('abort', () =>
+      resolve({
+        stopReason: 'cancelled',
+        items: [],
+        text: '',
+      }),
+    );
+  });
+}
+
+function keptSession({
+  opts,
+  connect,
+  sessionId,
+  reattached,
+}: {
+  opts: KeptAgentOptions;
+  connect: AcpConnectOptions;
+  sessionId: string;
+  reattached: boolean;
+}): AcpSession {
+  return {
+    sessionId,
+    ...(opts.fingerprint === undefined || reattached
+      ? {}
+      : {
+          fingerprint: opts.fingerprint,
+        }),
+    availableCommands: [],
+    async prompt(prompt) {
+      opts.seen.prompts.push(promptText(prompt));
+      await opts.onPrompt?.(connect.host.tools, opts.seen.prompts.length);
+      if (!reattached) {
+        return await answerFirstHost(opts, prompt);
+      }
+      return result('prompted');
+    },
+    ...(reattached
+      ? {
+          async resumeTurn({ promptId }) {
+            const text = opts.collected;
+            if (text === undefined) {
+              return undefined;
+            }
+            await opts.onCollect?.(connect.host.tools, promptId);
+            for (const part of text.split(' ')) {
+              connect.host.onSessionUpdate({
+                sessionId,
+                update: {
+                  sessionUpdate: 'agent_message_chunk',
+                  content: {
+                    type: 'text',
+                    text: part,
+                  },
+                },
+              });
+            }
+            return {
+              ...result(text),
+              promptId: opts.collectedPromptId ?? promptId,
+            };
+          },
+        }
+      : {}),
+    async cancel() {},
+    async setMode() {},
+    async setModel() {},
+  };
+}
+
+/**
+ * An agent that can be reattached. A first connection's prompt never ends (its
+ * host dies); a reattached one collects `collected`, or nothing (`undefined`:
+ * no turn was running), and a prompt after that answers `prompted`.
+ */
+function keptAgent(opts: KeptAgentOptions): AcpAgent {
   return {
     specificationVersion: 'acp-v1',
     agentId: 'kept',
     async connect(connect): Promise<AcpAgentConnection> {
       opts.seen.connects.push(connect);
       await opts.onConnect?.(connect.host.tools);
-      if (connect.reattach && opts.gone) {
-        throw new AcpConnectError({
-          agentId: 'kept',
-          message: 'the keeper is gone',
-          gone: true,
+      assertReachable(opts, connect);
+      const session = (sessionId: string, reattached: boolean): AcpSession =>
+        keptSession({
+          opts,
+          connect,
+          sessionId,
+          reattached,
         });
-      }
-      if (connect.reattach && opts.broken) {
-        // A connect failure that says nothing about whether the agent still runs.
-        throw new AcpConnectError({
-          agentId: 'kept',
-          message: 'the keeper socket refused this user',
-        });
-      }
-      const session = (sessionId: string, reattached: boolean): AcpSession => ({
-        sessionId,
-        ...(opts.fingerprint === undefined || reattached
-          ? {}
-          : {
-              fingerprint: opts.fingerprint,
-            }),
-        availableCommands: [],
-        async prompt(prompt) {
-          opts.seen.prompts.push(promptText(prompt));
-          await opts.onPrompt?.(connect.host.tools, opts.seen.prompts.length);
-          if (!reattached) {
-            if (opts.cutGuidance && opts.seen.prompts.length === 2) {
-              throw new AcpConnectError({
-                agentId: 'kept',
-                message: 'runner socket dropped',
-              });
-            }
-            if (opts.first === 'link-lost') {
-              throw new AcpConnectError({
-                agentId: 'kept',
-                message: 'runner socket dropped',
-              });
-            }
-            if (opts.first === 'rpc-error') {
-              throw {
-                code: -32603,
-                message: 'lost result after writing',
-              };
-            }
-            if (opts.first === 'answered') {
-              return result('original answer');
-            }
-            // The host dies mid-turn: the turn ends only when the test lets go.
-            return await new Promise<AcpTurnResult>((resolve) => {
-              prompt.signal?.addEventListener('abort', () =>
-                resolve({
-                  stopReason: 'cancelled',
-                  items: [],
-                  text: '',
-                }),
-              );
-            });
-          }
-          return result('prompted');
-        },
-        ...(reattached
-          ? {
-              async resumeTurn({ promptId }) {
-                const text = opts.collected;
-                if (text === undefined) {
-                  return undefined;
-                }
-                await opts.onCollect?.(connect.host.tools, promptId);
-                for (const part of text.split(' ')) {
-                  connect.host.onSessionUpdate({
-                    sessionId,
-                    update: {
-                      sessionUpdate: 'agent_message_chunk',
-                      content: {
-                        type: 'text',
-                        text: part,
-                      },
-                    },
-                  });
-                }
-                return {
-                  ...result(text),
-                  promptId: opts.collectedPromptId ?? promptId,
-                };
-              },
-            }
-          : {}),
-        async cancel() {},
-        async setMode() {},
-        async setModel() {},
-      });
       return {
         agentCapabilities: {},
         authMethods: [],

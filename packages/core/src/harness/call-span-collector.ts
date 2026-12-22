@@ -1,6 +1,6 @@
 import type { AgentHarnessContract, RoundUsage, Span, TraceExporter } from '@noetic-tools/types';
 import { GenAI, NoeticAttr, ToolAttr } from '../observability/genai-attributes';
-import type { ApprovalOutcome } from '../runtime/tool-approval';
+import type { ApprovalOutcome } from '../runtime/tool-call-result';
 import { exportSpans } from './deps/context';
 
 //#region Call span collector

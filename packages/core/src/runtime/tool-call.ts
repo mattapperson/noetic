@@ -9,13 +9,13 @@ import type {
   AgentHarnessContract,
   AgentScope,
   Context,
-  HeldCall,
   Item,
   ItemSchemaRegistry,
   StandardSchemaV1,
   SteeringDecision,
   Tool,
   ToolCallProgress,
+  ToolExecutionContext,
   ToolHold,
 } from '@noetic-tools/types';
 import {
@@ -30,11 +30,13 @@ import {
 } from '@noetic-tools/types';
 import { z } from 'zod';
 import { findTool } from '../util/tool-name';
+import type { CassetteSideChannelSnapshot } from './durable/cassette-helpers';
 import {
   cassetteCollectorOf,
   cassetteTurnOf,
   snapshotCassetteSideChannels,
 } from './durable/cassette-helpers';
+import type { CassetteToolOutcome } from './durable/cassette-tool';
 import {
   recordOrReplayResumedResultHold,
   resolveToolCassettePath,
@@ -48,11 +50,14 @@ import {
   heldScopeOf,
   isOverdue,
   mayWriteHolds,
+  settledBy,
   toHeldCall,
 } from './held-calls';
-import type { ApprovalOutcome, ToolApproval } from './tool-approval';
+import type { ToolApproval } from './tool-approval';
 import { askApproval } from './tool-approval';
+import type { ApprovalOutcome, ToolCallResult } from './tool-call-result';
 import { buildToolExecutionContext } from './tool-context';
+import type { EmitToolUiParams } from './tool-ui';
 import { emitToolUi } from './tool-ui';
 
 //#region Wire names and schemas
@@ -178,31 +183,6 @@ function isAsyncGenerator(value: unknown): value is AsyncGenerator<unknown, unkn
   return Symbol.asyncIterator in value;
 }
 
-/** @internal What one model-requested tool call produced. */
-export interface ToolCallResult {
-  output: string;
-  result?: unknown;
-  error?: boolean;
-  /** Set when the tool declares `needsApproval` and the call reached the approver. */
-  approval?: ApprovalOutcome;
-  /**
-   * Set when the call is held for a person (spec 08 § Held tool calls): it has no
-   * result yet, and `output` is empty.
-   */
-  held?: HeldCall;
-  /** The call was held and is now settled: its record can be dropped. */
-  settled?: boolean;
-  /** The tool's body ran (and its UI showed the call), whether it returned or threw. */
-  ran?: boolean;
-  /** The id of the result item this call appended, kept so a replay appends the same. */
-  itemId?: string;
-  /**
-   * A `durable` tool ran under an intent record. The caller drops it once the
-   * result is on record; until then a resumed run treats the call as started.
-   */
-  armed?: boolean;
-}
-
 /**
  * @internal Execute a single tool call. Gates run in order: the
  * `beforeToolCall` layers, input validation, then — for a tool that declares
@@ -244,19 +224,11 @@ export async function executeToolCall(params: ExecuteToolCallParams): Promise<To
   }
   const parsedArgs = validated.value;
 
-  // A record for other arguments is for another call: this one starts over.
-  const held = prior?.argsHash === heldArgsHash(matchedTool.name, parsedArgs) ? prior : undefined;
-  const wasHeld = held !== undefined;
-  // A person may answer an unknown outcome with "run it again".
-  const rerun = held?.reason === 'outcome' && held.resolution?.action === SteeringAction.Allow;
-  if (held && held.reason !== 'approval' && !rerun) {
-    const turn = cassetteTurnOf(params.context);
-    const cassetteActive = turn !== undefined && !cassetteCollectorOf(params.context);
-    const sideChannelSnapshot = cassetteActive
-      ? snapshotCassetteSideChannels(params.context)
-      : undefined;
-    const resumed = await resumeHeldCall(params, matchedTool, held);
-    if (!resumed.held && cassetteActive && sideChannelSnapshot) {
+  const { held, rerun, onHold } = priorAttempt(prior, heldArgsHash(matchedTool.name, parsedArgs));
+  if (onHold) {
+    const sideChannelSnapshot = cassetteSnapshotOf(params.context);
+    const resumed = await resumeHeldCall(params, matchedTool, onHold);
+    if (!resumed.held && sideChannelSnapshot) {
       await recordOrReplayResumedResultHold({
         ctx: params.context,
         harness: params.harness,
@@ -265,9 +237,8 @@ export async function executeToolCall(params: ExecuteToolCallParams): Promise<To
         cassetteRound: params.cassetteRound,
         cassetteOrdinal: params.cassetteOrdinal,
         sideChannelSnapshot,
-        holdRequest: held.request,
-        holdSource:
-          held.resolution === undefined && held.dueAt !== undefined ? 'deadline' : 'decision',
+        holdRequest: onHold.request,
+        holdSource: settledBy(onHold),
         value: resumed.error ? resumed.output : resumed.result,
         isError: resumed.error,
         settled: resumed.settled && !resumed.ran,
@@ -276,6 +247,7 @@ export async function executeToolCall(params: ExecuteToolCallParams): Promise<To
     return resumed;
   }
 
+  const wasHeld = held !== undefined;
   const approval = await approveCall(params, {
     tool: matchedTool,
     args: parsedArgs,
@@ -309,6 +281,37 @@ export async function executeToolCall(params: ExecuteToolCallParams): Promise<To
     settled: wasHeld && !rerun && executed.held === undefined,
     armed,
   };
+}
+
+/** What an earlier attempt at a call left for this one. */
+interface PriorAttempt {
+  /** The call's own held record. */
+  held?: HeldRecord;
+  /** A person answered an unknown outcome with "run it again". */
+  rerun: boolean;
+  /** `held` again, when it settles the call or leaves it waiting, so the tool must not run. */
+  onHold?: HeldRecord;
+}
+
+function priorAttempt(prior: HeldRecord | undefined, argsHash: string): PriorAttempt {
+  // A record for other arguments is for another call: this one starts over.
+  if (prior?.argsHash !== argsHash) {
+    return {
+      rerun: false,
+    };
+  }
+  const rerun = prior.reason === 'outcome' && prior.resolution?.action === SteeringAction.Allow;
+  return {
+    held: prior,
+    rerun,
+    onHold: prior.reason !== 'approval' && !rerun ? prior : undefined,
+  };
+}
+
+/** The context as it stands, for the turn's cassette; undefined when none is recording here. */
+function cassetteSnapshotOf(ctx: Context): CassetteSideChannelSnapshot | undefined {
+  const active = cassetteTurnOf(ctx) !== undefined && !cassetteCollectorOf(ctx);
+  return active ? snapshotCassetteSideChannels(ctx) : undefined;
 }
 
 async function checkToolLayers(
@@ -558,54 +561,63 @@ function refusedResult(decision: SteeringDecision): ToolCallResult {
   };
 }
 
+/** One run of a tool's body, and what it left behind besides its output. */
+interface ToolRun {
+  readonly params: ExecuteToolCallParams;
+  readonly tool: Tool;
+  readonly args: unknown;
+  /** Where the call's held record goes: the id that survives a resume. */
+  readonly holdId: string | undefined;
+  heldResult?: ToolCallResult;
+  error?: unknown;
+  cannotBeHeld?: boolean;
+}
+
+/** What the cassette boundary is told a tool's body did. */
+interface ToolBodyOutcome {
+  output: unknown;
+  isError?: boolean;
+  held?: boolean;
+  cannotBeHeld?: boolean;
+}
+
 async function runMatchedTool(
   params: ExecuteToolCallParams,
-  matchedTool: Tool,
-  parsedArgs: unknown,
+  tool: Tool,
+  args: unknown,
 ): Promise<ToolCallResult> {
-  const callId = params.callId;
-  // Where the call's held record goes: the id that survives a resume.
   const holdId = recordIdOf(params);
-  const uiBase =
-    callId !== undefined
-      ? {
-          ctx: params.context,
-          tool: matchedTool,
-          callId,
-          args: parsedArgs,
-        }
-      : undefined;
-  if (uiBase) {
-    emitToolUi({
-      ...uiBase,
-      phase: 'call',
-    });
-  }
+  const run: ToolRun = {
+    params,
+    tool,
+    args,
+    holdId,
+  };
+  showToolUi(run, {
+    phase: 'call',
+  });
 
   const { cassettePath, stepId } = resolveToolCassettePath({
     ctx: params.context,
-    toolName: matchedTool.name,
+    toolName: tool.name,
     cassetteRound: params.cassetteRound,
     cassetteOrdinal: params.cassetteOrdinal,
   });
 
-  let heldResult: ToolCallResult | undefined;
-  let liveError: unknown;
-  let cannotBeHeld = false;
   const outcome = await runToolWithCassette({
     ctx: params.context,
     harness: params.harness,
-    tool: matchedTool,
-    parsedArgs,
+    tool,
+    parsedArgs: args,
     cassettePath,
     stepId,
     reRaiseResultHold:
       holdId !== undefined
         ? async (request, opts) => {
-            heldResult = await holdCall(params, {
+            run.heldResult = await holdCall(params, {
               callId: holdId,
-              tool: matchedTool,
-              args: parsedArgs,
+              tool,
+              args,
               reason: 'result',
               due: opts?.overdue
                 ? {
@@ -616,134 +628,162 @@ async function runMatchedTool(
             });
           }
         : undefined,
-    runLive: async (viewCtx, facadeHarness) => {
-      const toolCtx = buildToolExecutionContext(viewCtx, facadeHarness, {
-        callId: params.callId,
-        recordId: holdId,
-        keyScope: params.keyScope,
-      });
-      try {
-        const executionResult = matchedTool.execute(parsedArgs, toolCtx);
-        let result: unknown;
-        if (isAsyncGenerator(executionResult)) {
-          const events: unknown[] = [];
-          for (;;) {
-            const next = await executionResult.next();
-            if (next.done) {
-              result = next.value;
-              break;
-            }
-            events.push(next.value);
-            params.onProgress?.({
-              event: next.value,
-              ...presentToolProgress(matchedTool, events),
-            });
-            if (uiBase) {
-              emitToolUi({
-                ...uiBase,
-                phase: 'progress',
-                events,
-              });
-            }
-          }
-        } else {
-          result = await executionResult;
-        }
-        if (isToolHold(result)) {
-          if (holdId === undefined) {
-            cannotBeHeld = true;
-            return {
-              output: `Error: '${matchedTool.name}' cannot be held: the call has no id`,
-              isError: true,
-              cannotBeHeld: true,
-            };
-          }
-          heldResult = await holdCall(params, {
-            callId: holdId,
-            tool: matchedTool,
-            args: parsedArgs,
-            reason: 'result',
-            due: {
-              dueAt: result.dueAt,
-              onDue: result.onDue,
-            },
-            request: result.request,
-          });
-          return {
-            output: undefined,
-            held: true,
-          };
-        }
-        return {
-          output: result,
-        };
-      } catch (e) {
-        if (isNoeticError(e) && e.noeticError.kind === 'replay_diverged') {
-          throw e;
-        }
-        if (e instanceof HoldSignal && holdId !== undefined) {
-          heldResult = await holdCall(params, {
-            callId: holdId,
-            tool: matchedTool,
-            args: parsedArgs,
-            reason: 'approval',
-            due: e.due,
-          });
-          return {
-            output: undefined,
-            held: true,
-          };
-        }
-        liveError = e;
-        return {
-          output: `Error: ${e instanceof Error ? e.message : String(e)}`,
-          isError: true,
-        };
-      }
-    },
+    runLive: (viewCtx, facadeHarness) =>
+      runToolBody(
+        run,
+        buildToolExecutionContext(viewCtx, facadeHarness, {
+          callId: params.callId,
+          recordId: holdId,
+          keyScope: params.keyScope,
+        }),
+      ),
   });
 
-  if (outcome.held && heldResult) {
-    return heldResult;
+  if (outcome.held && run.heldResult) {
+    return run.heldResult;
   }
   if (outcome.isError) {
-    const errText = typeof outcome.output === 'string' ? outcome.output : String(outcome.output);
-    if (cannotBeHeld || outcome.cannotBeHeld) {
-      return {
-        output: errText,
-        error: true,
-      };
-    }
-    if (outcome.settled) {
-      return {
-        output: errText,
-        error: true,
-        settled: true,
-      };
-    }
-    if (uiBase) {
-      emitToolUi({
-        ...uiBase,
-        phase: 'error',
-        error: liveError ?? new Error(errText.replace(/^Error:\s*/, '')),
-      });
-    }
-    return {
-      output: errText,
-      error: true,
-      ran: true,
-    };
+    return failedResult(run, outcome);
   }
-  if (uiBase) {
-    emitToolUi({
-      ...uiBase,
-      phase: 'result',
-      output: outcome.output,
-    });
-  }
+  showToolUi(run, {
+    phase: 'result',
+    output: outcome.output,
+  });
   return {
     output: toolOutputText(outcome.output),
     result: outcome.output,
+    ran: true,
+  };
+}
+
+/** Run the tool's own code. A thrown error is an outcome; a hold leaves its record on `run`. */
+async function runToolBody(run: ToolRun, toolCtx: ToolExecutionContext): Promise<ToolBodyOutcome> {
+  const { params, tool, args, holdId } = run;
+  try {
+    const executionResult = tool.execute(args, toolCtx);
+    let result: unknown;
+    if (isAsyncGenerator(executionResult)) {
+      const events: unknown[] = [];
+      for (;;) {
+        const next = await executionResult.next();
+        if (next.done) {
+          result = next.value;
+          break;
+        }
+        events.push(next.value);
+        reportProgress(run, events);
+      }
+    } else {
+      result = await executionResult;
+    }
+    if (!isToolHold(result)) {
+      return {
+        output: result,
+      };
+    }
+    if (holdId === undefined) {
+      run.cannotBeHeld = true;
+      return {
+        output: `Error: '${tool.name}' cannot be held: the call has no id`,
+        isError: true,
+        cannotBeHeld: true,
+      };
+    }
+    run.heldResult = await holdCall(params, {
+      callId: holdId,
+      tool,
+      args,
+      reason: 'result',
+      due: {
+        dueAt: result.dueAt,
+        onDue: result.onDue,
+      },
+      request: result.request,
+    });
+    return {
+      output: undefined,
+      held: true,
+    };
+  } catch (e) {
+    if (isNoeticError(e) && e.noeticError.kind === 'replay_diverged') {
+      throw e;
+    }
+    if (e instanceof HoldSignal && holdId !== undefined) {
+      run.heldResult = await holdCall(params, {
+        callId: holdId,
+        tool,
+        args,
+        reason: 'approval',
+        due: e.due,
+      });
+      return {
+        output: undefined,
+        held: true,
+      };
+    }
+    run.error = e;
+    return {
+      output: `Error: ${e instanceof Error ? e.message : String(e)}`,
+      isError: true,
+    };
+  }
+}
+
+/** Report the newest of the events a generator tool has yielded. */
+function reportProgress(run: ToolRun, events: unknown[]): void {
+  run.params.onProgress?.({
+    event: events.at(-1),
+    ...presentToolProgress(run.tool, events),
+  });
+  showToolUi(run, {
+    phase: 'progress',
+    events,
+  });
+}
+
+/** Render one phase of the tool's UI. A call with no id has no region to render in. */
+function showToolUi(
+  { params, tool, args }: ToolRun,
+  at: Pick<EmitToolUiParams, 'phase' | 'events' | 'output' | 'error'>,
+): void {
+  if (params.callId === undefined) {
+    return;
+  }
+  emitToolUi({
+    ctx: params.context,
+    tool,
+    callId: params.callId,
+    args,
+    ...at,
+  });
+}
+
+/** The result of a run whose outcome is an error, live or replayed. */
+function failedResult(
+  run: ToolRun,
+  outcome: Pick<CassetteToolOutcome, 'output' | 'cannotBeHeld' | 'settled'>,
+): ToolCallResult {
+  const errText = typeof outcome.output === 'string' ? outcome.output : String(outcome.output);
+  if (run.cannotBeHeld || outcome.cannotBeHeld) {
+    return {
+      output: errText,
+      error: true,
+    };
+  }
+  if (outcome.settled) {
+    return {
+      output: errText,
+      error: true,
+      settled: true,
+    };
+  }
+  showToolUi(run, {
+    phase: 'error',
+    error: run.error ?? new Error(errText.replace(/^Error:\s*/, '')),
+  });
+  return {
+    output: errText,
+    error: true,
     ran: true,
   };
 }

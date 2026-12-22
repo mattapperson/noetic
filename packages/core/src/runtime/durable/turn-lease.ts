@@ -18,6 +18,7 @@ import { NoeticErrorImpl } from '@noetic-tools/types';
 import { Panic, Result } from 'better-result';
 import { z } from 'zod';
 import { SessionRecordSchema, sessionKey } from './session-store';
+import type { LedgerFence } from './step-ledger';
 
 //#region Types
 
@@ -57,37 +58,6 @@ export interface TurnLeaseOptions {
   /** How long `take` waits for a lease another harness holds to run out. */
   readonly waitMs: number;
   readonly now: () => number;
-}
-
-/**
- * @internal
- * What the step ledger needs from a lease: the term to tag entries with, and a
- * way to stop the turn when a write proves another harness took over.
- */
-export interface LedgerFence {
-  readonly term: number;
-  /** The holder's name in the lease, stamped on what it records. */
-  readonly holder?: string;
-  /** Throws `lease_lost` once the lease is lost or has run past `heldUntil`. */
-  assert(): void;
-  /**
-   * `assert`, after reading the lease back from storage. A holder whose clock runs
-   * slow can believe it still holds a lease another harness has taken; the stored
-   * term settles it. Costs one read, so it guards what must not be repeated.
-   */
-  verify(): Promise<void>;
-  /** Test the current stored lease inside the storage owner. */
-  owns?(
-    stored: unknown,
-    caller: {
-      executionId: string;
-      path: readonly string[];
-    },
-  ): boolean;
-  writeGuard?(executionId?: string, allowCancelled?: boolean): StorageGuard | undefined;
-  cancel?(path?: readonly string[]): Promise<void> | undefined;
-  /** Marks the lease lost and returns the error to throw. */
-  lose(reason: string): NoeticErrorImpl;
 }
 
 //#endregion

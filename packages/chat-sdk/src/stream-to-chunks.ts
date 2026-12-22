@@ -1,4 +1,4 @@
-import type { FrameworkStreamEvent, StreamEvent } from '@noetic-tools/types';
+import type { FrameworkStreamEvent, SdkStreamEvent, StreamEvent } from '@noetic-tools/types';
 import { parseDataUrl } from '@noetic-tools/types';
 import type { ChatStreamChunk } from './chat-types';
 
@@ -50,6 +50,18 @@ type TurnClaim =
       kind: 'none';
     };
 
+/** The turn being translated, and what its reply has shown so far. */
+interface FollowedTurn {
+  /** null after an `inbox_injected` claim: end at the NEXT turn boundary, whatever its id. */
+  id: string | null;
+  /** The turn parked: it goes on, under a new turn id, when it is woken. */
+  parked: boolean;
+  emittedText: boolean;
+  pendingSeparator: boolean;
+  /** Tool calls started but not yet completed — flushed at the turn boundary. */
+  readonly openCalls: Map<string, string>;
+}
+
 /**
  * Translate a harness event stream into Chat SDK stream chunks: text deltas
  * pass through as strings, tool calls become `task_update` cards, and the
@@ -63,112 +75,155 @@ export async function* streamToChatChunks(
   const separator = options.separator ?? '\n\n';
   const taskTitle = options.taskTitle ?? ((toolName: string) => toolName);
   const abortNotice = options.abortNotice ?? (() => '_(turn aborted)_');
-  let claimed = false;
-  /** null after an `inbox_injected` claim: end at the NEXT turn boundary, whatever its id. */
-  let turnId: string | null = null;
-  let emittedText = false;
-  let pendingSeparator = false;
-  /** Tool calls started but not yet completed — flushed at the turn boundary. */
-  const openCalls = new Map<string, string>();
-
-  /** The turn parked: it goes on, under a new turn id, when it is woken. */
-  let parked = false;
+  /** The turn answering the message, once an event claims it. */
+  let turn: FollowedTurn | undefined;
 
   for await (const event of events) {
     // A nested agent's output is not the reply (spec 08 § Nested agents).
     if (event.scope) {
       continue;
     }
-    if (!claimed) {
+    if (!turn) {
       const claim = matchClaim(event, options.messageId);
-      if (claim.kind === 'foreign' || claim.kind === 'dropped') {
-        return;
-      }
-      if (claim.kind === 'replayed') {
-        if (claim.text) {
-          yield claim.text;
-        }
-        return;
+      if (claim.kind === 'none') {
+        continue;
       }
       if (claim.kind === 'ours') {
-        claimed = true;
-        turnId = claim.turnId;
-      }
-      continue;
-    }
-
-    if (parked) {
-      // Only the woken turn is ours; another turn's events in between are not.
-      const woken = wokenTurnId(event, options.messageId);
-      if (woken === undefined) {
+        turn = followTurn(claim.turnId);
         continue;
       }
-      parked = false;
-      turnId = woken;
-      continue;
-    }
-    if (hasEventName(event, 'turn_parked') && matchesTurn(event, turnId)) {
-      parked = true;
-      continue;
-    }
-
-    if (event.source === 'sdk') {
-      if (event.type === 'response.output_text.delta' && typeof event.data.delta === 'string') {
-        if (pendingSeparator) {
-          pendingSeparator = false;
-          yield separator;
-        }
-        emittedText = true;
-        yield event.data.delta;
-        continue;
+      if (claim.kind === 'replayed' && claim.text) {
+        yield claim.text;
       }
-      // A later assistant message in the same turn (e.g. after a tool round)
-      // would otherwise concatenate onto the previous one without a break.
-      if (event.type === 'response.output_item.added' && isMessageItem(event.data.item)) {
-        pendingSeparator = emittedText;
-      }
-      // An image an agent answered with: a chat message names it, as it did
-      // before images were their own items.
-      const image =
-        event.type === 'response.output_item.done' ? imageMediaType(event.data.item) : undefined;
-      if (image !== undefined) {
-        // Its own line, after any text before it.
-        yield emittedText ? `\n\n[image: ${image}]` : `[image: ${image}]`;
-        emittedText = true;
-      }
-      continue;
-    }
-
-    if (hasEventName(event, 'tool_call_started')) {
-      const call = readToolCall(event);
-      if (call) {
-        openCalls.set(call.callId, call.name);
-        yield taskUpdate(call, taskTitle, 'in_progress');
-      }
-      continue;
-    }
-    if (hasEventName(event, 'tool_call_completed')) {
-      const call = readToolCall(event);
-      if (call) {
-        openCalls.delete(call.callId);
-        yield taskUpdate(call, taskTitle, event.data.error === true ? 'error' : 'complete');
-      }
-      continue;
-    }
-    if (hasEventName(event, 'turn_completed') && matchesTurn(event, turnId)) {
-      yield* flushOpenCalls(openCalls, taskTitle, 'complete');
       return;
     }
-    if (hasEventName(event, 'turn_aborted') && matchesTurn(event, turnId)) {
-      yield* flushOpenCalls(openCalls, taskTitle, 'error');
+    if (followParking(turn, event, options.messageId)) {
+      continue;
+    }
+    const chunks =
+      event.source === 'sdk'
+        ? modelChunks(event, turn, separator)
+        : toolCallChunks(event, turn, taskTitle);
+    for (const chunk of chunks) {
+      yield chunk;
+    }
+    const ending = turnEnding(event, turn.id);
+    if (!ending) {
+      continue;
+    }
+    yield* flushOpenCalls(turn.openCalls, taskTitle, ending);
+    if (ending === 'error') {
       const reason = typeof event.data.reason === 'string' ? event.data.reason : 'aborted';
       const notice = abortNotice(reason);
       if (notice) {
-        yield `${emittedText ? separator : ''}${notice}`;
+        yield `${turn.emittedText ? separator : ''}${notice}`;
       }
-      return;
     }
+    return;
   }
+}
+
+function followTurn(id: string | null): FollowedTurn {
+  return {
+    id,
+    parked: false,
+    emittedText: false,
+    pendingSeparator: false,
+    openCalls: new Map(),
+  };
+}
+
+/**
+ * Keeps up with a turn that parks and is woken. True when `event` has no more
+ * to say: it parked or woke the turn, or it came while the turn was parked.
+ */
+function followParking(turn: FollowedTurn, event: StreamEvent, messageId: string): boolean {
+  if (turn.parked) {
+    // Only the woken turn is ours; another turn's events in between are not.
+    const woken = wokenTurnId(event, messageId);
+    if (woken !== undefined) {
+      turn.parked = false;
+      turn.id = woken;
+    }
+    return true;
+  }
+  if (hasEventName(event, 'turn_parked') && matchesTurn(event, turn.id)) {
+    turn.parked = true;
+    return true;
+  }
+  return false;
+}
+
+/** The text a model's event adds to the reply. */
+function modelChunks(event: SdkStreamEvent, turn: FollowedTurn, separator: string): string[] {
+  if (event.type === 'response.output_text.delta' && typeof event.data.delta === 'string') {
+    const chunks = turn.pendingSeparator
+      ? [
+          separator,
+          event.data.delta,
+        ]
+      : [
+          event.data.delta,
+        ];
+    turn.pendingSeparator = false;
+    turn.emittedText = true;
+    return chunks;
+  }
+  // A later assistant message in the same turn (e.g. after a tool round)
+  // would otherwise concatenate onto the previous one without a break.
+  if (event.type === 'response.output_item.added' && isMessageItem(event.data.item)) {
+    turn.pendingSeparator = turn.emittedText;
+  }
+  // An image an agent answered with: a chat message names it, as it did
+  // before images were their own items.
+  const image =
+    event.type === 'response.output_item.done' ? imageMediaType(event.data.item) : undefined;
+  if (image === undefined) {
+    return [];
+  }
+  // Its own line, after any text before it.
+  const chunk = turn.emittedText ? `\n\n[image: ${image}]` : `[image: ${image}]`;
+  turn.emittedText = true;
+  return [
+    chunk,
+  ];
+}
+
+/** The task card a tool call's start or end posts. */
+function toolCallChunks(
+  event: FrameworkStreamEvent,
+  turn: FollowedTurn,
+  taskTitle: (toolName: string, callId: string) => string,
+): ChatStreamChunk[] {
+  const started = hasEventName(event, 'tool_call_started');
+  if (!started && !hasEventName(event, 'tool_call_completed')) {
+    return [];
+  }
+  const call = readToolCall(event);
+  if (!call) {
+    return [];
+  }
+  if (started) {
+    turn.openCalls.set(call.callId, call.name);
+    return [
+      taskUpdate(call, taskTitle, 'in_progress'),
+    ];
+  }
+  turn.openCalls.delete(call.callId);
+  return [
+    taskUpdate(call, taskTitle, event.data.error === true ? 'error' : 'complete'),
+  ];
+}
+
+/** How `event` ends the turn, as the status its open tool calls take; undefined when it does not. */
+function turnEnding(event: StreamEvent, turnId: string | null): 'complete' | 'error' | undefined {
+  if (!matchesTurn(event, turnId)) {
+    return undefined;
+  }
+  if (hasEventName(event, 'turn_completed')) {
+    return 'complete';
+  }
+  return hasEventName(event, 'turn_aborted') ? 'error' : undefined;
 }
 
 /** The id of the turn `event` starts, when it is the woken turn of `messageId`. */

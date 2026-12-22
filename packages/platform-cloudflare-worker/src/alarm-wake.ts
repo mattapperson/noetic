@@ -112,6 +112,31 @@ export interface DurableObjectStateLike {
 
 //#endregion
 
+//#region Helpers
+
+/** The earliest time any part wants, or undefined when none wants one. */
+function earliestOf(wants: ReadonlyMap<string, number>): number | undefined {
+  let first: number | undefined;
+  for (const at of wants.values()) {
+    first = first === undefined ? at : Math.min(first, at);
+  }
+  return first;
+}
+
+/** Forgets every time that has come by `at`; returns the names of the parts that wanted one. */
+function dropDue(wants: Map<string, number>, at: number): string[] {
+  const dropped: string[] = [];
+  for (const [name, wanted] of wants) {
+    if (wanted <= at) {
+      dropped.push(name);
+      wants.delete(name);
+    }
+  }
+  return dropped;
+}
+
+//#endregion
+
 //#region Public API
 
 /**
@@ -258,14 +283,6 @@ export function sharedAlarm(
   /** Storage updates, one at a time: each reads the alarm and then sets it. */
   let updating: Promise<void> = Promise.resolve();
 
-  function earliest(): number | undefined {
-    let first: number | undefined;
-    for (const at of wants.values()) {
-      first = first === undefined ? at : Math.min(first, at);
-    }
-    return first;
-  }
-
   function inTurn(update: () => Promise<void>): Promise<void> {
     const next = updating.then(update);
     updating = next.catch(() => undefined);
@@ -276,7 +293,7 @@ export function sharedAlarm(
   async function bringForward(): Promise<void> {
     const current = await storage.getAlarm();
     // Read after the await: a part may have asked meanwhile.
-    const first = earliest();
+    const first = earliestOf(wants);
     if (first === undefined) {
       return;
     }
@@ -287,7 +304,7 @@ export function sharedAlarm(
 
   /** After the handler: every part has said its time, so the earliest is the alarm. */
   async function settle(preserveOnEmpty: boolean): Promise<void> {
-    const first = earliest();
+    const first = earliestOf(wants);
     if (first === undefined) {
       // After an isolate restart `wants` starts empty; if the handler threw
       // before any part spoke, leave the stored alarm alone for runtime retry.
@@ -313,16 +330,9 @@ export function sharedAlarm(
       }
       await inTurn(bringForward);
     },
-    wantedAt: earliest,
+    wantedAt: () => earliestOf(wants),
     async alarm(handler): Promise<void> {
-      const at = now();
-      const dropped: string[] = [];
-      for (const [name, wanted] of wants) {
-        if (wanted <= at) {
-          dropped.push(name);
-          wants.delete(name);
-        }
-      }
+      const dropped = dropDue(wants, now());
       const spoke = new Set<string>();
       spokeDuringHandler = spoke;
       let failure:
@@ -340,10 +350,8 @@ export function sharedAlarm(
       spokeDuringHandler = undefined;
       if (failure) {
         const retryAt = now() + RETRY_MS;
-        for (const name of dropped) {
-          if (!spoke.has(name)) {
-            wants.set(name, retryAt);
-          }
+        for (const name of dropped.filter((part) => !spoke.has(part))) {
+          wants.set(name, retryAt);
         }
       }
       try {

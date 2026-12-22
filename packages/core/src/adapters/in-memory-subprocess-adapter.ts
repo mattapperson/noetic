@@ -1,3 +1,4 @@
+import type { StorageAdapter } from '@noetic-tools/context';
 import type {
   ProcessSubprocessRequest,
   SpawnedSubprocess,
@@ -30,6 +31,83 @@ import { createLiveHandles } from './live-handles';
 
 export type { CreateInMemorySubprocessAdapterOptions } from './in-memory-subprocess/types';
 
+//#region Manifests
+
+/**
+ * Persist a step manifest after spawn so `reattach` and `listLive` can
+ * find this handle again on a subsequent adapter instance. Errors are
+ * logged rather than propagated — a failed manifest write must not break
+ * otherwise-successful step dispatch.
+ */
+async function persistLogged(
+  storage: StorageAdapter | undefined,
+  request: StepSubprocessRequest,
+  handle: SubprocessHandle,
+): Promise<void> {
+  if (!storage) {
+    return;
+  }
+  try {
+    await persistStepManifest(storage, request, handle);
+  } catch (err) {
+    console.warn(
+      `createInMemorySubprocessAdapter: failed to persist manifest for "${handle.id}":`,
+      err,
+    );
+  }
+}
+
+async function clearLogged(storage: StorageAdapter | undefined, handleId: string): Promise<void> {
+  if (!storage) {
+    return;
+  }
+  try {
+    await clearManifest(storage, handleId);
+  } catch (err) {
+    console.warn(
+      `createInMemorySubprocessAdapter: failed to clear manifest for "${handleId}":`,
+      err,
+    );
+  }
+}
+
+/**
+ * Build a hydrated handle from a persisted manifest. Status is `running`
+ * so consumers see the handle as live; a subsequent `reattach` call
+ * re-dispatches the step via the supplied `stepRunner`.
+ */
+function handleFromManifest(manifest: InMemoryStepManifest): SubprocessHandle {
+  return {
+    id: manifest.handleId,
+    status: 'running',
+    startedAt: manifest.startedAt,
+    updatedAt: nowIso(),
+    metadata: {
+      ...(manifest.metadata ?? {}),
+      runtime: 'in-memory',
+      kind: 'step',
+      stepId: manifest.stepId,
+      executionId: manifest.executionId,
+      parentExecutionId: manifest.parentExecutionId,
+      reattachMode: manifest.reattachMode,
+    },
+  };
+}
+
+/** Add the handles only storage knows of to the ones live in this process. */
+function addPersisted(
+  found: Map<string, SubprocessHandle>,
+  manifests: ReadonlyArray<InMemoryStepManifest>,
+): void {
+  for (const manifest of manifests) {
+    if (!found.has(manifest.handleId)) {
+      found.set(manifest.handleId, handleFromManifest(manifest));
+    }
+  }
+}
+
+//#endregion
+
 //#region Factory
 
 /**
@@ -47,42 +125,7 @@ export function createInMemorySubprocessAdapter(
   const live = createLiveHandles();
   const storage = options.storage;
 
-  /**
-   * Persist a step manifest after spawn so `reattach` and `listLive` can
-   * find this handle again on a subsequent adapter instance. Errors are
-   * logged rather than propagated — a failed manifest write must not break
-   * otherwise-successful step dispatch.
-   */
-  async function persistIfDurable(
-    request: StepSubprocessRequest,
-    handle: SubprocessHandle,
-  ): Promise<void> {
-    if (!storage) {
-      return;
-    }
-    try {
-      await persistStepManifest(storage, request, handle);
-    } catch (err) {
-      console.warn(
-        `createInMemorySubprocessAdapter: failed to persist manifest for "${handle.id}":`,
-        err,
-      );
-    }
-  }
-
-  async function clearIfDurable(handleId: string): Promise<void> {
-    if (!storage) {
-      return;
-    }
-    try {
-      await clearManifest(storage, handleId);
-    } catch (err) {
-      console.warn(
-        `createInMemorySubprocessAdapter: failed to clear manifest for "${handleId}":`,
-        err,
-      );
-    }
-  }
+  const clearIfDurable = (handleId: string): Promise<void> => clearLogged(storage, handleId);
 
   function injectMetadata(
     request: SubprocessRequest,
@@ -109,7 +152,7 @@ export function createInMemorySubprocessAdapter(
     if (!live.get(spawned.handle.id)) {
       return spawned;
     }
-    await persistIfDurable(request, spawned.handle);
+    await persistLogged(storage, request, spawned.handle);
     if (!live.get(spawned.handle.id)) {
       await clearIfDurable(spawned.handle.id);
       return spawned;
@@ -144,29 +187,6 @@ export function createInMemorySubprocessAdapter(
       clearIfDurable,
     });
     return spawned;
-  }
-
-  /**
-   * Build a hydrated handle from a persisted manifest. Status is `running`
-   * so consumers see the handle as live; a subsequent `reattach` call
-   * re-dispatches the step via the supplied `stepRunner`.
-   */
-  function handleFromManifest(manifest: InMemoryStepManifest): SubprocessHandle {
-    return {
-      id: manifest.handleId,
-      status: 'running',
-      startedAt: manifest.startedAt,
-      updatedAt: nowIso(),
-      metadata: {
-        ...(manifest.metadata ?? {}),
-        runtime: 'in-memory',
-        kind: 'step',
-        stepId: manifest.stepId,
-        executionId: manifest.executionId,
-        parentExecutionId: manifest.parentExecutionId,
-        reattachMode: manifest.reattachMode,
-      },
-    };
   }
 
   // Steps run through the caller's local executor, in this process.
@@ -269,12 +289,7 @@ export function createInMemorySubprocessAdapter(
         found.set(handle.id, handle);
       }
       if (storage) {
-        const manifests = await listManifests(storage);
-        for (const manifest of manifests) {
-          if (!found.has(manifest.handleId)) {
-            found.set(manifest.handleId, handleFromManifest(manifest));
-          }
-        }
+        addPersisted(found, await listManifests(storage));
       }
       return [
         ...found.values(),

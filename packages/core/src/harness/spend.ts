@@ -27,7 +27,7 @@ import type {
   UnreadableRecord,
 } from '../runtime/durable/spend-log';
 import { isUnreadable } from '../runtime/durable/spend-log';
-import { hashText } from '../runtime/durable/step-ledger';
+import { hashText } from '../util/hash-text';
 import { isErrorStatus, statusOf } from '../util/status-code';
 import type { EventBroadcaster } from './deps/runtime';
 import { ContextImpl, laneBase } from './deps/runtime';

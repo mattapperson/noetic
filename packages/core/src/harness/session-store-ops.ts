@@ -2,15 +2,16 @@ import { isNoeticError, NoeticConfigError } from '@noetic-tools/types';
 import { pendingTasksOf, resumableWaitsOf } from '../interpreter/connection-steps';
 import type { EnsureContextWake } from '../runtime/durable/invocations';
 import { ContextInvocations, isPeer, runnableInvocation } from '../runtime/durable/invocations';
+import { DEFAULT_PARK_GRACE_MS } from '../runtime/durable/parking';
+import type { SessionStore } from '../runtime/durable/session-store';
+import { createSessionStore } from '../runtime/durable/session-store';
 import type { ConnectionGate } from './connection-gate';
-import type { SessionStore, TurnLeaseOptions, TurnRestoreOptions } from './deps/runtime';
+import type { TurnLeaseOptions, TurnRestoreOptions } from './deps/runtime';
 import {
   cancelSpawn,
   canSwap,
   createInMemoryStorage,
-  createSessionStore,
   DEFAULT_LEASE_TTL_MS,
-  DEFAULT_PARK_GRACE_MS,
   heldElsewhere,
   storedCancellation,
   TurnLease,
@@ -166,28 +167,63 @@ export class SessionStoreOps {
     if (threads.forgetting(id)) {
       return false;
     }
-    const named = Boolean(scope?.threadId);
-    const runner = named ? threads.current(id)?.runner : undefined;
+    const runner = scope?.threadId ? threads.current(id)?.runner : undefined;
     // A named turn can be closing out its park. Wait for that runner to finish.
     if (runner && runner.context === undefined) {
       await runner.whenIdle();
     }
-    const store = this.store;
-    const row = await store?.load(id);
+    const row = await this.store?.load(id);
     const context = isPeer(row);
     const turn =
-      !row?.turn && store && this.leaseOptions && context
-        ? await runnableInvocation({
-            store,
-            threadId: id,
-            revision: this.host.version(),
-          })
-        : row?.turn;
+      row?.turn ?? (context && this.leaseOptions ? await this.nextInvocation(id) : undefined);
+    if (turn) {
+      return this.wakeTurn({
+        id,
+        turn,
+        context,
+        now,
+        scope,
+        threads,
+      });
+    }
+    return this.leaseOptions?.storage.swapGuarded && !context && row?.steers?.length
+      ? wakeKept(threads.open(id), {
+          options: scope?.options,
+        })
+      : false;
+  }
+
+  /** The invocation a recipient thread runs next, when one is ready. */
+  private async nextInvocation(threadId: string): Promise<StoredTurnRecord | undefined> {
+    return (
+      this.store &&
+      (await runnableInvocation({
+        store: this.store,
+        threadId,
+        revision: this.host.version(),
+      }))
+    );
+  }
+
+  private async wakeTurn({
+    id,
+    turn,
+    context,
+    now,
+    scope,
+    threads,
+  }: {
+    id: string;
+    turn: StoredTurnRecord;
+    /** The thread is a recipient's: it runs durable invocations only. */
+    context: boolean;
+    now: number;
+    scope: WakeScope | undefined;
+    threads: WakeThreads;
+  }): Promise<boolean> {
     const cancelled =
-      turn &&
-      (context || turn.parked || turn.stopped) &&
-      (await this.wasCancelled(id, turn.executionId));
-    if (turn?.parked && cancelled) {
+      (context || turn.parked || turn.stopped) && (await this.wasCancelled(id, turn.executionId));
+    if (turn.parked && cancelled) {
       await this.dropParked(id, turn.executionId);
       return (
         !context &&
@@ -196,16 +232,9 @@ export class SessionStoreOps {
         })
       );
     }
-    if (turn && context && cancelled) {
+    if (context && cancelled) {
       await this.dropCancelledInvocation(id, turn.executionId, threads.current(id));
       return false;
-    }
-    if (!turn) {
-      return this.leaseOptions?.storage.swapGuarded && !context && row?.steers?.length
-        ? wakeKept(threads.open(id), {
-            options: scope?.options,
-          })
-        : false;
     }
     // A stuck turn waits for the host to settle it, however the wake was asked for.
     if (turn.stuck || !this.host.ownsTurn(turn)) {
@@ -215,7 +244,8 @@ export class SessionStoreOps {
     // A routine wake leaves alone a parked turn that is not due, one with no
     // deadline at all (it waits for an answer, not for a time), and one that
     // failed or was cancelled here: only a turn cut off by a crash resumes unasked.
-    if (!named && !cancelled && this.waitToWake(id, turn, cut, now, scope?.options)) {
+    const routine = !scope?.threadId;
+    if (routine && !cancelled && this.waitToWake(id, turn, cut, now, scope?.options)) {
       return false;
     }
     return this.queueWake({

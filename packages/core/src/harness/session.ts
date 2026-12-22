@@ -7,6 +7,7 @@ import {
 import { ZodError } from 'zod';
 import { turnEndingIn } from '../interpreter/turn-ending';
 import { emitFrameworkEvent } from '../runtime/broadcaster-utils';
+import { PARK_REASON } from '../runtime/durable/parking';
 import type { HeldCalls } from '../runtime/held-calls';
 import { toHeldCall } from '../runtime/held-calls';
 import type { ParkResult } from '../runtime/session-runner';
@@ -25,7 +26,6 @@ import {
   INTERRUPT_REASON,
   inputToItems,
   isSteer,
-  PARK_REASON,
   rootIdOf,
   storedCancellation,
   TurnLease,
@@ -376,17 +376,37 @@ async function openTurn({
       messages,
     };
   } catch (error) {
-    if (stored?.invocationId && invalidSetup(error)) {
-      const turn = stored;
-      if (await record?.rejectInvocation(turn.executionId, () => host.flows.ownsTurn(turn))) {
-        await host.announceWakeTimeQuietly();
-      }
-    }
+    await rejectInvalidInvocation({
+      host,
+      record,
+      turn: stored,
+      error,
+    });
     throw error;
   } finally {
     if (!opened) {
       await releaseLease(session);
     }
+  }
+}
+
+/** End an invocation whose setup can never succeed, so no wake tries it again. */
+async function rejectInvalidInvocation({
+  host,
+  record,
+  turn,
+  error,
+}: {
+  host: SessionHost;
+  record: ThreadRecord | undefined;
+  turn: StoredTurnRecord | undefined;
+  error: unknown;
+}): Promise<void> {
+  if (!turn?.invocationId || !invalidSetup(error)) {
+    return;
+  }
+  if (await record?.rejectInvocation(turn.executionId, () => host.flows.ownsTurn(turn))) {
+    await host.announceWakeTimeQuietly();
   }
 }
 
@@ -573,6 +593,189 @@ async function keepHistory({
   ];
 }
 
+/** What a turn's context is built from. */
+interface TurnSetup {
+  host: SessionHost;
+  session: Session;
+  items: ReadonlyArray<Item>;
+  messages: ReadonlyArray<QueuedMessage>;
+  options: ExecuteOptions;
+  /** The turn on record the messages are for. */
+  turn: StoredTurnRecord | undefined;
+  graph: Step | undefined;
+  views: ReturnType<ConnectionGate['turnViews']>;
+}
+
+/** The context of the cut-off turn the messages belong to, or undefined when they start a new one. */
+function resumeTurn(
+  { host, session, items, messages, options, turn, graph, views }: TurnSetup,
+  record: ThreadRecord | undefined,
+): Promise<Context | undefined> | undefined {
+  const { contextLayers, extraContextLayers } = options;
+  const isInvocation = turn?.invocationId !== undefined;
+  const itemSchemas = isInvocation
+    ? host.turnSchemas(graph, contextLayers, [
+        ...(extraContextLayers ?? []),
+        ...views.layers,
+      ])
+    : undefined;
+  return record?.resume(
+    messages.map((message) => message.id),
+    {
+      state: options.state,
+      contextLayers,
+      ...(isInvocation
+        ? {
+            extraContextLayers,
+            _connectionViews: views.layers,
+          }
+        : {}),
+      _broadcaster: session.runner.broadcaster,
+      _itemSchemas: itemSchemas,
+    },
+    {
+      items,
+      executionId: turn?.executionId,
+    },
+  );
+}
+
+async function openCassetteTurn(
+  cassette: CassetteManager,
+  {
+    threadId,
+    messages,
+    taint,
+  }: {
+    threadId: string;
+    messages: ReadonlyArray<QueuedMessage>;
+    taint: boolean | undefined;
+  },
+): Promise<CassetteTurnSession> {
+  let turn: CassetteTurnSession;
+  try {
+    turn = await cassette.openTurn({
+      threadId,
+      firstMessageId: messages[0]?.options.messageId,
+      messageCount: messages.length,
+    });
+  } catch (err) {
+    if (cassette.strict && err instanceof NoeticErrorImpl) {
+      cassette.recordStrictError(threadId, err);
+    }
+    throw err;
+  }
+  if (taint) {
+    turn.diverged = true;
+    turn.dirty = true;
+    turn.messageCount = messages.length;
+  }
+  return turn;
+}
+
+function createTurnContext(
+  { host, session, items, options, views }: TurnSetup,
+  {
+    history,
+    cassetteTurn,
+    cassetteTaint,
+  }: {
+    history: ReadonlyArray<Item>;
+    cassetteTurn: CassetteTurnSession | undefined;
+    cassetteTaint: boolean | undefined;
+  },
+): Context {
+  return host.createContext({
+    items: [
+      ...history,
+      ...items,
+    ],
+    threadId: session.runner.threadId,
+    resourceId: options.resourceId,
+    state: options.state,
+    contextLayers: options.contextLayers,
+    extraContextLayers: options.extraContextLayers,
+    _connectionViews: views.layers,
+    _broadcaster: session.runner.broadcaster,
+    _cassetteTurn: cassetteTurn,
+    _cassetteTainted: cassetteTaint,
+  });
+}
+
+/** Tell the thread its recording, when it has one, was made for other messages. */
+function emitDeliveryDiverged(
+  { host, session, messages }: TurnSetup,
+  recorded: CassetteTurnSession['recorded'],
+): void {
+  if (!recorded) {
+    return;
+  }
+  const { broadcaster, threadId } = session.runner;
+  broadcaster.emit({
+    source: 'framework',
+    type: `${host.agentName}:step_diverged`,
+    data: {
+      threadId,
+      reason: 'request_changed',
+      diff: {
+        expected: {
+          messageCount: recorded.messageCount,
+        },
+        actual: {
+          messageCount: messages.length,
+        },
+      },
+    },
+  });
+}
+
+/** Give a new turn's context the response history and named contexts the thread has so far. */
+function loadThreadItems(
+  { session, items }: TurnSetup,
+  ctx: ContextImpl,
+  stored: Awaited<ReturnType<ThreadRecord['stored']>>,
+): void {
+  const parse = (saved: unknown[]): Item[] =>
+    ctx.itemSchemas?.parseMany(saved) ?? frameworkCast<Item[]>(saved);
+  const history = stored?.responseItems ? parse(stored.responseItems) : session.responseItems;
+  ctx.loadResponseHistory(
+    history && [
+      ...history,
+      ...items,
+    ],
+  );
+  const named = stored?.namespaceItems;
+  ctx.loadNamespaceItems(
+    named
+      ? Object.fromEntries(
+          Object.entries(named).map(([name, saved]) => [
+            name,
+            parse(saved),
+          ]),
+        )
+      : (session.namespaceItems ?? {}),
+  );
+}
+
+/** Name the flow version and invocation the turn on `ctx` records under. */
+function identifyRun({ host, turn }: TurnSetup, ctx: Context, version: string | undefined): void {
+  if (!(ctx instanceof ContextImpl)) {
+    return;
+  }
+  // A context is made to record under the harness's version. This turn's flow is older.
+  if (version !== host.flows.own.version) {
+    ctx.ledger?.runAs(version);
+  }
+  ctx.invocationId = turn?.invocationId;
+}
+
+/** A stuck turn the host chose to go on with may discard what no longer matches. */
+function acceptVersionLoss(ctx: Context, accept: StoredTurnRecord['accept']): void {
+  if (accept && ctx instanceof ContextImpl) {
+    ctx.ledger?.acceptVersionLoss(typeof accept === 'string' ? accept : undefined);
+  }
+}
+
 async function buildTurnContext({
   host,
   session,
@@ -594,9 +797,9 @@ async function buildTurnContext({
   const { threadId } = session.runner;
   const kept = messages[0]?.kept;
   const previous = kept ? undefined : record;
-  const perTurnOptions: ExecuteOptions = messages[0]?.options ?? {};
+  const options: ExecuteOptions = messages[0]?.options ?? {};
   // The turn is starting or resuming here: nothing needs to watch over it.
-  session.turnOptions = perTurnOptions;
+  session.turnOptions = options;
   host.parkWatchers?.stop(threadId);
   const delivered = messages.map((m) => m.id);
   const turn = stored ?? (await previous?.redelivered(delivered));
@@ -613,125 +816,44 @@ async function buildTurnContext({
   });
   session.turnFlow = flow;
   const { graph } = flow;
-  const contextLayers = perTurnOptions.contextLayers;
-  const views = host.connections.turnViews(perTurnOptions.connections, graph);
-  const itemSchemas =
-    turn?.invocationId !== undefined
-      ? host.turnSchemas(graph, contextLayers, [
-          ...(perTurnOptions.extraContextLayers ?? []),
-          ...views.layers,
-        ])
-      : undefined;
+  const views = host.connections.turnViews(options.connections, graph);
+  const setup: TurnSetup = {
+    host,
+    session,
+    items,
+    messages,
+    options,
+    turn,
+    graph,
+    views,
+  };
   // A re-delivery of a cut-off turn's messages picks that turn up where it died.
-  const resumed = await previous?.resume(
-    delivered,
-    {
-      state: perTurnOptions.state,
-      contextLayers,
-      ...(turn?.invocationId === undefined
-        ? {}
-        : {
-            extraContextLayers: perTurnOptions.extraContextLayers,
-            _connectionViews: views.layers,
-          }),
-      _broadcaster: session.runner.broadcaster,
-      _itemSchemas: itemSchemas,
-    },
-    {
-      items,
-      executionId: turn?.executionId,
-    },
-  );
+  const resumed = await resumeTurn(setup, previous);
   if (turn && !resumed) {
     throw new Error(`The input for turn '${turn.executionId}' could not be recovered.`);
   }
-  let cassetteTurn: CassetteTurnSession | undefined;
-  if (host.cassette) {
-    try {
-      cassetteTurn = await host.cassette.openTurn({
+  const cassetteTurn = host.cassette
+    ? await openCassetteTurn(host.cassette, {
         threadId,
-        firstMessageId: messages[0]?.options.messageId,
-        messageCount: messages.length,
-      });
-    } catch (err) {
-      if (host.cassette.strict && err instanceof NoeticErrorImpl) {
-        host.cassette.recordStrictError(threadId, err);
-      }
-      throw err;
-    }
-    if (cassetteTaint) {
-      cassetteTurn.diverged = true;
-      cassetteTurn.dirty = true;
-      cassetteTurn.messageCount = messages.length;
-    }
-  }
+        messages,
+        taint: cassetteTaint,
+      })
+    : undefined;
   try {
     const ctx =
       resumed ??
-      host.createContext({
-        items: [
-          ...(record ? await record.history() : session.accumulatedItems),
-          ...items,
-        ],
-        threadId,
-        resourceId: perTurnOptions.resourceId,
-        state: perTurnOptions.state,
-        contextLayers,
-        extraContextLayers: perTurnOptions.extraContextLayers,
-        _connectionViews: views.layers,
-        _broadcaster: session.runner.broadcaster,
-        _cassetteTurn: cassetteTurn,
-        _cassetteTainted: cassetteTaint,
+      createTurnContext(setup, {
+        history: record ? await record.history() : session.accumulatedItems,
+        cassetteTurn,
+        cassetteTaint,
       });
-    if (cassetteTaint && cassetteTurn?.recorded) {
-      session.runner.broadcaster.emit({
-        source: 'framework',
-        type: `${host.agentName}:step_diverged`,
-        data: {
-          threadId,
-          reason: 'request_changed',
-          diff: {
-            expected: {
-              messageCount: cassetteTurn.recorded.messageCount,
-            },
-            actual: {
-              messageCount: messages.length,
-            },
-          },
-        },
-      });
+    if (cassetteTaint) {
+      emitDeliveryDiverged(setup, cassetteTurn?.recorded ?? null);
     }
-    // A context is made to record under the harness's version. This turn's flow is older.
-    if (flow.version !== host.flows.own.version && ctx instanceof ContextImpl) {
-      ctx.ledger?.runAs(flow.version);
-    }
-    if (ctx instanceof ContextImpl) {
-      ctx.invocationId = turn?.invocationId;
-      if (!resumed) {
-        ctx.namespaceInput = items;
-        const prior = await record?.stored();
-        const saved = prior?.namespaceItems;
-        const history = prior?.responseItems
-          ? (ctx.itemSchemas?.parseMany(prior.responseItems) ??
-            frameworkCast<Item[]>(prior.responseItems))
-          : session.responseItems;
-        ctx.loadResponseHistory(
-          history && [
-            ...history,
-            ...items,
-          ],
-        );
-        ctx.loadNamespaceItems(
-          saved
-            ? Object.fromEntries(
-                Object.entries(saved).map(([name, history]) => [
-                  name,
-                  ctx.itemSchemas?.parseMany(history) ?? frameworkCast<Item[]>(history),
-                ]),
-              )
-            : (session.namespaceItems ?? {}),
-        );
-      }
+    identifyRun(setup, ctx, flow.version);
+    if (!resumed && ctx instanceof ContextImpl) {
+      ctx.namespaceInput = items;
+      loadThreadItems(setup, ctx, await record?.stored());
     }
     bindLease(ctx, lease, host.parkGraceMs);
     if (lease?.cancelled) {
@@ -743,17 +865,13 @@ async function buildTurnContext({
     }
     frameworkCast<Context & SessionCtxExtension>(ctx)._sessionQueue = session.runner.queue;
     await host.start();
-    const connectionTools = await host.connections.openTurn(ctx, perTurnOptions.connections, graph);
+    const connectionTools = await host.connections.openTurn(ctx, options.connections, graph);
     host.setTurnTools(ctx, {
       graph,
-      turn: perTurnOptions.tools ?? [],
+      turn: options.tools ?? [],
       connections: connectionTools,
     });
-    // A stuck turn the host chose to go on with may discard what no longer matches.
-    const accept = (await record?.turn())?.accept;
-    if (accept && ctx instanceof ContextImpl) {
-      ctx.ledger?.acceptVersionLoss(typeof accept === 'string' ? accept : undefined);
-    }
+    acceptVersionLoss(ctx, (await record?.turn())?.accept);
     if (record) {
       await beginStoredTurn({
         host,
@@ -763,15 +881,15 @@ async function buildTurnContext({
         messageIds,
         inputItems: items,
         flow,
-        keptSteers: perTurnOptions.keptSteers,
+        keptSteers: options.keptSteers,
         resumeId: turn?.executionId,
         queued: kept,
       });
-    }
-    // A turn on record can be cut off from here on. A host that sleeps between
-    // requests has to know when to come back and look (see `turnDueAt`).
-    if (record && host.leaseOptions) {
-      await host.announceWakeTimeQuietly();
+      // A turn on record can be cut off from here on. A host that sleeps between
+      // requests has to know when to come back and look (see `turnDueAt`).
+      if (host.leaseOptions) {
+        await host.announceWakeTimeQuietly();
+      }
     }
     return ctx;
   } catch (error) {

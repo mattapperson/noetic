@@ -67,6 +67,12 @@ export type ParkResult =
       text: string;
     };
 
+interface CassetteHooks {
+  readonly strict: boolean;
+  peekRecordedMessageCount: (firstMessageId?: string) => Promise<number | null>;
+  onShortfallError: (err: NoeticErrorImpl) => void;
+}
+
 export interface SessionRunnerOpts {
   readonly threadId: string;
   readonly agentName: string;
@@ -84,11 +90,7 @@ export interface SessionRunnerOpts {
   /** The cut the turn on `ctx` ended with, when it was cut rather than failed (spec 23 § Cut turns). */
   readonly cutOf?: (ctx: Context) => TurnCut | undefined;
   /** Cassette replay hooks for deadline-free `messageCount` coalescing (spec 39). */
-  readonly cassette?: {
-    readonly strict: boolean;
-    peekRecordedMessageCount: (firstMessageId?: string) => Promise<number | null>;
-    onShortfallError: (err: NoeticErrorImpl) => void;
-  };
+  readonly cassette?: CassetteHooks;
 }
 
 interface TurnAbort {
@@ -145,7 +147,7 @@ export class SessionRunner {
   private readonly onTurnUsage?: (usage: TurnUsage) => Promise<void>;
   private readonly heldCalls?: (ctx: Context) => Promise<ReadonlyArray<HeldCall>>;
   private readonly cutOf?: (ctx: Context) => TurnCut | undefined;
-  private readonly cassette?: SessionRunnerOpts['cassette'];
+  private readonly cassette?: CassetteHooks;
   private messageWaitWake?: (reason: 'enqueue' | 'shortfall') => void;
   private shortfallWaiters = 0;
   private turnAbort?: TurnAbort;
@@ -404,7 +406,6 @@ export class SessionRunner {
 
   private async runQueue(): Promise<void> {
     while (this.queue.size > 0) {
-      // Only the messages for one stored execution belong in a wake delivery.
       let queued = this.queue.peekAll();
       const first = queued[0];
       let cassetteTaint = false;
@@ -417,32 +418,13 @@ export class SessionRunner {
             // If a caller is already waiting on a response, idle, or close, treat it as an immediate shortfall.
             let shortfall = this.responseWaiters.length > 0 || this.shortfallWaiters > 0;
             while (!shortfall && this.queue.size < recordedCount) {
-              const reason = await new Promise<'enqueue' | 'shortfall'>((resolve) => {
-                this.messageWaitWake = resolve;
-              });
+              const reason = await this.nextQueueChange();
               this.messageWaitWake = undefined;
-              if (reason === 'shortfall') {
-                shortfall = true;
-              }
+              shortfall = reason === 'shortfall';
             }
             if (shortfall && this.queue.size < recordedCount) {
               if (this.cassette.strict) {
-                const actual = this.queue.size;
-                this.queue.drainAll();
-                const err = replayDivergedError({
-                  threadId: this.threadId,
-                  reason: 'request_changed',
-                  diff: {
-                    expected: {
-                      messageCount: recordedCount,
-                    },
-                    actual: {
-                      messageCount: actual,
-                    },
-                  },
-                });
-                this.cassette.onShortfallError(err);
-                this.failBeforeStart(crypto.randomUUID(), err);
+                this.refuseShortfall(this.cassette, recordedCount);
                 return;
               }
               cassetteTaint = true;
@@ -455,20 +437,36 @@ export class SessionRunner {
         queued = this.queue.peekAll();
       }
 
-      const next = queued.findIndex(
-        (message) => message.resumeId !== first?.resumeId || message.kept !== first?.kept,
-      );
-      const limit =
-        drainCount !== undefined
-          ? next === -1
-            ? drainCount
-            : Math.min(drainCount, next)
-          : next === -1
-            ? undefined
-            : next;
-      const messages = this.queue.drainAll(limit);
+      const messages = this.queue.drainAll(deliveryLimit(queued, first, drainCount));
       await this.runOneTurn(messages, cassetteTaint);
     }
+  }
+
+  /** Resolves when a message is queued, or when no more should be waited for. */
+  private nextQueueChange(): Promise<'enqueue' | 'shortfall'> {
+    return new Promise((resolve) => {
+      this.messageWaitWake = resolve;
+    });
+  }
+
+  /** Strict replay: drop the queued messages and fail the turn that recorded more of them. */
+  private refuseShortfall(cassette: CassetteHooks, recordedCount: number): void {
+    const actual = this.queue.size;
+    this.queue.drainAll();
+    const err = replayDivergedError({
+      threadId: this.threadId,
+      reason: 'request_changed',
+      diff: {
+        expected: {
+          messageCount: recordedCount,
+        },
+        actual: {
+          messageCount: actual,
+        },
+      },
+    });
+    cassette.onShortfallError(err);
+    this.failBeforeStart(crypto.randomUUID(), err);
   }
 
   private async runOneTurn(messages: QueuedMessage[], cassetteTaint = false): Promise<void> {
@@ -785,6 +783,25 @@ export class SessionRunner {
 //#endregion
 
 //#region buildResponse
+
+/**
+ * How many messages from the head of the queue the next turn takes: no more than a
+ * replayed turn recorded, and only those for the stored execution `first` names, since
+ * a wake delivers to one. Undefined takes all.
+ */
+function deliveryLimit(
+  queued: ReadonlyArray<QueuedMessage>,
+  first: QueuedMessage | undefined,
+  recorded: number | undefined,
+): number | undefined {
+  const next = queued.findIndex(
+    (message) => message.resumeId !== first?.resumeId || message.kept !== first?.kept,
+  );
+  if (next === -1) {
+    return recorded;
+  }
+  return recorded === undefined ? next : Math.min(recorded, next);
+}
 
 function usageOf(ctx: Context): TurnUsage {
   return {

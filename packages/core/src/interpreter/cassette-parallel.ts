@@ -112,6 +112,107 @@ export interface ParallelCassetteController {
   finalize(parentCtx: Context, childContexts: readonly ContextImpl[]): void;
 }
 
+//#region Helpers
+
+/**
+ * The order an earlier run recorded, or undefined when this step has to run live, which
+ * taints it and every path.
+ *
+ * @throws `NoeticErrorImpl` `replay_diverged` in strict mode, when there is no such order.
+ */
+function lookupOrder(params: {
+  turn: CassetteTurnSession;
+  ctx: Context<ContextData>;
+  path: string;
+  stepId: string;
+  request: unknown;
+  childContexts: readonly ContextImpl[];
+}): ParallelOrderRecord | undefined {
+  const { turn, ctx, path, stepId, request } = params;
+  const lookup = turn.lookup({
+    path,
+    stepId,
+    kind: 'inParallel_order',
+    request,
+    tainted: isCassetteTainted(ctx),
+  });
+  if (lookup.hit) {
+    return frameworkCast<ParallelOrderRecord>(lookup.entry.output);
+  }
+  if (turn.strict) {
+    throw turn.latchStrict(
+      replayDivergedError({
+        threadId: turn.threadId,
+        path,
+        stepId,
+        reason: lookup.reason === 'tainted' ? 'missing' : lookup.reason,
+        ...(lookup.expected !== undefined && {
+          diff: {
+            expected: lookup.expected,
+            actual: request,
+          },
+        }),
+      }),
+    );
+  }
+  taintCassette(ctx, {
+    path,
+    stepId,
+    reason: lookup.reason,
+    expected: lookup.expected,
+    actual: request,
+  });
+  for (const child of params.childContexts) {
+    child.cassetteTainted = true;
+  }
+  return undefined;
+}
+
+/** Records how the paths settled, and drops what the paths that were given up had recorded. */
+function recordOrder(
+  {
+    turn,
+    path,
+    stepId,
+    request,
+    settleOrder,
+    rejectOrder,
+    outcomes,
+    winner,
+  }: ParallelCassetteController,
+  childContexts: readonly ContextImpl[],
+): void {
+  for (const [i, child] of childContexts.entries()) {
+    const lostRace = winner !== undefined && i !== winner;
+    if (lostRace || outcomes[i] === 'cancelled') {
+      turn.dropSubtree(child.currentPath());
+      outcomes[i] = 'cancelled';
+    }
+  }
+  const record: ParallelOrderRecord = {
+    settleOrder,
+    ...(rejectOrder.length > 0 && {
+      rejectOrder,
+    }),
+    outcomes,
+    ...(winner !== undefined && {
+      winner,
+    }),
+  };
+  turn.record({
+    path,
+    stepId,
+    kind: 'inParallel_order',
+    request,
+    requestHash: fingerprintRequest(request),
+    output: record,
+  });
+}
+
+//#endregion
+
+//#region Public API
+
 export function openParallelCassette(params: {
   ctx: Context<ContextData>;
   stepId: string;
@@ -141,46 +242,14 @@ export function openParallelCassette(params: {
     }),
   });
 
-  const lookup = turn.lookup({
+  const recorded = lookupOrder({
+    turn,
+    ctx,
     path,
     stepId,
-    kind: 'inParallel_order',
     request,
-    tainted: isCassetteTainted(ctx),
+    childContexts,
   });
-
-  let recorded: ParallelOrderRecord | undefined;
-  if (lookup.hit) {
-    recorded = frameworkCast<ParallelOrderRecord>(lookup.entry.output);
-  } else {
-    if (turn.strict) {
-      throw turn.latchStrict(
-        replayDivergedError({
-          threadId: turn.threadId,
-          path,
-          stepId,
-          reason: lookup.reason === 'tainted' ? 'missing' : lookup.reason,
-          ...(lookup.expected !== undefined && {
-            diff: {
-              expected: lookup.expected,
-              actual: request,
-            },
-          }),
-        }),
-      );
-    }
-    taintCassette(ctx, {
-      path,
-      stepId,
-      reason: lookup.reason,
-      expected: lookup.expected,
-      actual: request,
-    });
-    for (const child of childContexts) {
-      child.cassetteTainted = true;
-    }
-  }
-
   const gate = recorded ? new SettleOrderGate(recorded.settleOrder) : undefined;
   turn.registerActiveParallel(stepPath, params.waitsFor);
   const settleOrder: number[] = [];
@@ -219,44 +288,15 @@ export function openParallelCassette(params: {
     finalize(parentCtx: Context, children: readonly ContextImpl[]) {
       turn.unregisterActiveParallel(stepPath);
       gate?.releaseAll();
-      let anyTainted = !recorded;
-      for (const child of children) {
-        if (child.cassetteTainted) {
-          anyTainted = true;
-        }
+      if (recorded && !children.some((child) => child.cassetteTainted)) {
+        return;
       }
-      if (anyTainted) {
-        taintCassette(parentCtx);
-      }
-      if (anyTainted && !turn.strict) {
-        for (let i = 0; i < children.length; i++) {
-          const dropRaceLoser = mode === 'race' && this.winner !== undefined && i !== this.winner;
-          if (outcomes[i] === 'cancelled' || dropRaceLoser) {
-            turn.dropSubtree(children[i]!.currentPath());
-            if (dropRaceLoser) {
-              outcomes[i] = 'cancelled';
-            }
-          }
-        }
-        const record: ParallelOrderRecord = {
-          settleOrder,
-          ...(rejectOrder.length > 0 && {
-            rejectOrder,
-          }),
-          outcomes,
-          ...(this.winner !== undefined && {
-            winner: this.winner,
-          }),
-        };
-        turn.record({
-          path,
-          stepId,
-          kind: 'inParallel_order',
-          request,
-          requestHash: fingerprintRequest(request),
-          output: record,
-        });
+      taintCassette(parentCtx);
+      if (!turn.strict) {
+        recordOrder(this, children);
       }
     },
   };
 }
+
+//#endregion

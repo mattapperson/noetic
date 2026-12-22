@@ -11,8 +11,8 @@ import type {
   StorageAdapter,
 } from './context-layer';
 import type { ContextObservation, ContextStreamEvent, ContextWindow } from './context-window';
-import type { DecideRequest, DecideResponse, DecisionRecord } from './decide';
-import type { ApproveRequest } from './harness-judgment';
+import type { ContextDetachedSpawnOverrides, DetachedHandle } from './detached';
+import type { HarnessJudgmentContract } from './harness-judgment';
 import type { HarnessPlatform } from './harness-platform';
 import type { HarnessResponse, StreamEvent, StreamingItem } from './harness-result';
 import type { ExecuteArgument, Item } from './items';
@@ -20,13 +20,11 @@ import type { Span, TraceExporter } from './observability';
 import type {
   AgentHooks,
   CancelOptions,
-  DetachedHandle,
   DrainReport,
   ExecutionScope,
   ExecutionStatus,
   SessionScope,
 } from './runtime';
-import type { OnSteerParams, SteeringDecision, SteerVerdict } from './steering';
 import type { StepLike, StepsInput, StepsOutput, ValidStepChain } from './step';
 import type { Tool } from './tool';
 
@@ -81,12 +79,6 @@ export type ContextCallModelRequest =
   | ContextCallModelRequestWithTools
   | ContextCallModelRequestWithoutTools;
 
-export interface ContextDetachedSpawnOverrides {
-  threadId?: string;
-  resourceId?: string;
-  cwdInit?: string;
-}
-
 export interface ContextRerenderRequest {
   layerId: string;
   slot: number;
@@ -133,7 +125,7 @@ export type ContextStep<TContext = ContextData, I = unknown, O = unknown> =
     };
 
 /** @public Runtime surface exposed on Context without coupling Context's definition to the runtime type module. */
-export interface ContextHarness extends HarnessPlatform {
+export interface ContextHarness extends HarnessJudgmentContract, HarnessPlatform {
   /** @internal Observe one model-bound context assembly. */
   _observeContext?(ctx: Context, stepId: string): ContextObservation | undefined;
   getContextStream(scope?: SessionScope): AsyncIterable<ContextStreamEvent>;
@@ -159,11 +151,6 @@ export interface ContextHarness extends HarnessPlatform {
     readonly hooks?: AgentHooks;
   };
   callModel(request: ContextCallModelRequest): Promise<LLMResponse>;
-  decide(request: DecideRequest): Promise<DecideResponse>;
-  /** The harness's approval seam; see `HarnessJudgmentContract.approve`. */
-  approve?(request: ApproveRequest): Promise<SteeringDecision>;
-  /** Run every layer's `onDecision` hook, in slot order. */
-  notifyDecision(layers: ContextLayer[], record: DecisionRecord, ctx: Context): Promise<void>;
   execute(input: ExecuteArgument, options?: unknown): Promise<void>;
   getAgentResponse(scope?: unknown): Promise<HarnessResponse>;
   getItemStream(scope?: unknown): AsyncIterable<StreamingItem>;
@@ -203,23 +190,6 @@ export interface ContextHarness extends HarnessPlatform {
   }): Context;
   getLayerState<T>(executionId: string, layerId: string): T | undefined;
   setLayerState<T>(executionId: string, layerId: string, state: T): void;
-  beforeToolCall(
-    layers: ContextLayer[],
-    toolName: string,
-    toolArgs: unknown,
-    ctx: Context,
-    callId?: string,
-  ): Promise<SteeringDecision>;
-  afterModelCall(
-    layers: ContextLayer[],
-    response: LLMResponse,
-    ctx: Context,
-  ): Promise<SteeringDecision>;
-  onSteer?(
-    layers: ContextLayer[],
-    params: Pick<OnSteerParams, 'steer' | 'point' | 'action' | 'pendingCalls'>,
-    ctx: Context,
-  ): Promise<SteerVerdict>;
   runAppendPipeline(
     layers: ContextLayer[],
     items: Item[],

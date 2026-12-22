@@ -28,16 +28,10 @@ import type {
 } from '../runtime/acp-session-store';
 import { acpSessionsOf } from '../runtime/acp-session-store';
 import { ContextImpl } from '../runtime/context-impl';
+import type { SessionSettings } from './acp-request';
 import type { AcpToolRunner } from './acp-tools';
 import { resolveLazy } from './action-tools';
 import { abortSignalOf } from './typeguards';
-
-export {
-  bindTranscript,
-  checkTranscript,
-  prepareTranscript,
-  selectTranscript,
-} from './acp-transcript';
 
 //#region Session settings
 
@@ -165,24 +159,6 @@ function assertCapabilitiesCompatible<TContext, I, O>(
     message: `step.acpAgent(${JSON.stringify(step.id)}) reuses session '${step.session?.reuse}' but requests different clientCapabilities than the connection was opened with.`,
     hint: 'ACP negotiates client capabilities once per connection. Give every step sharing a `session.reuse` key the same `clientCapabilities`, or use a separate session.',
   });
-}
-
-/** What the step opens its session with, beside its cwd. */
-interface SessionSettings {
-  instructions?: string;
-}
-
-export async function resolveSessionSettings<TContext, I, O>(
-  step: StepAcpAgent<TContext, I, O>,
-  ctx: Context<TContext>,
-): Promise<SessionSettings> {
-  const instructions = await resolveLazy(step.instructions, ctx);
-  if (instructions === undefined || instructions.trim().length === 0) {
-    return {};
-  }
-  return {
-    instructions,
-  };
 }
 
 /** The session request for `cwd` and `settings`, as `fingerprintFor` takes it. */

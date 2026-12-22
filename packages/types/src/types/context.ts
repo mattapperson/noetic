@@ -5,24 +5,13 @@ import type { ContextHarness } from './context-harness';
 import type { ContextData, ContextLayer } from './context-layer';
 import type { ItemLog } from './context-parts/item-log';
 import type { LastLayerUsage } from './context-parts/layer-usage';
+import type { CwdState } from './cwd-state';
 import type { FsAdapter } from './fs-adapter';
 import type { AdapterSets } from './harness-platform';
 import type { Span } from './observability';
 import type { ShellAdapter } from './shell-adapter';
 import type { SubprocessAdapter } from './subprocess-adapter';
 import type { Tool } from './tool';
-
-/**
- * @public Mutable working-directory state shared among the tools attached to a
- * single Context. The reference is fixed for the Context's lifetime; mutate
- * via `setToolCwd` so that all tools observe the new value at execution time.
- *
- * Spawned children receive a snapshot — child mutations do not affect the parent.
- */
-export interface CwdState {
-  cwd: string;
-  previousCwd?: string;
-}
 
 /**
  * @public Caller-supplied wiring forwarded to the `createContext` call that

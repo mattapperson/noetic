@@ -60,13 +60,7 @@ function scanStatements(
     }
     state.buffer += ch;
     if (state.inString) {
-      if (state.escaped) {
-        state.escaped = false;
-      } else if (ch === '\\') {
-        state.escaped = true;
-      } else if (ch === '"') {
-        state.inString = false;
-      }
+      scanStringChar(state, ch);
       continue;
     }
     if (ch === '"') {
@@ -82,6 +76,21 @@ function scanStatements(
     }
   }
   return completed;
+}
+
+/** Reads one character inside a string: an escape, the closing quote, or text. */
+function scanStringChar(state: ScannerState, ch: string): void {
+  if (state.escaped) {
+    state.escaped = false;
+    return;
+  }
+  if (ch === '\\') {
+    state.escaped = true;
+    return;
+  }
+  if (ch === '"') {
+    state.inString = false;
+  }
 }
 
 function flushStatement(

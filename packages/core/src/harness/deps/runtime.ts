@@ -55,9 +55,6 @@ export {
   seedNamespaceBaseline,
   snapshotNamespace,
 } from '../../runtime/durable/harness-checkpoints';
-export { DEFAULT_PARK_GRACE_MS, PARK_REASON } from '../../runtime/durable/parking';
-export type { SessionStore } from '../../runtime/durable/session-store';
-export { createSessionStore } from '../../runtime/durable/session-store';
 export { createSpendLog } from '../../runtime/durable/spend-log';
 export type {
   StepLedgerEntry,

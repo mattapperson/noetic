@@ -5,8 +5,9 @@
  */
 
 import { z } from 'zod';
-import type { HeldCall, HeldCallSettled } from '../types/harness-judgment';
+import type { HeldCallSettled } from '../types/harness-judgment';
 import type { StreamEvent } from '../types/harness-result';
+import type { HeldCall } from '../types/held-call';
 
 //#region Schemas
 

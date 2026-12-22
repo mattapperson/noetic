@@ -1,4 +1,9 @@
-import type { Context, SpawnedSubprocess, StorageAdapter } from '@noetic-tools/types';
+import type {
+  Context,
+  SpawnedSubprocess,
+  StorageAdapter,
+  SubprocessHandle,
+} from '@noetic-tools/types';
 import {
   frameworkCast,
   isNoeticConfigError,
@@ -9,20 +14,21 @@ import { ContextImpl } from '../runtime/context-impl';
 import { StepIntent } from '../runtime/durable/step-intent';
 import { commandLaunchers } from '../util/workflow-command';
 import { pendingEntryKey, runRootOf } from './connection-steps';
-import type { StepKindScope } from './step-kind-dispatch';
+import type { StepKindScope } from './step-scope';
 
-/** Keep a dispatch until its result lands. A refusal disarms the intent. */
-export function stepLaunch<TContext>({
-  scope,
-  stepId,
-  slot,
-  external,
-}: {
+interface StepLaunchOptions<TContext> {
   scope: StepKindScope<TContext>;
   stepId: string;
   slot: 'subprocess' | 'command';
   external: boolean;
-}) {
+}
+
+/** The stored intent of a durable step's launch, when it writes one or may find one. */
+function launchIntent<TContext>({
+  scope,
+  slot,
+  external,
+}: StepLaunchOptions<TContext>): StepIntent | undefined {
   const { stepCtx: ctx, ledgerKey } = scope;
   const ledger = ctx instanceof ContextImpl ? ctx.ledger : undefined;
   const storage = frameworkCast<{
@@ -30,14 +36,24 @@ export function stepLaunch<TContext>({
       storage?: StorageAdapter;
     };
   }>(ctx.harness).config?.storage;
-  const pending =
-    storage && ledger && ledgerKey !== undefined && (external || ledger.mayHavePending)
-      ? new StepIntent(
-          storage,
-          pendingEntryKey(runRootOf(frameworkCast<Context>(ctx)).id, `${ledgerKey}/${slot}`),
-          ledger,
-        )
-      : undefined;
+  if (!storage || !ledger || ledgerKey === undefined) {
+    return undefined;
+  }
+  if (!external && !ledger.mayHavePending) {
+    return undefined;
+  }
+  return new StepIntent(
+    storage,
+    pendingEntryKey(runRootOf(frameworkCast<Context>(ctx)).id, `${ledgerKey}/${slot}`),
+    ledger,
+  );
+}
+
+/** Keep a dispatch until its result lands. A refusal disarms the intent. */
+export function stepLaunch<TContext>(opts: StepLaunchOptions<TContext>) {
+  const { scope, stepId, slot, external } = opts;
+  const { stepCtx: ctx } = scope;
+  const pending = launchIntent(opts);
   const saved = external ? pending : undefined;
   const unknown = (cause?: unknown) =>
     new NoeticErrorImpl({
@@ -98,11 +114,7 @@ export function stepLaunch<TContext>({
           ...spawned,
           settled: spawned.settled.then(
             (handle) => {
-              if (
-                slot === 'command' &&
-                handle.status === 'failed' &&
-                typeof handle.metadata?.exitCode === 'number'
-              ) {
+              if (slot === 'command' && exitedWithFailure(handle)) {
                 sent = false;
               }
               return handle;
@@ -122,6 +134,11 @@ export function stepLaunch<TContext>({
       }
     },
   };
+}
+
+/** A command that ran to a failing exit code: its outcome is known, so it may run again. */
+function exitedWithFailure(handle: SubprocessHandle): boolean {
+  return handle.status === 'failed' && typeof handle.metadata?.exitCode === 'number';
 }
 
 function refusedLaunch(error: unknown): boolean {

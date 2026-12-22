@@ -64,6 +64,89 @@ function pathToKey(file: string): string | null {
 
 //#endregion
 
+//#region Stored entries
+
+/** The value stored under `key`, or null when there is none or it cannot be read. */
+function readEntry<T>(root: string, key: string): T | null {
+  const file = keyToPath(root, key);
+  if (!existsSync(file)) {
+    return null;
+  }
+  try {
+    const raw = readFileSync(file, 'utf8');
+    if (raw.length === 0) {
+      return null;
+    }
+    const parsed = JSON.parse(raw);
+    return typedCast<T>(parsed);
+  } catch (err) {
+    console.warn(`createFileStorage: failed to read "${key}":`, err);
+    return null;
+  }
+}
+
+/**
+ * Write via a .tmp sibling then rename — reduces the "half-written file found
+ * on restart" window to the rename itself. On crash mid-write the main file
+ * either still holds the previous value, or the rename completed.
+ */
+function writeEntry(file: string, encoded: string): void {
+  const tmp = `${file}.tmp`;
+  writeFileSync(tmp, encoded);
+  // `renameSync` is the atomic step on POSIX filesystems.
+  renameSync(tmp, file);
+}
+
+/** Whether a file's text holds `prev`; an empty or missing file holds null. */
+function storedMatches(stored: string, prev: unknown): boolean {
+  if (prev === null) {
+    return stored.length === 0;
+  }
+  if (stored.length === 0) {
+    return false;
+  }
+  let parsedStored: unknown;
+  try {
+    parsedStored = JSON.parse(stored);
+  } catch {
+    return false;
+  }
+  return jsonValuesEqual(parsedStored, JSON.parse(JSON.stringify(prev)));
+}
+
+function jsonValuesEqual(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) {
+    return true;
+  }
+  if (typeof a !== typeof b || a === null || b === null || typeof a !== 'object') {
+    return false;
+  }
+  if (Array.isArray(a) && Array.isArray(b)) {
+    return jsonArraysEqual(a, b);
+  }
+  if (Array.isArray(a) || Array.isArray(b)) {
+    return false;
+  }
+  return jsonObjectsEqual(
+    typedCast<Record<string, unknown>>(a),
+    typedCast<Record<string, unknown>>(b),
+  );
+}
+
+function jsonArraysEqual(a: ReadonlyArray<unknown>, b: ReadonlyArray<unknown>): boolean {
+  return a.length === b.length && a.every((value, i) => jsonValuesEqual(value, b[i]));
+}
+
+function jsonObjectsEqual(a: Record<string, unknown>, b: Record<string, unknown>): boolean {
+  const keys = Object.keys(a);
+  return (
+    keys.length === Object.keys(b).length &&
+    keys.every((key) => Object.hasOwn(b, key) && jsonValuesEqual(a[key], b[key]))
+  );
+}
+
+//#endregion
+
 //#region Factory
 
 /** @public Options for `createFileStorage`. */
@@ -213,69 +296,9 @@ export function createFileStorage(options: CreateFileStorageOptions = {}): Stora
     return pretty ? `${JSON.stringify(value, null, 2)}\n` : JSON.stringify(value);
   }
 
-  function readKey<T>(key: string): T | null {
-    const file = keyToPath(root, key);
-    if (!existsSync(file)) {
-      return null;
-    }
-    try {
-      const raw = readFileSync(file, 'utf8');
-      if (raw.length === 0) {
-        return null;
-      }
-      const parsed = JSON.parse(raw);
-      return typedCast<T>(parsed);
-    } catch (err) {
-      console.warn(`createFileStorage: failed to read "${key}":`, err);
-      return null;
-    }
-  }
-
-  function writeKey(file: string, encoded: string): void {
-    const tmp = `${file}.tmp`;
-    writeFileSync(tmp, encoded);
-    renameSync(tmp, file);
-  }
-
-  function jsonValuesEqual(a: unknown, b: unknown): boolean {
-    if (Object.is(a, b)) {
-      return true;
-    }
-    if (typeof a !== typeof b || a === null || b === null || typeof a !== 'object') {
-      return false;
-    }
-    if (Array.isArray(a)) {
-      if (!Array.isArray(b) || a.length !== b.length) {
-        return false;
-      }
-      for (let i = 0; i < a.length; i++) {
-        if (!jsonValuesEqual(a[i], b[i])) {
-          return false;
-        }
-      }
-      return true;
-    }
-    if (Array.isArray(b)) {
-      return false;
-    }
-    const aRec = typedCast<Record<string, unknown>>(a);
-    const bRec = typedCast<Record<string, unknown>>(b);
-    const aKeys = Object.keys(aRec);
-    const bKeys = Object.keys(bRec);
-    if (aKeys.length !== bKeys.length) {
-      return false;
-    }
-    for (const key of aKeys) {
-      if (!Object.hasOwn(bRec, key) || !jsonValuesEqual(aRec[key], bRec[key])) {
-        return false;
-      }
-    }
-    return true;
-  }
-
   return {
     async get<T>(key: string): Promise<T | null> {
-      return readKey<T>(key);
+      return readEntry<T>(root, key);
     },
     // Compare-and-set under a per-key lock directory, so two processes sharing
     // `root` cannot both win. Values compare structurally after JSON parsing,
@@ -286,39 +309,17 @@ export function createFileStorage(options: CreateFileStorageOptions = {}): Stora
       const file = keyToPath(root, key);
       return withLock(`${file}.lock`, () => {
         const stored = existsSync(file) ? readFileSync(file, 'utf8') : '';
-        if (prev === null) {
-          if (stored.length !== 0) {
-            return false;
-          }
-        } else {
-          if (stored.length === 0) {
-            return false;
-          }
-          let parsedStored: unknown;
-          try {
-            parsedStored = JSON.parse(stored);
-          } catch {
-            return false;
-          }
-          if (!jsonValuesEqual(parsedStored, JSON.parse(JSON.stringify(prev)))) {
-            return false;
-          }
+        if (!storedMatches(stored, prev)) {
+          return false;
         }
-        writeKey(file, encode(next));
+        writeEntry(file, encode(next));
         return true;
       });
     },
     async set<T>(key: string, value: T): Promise<void> {
       ensureDir(root);
       const file = keyToPath(root, key);
-      const tmp = `${file}.tmp`;
-      // Write via a .tmp sibling then rename — reduces the "half-written
-      // file found on restart" window to the rename itself. On crash mid-
-      // write the main file either still holds the previous value, or the
-      // rename completed.
-      writeFileSync(tmp, encode(value));
-      // `renameSync` is the atomic step on POSIX filesystems.
-      renameSync(tmp, file);
+      writeEntry(file, encode(value));
     },
     async delete(key: string): Promise<void> {
       const file = keyToPath(root, key);
@@ -350,7 +351,7 @@ export function createFileStorage(options: CreateFileStorageOptions = {}): Stora
       // callers on one code path and skips the promise-per-key the fallback builds.
       const found = new Map<string, T>();
       for (const key of keys) {
-        const value = readKey<T>(key);
+        const value = readEntry<T>(root, key);
         if (value === null) {
           continue;
         }

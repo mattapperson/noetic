@@ -147,49 +147,68 @@ function namespaceStorageRecord(
 
 type NamespaceValues = Omit<NamespaceCommit, 'seq'>;
 
+interface CopiedLayers {
+  layers: NamespaceCommit['layers'];
+  targets: NonNullable<NamespaceCommit['targets']>;
+}
+
+/** Copy a namespace's layer state, and name where a leased writer publishes each layer. */
+function copyLayers(ctx: ContextImpl, name: string, record: boolean): CopiedLayers {
+  const owner = ctx.namespaceOwner();
+  const store = layerStoreOf(ctx);
+  const namespace = owner.layerNamespaces.get(name);
+  const leased = ctx.ledger?.writerTerm !== undefined;
+  const layers: CopiedLayers['layers'] = [];
+  const targets: CopiedLayers['targets'] = [];
+  if (!store || !namespace) {
+    return {
+      layers,
+      targets,
+    };
+  }
+  const key = layerStateId({
+    id: owner.id,
+    contextNamespace: name,
+    namespaceBoundaryId: owner.namespaceBoundaryId,
+  });
+  const exec = contextToExecCtx(ctx);
+  for (const [id, layer] of namespace.layers) {
+    const state = store.get(key, id);
+    if (state === undefined && !store.has?.(key, id)) {
+      continue;
+    }
+    const saved = leased ? structuredClone(state) : snapshotLayerRead(state);
+    layers.push([
+      id,
+      {
+        state: saved,
+      },
+    ]);
+    if (record && !leased && saved !== state) {
+      store.set(key, id, saved);
+    }
+    if (leased && layer && layer.scope !== 'execution') {
+      targets.push([
+        id,
+        resolveScopeKey(layer.scope, exec),
+      ]);
+    }
+  }
+  return {
+    layers,
+    targets,
+  };
+}
+
 async function namespaceValues(
   ctx: ContextImpl,
   name: string,
   record = false,
 ): Promise<NamespaceValues> {
   const owner = ctx.namespaceOwner();
-  const store = layerStoreOf(ctx);
-  const namespace = owner.layerNamespaces.get(name);
   const backing = owner.namespaceStorage;
-  const leased = ctx.ledger?.writerTerm !== undefined;
-  const layers: NamespaceCommit['layers'] = [];
-  const targets: NonNullable<NamespaceCommit['targets']> = [];
-  if (store && namespace) {
-    const key = layerStateId({
-      id: owner.id,
-      contextNamespace: name,
-      namespaceBoundaryId: owner.namespaceBoundaryId,
-    });
-    const exec = contextToExecCtx(ctx);
-    for (const [id, layer] of namespace.layers) {
-      const state = store.get(key, id);
-      if (state === undefined && !store.has?.(key, id)) {
-        continue;
-      }
-      const saved = leased ? structuredClone(state) : snapshotLayerRead(state);
-      layers.push([
-        id,
-        {
-          state: saved,
-        },
-      ]);
-      if (record && !leased && saved !== state) {
-        store.set(key, id, saved);
-      }
-      if (leased && layer && layer.scope !== 'execution') {
-        targets.push([
-          id,
-          resolveScopeKey(layer.scope, exec),
-        ]);
-      }
-    }
-  }
   // Copy every layer before the first await so late hooks cannot change the receipt.
+  const { layers, targets } = copyLayers(ctx, name, record);
   if (backing && record && targets.length) {
     // A closed child layer can reopen by reading its private storage.
     await writeTargets({
@@ -235,7 +254,7 @@ export async function snapshotNamespace(ctx: ContextImpl): Promise<NamespaceSnap
     };
   }
   // In-memory layers can use identity-bearing state such as Map keys.
-  const undo = new Map<object, () => void>();
+  const undo: UndoLog = new Map();
   saveLive(values, undo);
   return {
     values,
@@ -247,42 +266,21 @@ export async function snapshotNamespace(ctx: ContextImpl): Promise<NamespaceSnap
   };
 }
 
-function saveLive(value: unknown, undo: Map<object, () => void>): void {
+/** What puts each live value back as it was, by the value it restores. */
+type UndoLog = Map<object, () => void>;
+
+/** Log how to undo every change to `value` and what it reaches, keeping each object's identity. */
+function saveLive(value: unknown, undo: UndoLog): void {
   if (value === null || typeof value !== 'object' || undo.has(value)) {
     return;
   }
   const proto = Object.getPrototypeOf(value);
   if (proto === Map.prototype) {
-    const map = frameworkCast<Map<unknown, unknown>>(value);
-    const entries = [
-      ...map,
-    ];
-    undo.set(map, () => {
-      map.clear();
-      for (const [key, row] of entries) {
-        map.set(key, row);
-      }
-    });
-    for (const [key, row] of entries) {
-      saveLive(key, undo);
-      saveLive(row, undo);
-    }
+    saveMap(frameworkCast<Map<unknown, unknown>>(value), undo);
     return;
   }
   if (proto === Set.prototype) {
-    const set = frameworkCast<Set<unknown>>(value);
-    const entries = [
-      ...set,
-    ];
-    undo.set(set, () => {
-      set.clear();
-      for (const row of entries) {
-        set.add(row);
-      }
-    });
-    for (const row of entries) {
-      saveLive(row, undo);
-    }
+    saveSet(frameworkCast<Set<unknown>>(value), undo);
     return;
   }
   if (proto === Date.prototype) {
@@ -294,20 +292,55 @@ function saveLive(value: unknown, undo: Map<object, () => void>): void {
     return;
   }
   if (proto === Object.prototype || proto === null || proto === Array.prototype) {
-    const fields = Object.getOwnPropertyDescriptors(value);
-    undo.set(value, () => {
-      for (const key of Reflect.ownKeys(value)) {
-        if (!Object.hasOwn(fields, key)) {
-          Reflect.deleteProperty(value, key);
-        }
+    saveFields(value, undo);
+  }
+}
+
+function saveMap(map: Map<unknown, unknown>, undo: UndoLog): void {
+  const entries = [
+    ...map,
+  ];
+  undo.set(map, () => {
+    map.clear();
+    for (const [key, row] of entries) {
+      map.set(key, row);
+    }
+  });
+  for (const [key, row] of entries) {
+    saveLive(key, undo);
+    saveLive(row, undo);
+  }
+}
+
+function saveSet(set: Set<unknown>, undo: UndoLog): void {
+  const entries = [
+    ...set,
+  ];
+  undo.set(set, () => {
+    set.clear();
+    for (const row of entries) {
+      set.add(row);
+    }
+  });
+  for (const row of entries) {
+    saveLive(row, undo);
+  }
+}
+
+function saveFields(value: object, undo: UndoLog): void {
+  const fields = Object.getOwnPropertyDescriptors(value);
+  undo.set(value, () => {
+    for (const key of Reflect.ownKeys(value)) {
+      if (!Object.hasOwn(fields, key)) {
+        Reflect.deleteProperty(value, key);
       }
-      Object.defineProperties(value, fields);
-    });
-    for (const key of Reflect.ownKeys(fields)) {
-      const field = Reflect.get(fields, key);
-      if ('value' in field) {
-        saveLive(field.value, undo);
-      }
+    }
+    Object.defineProperties(value, fields);
+  });
+  for (const key of Reflect.ownKeys(fields)) {
+    const field = Reflect.get(fields, key);
+    if ('value' in field) {
+      saveLive(field.value, undo);
     }
   }
 }

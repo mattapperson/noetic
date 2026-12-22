@@ -2,6 +2,7 @@ import type { ZodError, ZodType } from 'zod';
 import { z } from 'zod';
 import type { Context } from './context';
 import type { ContextObservation } from './context-window';
+import type { DecisionSource } from './decision-meta';
 import type { Span } from './observability';
 
 //#region Questions
@@ -247,12 +248,6 @@ export interface DecideImageAsset {
   dataBase64: string;
 }
 
-/**
- * @public `native`: a decision model's own distribution. `estimated`: a chat
- * model's self-reported probabilities, which are not calibrated.
- */
-export type DecisionSource = 'native' | 'estimated';
-
 /** @public Request for `harness.decide()`, in Noetic's vocabulary. Adapters translate it per provider. */
 export interface DecideRequest {
   model: string;
@@ -294,14 +289,6 @@ export interface DecideResponse {
   replayed?: true;
   /** Citations supplied for the whole request by a web-grounded provider. */
   citations?: readonly DecisionCitation[];
-}
-
-/** @public Decision metadata recorded on `ctx.lastStepMeta.decision`. */
-export interface DecisionMeta {
-  modelId: string;
-  source: DecisionSource;
-  /** Ids of refused questions. */
-  refused: readonly string[];
 }
 
 /** @public One completed decision, as layers see it through `onDecision`. */

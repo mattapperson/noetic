@@ -27,7 +27,7 @@ import { TURN_CUT_ABORT } from '../runtime/durable/parking';
 import { StepIntent } from '../runtime/durable/step-intent';
 import type { StepLedger, StepLedgerEntry } from '../runtime/durable/step-ledger';
 import { hashStepInput } from '../runtime/durable/step-ledger';
-import type { ToolCallResult } from '../runtime/tool-call';
+import type { ToolCallResult } from '../runtime/tool-call-result';
 import { pendingEntryKey, runRootOf } from './connection-steps';
 
 //#region Types
@@ -120,6 +120,17 @@ export interface BridgedCallRecord {
   take(): ToolCallResult | undefined;
   /** Record what the call produced. Resolves whether the record was stored. */
   store(result: ToolCallResult): Promise<boolean>;
+}
+
+/** A bridged call as the agent made it, to place in the step's records. */
+interface BridgedCallRequest {
+  ctx: Context<ContextData>;
+  stepId: string;
+  tool: Tool | undefined;
+  wireName: string;
+  agentCallId?: string;
+  args: unknown;
+  attributed?: boolean;
 }
 
 export type BridgeMode = 'fresh' | 'resume' | 'legacy' | 'collect' | 'attach';
@@ -278,34 +289,17 @@ export function acpSessionRecords(
       }
       return parsed.success ? parsed.data : undefined;
     },
-    async decide(promptId, run) {
-      const decision = new StepIntent(
-        storage,
-        pendingEntryKey(executionId, `${path}/steering:${promptId}`),
-        ledger,
-        guard,
-      );
-      const stored = await decision.read();
-      if (stored !== null) {
-        const parsed = SteeringRecord.safeParse(stored);
-        if (!parsed.success) {
-          throw new NoeticErrorImpl({
-            kind: 'acp_outcome_unknown',
-            stepId: path,
-          });
-        }
-        return parsed.data.decision;
-      }
-      await decision.write({
-        deciding: true,
-      });
-      const result = await run();
-      await decision.write({
-        decided: true,
-        decision: result,
-      });
-      return result;
-    },
+    decide: (promptId, run) =>
+      decideOnce({
+        intent: new StepIntent(
+          storage,
+          pendingEntryKey(executionId, `${path}/steering:${promptId}`),
+          ledger,
+          guard,
+        ),
+        stepId: path,
+        run,
+      }),
     async clear() {
       await intent.clear().catch(() => undefined);
     },
@@ -317,6 +311,38 @@ export function acpSessionRecords(
       });
     },
   };
+}
+
+/** Run a prompt's steering decision once: a resumed step gets the one already made. */
+async function decideOnce({
+  intent,
+  stepId,
+  run,
+}: {
+  intent: StepIntent;
+  stepId: string;
+  run: () => Promise<SteeringDecision | undefined>;
+}): Promise<SteeringDecision | undefined> {
+  const stored = await intent.read();
+  if (stored !== null) {
+    const parsed = SteeringRecord.safeParse(stored);
+    if (!parsed.success) {
+      throw new NoeticErrorImpl({
+        kind: 'acp_outcome_unknown',
+        stepId,
+      });
+    }
+    return parsed.data.decision;
+  }
+  await intent.write({
+    deciding: true,
+  });
+  const result = await run();
+  await intent.write({
+    decided: true,
+    decision: result,
+  });
+  return result;
 }
 
 /** Match a redelivered bridge request to the original call when the keeper reconnects. */
@@ -333,15 +359,7 @@ export class BridgedCallRecords {
     this.seen.clear();
   }
 
-  async recordFor(opts: {
-    ctx: Context<ContextData>;
-    stepId: string;
-    tool: Tool | undefined;
-    wireName: string;
-    agentCallId?: string;
-    args: unknown;
-    attributed?: boolean;
-  }): Promise<BridgedCallRecord> {
+  async recordFor(opts: BridgedCallRequest): Promise<BridgedCallRecord> {
     const { ctx, stepId, tool, wireName, agentCallId } = opts;
     const inputHash = hashStepInput({
       name: wireName,
@@ -353,33 +371,90 @@ export class BridgedCallRecords {
         stepId,
       });
     }
-    const step = this.path ?? stepPathOf(ctx) ?? stepId;
-    const prompt = this.prompt;
-    const otherPrompts = this.mode === 'collect' && !opts.attributed;
-    const scope = prompt === undefined ? step : `${step}/prompt:${prompt}`;
-    const call = `${wireName}:${inputHash ?? 'unhashed'}`;
+    const { step, path, anonymous, prior, stable, otherPrompts } = this.placeCall({
+      ...opts,
+      inputHash,
+    });
+    if (this.mode === 'attach' && prior === undefined) {
+      return {
+        ...unrecordedCall(path),
+        blocked: true,
+      };
+    }
     const impl = ctx instanceof ContextImpl ? ctx : undefined;
     const ledger = impl?.ledger;
+    // `durable: false` records nothing; unhashable arguments cannot be matched.
+    if (!ledger || tool?.durable === false || inputHash === undefined) {
+      return unrecordedCall(path);
+    }
+    const prompt = this.prompt;
+    if (!prior) {
+      await this.bindInput({
+        ctx,
+        ledger,
+        step,
+        path,
+        anonymous,
+        stable,
+        inputHash,
+        stepId,
+        otherPrompts,
+      });
+    }
+    return recordedCall({
+      ctx: impl,
+      ledger,
+      path,
+      stepId,
+      inputHash,
+      prompt,
+      agentCallId,
+      hasEffect: tool?.durable === true,
+    });
+  }
+
+  /** The call's path in the step's records: an earlier attempt's when it is the same call. */
+  private placeCall({
+    ctx,
+    stepId,
+    tool,
+    wireName,
+    agentCallId,
+    attributed,
+    inputHash,
+  }: BridgedCallRequest & {
+    inputHash: string | undefined;
+  }): {
+    step: string;
+    path: string;
+    /** Where the call goes when the agent gives it no id. */
+    anonymous: string;
+    prior: string | undefined;
+    /** Whether the agent's own id for the call names its path. */
+    stable: boolean;
+    otherPrompts: boolean;
+  } {
+    const step = this.path ?? stepPathOf(ctx) ?? stepId;
+    const prompt = this.prompt;
+    const otherPrompts = this.mode === 'collect' && !attributed;
+    const scope = prompt === undefined ? step : `${step}/prompt:${prompt}`;
+    const call = `${wireName}:${inputHash ?? 'unhashed'}`;
+    const ledger = ctx instanceof ContextImpl ? ctx.ledger : undefined;
+    const saved = this.mode !== 'fresh' && tool?.durable !== false ? ledger : undefined;
     const pathAt = (n: number): string => `${scope}/bridged:${call}#${n}`;
     let order = this.seen.get(call) ?? 0;
-    const prior =
-      this.mode !== 'fresh' && ledger && tool?.durable !== false
-        ? this.savedPath({
-            ledger,
-            step,
-            scope,
-            stepId,
-            agentCallId,
-            inputHash,
-            otherPrompts,
-          })
-        : undefined;
-    while (
-      prior === undefined &&
-      this.mode !== 'fresh' &&
-      tool?.durable !== false &&
-      ledger?.has(pathAt(order))
-    ) {
+    const prior = saved
+      ? this.savedPath({
+          ledger: saved,
+          step,
+          scope,
+          stepId,
+          agentCallId,
+          inputHash,
+          otherPrompts,
+        })
+      : undefined;
+    while (prior === undefined && saved?.has(pathAt(order))) {
       order += 1;
     }
     // Keep stable IDs at the step path so a reused ID cannot execute twice.
@@ -388,90 +463,14 @@ export class BridgedCallRecords {
     if (prior === undefined && stable === undefined) {
       this.seen.set(call, order + 1);
     }
-    const path = prior ?? stable ?? pathAt(order);
-    if (this.mode === 'attach' && prior === undefined) {
-      return {
-        id: `acp:${path}`,
-        blocked: true,
-        take: () => undefined,
-        store: async () => false,
-      };
-    }
-    // `durable: false` records nothing; unhashable arguments cannot be matched.
-    const records = ledger !== undefined && tool?.durable !== false && inputHash !== undefined;
-    if (records && !prior) {
-      await this.bindInput({
-        ctx,
-        ledger,
-        step,
-        path,
-        anonymous: pathAt(order),
-        stable: stable !== undefined,
-        inputHash,
-        stepId,
-        otherPrompts,
-      });
-    }
+    const anonymous = pathAt(order);
     return {
-      id: `acp:${path}`,
-      take: () => {
-        if (!records) {
-          return undefined;
-        }
-        const entry = ledger.take(path, {
-          id: stepId,
-          kind: BRIDGED_KIND,
-          inputHash,
-          contextNamespace: ctx.contextNamespace,
-          namespaceOwner: impl?.namespacePath(),
-        });
-        const parsed = entry ? BridgedOutputSchema.safeParse(entry.output) : undefined;
-        return parsed?.success ? parsed.data : undefined;
-      },
-      store: async (result) => {
-        if (!records || result.held !== undefined) {
-          return false;
-        }
-        if (tool?.durable === true) {
-          ledger.noteEffect(path);
-        }
-        return ledger.record(
-          {
-            path,
-            stepId,
-            kind: BRIDGED_KIND,
-            inputHash,
-            contextNamespace: ctx.contextNamespace,
-            namespaceOwner: impl?.namespacePath(),
-            output: {
-              ...(prompt === undefined
-                ? {}
-                : {
-                    prompt,
-                  }),
-              ...(agentCallId === undefined
-                ? {}
-                : {
-                    agentCallId,
-                  }),
-              output: result.output,
-              ...(result.result === undefined
-                ? {}
-                : {
-                    result: result.result,
-                  }),
-              ...(result.error === undefined
-                ? {}
-                : {
-                    error: result.error,
-                  }),
-            },
-            completedAt: new Date().toISOString(),
-          },
-          undefined,
-          impl?.namedWriterGuard(),
-        );
-      },
+      step,
+      path: prior ?? stable ?? anonymous,
+      anonymous,
+      prior,
+      stable: stable !== undefined,
+      otherPrompts,
     };
   }
 
@@ -509,24 +508,7 @@ export class BridgedCallRecords {
       await this.checkEarlierIntent(storage, runRootOf(ctx).id, step, inputHash, stepId, stable);
     }
     if (!stable && this.mode !== 'fresh') {
-      const prefix = pendingEntryKey(runRootOf(ctx).id, `${step}/bridged:id:`);
-      for (const key of await storage.list(prefix)) {
-        if (!key.endsWith('/tool')) {
-          continue;
-        }
-        const other = await new StepIntent(storage, key).read();
-        if (
-          other &&
-          typeof other === 'object' &&
-          Reflect.get(other, 'prompt') === this.prompt &&
-          Reflect.get(other, 'inputHash') === inputHash
-        ) {
-          throw new NoeticErrorImpl({
-            kind: 'acp_outcome_unknown',
-            stepId,
-          });
-        }
-      }
+      await this.checkIdentifiedIntent(storage, runRootOf(ctx).id, step, inputHash, stepId);
     }
     if (
       saved === null &&
@@ -542,19 +524,46 @@ export class BridgedCallRecords {
       });
       return;
     }
-    if (
-      stable &&
-      typeof saved === 'object' &&
-      saved !== null &&
-      Reflect.get(saved, 'prompt') === this.prompt &&
-      Reflect.get(saved, 'inputHash') === inputHash
-    ) {
+    if (stable && this.isSameCall(saved, inputHash)) {
       return;
     }
     throw new NoeticErrorImpl({
       kind: 'acp_outcome_unknown',
       stepId,
     });
+  }
+
+  /** A call without an id could be one the agent already made under an id. */
+  private async checkIdentifiedIntent(
+    storage: StorageAdapter,
+    executionId: string,
+    step: string,
+    inputHash: string,
+    stepId: string,
+  ): Promise<void> {
+    const prefix = pendingEntryKey(executionId, `${step}/bridged:id:`);
+    for (const key of await storage.list(prefix)) {
+      if (!key.endsWith('/tool')) {
+        continue;
+      }
+      const other = await new StepIntent(storage, key).read();
+      if (this.isSameCall(other, inputHash)) {
+        throw new NoeticErrorImpl({
+          kind: 'acp_outcome_unknown',
+          stepId,
+        });
+      }
+    }
+  }
+
+  /** Whether a stored intent is of this prompt's call with the same input. */
+  private isSameCall(intent: unknown, inputHash: string): boolean {
+    return (
+      typeof intent === 'object' &&
+      intent !== null &&
+      Reflect.get(intent, 'prompt') === this.prompt &&
+      Reflect.get(intent, 'inputHash') === inputHash
+    );
   }
 
   /** Before collection proves where the call belongs, earlier intents can still be redelivered. */
@@ -673,6 +682,93 @@ export class BridgedCallRecords {
     }
     return prefixes;
   }
+}
+
+function unrecordedCall(path: string): BridgedCallRecord {
+  return {
+    id: `acp:${path}`,
+    take: () => undefined,
+    store: async () => false,
+  };
+}
+
+function recordedCall({
+  ctx,
+  ledger,
+  path,
+  stepId,
+  inputHash,
+  prompt,
+  agentCallId,
+  hasEffect,
+}: {
+  ctx: ContextImpl;
+  ledger: StepLedger;
+  path: string;
+  stepId: string;
+  inputHash: string;
+  prompt: number | undefined;
+  agentCallId: string | undefined;
+  hasEffect: boolean;
+}): BridgedCallRecord {
+  return {
+    id: `acp:${path}`,
+    take: () => {
+      const entry = ledger.take(path, {
+        id: stepId,
+        kind: BRIDGED_KIND,
+        inputHash,
+        contextNamespace: ctx.contextNamespace,
+        namespaceOwner: ctx.namespacePath(),
+      });
+      const parsed = entry ? BridgedOutputSchema.safeParse(entry.output) : undefined;
+      return parsed?.success ? parsed.data : undefined;
+    },
+    store: async (result) => {
+      if (result.held !== undefined) {
+        return false;
+      }
+      if (hasEffect) {
+        ledger.noteEffect(path);
+      }
+      return ledger.record(
+        {
+          path,
+          stepId,
+          kind: BRIDGED_KIND,
+          inputHash,
+          contextNamespace: ctx.contextNamespace,
+          namespaceOwner: ctx.namespacePath(),
+          output: {
+            ...(prompt === undefined
+              ? {}
+              : {
+                  prompt,
+                }),
+            ...(agentCallId === undefined
+              ? {}
+              : {
+                  agentCallId,
+                }),
+            output: result.output,
+            ...(result.result === undefined
+              ? {}
+              : {
+                  result: result.result,
+                }),
+            ...(result.error === undefined
+              ? {}
+              : {
+                  error: result.error,
+                }),
+          },
+          completedAt: new Date().toISOString(),
+        },
+        undefined,
+        ctx.namedWriterGuard(),
+      );
+    },
+  };
 }
 
 function* callsWithin(
