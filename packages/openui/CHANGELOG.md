@@ -1,3 +1,7 @@
+## @noetic-tools/openui-v2.2.2-next.2 (2026-12-22)
+
+* refactor: clean up the code the structural gate flags (#198) ([40b2b4c](https://github.com/mattapperson/noetic/commit/40b2b4c)), closes [#198](https://github.com/mattapperson/noetic/issues/198) [#197](https://github.com/mattapperson/noetic/issues/197)
+
 ## @noetic-tools/openui-v2.2.2-next.1 (2026-11-26)
 
 * feat!: one subprocess adapter concept, and named fs, shell and subprocess adapters (#182) ([096c64d](https://github.com/mattapperson/noetic/commit/096c64d)), closes [#182](https://github.com/mattapperson/noetic/issues/182)
