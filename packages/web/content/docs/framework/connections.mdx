@@ -224,7 +224,7 @@ How a connection's operations reach the model is its `expose` setting:
 | `'call'` | Only `<name>_ops` and `<name>_call` (which also reads, `{ read }`). Nothing is rendered into the context; the model lists what it needs. |
 | `'none'` | None; the connection is for steps and triggers only. |
 
-A server with no profile has no eager set, so its tools are exposed as they are. An operation the server keeps for its own page (`ui.visibility` without `'model'`) is in none of these tools, and a call to it from a model or a JSON workflow is refused. Every call through any of these tools passes the same [gates](#gates) as a step.
+A server with no profile has no eager set, so its tools are exposed as they are. An operation the server keeps for its own page (`ui.visibility` without `'model'`) is in none of these tools, and a model's call to it is refused. A JSON workflow that calls one is refused before its first call on that connection. Every call through any of these tools passes the same [gates](#gates) as a step.
 
 When two connections offer the same profile operation — `ui.tap` on an `ios` and an `android` device — the model gets one `ui_tap` tool with a `target` argument naming the connection, instead of two near-identical tools. Two or more `'call'` connections likewise share one `ops` and one `call` tool, each taking `target`.
 

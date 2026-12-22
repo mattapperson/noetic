@@ -1016,8 +1016,9 @@ An operation may also carry `ui`: the server's own interface for it.
 call it — `'model'`, the page (`'app'`), or both; absent means both. An
 operation a model may not call is in no model tool, no `<name>_ops` listing and
 no workflow planner's prompt, and a model-written observation plan may not name
-it. Gate 1 refuses a call to it from a model or a document, whatever the
-allowlist's globs match. A step the host's own code wrote may still call it.
+it. A document that calls it does not negotiate (§ Negotiation), and gate 1
+refuses a call to it from a model or a document, whatever the allowlist's globs
+match. A step the host's own code wrote may still call it.
 
 `CallOptions.toolCallId` is the id of the tool call a model's tool ran for, so a
 provider can tie what it keeps to that call. A step that runs such a tool itself
@@ -1083,7 +1084,10 @@ the new connection, and nothing can reach a server around the harness.
 
 A handle's or manifest entry's requirements are semver ranges for a profile
 (which imply its parents' ranges, spec 36) and its extensions, plus the
-optional operations, events and senses derived from use. They are checked when
+optional operations, events and senses derived from use. An operation a document
+calls with its own arguments must also be one a model may call (`ui.visibility`),
+so a document that asks for one kept for the server's page is refused before its
+first call on that connection. They are checked when
 the harness starts for its own graph, and before a root executes for documents
 and for any other step `run()` is given (after the providers connect). A root
 counts as negotiated only once every connection it needs was checked: one

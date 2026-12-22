@@ -86,7 +86,10 @@ function documentTarget(name: string, where: string, ctx: HydrationContext): Tar
   }
   const entry = ctx.connections[name];
   if (entry) {
-    return documentHandle(name, entry, ctx.connectionUses?.get(name));
+    return documentHandle(name, entry, {
+      use: ctx.connectionUses?.get(name),
+      bounded: ctx.acpBounds !== undefined,
+    });
   }
   const declared = Object.keys(ctx.connections);
   throw new NoeticConfigError({
