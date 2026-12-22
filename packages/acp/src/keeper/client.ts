@@ -24,9 +24,15 @@ import { isControlLine, KeeperLineSchema, LineSplitter } from './protocol';
 
 //#region Types
 
-/** @public How a host that has no keeper script on disk runs as its own keeper. */
+/**
+ * @public How a host that has no keeper script on disk runs as its own keeper. It is
+ * used whenever it is given, so pass it only in a build that is such an executable.
+ */
 export interface KeeperEntry {
-  /** What to pass this process's own executable (`process.execPath`). */
+  /**
+   * What to pass this process's own executable (`process.execPath`). Where that is a
+   * runtime such as `bun` or `node` and not your compiled program, the script goes first.
+   */
   args: readonly string[];
 }
 
@@ -83,11 +89,16 @@ const STOP_WAIT_MS = 5e3;
  * started directly and do not outlive their host.
  */
 export function keeperScript(): string | undefined {
+  // A CommonJS bundle leaves `import.meta.url` undefined.
+  const base: string | undefined = import.meta.url;
+  if (!base) {
+    return undefined;
+  }
   for (const name of [
     './main.js',
     './main.ts',
   ]) {
-    const url = new URL(name, import.meta.url);
+    const url = new URL(name, base);
     if (url.protocol !== 'file:') {
       continue;
     }

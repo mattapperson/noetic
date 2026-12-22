@@ -79,7 +79,8 @@ export interface LocalLinkOptions {
    * the agent is a child process that ends with its host.
    *
    * A single-file executable passes `{ args }`: the arguments that make it run
-   * as the keeper, by importing `@noetic-tools/acp/keeper` and nothing else.
+   * as the keeper, by importing `@noetic-tools/acp/keeper` and nothing else. They
+   * replace the keeper script, so pass them only in the compiled build.
    */
   keeper?: boolean | KeeperEntry;
   /**

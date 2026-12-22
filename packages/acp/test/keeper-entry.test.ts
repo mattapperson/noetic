@@ -5,7 +5,7 @@
 
 import { describe, expect, it } from 'bun:test';
 import assert from 'node:assert';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -46,4 +46,33 @@ describe.skipIf(!POSIX)('a host that is its own keeper', () => {
       });
     }
   }, 20e3);
+});
+
+it('finds no keeper script in a bundle whose modules have no URL', async () => {
+  // A CommonJS bundle leaves `import.meta.url` undefined.
+  const built = await Bun.build({
+    entrypoints: [
+      fileURLToPath(new URL('../src/keeper/client.ts', import.meta.url)),
+    ],
+    target: 'node',
+    conditions: [
+      'bun',
+    ],
+    define: {
+      'import.meta.url': 'undefined',
+    },
+  });
+  const [bundle] = built.outputs;
+  assert(bundle);
+  const dir = mkdtempSync(join(tmpdir(), 'noetic-keeper-bundle-'));
+  try {
+    const path = join(dir, 'host.mjs');
+    writeFileSync(path, await bundle.text());
+    const { keeperScript } = await import(path);
+    expect(keeperScript()).toBeUndefined();
+  } finally {
+    rmSync(dir, {
+      recursive: true,
+    });
+  }
 });
