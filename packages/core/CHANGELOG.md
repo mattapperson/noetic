@@ -1,3 +1,9 @@
+## @noetic-tools/core-v5.22.0-next.31 (2026-12-22)
+
+* fix(core): keep connections private to the harness, and fill a replayed race's slots (#200) ([1f452bc](https://github.com/mattapperson/noetic/commit/1f452bc)), closes [#200](https://github.com/mattapperson/noetic/issues/200) [#197](https://github.com/mattapperson/noetic/issues/197) [#198](https://github.com/mattapperson/noetic/issues/198) [#197](https://github.com/mattapperson/noetic/issues/197) [#198](https://github.com/mattapperson/noetic/issues/198)
+* refactor: clean up the code the structural gate flags (#198) ([40b2b4c](https://github.com/mattapperson/noetic/commit/40b2b4c)), closes [#198](https://github.com/mattapperson/noetic/issues/198) [#197](https://github.com/mattapperson/noetic/issues/197)
+* feat: let inParallel paths depend on each other (#197) ([8f364d9](https://github.com/mattapperson/noetic/commit/8f364d9)), closes [#197](https://github.com/mattapperson/noetic/issues/197)
+
 ## @noetic-tools/core-v5.22.0-next.30 (2026-12-18)
 
 * fix: resolve TLA-ts verified concurrency and budget bugs and add TLA-ts CI gate ([92da4a1](https://github.com/mattapperson/noetic/commit/92da4a1))
