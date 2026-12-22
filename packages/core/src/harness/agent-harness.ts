@@ -416,8 +416,7 @@ export class AgentHarness<
         connections: () => this.#connections,
         wake: (opts) => this.wake(opts),
         now: () => this.now(),
-        answered: async (executionId) =>
-          (await heldCallsOf(this).list(executionId)).some((call) => call.resolution !== undefined),
+        answered: (executionId) => heldCallsOf(this).hasAnswer(executionId),
       },
       {
         now: opts.now,
@@ -1910,14 +1909,14 @@ export class AgentHarness<
 
   /** Resume a parked turn when one of its held calls already has an answer. */
   private async wakeIfAnswered(threadId: string, executionId: string): Promise<void> {
-    const records = await heldCallsOf(this).list(executionId);
-    if (!records.some((record) => record.resolution !== undefined)) {
+    if (!(await heldCallsOf(this).hasAnswer(executionId))) {
       return;
     }
     // The runner is still closing the parked turn out; let it go idle first.
     await this.#sessions.get(threadId)?.runner.whenIdle();
     await this.wake({
       threadId,
+      executionId,
     });
   }
 

@@ -21,7 +21,8 @@ import {
 } from '../../src/index';
 import { rootIdOf } from '../../src/runtime/context-impl';
 import { isParkDue } from '../../src/runtime/durable/invocations';
-import { heldCallsOf } from '../../src/runtime/held-calls';
+import type { HoldHost } from '../../src/runtime/held-calls';
+import { heldCallsOf, holdAndWait } from '../../src/runtime/held-calls';
 import { makeLLMResponse } from '../_helpers';
 
 const revision = 'r1';
@@ -1330,6 +1331,91 @@ test('a run whose held call was answered is not waiting, though nobody woke it',
   expect(await sweep()).toBe(true);
   await answer();
   expect(await sweep()).toBeUndefined();
+  expect(await journal.next(threadId)).toBeUndefined();
+  await harness.close();
+});
+
+test('an answer the run already read does not hide that it waits for the next one', async () => {
+  let runs = 0;
+  const { harness, journal } = hostOver(
+    createInMemoryStorage({
+      swap: true,
+    }),
+    runCode<ContextData, string, string>({
+      id: 'asks-then-refunds',
+      execute: async (input: string, ctx) => {
+        runs += 1;
+        const args = {
+          message: 'Which branch?',
+        };
+        // The record of a kept answer stays until the run ends.
+        await holdAndWait({
+          harness: frameworkCast<HoldHost>(ctx.harness),
+          ctx,
+          keepAnswer: true,
+          record: {
+            callId: 'kept',
+            name: 'question',
+            args,
+            argsHash: 'kept',
+            reason: 'result',
+          },
+        });
+        return await ctx.harness.run(refunds(1), input, ctx);
+      },
+    }),
+  );
+  const { executionId } = await queue(journal, 'refund');
+  const wake = async () => {
+    await harness.wake({
+      threadId,
+      executionId,
+    });
+    await harness.waitForIdle();
+  };
+  const waiting = async () => (await journal.next(threadId))?.waiting;
+  await wake();
+  expect(await waiting()).toBe(true);
+  await heldCallsOf(harness).resolve(executionId, {
+    callId: 'kept',
+    resolution: {
+      output: 'main',
+    },
+  });
+  expect(await waiting()).toBeUndefined();
+  await wake();
+  expect(await waiting()).toBe(true);
+  // Nothing wakes the run again until the approval is answered.
+  const settled = runs;
+  await Bun.sleep(100);
+  await harness.waitForIdle();
+  expect(runs).toBe(settled);
+
+  // Giving the kept answer again is still accepted.
+  await heldCallsOf(harness).resolve(executionId, {
+    callId: 'kept',
+    resolution: {
+      output: 'main',
+    },
+  });
+  expect(await waiting()).toBe(true);
+  const held = (
+    await harness.pending({
+      threadId,
+    })
+  ).find((call) => call.callId !== 'kept');
+  assert(held);
+  await harness.execute(
+    {
+      type: 'noetic:decision',
+      callId: held.callId,
+      action: 'allow',
+    },
+    {
+      threadId,
+    },
+  );
+  await harness.waitForIdle();
   expect(await journal.next(threadId)).toBeUndefined();
   await harness.close();
 });
