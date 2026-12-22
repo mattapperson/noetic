@@ -53,7 +53,7 @@ class PathRace<TContext, I, O> {
   /** Starts as many paths as the concurrency limit allows at once. */
   start(): void {
     const batch = Math.min(this.run.concurrency, this.run.paths.length);
-    for (let i = 0; i < batch; i++) {
+    for (let i = 0; i < batch && !this.runsDeferred; i++) {
       this.startNext();
     }
   }
@@ -70,6 +70,10 @@ class PathRace<TContext, I, O> {
       }
       this.deferred.push(index);
       this.maybeSettle();
+      if (this.runsDeferred) {
+        // That was the last path, and the deferred ones just took every free slot.
+        return;
+      }
     }
   }
 
@@ -182,7 +186,9 @@ class PathRace<TContext, I, O> {
       return;
     }
     this.queue.push(...this.deferred);
-    for (let i = 0; i < Math.min(this.run.concurrency, this.queue.length); i++) {
+    // Fixed up front: each start takes a path off the queue.
+    const batch = Math.min(this.run.concurrency, this.queue.length);
+    for (let i = 0; i < batch; i++) {
       this.startNext();
     }
   }
