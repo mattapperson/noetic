@@ -200,6 +200,46 @@ describe('model input', () => {
       },
     ]);
   });
+
+  it('sends an audio-only user message as audio', async () => {
+    const { server, harness } = setup(undefined, () => [
+      assistantMessage('done', 'msg_done'),
+    ]);
+    await harness(createInMemoryStorage()).callModel({
+      model: 'test/model',
+      items: [
+        {
+          id: 'clip',
+          type: 'message',
+          role: 'user',
+          status: 'completed',
+          content: [
+            {
+              type: 'input_audio',
+              inputAudio: {
+                data: 'AAAA',
+                format: 'wav',
+              },
+            },
+          ],
+        },
+      ],
+    });
+    expect(server.rounds[0]?.input).toEqual([
+      {
+        role: 'user',
+        content: [
+          {
+            type: 'input_audio',
+            input_audio: {
+              data: 'AAAA',
+              format: 'wav',
+            },
+          },
+        ],
+      },
+    ]);
+  });
 });
 
 describe('durable model rounds', () => {

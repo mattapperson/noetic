@@ -143,6 +143,15 @@ interface InputVideoPart {
   readonly videoUrl: string;
 }
 
+/** User audio input: base64 data (not a data URL) and its format, e.g. `wav` or `mp3`. */
+interface InputAudioPart {
+  readonly type: 'input_audio';
+  readonly inputAudio: {
+    readonly data: string;
+    readonly format: string;
+  };
+}
+
 /** Reasoning trace content. */
 type ReasoningTextPart = ReasoningTextContent;
 
@@ -150,7 +159,12 @@ type ReasoningTextPart = ReasoningTextContent;
 type SummaryTextPart = ReasoningSummaryText;
 
 /** User/developer input content variants. */
-type InputContentPart = InputTextPart | InputImagePart | InputFilePart | InputVideoPart;
+type InputContentPart =
+  | InputTextPart
+  | InputImagePart
+  | InputFilePart
+  | InputVideoPart
+  | InputAudioPart;
 
 /** Content part variants for message items. */
 type ContentPart = OutputTextPart | RefusalPart | InputContentPart;

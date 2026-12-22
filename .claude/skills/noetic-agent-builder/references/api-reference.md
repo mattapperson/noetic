@@ -119,7 +119,7 @@ callModel({
 
 The agent harness assembles the View before calling the model: context layer items (`role: developer`) banded around the conversation history. The `instructions` field is not a View item — it is sent as the request's separate `instructions` field, followed by the text of any `role: system` messages pulled out of the View.
 
-`AgentHarness.execute` accepts a plain string, one item, or an item array. Use an `InputMessageItem` when the input needs structured content; its `content` array supports `input_text`, `input_image`, `input_file`, and `input_video` parts. Set `videoUrl` to a URL or base64 data URL and choose an OpenRouter model with video input support.
+`AgentHarness.execute` accepts a plain string, one item, or an item array. Use an `InputMessageItem` when the input needs structured content; its `content` array supports `input_text`, `input_image`, `input_file`, `input_video`, and `input_audio` parts. Set `videoUrl` to a URL or base64 data URL and choose an OpenRouter model with video input support. An audio part is `{ type: 'input_audio', inputAudio: { data, format } }`: raw base64 and a format such as `wav` or `mp3`.
 
 ### invokeTool
 
@@ -472,7 +472,7 @@ tool<I, O>({
   inputJsonSchema?: Record<string, unknown>;  // explicit fallback/override after Zod and StandardJSONSchemaV1
   execute: (args: I, toolCtx: ToolExecutionContext) => Promise<O>;
   needsApproval?: boolean;                // harness approveToolCall decides each call (see Tool approval)
-  toModelOutput?: (result: O, args: I) => string | ReadonlyArray<InputContentPart>; // what the model gets instead of the JSON text, e.g. an input_image
+  toModelOutput?: (result: O, args: I) => ToolModelOutput; // what the model gets instead of the JSON text, e.g. an input_image
   context?: ToolContextDeclaration;
   ui?: ToolUiDeclaration<I, O>;           // call/progress/result/error render fns (generative UI)
   itemSchemas?: ItemSchemaExtensions;     // { items?, developerMessages?, toolCalls?, toolResults? }

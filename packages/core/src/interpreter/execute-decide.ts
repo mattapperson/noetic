@@ -470,6 +470,12 @@ function itemState(item: Item): DecideStatePart[] {
         videoUrl: part.videoUrl,
       });
     }
+    if (part.type === 'input_audio') {
+      parts.push({
+        type: 'audio',
+        ...part.inputAudio,
+      });
+    }
     if (part.type === 'input_file') {
       const file = part.fileData
         ? {
