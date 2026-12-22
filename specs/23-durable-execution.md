@@ -652,7 +652,7 @@ Each settlement is charged as any other (§ Reconciliation) and returned in `For
 ### A live turn is not forgotten, and none starts meanwhile
 
 - A thread whose turn is running in this harness — in flight, queued, or being delivered — or an execution with a run in flight in this harness, is refused with `lease_lost`. So is a second forget of a thread this harness is already forgetting.
-- While this harness forgets a thread, a message sent to it on this harness waits for the forget to end, then starts the thread afresh; a `wake()` skips it.
+- While this harness forgets a thread, a message sent to it on this harness waits for the forget to end, its closing of the thread's agent sessions included, then starts the thread afresh; a `wake()` skips it. When the forget fails, only its caller hears of it, and the messages go on with the thread as it is.
 - On storage with `swap`, a thread's forget takes the thread's lease (§ One writer per turn) before anything else, waiting up to `waitMs` for a lease another harness holds; a lease still held elsewhere after that is refused with `lease_lost`. It renews the lease for as long as it runs, so another harness cannot start a turn of the thread meanwhile, and checks it still holds it before each execution it deletes and before deleting the record and the lease. A forget that finds the lease lost stops with `lease_lost`. A forget that fails hands the lease back. Taking the lease raises its term, so a harness that stalled mid-turn and comes back loses its next write and stops.
 - On storage without `swap`, nothing fences another process. The host must make sure no other harness runs the thread.
 

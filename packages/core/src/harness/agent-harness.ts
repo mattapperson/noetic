@@ -288,8 +288,12 @@ export class AgentHarness<
   private readonly outputStorage: StorageAdapter;
   /** The display output each thread of an interactive harness records, by thread id. */
   private readonly outputs = new Map<string, OutputStore>();
-  /** Forgets in progress, by thread id: a turn of the thread waits for its forget. */
-  private readonly forgetting = new Map<string, Promise<unknown>>();
+  /**
+   * Forgets in progress, by thread id: a turn of the thread waits for its forget. Each
+   * promise settles as its entry is removed, never before, so a waiter that looks again
+   * does not find the same one.
+   */
+  private readonly forgetting = new Map<string, Promise<void>>();
   /** Thread id → what stops recording it. */
   private readonly stopRecording = new Map<string, () => void>();
   /** Threads named by a host-built context's own id, dropped when its run ends. */
@@ -1794,20 +1798,18 @@ export class AgentHarness<
         reason: `thread "${threadId}" is already being forgotten`,
       });
     }
-    const forgetting = this.stored.forgetThread(threadId, options);
-    this.forgetting.set(
-      threadId,
-      forgetting.catch(() => undefined),
-    );
+    const done = Promise.withResolvers<void>();
+    this.forgetting.set(threadId, done.promise);
     try {
-      const report = await forgetting;
+      const report = await this.stored.forgetThread(threadId, options);
       await this.cassetteManager?.forget(threadId);
       this.layers.forgetThread(threadId);
       await closeThreadAgents(this, threadId);
       return report;
     } finally {
-      this.forgetting.delete(threadId);
       this.storedSessions.cuts?.forget(threadId);
+      this.forgetting.delete(threadId);
+      done.resolve();
       await this.announceWakeTimeQuietly();
     }
   }
