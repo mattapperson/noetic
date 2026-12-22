@@ -246,7 +246,7 @@ const ContentPartSchema = z.discriminatedUnion('type', [
   }),
 ]);
 
-/** Any part that carries text: the user's, the model's, a refusal's. */
+/** Any part that carries text: the user's or the model's. */
 const TextPartSchema = z.object({
   text: z.string(),
   /** Set on an embedded resource, which is a block of its own. */

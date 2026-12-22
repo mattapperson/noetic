@@ -157,11 +157,13 @@ describe('estimateItemTokens', () => {
   });
 
   it('prices media by its length up to 4,096 tokens, and no higher', () => {
-    const envelope = estimateItemTokens(audioOf(4 * 4097));
     const atCap = audioOf(4 * 4096);
-    expect(estimateItemTokens(atCap)).toBe(estimateTokens(JSON.stringify(atCap)));
-    expect(estimateItemTokens(audioOf(4 * 4095))).toBe(estimateItemTokens(atCap) - 1);
-    expect(envelope).toBeLessThanOrEqual(estimateItemTokens(atCap) + 1);
-    expect(estimateItemTokens(audioOf(4e6))).toBe(envelope);
+    const capped = estimateItemTokens(atCap);
+    expect(capped).toBe(estimateTokens(JSON.stringify(atCap)));
+    expect(estimateItemTokens(audioOf(4 * 4095))).toBe(capped - 1);
+    // Past the cap the part and the rest of the item are rounded up apart: one token.
+    const overCap = estimateItemTokens(audioOf(4 * 4097));
+    expect(overCap).toBe(capped + 1);
+    expect(estimateItemTokens(audioOf(4e6))).toBe(overCap);
   });
 });
