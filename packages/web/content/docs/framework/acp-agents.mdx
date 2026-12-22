@@ -121,7 +121,22 @@ const harness = new AgentHarness({
 });
 ```
 
-With `killAgentsOnExit: true`, a kept agent stops as soon as its host's connection drops, whatever ended the host. A kept agent runs until a host reattaches and closes it, or it exits; set `createLocalSubprocessAdapter({ detachedTimeoutMs })` to stop one no host has reattached to after a while. `createLocalSubprocessAdapter({ keeper: false })` starts the agent as a plain child process that ends with your host. Closing a session, or a step whose session closes with it, always stops the agent.
+With `killAgentsOnExit: true`, a kept agent stops as soon as its host's connection drops, whatever ended the host. A kept agent runs until a host reattaches and closes it, or it exits; set `createLocalSubprocessAdapter({ detachedTimeoutMs })` to stop one no host has reattached to after a while. `createLocalSubprocessAdapter({ keeper: false })` starts the agent as a plain child process that ends with your host. A host compiled into a single file (`bun build --compile`, a Node single executable) has no keeper script to run, so it does the same unless you let it start itself as the keeper:
+
+```ts validate=none
+// main.ts, before anything else runs. Built with:
+//   bun build --compile --define 'process.env.COMPILED="1"' main.ts
+if (process.argv[2] === '--acp-keeper') {
+  await import('@noetic-tools/acp/keeper'); // importing it runs the keeper
+} else {
+  const keeper = process.env.COMPILED ? { args: ['--acp-keeper'] } : true;
+  await startHost(createLocalSubprocessAdapter({ keeper }));
+}
+```
+
+The host starts its own executable with these arguments, so pass them only in the compiled build. Run from source, that executable is `bun` or `node`, and the default `true` finds the keeper script itself.
+
+Closing a session, or a step whose session closes with it, always stops the agent.
 
 This is checked against the real Claude Code and Codex bridges by an opt-in test in the repository (`ACP_LIVE_AGENT=1 bun test test/live-reattach.test.ts` in `packages/acp`). The test kills the first host, reattaches a new one, and has the agent call a noetic tool on it. The agent's MCP client reconnects to the bridge the new host serves.
 
@@ -984,7 +999,7 @@ const attached = defineAcpAgent({
 
 An attached agent takes no tools: see [Giving the agent your tools](#giving-the-agent-your-tools).
 
-The Node stdio transport lives at `@noetic-tools/acp/stdio`, and the runner's server at `@noetic-tools/acp/remote`. The main entry imports no `node:*` and starts no process itself, so a browser or Worker bundle of it pulls in no `child_process`.
+The Node stdio transport lives at `@noetic-tools/acp/stdio`, and the runner's server at `@noetic-tools/acp/remote`. Importing `@noetic-tools/acp/keeper` runs the keeper, for a host [compiled into a single file](#when-your-host-process-dies). The main entry imports no `node:*` and starts no process itself, so a browser or Worker bundle of it pulls in no `child_process`.
 
 ## API reference
 
@@ -1020,7 +1035,7 @@ Everything `@noetic-tools/acp` exports. It exports no subprocess adapter: those 
 |---|---|
 | `loopbackTransport(toAgent)` | Stands an in-process agent on the far end of a real protocol connection. The recommended way to test an ACP step. |
 | `loopbackLink(toAgent)` | The same agent as a subprocess adapter's `open`, so a test step can give it tools: `createInMemorySubprocessAdapter({ open: loopbackLink(toAgent) })`. |
-| `openLocalLink(options?, openOptions?)` | Opens a link to this machine: what `createLocalSubprocessAdapter()` opens its links with. `LocalLinkOptions` are `keeper`, `detachedTimeoutMs`, `wrap`, `onStderr`, `onLaunch` and `agentId`. Lives at `@noetic-tools/acp/stdio`. |
+| `openLocalLink(options?, openOptions?)` | Opens a link to this machine: what `createLocalSubprocessAdapter()` opens its links with. `LocalLinkOptions` are `keeper`, `detachedTimeoutMs`, `wrap`, `onStderr`, `onLaunch` and `agentId`; `KeeperEntry` is the `{ args }` form of `keeper`. Lives at `@noetic-tools/acp/stdio`. |
 | `spawnOn(adapter)` | A `Spawn` that starts a process through `adapter` and returns its stdio; a command agent's `agent.spawn`. |
 | `SubprocessAdapter.open(options)` | Opens a `SubprocessLink` (`reach`, `launch`, `spawn`, `attach?`, `close`): start a process and hold its stdio. On `environment.subprocess`, where an agent that names no `subprocess` adapter runs and reattaches. |
 | `SubprocessChoice` | `{ adapters, name? }`: the harness's subprocess adapters and the one a step names. What `AcpConnectOptions.subprocess`, `SpawnOptions.subprocess` and `ConnectOptions.subprocess` carry. |

@@ -631,7 +631,7 @@ const fake = defineAcpAgent({
 });
 ```
 
-The Node stdio transport lives at `@noetic-tools/acp/stdio` and the runner's server at `@noetic-tools/acp/remote`, so the package's main entry stays runtime-neutral. The package exports no subprocess adapter (see "Where agents run").
+The Node stdio transport lives at `@noetic-tools/acp/stdio`, the runner's server at `@noetic-tools/acp/remote`, and the keeper a single-file host runs as (`keeper: { args }`) at `@noetic-tools/acp/keeper`, so the package's main entry stays runtime-neutral. The package exports no subprocess adapter (see "Where agents run").
 
 ### acpAgentTool
 
@@ -2116,7 +2116,8 @@ function createLocalSubprocessAdapter(opts?: {
   activity?: LiveHandles;
   storage?: StorageAdapter;
   signaller?: ProcessSignaller;
-  keeper?: boolean;                 // default true: recoverable agents can outlive this host
+  keeper?: boolean | { args: string[] }; // default true: recoverable agents can outlive this host.
+                                    // { args }: a compiled single-file host runs itself with these as the keeper
   detachedTimeoutMs?: number;
   wrap?: (command, info) => SpawnCommand | Promise<SpawnCommand>;
   onStderr?: (chunk: string) => void;
