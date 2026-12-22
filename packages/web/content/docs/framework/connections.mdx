@@ -224,7 +224,7 @@ How a connection's operations reach the model is its `expose` setting:
 | `'call'` | Only `<name>_ops` and `<name>_call` (which also reads, `{ read }`). Nothing is rendered into the context; the model lists what it needs. |
 | `'none'` | None; the connection is for steps and triggers only. |
 
-A server with no profile has no eager set, so its tools are exposed as they are. An operation the server keeps for its own page (`ui.visibility` without `'model'`) is in none of these tools, and a model's call to it is refused. A JSON workflow that calls one is refused before its first call on that connection. Every call through any of these tools passes the same [gates](#gates) as a step.
+A server with no profile has no eager set, so its tools are exposed as they are. An operation the server keeps for its own page (`ui.visibility` without `'model'`) is in none of these tools, and a model's call to it is refused. A JSON workflow that calls one is refused before its first call on that connection, or, in a named sub-workflow (`ref`), when it makes the call. Every call through any of these tools passes the same [gates](#gates) as a step.
 
 When two connections offer the same profile operation — `ui.tap` on an `ios` and an `android` device — the model gets one `ui_tap` tool with a `target` argument naming the connection, instead of two near-identical tools. Two or more `'call'` connections likewise share one `ops` and one `call` tool, each taking `target`.
 
@@ -778,7 +778,7 @@ console.log(shop.connection.calls); // [{ op: 'ui.tap', … }]
 
 ### MCP Apps
 
-A server can give a tool a page of its own ([MCP Apps](https://github.com/modelcontextprotocol/ext-apps)). `mcp()` puts what the tool says in `manifest.operations[op].ui`: `resourceUri`, the `ui://` page that shows its result, and `visibility`, who may call it (`'model'`, `'app'`, or both; absent means both). An operation without `'model'` never reaches the model, and a JSON workflow cannot call it either; a `step.call` in your own code can.
+A server can give a tool a page of its own ([MCP Apps](https://github.com/modelcontextprotocol/ext-apps)). `mcp()` puts what the tool says in `manifest.operations[op].ui`: `resourceUri`, the `ui://` page that shows its result, and `visibility`, who may call it (`'model'`, `'app'`, or both; absent means both). An operation without `'model'` never reaches the model, and a JSON workflow cannot call it with arguments of its own. Your code can: with a `step.call`, or a node of a workflow you wrote whose arguments come from a harness param function.
 
 If your app renders these pages, pass `enableUiExtension: true`, and read what the page needs from the `McpConnection`:
 
