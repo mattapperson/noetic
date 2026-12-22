@@ -1,3 +1,8 @@
+## @noetic-tools/types-v3.19.0-next.32 (2026-12-22)
+
+* feat(core): let a call step run a plain server's tool by its own name (#210) ([ff07f54](https://github.com/mattapperson/noetic/commit/ff07f54)), closes [#210](https://github.com/mattapperson/noetic/issues/210)
+* feat(mcp): support hosts that render MCP Apps (#209) ([a578214](https://github.com/mattapperson/noetic/commit/a578214)), closes [#209](https://github.com/mattapperson/noetic/issues/209)
+
 ## @noetic-tools/types-v3.19.0-next.31 (2026-12-22)
 
 * feat(core): name the completed ACP session before the agent starts (#208) ([7f2afbe](https://github.com/mattapperson/noetic/commit/7f2afbe)), closes [#208](https://github.com/mattapperson/noetic/issues/208)
