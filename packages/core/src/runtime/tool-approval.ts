@@ -25,6 +25,7 @@ import {
   heldScopeOf,
   isOverdue,
   mayWriteHolds,
+  placeIn,
   sameArgs,
   settledBy,
   toHeldCall,
@@ -517,6 +518,7 @@ export async function awaitApproval(params: {
         args: params.toolArgs,
         argsHash: heldArgsHash(params.toolName, params.toolArgs),
         reason: 'approval',
+        ...placeIn(params.ctx),
         ...(params.scope === undefined
           ? {}
           : {

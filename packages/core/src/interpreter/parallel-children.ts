@@ -15,13 +15,18 @@ import { getContextChannelStore, isContextImpl } from './typeguards';
 export type PathDependsOn = ReadonlyArray<ReadonlyArray<number> | undefined> | undefined;
 
 /**
- * A path's place in the execution path. Paths with dependencies have unique ids,
- * so they are keyed by id and a resumed run finds them in whatever order they
- * are listed; other paths are keyed by position. Characters that delimit an
- * execution path are escaped.
+ * Each path's place in the execution path: its id, so a resumed run finds it in whatever
+ * order the paths are listed and whatever else was added. Paths that share an id are told
+ * apart by their order: `[a]`, `[a,2]`. Characters that delimit a place are escaped.
  */
-export function pathSegment(id: string, index: number, dependsOn: PathDependsOn): string {
-  return dependsOn ? `[${id.replace(/[%/[\]]/g, encodeURIComponent)}]` : `[${index}]`;
+export function pathSegments(ids: ReadonlyArray<string>): string[] {
+  const seen = new Map<string, number>();
+  return ids.map((id) => {
+    const count = (seen.get(id) ?? 0) + 1;
+    seen.set(id, count);
+    const name = id.replace(/[%/,[\]]/g, encodeURIComponent);
+    return count === 1 ? `[${name}]` : `[${name},${count}]`;
+  });
 }
 
 /** Whether path `index` waits, at any distance, for path `on`. */

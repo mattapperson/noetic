@@ -51,6 +51,7 @@ import {
   isDenied,
   isOverdue,
   mayWriteHolds,
+  placeIn,
   sameArgs,
   settledBy,
   toHeldCall,
@@ -594,6 +595,7 @@ async function holdCall(
     argsHash: heldArgsHash(call.tool.name, call.args),
     rawHash: heldArgsHash(call.tool.name, params.args),
     reason: call.reason,
+    ...placeIn(params.context),
     ...(call.askedInBody
       ? {
           askedInBody: true,

@@ -196,7 +196,9 @@ class CallProgress {
     this.endWait = this.ctx.ledger?.parking.wait(
       this.ctx.currentDispatch()?.path,
       Number.POSITIVE_INFINITY,
-      this.taskId,
+      {
+        key: this.taskId,
+      },
     );
   }
 

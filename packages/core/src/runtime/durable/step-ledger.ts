@@ -272,7 +272,8 @@ export interface StepLedgerRetention {
    * step's output, appended items, and named context receipts. A step whose entry exceeds this is not
    * recorded at all and re-runs on resume. Keeps one
    * entry inside the per-value limit real storage backends impose (128 KiB on several)
-   * instead of failing the write. Pass `Infinity` to record any size.
+   * instead of failing the write. Pass `Infinity` to record any size. The result of a
+   * path of an open graph (`onFailure: 'hold'`) is recorded whatever its size.
    *
    * Defaults to `DEFAULT_STEP_LEDGER_RETENTION.maxEntryBytes` (128 KiB).
    */
@@ -281,7 +282,8 @@ export interface StepLedgerRetention {
    * Most live entries for one execution. Once the cap is reached nothing more is
    * recorded, so resume replays the head of the run and runs the rest again. A
    * parent's receipt replaces the child entries it carries. Standalone named
-   * history receipts still count toward the cap. Pass `Infinity` to record without limit.
+   * history receipts still count toward the cap; results of an open graph's paths do
+   * not. Pass `Infinity` to record without limit.
    *
    * Defaults to `DEFAULT_STEP_LEDGER_RETENTION.maxEntries` (1000).
    */
@@ -606,12 +608,22 @@ export interface StepLedgerStats {
   recorded: number;
   /** Entries whose step data exceeded `maxEntryBytes`. */
   droppedOversize: number;
-  /** Entries not written because their output does not survive JSON encoding. */
+  /**
+   * Entries not written because their output does not survive JSON encoding. The result of a
+   * path of an open graph is not counted: its path is held, with the reason.
+   */
   droppedUnserialisable: number;
   /** Entries not written because `maxEntries` were already live. */
   droppedFull: number;
   /** Entries deleted because a parent above them recorded. */
   pruned: number;
+}
+
+/** Why an entry is not recorded, as the count it goes to, and in words. */
+interface Refusal {
+  readonly reason: 'droppedOversize' | 'droppedUnserialisable' | 'droppedFull';
+  readonly message: string;
+  readonly path: string;
 }
 
 /** What a recorded step leaves for replay: the step's identity and input hash. */
@@ -660,6 +672,12 @@ export class StepLedger {
   private readonly entries = new Map<string, StepLedgerEntry>();
   /** Where the steps behind each `key:` entry sit: more than one may share a key. */
   private readonly keyedAt = new Map<string, Set<string>>();
+  /** Places whose step's result is kept whatever the retention: see `keepResultsOf`. */
+  private readonly resultPlaces = new Set<string>();
+  /** The entries that hold those results. */
+  private readonly results = new Set<string>();
+  /** Why the result of the step at such a place is not stored, until it is asked. */
+  private readonly lostResults = new Map<string, Error>();
   private restored = false;
   private readonly counts: StepLedgerStats = {
     recorded: 0,
@@ -882,6 +900,46 @@ export class StepLedger {
     }
   }
 
+  /**
+   * Keep the result of the step that runs at each of `places` whatever the retention: the
+   * path of an open graph is on record as done, so it must not run again (spec 03 § Open
+   * Graphs). They take no room under `maxEntries` from other entries.
+   */
+  keepResultsOf(places: ReadonlyArray<string>): void {
+    for (const place of places) {
+      this.resultPlaces.add(place);
+    }
+    for (const [path, { stepId, positions }] of this.entries) {
+      if (
+        (
+          positions ?? [
+            path,
+          ]
+        ).some((at) => this.resultPlaceOf(at, stepId) !== undefined)
+      ) {
+        this.results.add(path);
+      }
+    }
+  }
+
+  /** Whether an open graph of this run has a path at `place`. */
+  keepsResultOf(place: string): boolean {
+    return this.resultPlaces.has(place);
+  }
+
+  /** The place whose result the step dispatched at `position` gives; `undefined` for any other record. */
+  private resultPlaceOf(position: string, stepId: string): string | undefined {
+    const place = placeOf(position, stepId);
+    return place !== undefined && this.resultPlaces.has(place) ? place : undefined;
+  }
+
+  /** Why the last result of the step at `place` could not be stored, once; `undefined` when it was. */
+  takeLostResult(place: string): Error | undefined {
+    const lost = this.lostResults.get(place);
+    this.lostResults.delete(place);
+    return lost;
+  }
+
   /** False once this execution writes under a lease it no longer holds. */
   get isHeld(): boolean {
     try {
@@ -1024,21 +1082,45 @@ export class StepLedger {
     this.held?.assert();
     const entry = this.withConnections(this.stamped(recorded, position), position);
     const retain = this.hasUncarriedHistory(entry.path, entry);
-    if (!this.retainable(entry, retain)) {
+    const place = this.resultPlaceOf(position, entry.stepId);
+    if (place !== undefined) {
+      this.lostResults.delete(place);
+    }
+    const refusal = this.refusalOf(entry, {
+      retain,
+      isResult: place !== undefined,
+    });
+    if (refusal) {
+      if (place === undefined) {
+        this.noteDrop(refusal);
+      } else {
+        this.lostResults.set(place, lostResult(refusal.message));
+      }
       return false;
     }
-    /* Reserve the sequence number BEFORE awaiting: concurrent inParallel legs record through
-     * the one shared ledger, and two of them reading the same counter would write the
-     * same key, silently overwriting a sibling's entry. */
-    const seq = this.seq;
-    this.seq = seq + 1;
+    const store = (): Promise<number> =>
+      this.storeNext(entry, {
+        retain,
+        guard,
+      });
+    let seq: number;
     try {
-      await this.held?.verify();
-      if (retain) {
-        await this.keepHistory(entry.path);
-      }
-      await this.write(seq, entry, guard);
+      seq = await (place === undefined
+        ? store()
+        : store().catch(async () => {
+            // A result is not given up on for one failure that a second try gets past.
+            await this.isStillHeld(entry.path);
+            return store();
+          }));
     } catch (error) {
+      if (place !== undefined && (await this.isStillHeld(entry.path))) {
+        // Cutting the turn would have the path run again, its effects too, to be refused again.
+        this.lostResults.set(
+          place,
+          lostResult(error instanceof Error ? error.message : String(error), error),
+        );
+        return false;
+      }
       if (this.held) {
         throw ledgerWriteFailed(this.executionId, entry.path, error);
       }
@@ -1051,6 +1133,9 @@ export class StepLedger {
     const replaced = this.live.get(entry.path);
     this.live.set(entry.path, seq);
     this.entries.set(entry.path, entry);
+    if (place !== undefined) {
+      this.results.add(entry.path);
+    }
     if (entry.effect) {
       this.effects.add(position);
     }
@@ -1065,6 +1150,44 @@ export class StepLedger {
       await this.prune(this.live.beneath(entry.path), entry);
     }
     return true;
+  }
+
+  /** Store `entry` under the next sequence number, and resolve that. */
+  private async storeNext(
+    entry: StepLedgerEntry,
+    {
+      retain,
+      guard,
+    }: {
+      retain: boolean;
+      guard?: StorageGuard;
+    },
+  ): Promise<number> {
+    /* Reserve the sequence number BEFORE awaiting: concurrent inParallel legs record through
+     * the one shared ledger, and two of them reading the same counter would write the
+     * same key, silently overwriting a sibling's entry. */
+    const seq = this.seq;
+    this.seq = seq + 1;
+    await this.held?.verify();
+    if (retain) {
+      await this.keepHistory(entry.path);
+    }
+    await this.write(seq, entry, guard);
+    return seq;
+  }
+
+  /**
+   * Whether this harness still holds the turn, as storage has it.
+   *
+   * @throws NoeticError `lease_lost` or `ledger_write_failed`.
+   */
+  private async isStillHeld(path: string): Promise<true> {
+    try {
+      await this.held?.verify();
+      return true;
+    } catch (error) {
+      throw ledgerWriteFailed(this.executionId, path, error);
+    }
   }
 
   /** `recorded` with who wrote it, under which version, and whether it had an effect. */
@@ -1403,20 +1526,29 @@ export class StepLedger {
   }
 
   /**
-   * Whether this entry is small enough, encodable, and within the live cap. An entry
-   * that fails any test is not recorded, so its step re-runs on resume.
+   * Why this entry is not recorded, so that its step re-runs on resume: JSON cannot carry it
+   * or, unless it is a result to keep, it is too large or the live cap is reached.
    */
-  private retainable(entry: StepLedgerEntry, retain: boolean): boolean {
+  private refusalOf(
+    entry: StepLedgerEntry,
+    {
+      retain,
+      isResult,
+    }: {
+      retain: boolean;
+      isResult: boolean;
+    },
+  ): Refusal | undefined {
     if (
+      !isResult &&
       (retain || !this.live.has(entry.path)) &&
       this.liveAfter(entry) >= this.retention.maxEntries
     ) {
-      this.counts.droppedFull += 1;
-      this.warnOnFirstDrop(
-        this.counts.droppedFull,
-        `StepLedger: not recording "${entry.path}" — ${this.retention.maxEntries} entries (maxEntries) are already live.`,
-      );
-      return false;
+      return {
+        reason: 'droppedFull',
+        message: `${this.retention.maxEntries} entries (maxEntries) are already live`,
+        path: entry.path,
+      };
     }
     let bytes: string;
     try {
@@ -1427,43 +1559,67 @@ export class StepLedger {
         (entry.namespaceState ? JSON.stringify(entry.namespaceState) : '') +
         (entry.itemNamespaces ? JSON.stringify(entry.itemNamespaces) : '');
     } catch {
-      this.counts.droppedUnserialisable += 1;
-      this.warnOnFirstDrop(
-        this.counts.droppedUnserialisable,
-        `StepLedger: not recording "${entry.path}" — its output does not survive JSON encoding.`,
-      );
-      return false;
+      return {
+        reason: 'droppedUnserialisable',
+        message: 'its output does not survive JSON encoding',
+        path: entry.path,
+      };
     }
-    if (!fitsByteCap(bytes, this.retention.maxEntryBytes)) {
-      this.counts.droppedOversize += 1;
-      this.warnOnFirstDrop(
-        this.counts.droppedOversize,
-        `StepLedger: not recording "${entry.path}" — step data exceeds maxEntryBytes (${this.retention.maxEntryBytes}).`,
-      );
-      return false;
-    }
-    return true;
+    return isResult || fitsByteCap(bytes, this.retention.maxEntryBytes)
+      ? undefined
+      : {
+          reason: 'droppedOversize',
+          message: `step data exceeds maxEntryBytes (${this.retention.maxEntryBytes})`,
+          path: entry.path,
+        };
   }
 
   /** Live entries once recording at `path` has pruned what lies beneath it. */
   private liveAfter(entry: StepLedgerEntry): number {
     const { path } = entry;
-    if (this.live.size < this.retention.maxEntries || path.startsWith(REPLAY_KEY_PREFIX)) {
+    if (this.live.size < this.retention.maxEntries) {
       return this.live.size;
     }
-    return (
+    const counted =
       this.live.size -
+      [
+        ...this.results,
+      ].filter((result) => this.live.has(result) && !isBeneath(result, path)).length;
+    if (path.startsWith(REPLAY_KEY_PREFIX)) {
+      return counted;
+    }
+    return (
+      counted -
       this.live.beneath(path).filter((child) => !this.hasUncarriedHistory(child, entry)).length
     );
   }
 
-  /** One warning per reason per execution — a long run would otherwise flood the log. */
-  private warnOnFirstDrop(count: number, message: string): void {
-    if (count > 1) {
+  /** Counts a drop. One warning per reason per execution — a long run would otherwise flood the log. */
+  private noteDrop({ reason, message, path }: Refusal): void {
+    this.counts[reason] += 1;
+    if (this.counts[reason] > 1) {
       return;
     }
-    console.warn(`${message} The step will re-run on resume; further drops are silent.`);
+    console.warn(
+      `StepLedger: not recording "${path}" — ${message}. The step will re-run on resume; further drops are silent.`,
+    );
   }
+}
+
+/**
+ * Where step `stepId`, dispatched at `path`, runs: `path` without the step's own segment.
+ * `undefined` for a record beneath the step, such as a model round's, which bears its id too.
+ */
+function placeOf(path: string, stepId: string): string | undefined {
+  const segment = `/${stepId}#`;
+  const at = path.lastIndexOf(segment);
+  return at >= 0 && /^\d+$/.test(path.slice(at + segment.length)) ? path.slice(0, at) : undefined;
+}
+
+function lostResult(message: string, cause?: unknown): Error {
+  return new Error(`The path ran, but its result could not be stored: ${message}.`, {
+    cause,
+  });
 }
 
 function sameUse(a: StepLedgerConnectionUse, b: StepLedgerConnectionUse): boolean {

@@ -29,6 +29,9 @@ export const DEFAULT_PARK_GRACE_MS = 100;
 /** How long a woken step is given to hear what the turn was woken for before it counts as waiting. */
 const HEARING_MS = 3e4;
 
+/** How long a turn rests before it looks again for an event that was due and did not come. */
+const MISSED_MS = 6e4;
+
 /** @internal Something a parked turn waits for: an event, or a state of a long operation. */
 export interface News {
   /** The event's id, or the state. */
@@ -54,7 +57,7 @@ export interface ParkedNews {
 export interface ParkingOptions {
   /** How long every in-flight step must stay waiting before the turn parks. */
   readonly graceMs: number;
-  /** Called once, with the earliest deadline among the waits. */
+  /** Called once, with the earliest time a wait is due. */
   readonly onPark: (wakeAt: number) => void;
   /** The clock wake times are read from. */
   readonly now: () => number;
@@ -111,8 +114,17 @@ export class Parking {
    * wait for where it waited, so the turn is due at once.
    */
   recorded(): void {
+    this.dueWithin(0);
+  }
+
+  /** The turn parked while work is left that this process cannot do: another is to try soon. */
+  lookAgain(): void {
+    this.dueWithin(MISSED_MS);
+  }
+
+  private dueWithin(ms: number): void {
     if (this.armed && this.until !== undefined) {
-      this.until = Math.min(this.until, this.armed.now());
+      this.until = Math.min(this.until, this.armed.now() + ms);
     }
   }
 
@@ -142,22 +154,40 @@ export class Parking {
   }
 
   /**
-   * The step at `path` is waiting until `until` and can be resumed without loss.
-   * Returns what to call when it stops waiting. `key` names what it waits for: when the turn
-   * was woken for that, the step has yet to hear it, and the turn must not park before.
+   * The step at `path` is waiting until `deadline` and can be resumed without loss.
+   * Returns what to call when it stops waiting. `key` names what it waits for, and `due` is
+   * when that comes, if known. When the turn was woken for it, or its time has come, the step
+   * has yet to hear it, and the turn must not park before.
    */
-  wait(path: string | undefined, until: number, key?: string): () => void {
+  wait(
+    path: string | undefined,
+    deadline: number,
+    {
+      key,
+      due = Number.POSITIVE_INFINITY,
+    }: {
+      key?: string;
+      due?: number;
+    } = {},
+  ): () => void {
     const entry = path === undefined ? undefined : this.running.get(path);
     if (!entry) {
       return () => {};
     }
-    const start = (): void => {
-      entry.until = until;
+    const start = (next: number): void => {
+      entry.until = Math.min(deadline, next);
       this.settle();
     };
-    const stopHearing = this.hearFirst(key, start);
+    const now = this.armed?.now() ?? 0;
+    const stopHearing = this.hearFirst({
+      key,
+      isDue: due <= now,
+      // What was due did not come: look again later, rather than at once and for ever.
+      start: (isMissed) =>
+        start(isMissed && due <= now ? (this.armed?.now() ?? now) + MISSED_MS : due),
+    });
     if (!stopHearing) {
-      start();
+      start(due);
     }
     return () => {
       stopHearing?.();
@@ -177,23 +207,31 @@ export class Parking {
   }
 
   /** Puts `start` off until the step has heard what is expected; `undefined` when nothing is. */
-  private hearFirst(key: string | undefined, start: () => void): (() => void) | undefined {
-    if (key === undefined || this.armed?.news?.expected(key) === undefined) {
+  private hearFirst({
+    key,
+    isDue,
+    start,
+  }: {
+    key: string | undefined;
+    isDue: boolean;
+    start: (isMissed: boolean) => void;
+  }): (() => void) | undefined {
+    if (key === undefined || (!isDue && this.armed?.news?.expected(key) === undefined)) {
       return undefined;
     }
     const stop = (): void => {
       clearTimeout(timer);
       this.hearing.delete(key);
     };
-    const go = (): void => {
+    const go = (isMissed: boolean): void => {
       stop();
-      start();
+      start(isMissed);
     };
     const timer = setTimeout(() => {
       this.armed?.news?.missed(key);
-      go();
+      go(true);
     }, HEARING_MS);
-    this.hearing.set(key, go);
+    this.hearing.set(key, () => go(false));
     return stop;
   }
 
@@ -208,7 +246,7 @@ export class Parking {
     return found === undefined ? undefined : this.running.get(found);
   }
 
-  /** The earliest deadline when every innermost step is waiting, else undefined. */
+  /** The earliest time a wait is due when every innermost step is waiting, else undefined. */
   private wakeAt(): number | undefined {
     let earliest: number | undefined;
     for (const entry of this.running.values()) {

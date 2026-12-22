@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from 'bun:test';
 import assert from 'node:assert';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import type { ContextData } from '@noetic-tools/context';
 import type { Context, StepRunCode } from '@noetic-tools/types';
 import { isNoeticError, NoeticErrorImpl } from '@noetic-tools/types';
@@ -15,7 +16,10 @@ afterEach(() => {
   globalThis.setTimeout = _originalSetTimeout;
 });
 
-/** Patch setTimeout to capture delay values and execute callbacks instantly. */
+/** Set in the test that intercepts: other test files leave timers of their own running. */
+const intercepting = new AsyncLocalStorage<true>();
+
+/** Patch setTimeout to capture this test's delay values and execute its callbacks instantly. */
 function interceptDelays(): {
   delays: number[];
   restore: () => void;
@@ -24,6 +28,9 @@ function interceptDelays(): {
   // Wrap the original to intercept delay values while preserving the full overloaded signature
   const handler: ProxyHandler<typeof setTimeout> = {
     apply(_target, thisArg, argsList: unknown[]) {
+      if (!intercepting.getStore()) {
+        return Reflect.apply(_originalSetTimeout, thisArg, argsList);
+      }
       const delay = argsList[1];
       if (typeof delay === 'number' && delay > 0) {
         delays.push(delay);
@@ -33,9 +40,11 @@ function interceptDelays(): {
     },
   };
   globalThis.setTimeout = new Proxy(_originalSetTimeout, handler);
+  intercepting.enterWith(true);
   return {
     delays,
     restore: () => {
+      intercepting.disable();
       globalThis.setTimeout = _originalSetTimeout;
     },
   };

@@ -547,7 +547,7 @@ describe('a path run again', () => {
   it('finds the call of a step that a newer flow moved, by its replayKey', async () => {
     const storage = swapStorage();
     let sent = 0;
-    const build = (...before: Array<Steps<ContextData, string, string>>): AgentHarness =>
+    const build = (last: string): AgentHarness =>
       rig(storage, {
         connections: {
           app: createInMemoryConnection({
@@ -565,7 +565,7 @@ describe('a path run again', () => {
             },
           }),
         },
-        agentGraph: graph(...before, [
+        agentGraph: graph([
           step.call<ContextData, string>({
             id: 'pay',
             connection: 'app',
@@ -574,23 +574,25 @@ describe('a path run again', () => {
             replayKey: () => 'pay-1',
           }),
           runCode<ContextData, unknown, string>({
-            id: 'log',
+            id: last,
             execute: async (output) => String(output),
           }),
         ]),
       });
-    const first = build();
+    const first = build('log');
     await first.execute('go', THREAD);
     await heldWith(first);
     await first.close();
 
-    const second = build(path('lint', []));
+    const second = build('note');
     // The path has another place, so it is a new one, which finds what the old one had left.
-    await allow(second, 'pay > log');
-    await second.getAgentResponse(THREAD);
+    await second.wake({
+      threadId: 't',
+    });
+    expect(await heldWith(second)).toBe('connection_outcome_unknown');
     expect(sent).toBe(1);
-    await allow(second, 'pay > log');
-    expect((await second.getAgentResponse(THREAD)).text).toBe('lint-out,paid');
+    await allow(second, 'pay > note');
+    expect((await second.getAgentResponse(THREAD)).text).toBe('paid');
     expect(sent).toBe(2);
     await second.close();
   });

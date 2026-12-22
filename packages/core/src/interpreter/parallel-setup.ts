@@ -9,7 +9,7 @@ import { frameworkCast } from '@noetic-tools/types';
 import { openParallelCassette } from './cassette-parallel';
 import type { ForkLayerOpts } from './parallel-boundary';
 import { createForkLayerBridge, createPathHolds, withForkLayers } from './parallel-boundary';
-import { childContextFactory, pathSegment, tracePaths, waitsFor } from './parallel-children';
+import { childContextFactory, pathSegments, tracePaths, waitsFor } from './parallel-children';
 import type { PathRun } from './parallel-run';
 import { keepFailures } from './path-failures';
 
@@ -41,7 +41,7 @@ export function openPathRun<TContext, I, O>(
 } {
   const baseCtx = frameworkCast<Context<ContextData>>(ctx);
   const dependsOn = step.mode === 'race' ? undefined : step._dependsOn;
-  const segments = paths.map(({ id }, index) => pathSegment(id, index, dependsOn));
+  const segments = pathSegments(paths.map(({ id }) => id));
   const openChild = childContextFactory({
     ctx: baseCtx,
     paths,

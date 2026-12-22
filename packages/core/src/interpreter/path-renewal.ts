@@ -257,6 +257,16 @@ export async function pendingPlaces(ctx: ContextImpl): Promise<string[]> {
   return renewal ? (await storedEntries(renewal)).map(placeOf) : [];
 }
 
+/** Drops what the steps beneath `graph` left pending: it is over, and none of them runs again. */
+export async function dropPending(ctx: ContextImpl, graph: string): Promise<void> {
+  const renewal = renewalOf(ctx);
+  for (const stored of renewal ? await storedEntries(renewal) : []) {
+    if (isBeneath(placeOf(stored), graph)) {
+      await stored.intent.clear();
+    }
+  }
+}
+
 /**
  * Renews what the steps of the path running on `ctx` left pending: its waits start their
  * time over, and what failed is started anew. So is the step that `answered` is about: an

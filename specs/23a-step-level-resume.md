@@ -66,7 +66,7 @@ Paths form a tree: each lane holds the counters for the steps dispatched beneath
 
 **Determinism.** A path depends only on the parent's path, the step id, and the dispatch ordinal, never on settle order:
 
-- An `inParallel` path's segment is `[<index>]`, its index in the `paths` array at dispatch. When any path declares `dependsOn`, every path's segment is `[<path id>]` instead: ids are then unique, and a path is found again whatever order the paths are listed in. `%`, `/`, `[` and `]` in an id are percent-encoded.
+- An `inParallel` path's segment is `[<path id>]`, so a path is found again whatever order the paths are listed in and whatever else the flow has gained. Paths that share an id are told apart by their order: `[a]`, `[a,2]`. `%`, `/`, `,`, `[` and `]` in an id are percent-encoded.
 - Concurrent calls with different step ids under one parent always get distinct, stable paths (`/left#0`, `/right#0`).
 - Concurrent calls with the same step id under one parent are numbered in dispatch order (`/worker#0`, `/worker#1`). That is stable across a resume only when dispatch order is; when it is not, give the step a `replayKey`.
 
@@ -255,9 +255,11 @@ new AgentHarness({ /* … */ environment: { storage: { adapter, stepLedgerRetent
 2. **Live entries.** Once `maxEntries` are live, nothing more is recorded. A resume walks the run from the top, so the head of the ledger is what it reads first: keeping the head and dropping what follows keeps every replayed value consistent with the ones before it.
 3. **Pruning.** When a step records, every entry beneath it is deleted: a resumed run replays the parent without descending, so they will never be read. The live count therefore tracks the open part of the run — the in-flight frontier and the finished siblings along it — rather than its length, and a parent may always record, since it frees its children.
 
+**Results of an open graph's paths.** The record of a path of an open graph says that it is done (`03-control-flow` § Open Graphs), so its result has to be there for as long as the graph is. Such a result is recorded whatever its size, and takes no room under `maxEntries`. When storage refuses it twice, or JSON cannot carry it, the path is held in place of done, and a person can complete it with an `output` that fits. Three things still have a done path run again: `durable: false`, which records no result; a change to whether the path declares `dependsOn`, which changes its input and with it the replay key; and a connection whose earlier use cannot be replayed, which discards what the run recorded since (`35-connections` § Durability).
+
 A pruned entry leaves a trail mark: its path, step id, kind, time, term, holder, flow version and receipt, without its output or items (`23-durable-execution` § The trail). Marks are never read on resume and do not count toward `maxEntries`.
 
-Every degradation reduces to one thing: a step with no entry re-runs. That costs work and repeats the step's effects, but never replays a value that disagrees with the recorded run. Retention is observable — `StepLedger.stats` counts what was recorded, dropped (oversize, unserialisable, full), and pruned — and the first drop of each kind warns.
+Every degradation reduces to one thing: a step with no entry re-runs. That costs work and repeats the step's effects, but never replays a value that disagrees with the recorded run. Retention is observable — `StepLedger.stats` counts what was recorded, dropped (oversize, unserialisable, full), and pruned — and the first drop of each kind warns. The result of a path of an open graph is the exception: when it cannot be stored, the path is held with the reason, and no drop is counted.
 
 ## Clearing a ledger
 

@@ -8,6 +8,11 @@
  * accepted decision is lost, that `b` starts at most once per run of it and never once it
  * was withdrawn or before `a` is done, and that the turn cannot rest on news nobody will
  * wake it for.
+ *
+ * Every process here runs a flow with both paths. One whose flow lacks a path leaves its
+ * record alone, and the turn it parks is due again within a minute while that path could go
+ * on (`isLeftUndone`), which this model does not cover. A path whose result cannot be stored
+ * ends `held`.
  */
 
 type State = 'pending' | 'running' | 'held' | 'done' | 'failed' | 'withdrawn' | 'skipped';

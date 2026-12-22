@@ -2202,7 +2202,7 @@ A `callModel` step's tool loop records each finished round (`<path>/round#n`): a
 
 ```typescript
 interface StepLedgerRetention {
-  maxEntryBytes?: number; // default 128 * 1024 — larger output+items are NOT recorded
+  maxEntryBytes?: number; // default 128 * 1024 — larger output+items are NOT recorded (an open graph's path results always are)
   maxEntries?: number;    // default 1e3 live entries — past this nothing more is recorded
 }
 

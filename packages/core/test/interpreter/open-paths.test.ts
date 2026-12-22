@@ -1388,7 +1388,7 @@ describe('a path that waits', () => {
       const spied: StorageAdapter = Object.assign(Object.create(storage), {
         get: async (key: string) => {
           const value = await storage.get(key);
-          if (key.includes(':path:') && key.endsWith('[0]')) {
+          if (key.includes(':path:') && key.endsWith('[w > read]')) {
             reads += 1;
             if (reads === readAt) {
               await records.decide(executionId, 'w > read', {
@@ -1817,7 +1817,7 @@ describe('an open graph under a newer flow, a lost write or a lost race', () => 
     return () => count;
   }
 
-  it('a path that a newer flow dropped is held no more, and wakes nothing', async () => {
+  it('a decision on a path that a newer flow dropped wakes the turn once, and sets no time', async () => {
     const storage = swapStorage();
     const log: string[] = [];
     const first = rig(storage, [
@@ -1840,7 +1840,7 @@ describe('an open graph under a newer flow, a lost write or a lost race', () => 
     );
     await sleep(300);
     expect(wakes()).toBeLessThanOrEqual(2);
-    expect(await statuses(second)).toBe('a:held');
+    expect(await statuses(second)).toBe('a:held c:done');
     expect(await second.getNextWakeTime()).toBeUndefined();
     await second.close();
   });

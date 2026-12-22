@@ -1001,14 +1001,29 @@ async function turnFlow({
   return rebuilt;
 }
 
+/**
+ * A host on another release may have a path that this one's flow lacks, and nothing here knows
+ * when that path is due. While one could go on, the turn is tried again every so often.
+ */
+async function lookAgainForPaths(host: SessionHost, ctx: Context): Promise<void> {
+  const ledger = ctx instanceof ContextImpl ? ctx.ledger : undefined;
+  if (!ledger) {
+    return;
+  }
+  if (await host.holds.paths.isLeftUndone(rootIdOf(ctx), (at) => ledger.keepsResultOf(at))) {
+    ledger.parking.lookAgain();
+  }
+}
+
 /** Save the park and queued messages before letting the host wake the turn. */
 async function closeOutPark(host: SessionHost, session: Session, ctx: Context): Promise<boolean> {
   const { record } = session;
   const { threadId } = session.runner;
-  const wakeAt = parkedUntil(ctx);
-  if (wakeAt === undefined || !record) {
+  if (parkedUntil(ctx) === undefined || !record) {
     return false;
   }
+  await lookAgainForPaths(host, ctx);
+  const wakeAt = parkedUntil(ctx) ?? Number.POSITIVE_INFINITY;
   const until = Number.isFinite(wakeAt) ? wakeAt : undefined;
   const queue = session.runner.queue;
   const queued = queue.drainAll();

@@ -1,7 +1,7 @@
 // Parked turns: a turn whose every step is waiting stops holding a process, and
 // `harness.wake()` resumes it. See specs/23-durable-execution § Parked turns.
 
-import { describe, expect, it } from 'bun:test';
+import { describe, expect, it, jest } from 'bun:test';
 import assert from 'node:assert';
 import type { StorageAdapter } from '@noetic-tools/context';
 import type {
@@ -155,6 +155,48 @@ describe('Parking', () => {
     parking.wait('/wait#0', 500);
     await tick();
     expect(seen.parkedAt).toEqual([]);
+  });
+
+  it.each([
+    [
+      'looks again a minute after an event that was due did not come',
+      200_000,
+      90_000,
+    ],
+    [
+      'never rests past its deadline, though an event that was due did not come',
+      35_000,
+      35_000,
+    ],
+  ])('%s', (_name, deadline, wakeAt) => {
+    jest.useFakeTimers();
+    try {
+      let at = 0;
+      const parkedAt: number[] = [];
+      const parking = new Parking();
+      parking.arm({
+        graceMs: 0,
+        now: () => at,
+        onPark: (until) => {
+          parkedAt.push(until);
+        },
+      });
+      parking.enter('/wait#0');
+      parking.wait('/wait#0', deadline, {
+        key: 'k',
+        due: 0,
+      });
+      jest.advanceTimersByTime(29_000);
+      expect(parkedAt).toEqual([]);
+      at = 30_000;
+      jest.advanceTimersByTime(1_000);
+      jest.advanceTimersByTime(1);
+      expect(parkedAt).toEqual([
+        wakeAt,
+      ]);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   it('never parks unless armed', async () => {

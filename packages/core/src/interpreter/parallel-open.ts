@@ -20,7 +20,7 @@ import { releasePathLeases } from './connection-steps';
 import type { PathRun } from './parallel-run';
 import { assertParentRunning, underLease } from './parallel-run';
 import { decodeError, encodeError } from './path-failures';
-import { renewPath } from './path-renewal';
+import { dropPending, renewPath } from './path-renewal';
 import type { PathOutcome, PathSlot, SettlePath } from './path-schedule';
 import { needsPerson, runStopIn, toNoeticError } from './turn-ending';
 
@@ -174,6 +174,8 @@ export class OpenGraph<TContext, I, O> {
 
   /** Finds the graph's records, or makes them, and starts listening for decisions. */
   async open(): Promise<void> {
+    const [first] = this.run.childContexts;
+    first.ledger?.keepResultsOf(this.callIds);
     await this.openPaths().catch((error: unknown) => {
       throw this.stepFailure(error);
     });
@@ -183,11 +185,8 @@ export class OpenGraph<TContext, I, O> {
   private openPaths(): Promise<void> {
     const inputHash = hashStepInput(this.run.input);
     return this.stored(async () => {
-      // A newer flow may have dropped a path, which nothing would ever settle.
-      await this.holds.dropPaths(
-        this.executionId,
-        (await this.records()).filter(({ callId }) => !this.callIds.includes(callId)),
-      );
+      // The records of paths this flow does not have stay as they are. Nobody can tell which of
+      // two flows is newer, and an older one must not cost the paths that were added since.
       const records = await Promise.all(
         this.callIds.map((_callId, index) => this.openPath(index, inputHash)),
       );
@@ -205,15 +204,19 @@ export class OpenGraph<TContext, I, O> {
     this.watching.abort();
   }
 
-  /** Forgets the graph's paths, and those of graphs within them: its result is kept, or lost for good. */
+  /**
+   * Forgets the graph's paths and what was open beneath them, also of paths this flow does not
+   * have: its result is kept, or lost for good.
+   */
   async forget(): Promise<void> {
-    const within = (graph: string): boolean =>
-      graph === this.graph || this.callIds.some((callId) => isBeneath(graph, callId));
+    const within = (graph: string): boolean => graph === this.graph || isBeneath(graph, this.graph);
     const records = await this.holds.paths.list(this.executionId);
     await this.holds.dropPaths(
       this.executionId,
       records.filter(({ graph }) => within(graph)),
     );
+    await this.holds.dropWithin(this.executionId, this.graph);
+    await dropPending(frameworkCast<ContextImpl>(this.run.ctx), this.graph);
   }
 
   /**
@@ -323,6 +326,12 @@ export class OpenGraph<TContext, I, O> {
       if (!this.mayHold(index, error)) {
         throw isNoeticError(error) ? error : failure;
       }
+      return this.outcomeOf(index, await this.transition(index, fail(failure)));
+    }
+    const lost = this.run.childContexts[index].ledger?.takeLostResult(this.callIds[index]);
+    if (lost) {
+      // Said to be done, it would run again on every resume. A person can give an output that fits.
+      const failure = new NoeticErrorImpl(toNoeticError(lost, this.run.paths[index].id));
       return this.outcomeOf(index, await this.transition(index, fail(failure)));
     }
     await this.transition(index, complete);
@@ -484,7 +493,10 @@ export class OpenGraph<TContext, I, O> {
   }
 
   private async hasNews(): Promise<boolean> {
-    return (await this.records()).some((record) => record.isNews);
+    // A decision on a path this flow does not have is for a run on one that does.
+    return (await this.records()).some(
+      ({ isNews, callId }) => isNews && this.callIds.includes(callId),
+    );
   }
 
   private async records(): Promise<PathRecord[]> {

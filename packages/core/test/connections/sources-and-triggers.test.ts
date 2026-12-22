@@ -499,6 +499,29 @@ describe('cron()', () => {
     expect(ids.every((id) => Date.parse(id) > Date.parse(lastRecorded))).toBe(true);
     await connection.release();
   });
+
+  test('says when the next tick is, from each of many missed ones, in little time', async () => {
+    const [connection] = await cron('0 * * * *').connect({
+      name: 'hourly',
+      signal: new AbortController().signal,
+      artifacts: createInMemoryArtifactStore(),
+    });
+    const schedule = connection?.schedule;
+    assert(schedule);
+    const hour = 36e5;
+    const now = Math.floor(Date.now() / hour) * hour + 1;
+    // A listener whose filter turns ticks down asks once per tick. Counting all of the missed
+    // ones each time takes many times as long as a test may.
+    for (let missed = 900; missed > 0; missed -= 1) {
+      const cursor = new Date(now - 1 - missed * hour).toISOString();
+      expect(schedule.next(cursor, now)).toBe(now - 1 - (missed - 1) * hour);
+    }
+    expect(schedule.next(new Date(now - 1 - 1001 * hour).toISOString(), now)).toBe(now - 1 + hour);
+    expect(schedule.next(new Date(now - 1 - 1000 * hour).toISOString(), now)).toBe(
+      now - 1 - 999 * hour,
+    );
+    await connection?.release();
+  });
 });
 
 describe('bufferedEventStream', () => {

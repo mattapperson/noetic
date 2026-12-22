@@ -443,6 +443,28 @@ export class PathRecords {
   }
 
   /**
+   * Whether a path that this run's flow lacks could go on now, on a flow that has it. Only a
+   * graph the run opened tells: it may have yet to come to another, or never come to it again.
+   */
+  async isLeftUndone(executionId: string, hasPath: (callId: string) => boolean): Promise<boolean> {
+    const records = await this.list(executionId);
+    const opened = new Set(
+      records.filter(({ callId }) => hasPath(callId)).map(({ graph }) => graph),
+    );
+    const isDone = (graph: string, id: string): boolean =>
+      records.some(
+        (record) => record.graph === graph && record.id === id && record.state === 'done',
+      );
+    return records.some(
+      ({ state, callId, graph, dependsOn }) =>
+        opened.has(graph) &&
+        !hasPath(callId) &&
+        (state === 'running' ||
+          (state === 'pending' && dependsOn.every((dependency) => isDone(graph, dependency)))),
+    );
+  }
+
+  /**
    * Note that a run took the execution up. It goes by the records, so what was decided
    * before is no longer news, also of a graph the run never comes to.
    */

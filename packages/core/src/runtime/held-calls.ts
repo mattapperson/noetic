@@ -30,6 +30,7 @@ import { realHarnessOf } from '../util/harness-internals';
 import { MAX_TIMER_MS } from '../util/long-timer';
 import { emitFrameworkEvent, getBroadcaster } from './broadcaster-utils';
 import { ContextImpl, rootIdOf } from './context-impl';
+import { isBeneath } from './durable/parking';
 import { hashStepInput } from './durable/step-ledger';
 import { turnStorage } from './durable/turn-storage';
 import { questionAnswerProblem } from './held-question';
@@ -110,6 +111,8 @@ const HeldRecordSchema = z.object({
       title: z.string().optional(),
     })
     .optional(),
+  /** Where in the execution the call is made. */
+  place: z.string().optional(),
   resolution: ResolutionSchema.optional(),
   /** A run took the answer up, by reading it or by going on with the execution: no reason to wake a parked turn. */
   taken: z.literal(true).optional(),
@@ -277,8 +280,23 @@ function sameQuestion(before: HeldRecord, after: HeldRecord): boolean {
 }
 
 function questionPart(record: HeldRecord): Partial<HeldRecord> {
-  const { resolution: _resolution, taken: _taken, scope: _scope, ...question } = record;
+  const {
+    resolution: _resolution,
+    taken: _taken,
+    scope: _scope,
+    place: _place,
+    ...question
+  } = record;
   return question;
+}
+
+/** @internal The part of a held call's record that says where in the execution `ctx` makes it. */
+export function placeIn(ctx: Context): Pick<HeldRecord, 'place'> {
+  return ctx instanceof ContextImpl
+    ? {
+        place: ctx.currentPath(),
+      }
+    : {};
 }
 
 /** Whether the call has an answer that no run has taken up. */
@@ -706,6 +724,15 @@ export class HeldCalls {
         await (callId === undefined
           ? this.storage.delete(key)
           : this.exclusive(executionId, callId, () => this.storage.delete(key)));
+      }
+    }
+  }
+
+  /** Drop the calls held beneath `path`, which nothing there will make any more. */
+  async dropWithin(executionId: string, path: string): Promise<void> {
+    for (const { callId, place } of await this.list(executionId)) {
+      if (place !== undefined && isBeneath(place, path)) {
+        await this.close(executionId, callId, 'cancelled');
       }
     }
   }
@@ -1217,7 +1244,12 @@ export async function holdAndWait(opts: {
   const holds = heldCallsOf(opts.harness);
   const executionId = heldScopeOf(opts.ctx);
   const { callId } = opts.record;
-  const opened = mayWriteHolds(opts.ctx) ? await holds.open(executionId, opts.record) : opts.record;
+  const opened = mayWriteHolds(opts.ctx)
+    ? await holds.open(executionId, {
+        ...opts.record,
+        ...placeIn(opts.ctx),
+      })
+    : opts.record;
   await opts.opened?.();
   if (opts.announce !== false && opened.resolution === undefined) {
     announcerOf(opts.harness, opts.ctx)(toHeldCall(opened));
