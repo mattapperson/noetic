@@ -222,8 +222,8 @@ The view is budgeted with `DECISION_PROJECTION` (8,000 tokens, `overflow:
 state — Jev switches to a slower, less accurate long-context mode above about
 32 KB of text — so a decision sees a tighter window than a chat turn does.
 
-Image parts in view items pass through as image state. A text-only model rejects
-images; that surfaces as `step_failed`.
+Image, video, audio and file parts in view items pass through as state of the same
+kind. A text-only model rejects them; that surfaces as `step_failed`.
 
 ### No Conversation Side Effects
 

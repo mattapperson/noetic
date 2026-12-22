@@ -14,9 +14,9 @@
 Two platform packages ship:
 
 - **`@noetic-tools/platform-node`** — Node.js ≥ 20 backends: local filesystem, local shell, local subprocess (OS child-process lifecycle, POSIX signals, unix-domain-socket IPC, and `open` for processes whose stdio the caller holds), subprocess adapters that reach a remote runner (`createWebSocketSubprocessAdapter`, `createCommandSubprocessAdapter`), durable outbound queue, agent-ipc client/server, step bootstrap entry, file-backed storage.
-- **`@noetic/platform-browser`** — Browser, Cloudflare Worker, and Vercel Edge adapter glue. Currently re-exports core's runtime-neutral in-memory adapters for ergonomic imports; native OPFS / IndexedDB adapters are a future consideration (see below).
+- **`@noetic-tools/platform-browser`** — Browser, Cloudflare Worker, and Vercel Edge adapter glue. Currently re-exports core's runtime-neutral in-memory adapters for ergonomic imports; native OPFS / IndexedDB adapters are a future consideration (see below).
 
-Each platform package declares only the peer dependencies relevant to its runtime. A consumer targeting Node installs `@noetic-tools/platform-node`; a consumer targeting a browser installs `@noetic/platform-browser`. Neither pulls dependencies from the other, so bundle size stays proportional to the chosen runtime.
+Each platform package declares only the peer dependencies relevant to its runtime. A consumer targeting Node installs `@noetic-tools/platform-node`; a consumer targeting a browser installs `@noetic-tools/platform-browser`. Neither pulls dependencies from the other, so bundle size stays proportional to the chosen runtime.
 
 ## Motivation
 
@@ -24,9 +24,9 @@ Prior to this split, Node-only code lived inside `@noetic-tools/core` under the 
 
 - `@noetic-tools/core` — zero runtime-specific deps, zero third-party peers beyond `zod` and the OpenRouter SDK. Safe in every environment. Exports only contracts, in-memory adapters, and the agent harness.
 - `@noetic-tools/platform-node` — Node APIs (`node:fs/promises`, `node:child_process`, `node:net`, `node:path`), `ws`, and `@noetic-tools/acp` for the keeper its local adapter starts agents through.
-- `@noetic/platform-browser` — web platform APIs only (`navigator.storage`, `BroadcastChannel`, `fetch`); no `node:*` imports.
+- `@noetic-tools/platform-browser` — web platform APIs only (`navigator.storage`, `BroadcastChannel`, `fetch`); no `node:*` imports.
 
-Consumers opt into the surface they want. Test suites that need the Node subprocess adapter add `@noetic-tools/platform-node` to their devDependencies; code-agent and cli (which are Node-only by nature) depend on it directly. Browser apps and edge workers depend on `@noetic/platform-browser`. Runtime-agnostic consumers (eval) stay on `@noetic-tools/core` alone and inject whichever adapters the caller supplies.
+Consumers opt into the surface they want. Test suites that need the Node subprocess adapter add `@noetic-tools/platform-node` to their devDependencies; code-agent and cli (which are Node-only by nature) depend on it directly. Browser apps and edge workers depend on `@noetic-tools/platform-browser`. Runtime-agnostic consumers (eval) stay on `@noetic-tools/core` alone and inject whichever adapters the caller supplies.
 
 ## Package Layout
 
@@ -100,7 +100,7 @@ The local adapter accepts `activity: createLiveHandles()` for run-owned ACP acti
 
 `createWebSocketSubprocessAdapter({ url, token, ca? })` and `createCommandSubprocessAdapter({ command, args, env? })` are core's `createRunnerSubprocessAdapter` over a link they open: a `ws` socket whose upgrade carries the bearer token (TLS off the loopback interface), or the stdio of a command that starts the runner (`ssh host …`, `docker exec -i …`).
 
-### `@noetic/platform-browser`
+### `@noetic-tools/platform-browser`
 
 Exports (all stable):
 
@@ -156,7 +156,7 @@ The existing `@noetic-tools/core/adapters/node` subpath export is removed. Consu
                                                                 │                                     ↑
                                                                 └─────────────────────────────────────┘
                                                                                                       ↑
-browser/edge consumer  ──→  @noetic/platform-browser  ─────────────────────────────────────────────────┘
+browser/edge consumer  ──→  @noetic-tools/platform-browser  ───────────────────────────────────────────┘
                                                                                                       ↑
 @noetic-tools/eval  ────────────────────────────────────────────────────────────────────────────────────────┘
 ```
@@ -166,7 +166,7 @@ browser/edge consumer  ──→  @noetic/platform-browser  ──────�
 - Platform packages depend only on `@noetic-tools/core` (plus their runtime's built-ins and any declared peers), with one exception: `@noetic-tools/platform-node` also depends on `@noetic-tools/acp`, for the keeper its local subprocess adapter starts agents through. `@noetic-tools/acp` depends only on `@noetic-tools/types`, so there is no cycle, and it never imports a platform package.
 - Node-only consumers (`@noetic-tools/cli`, `@noetic-tools/code-agent`, `@noetic/plugin-*`) depend on `@noetic-tools/platform-node`.
 - Runtime-agnostic consumers (`@noetic-tools/eval`) depend only on `@noetic-tools/core` and inject whichever adapters they need via their API surface.
-- Browser consumers depend on `@noetic/platform-browser`.
+- Browser consumers depend on `@noetic-tools/platform-browser`.
 
 ## Sentrux Rules
 
@@ -229,14 +229,14 @@ The split replaces the `@noetic-tools/core/adapters/node` subpath export with `@
 Mechanical migration:
 
 1. Replace `from '@noetic-tools/core/adapters/node'` with `from '@noetic-tools/platform-node'` in every import.
-2. Add `@noetic-tools/platform-node` (or `@noetic/platform-browser`) to the package's `dependencies`.
+2. Add `@noetic-tools/platform-node` (or `@noetic-tools/platform-browser`) to the package's `dependencies`.
 
 `@noetic-tools/code-agent` and `@noetic-tools/cli` migrate in lockstep with the package creation because they consume the Node adapters directly. `@noetic-tools/eval` does not import Node adapters today; its migration is a documentation update only.
 
 ## Tree-shakability Guarantees
 
 - Importing `@noetic-tools/core` into a browser bundle must produce no `node:*` references in the output. Enforced by a CI test that bundles `@noetic-tools/core` with a browser target and fails on any `node:` specifier.
-- Importing `@noetic/platform-browser` similarly produces no `node:*` references.
+- Importing `@noetic-tools/platform-browser` similarly produces no `node:*` references.
 - Importing `@noetic-tools/platform-node` may reference `node:*`; bundling for a browser target surfaces the mismatch as a build-time error, which is the desired behaviour.
 
 ## Storage
@@ -252,13 +252,13 @@ Both Node storage adapters implement `StorageAdapter.swap` (`23-durable-executio
 retention })`, the Node implementation of the `ArtifactStore` contract
 (`08-runtime` § Artifact Store). Blobs are written once under
 `<dir>/sha256/<aa>/<hex>` with a sidecar metadata file, and each run's manifest
-under `<dir>/runs/<executionId>.json`. `@noetic/platform-browser` re-exports
+under `<dir>/runs/<executionId>.json`. `@noetic-tools/platform-browser` re-exports
 core's in-memory store; a browser host may implement the contract over
 IndexedDB or a remote store.
 
 ## Webhook Receiver
 
-`@noetic-tools/platform-node` provides `createWebhookReceiver({ port, publicUrl })`, an HTTP receiver passed to `mcp({ webhooks })` for servers that deliver events by webhook (`35-connections` § Events). `@noetic/platform-browser` provides none; a serverless host implements the contract over its own routing.
+`@noetic-tools/platform-node` provides `createWebhookReceiver({ port, publicUrl })`, an HTTP receiver passed to `mcp({ webhooks })` for servers that deliver events by webhook (`35-connections` § Events). `@noetic-tools/platform-browser` provides none; a serverless host implements the contract over its own routing.
 
 The contract `mcp()` consumes is transport only: `register(handler)` opens an endpoint and returns `{ url, close() }`; each POST reaches `handler` as `{ headers, body }` (lowercase header names, raw body text) and is answered with the `{ status, body? }` the handler returns (the body answers a verification challenge). `mcp()` verifies deliveries itself with the secret it sent in `events/subscribe`. The Node receiver also accepts `register({ onDelivery, secret?, signal? })`, for which it verifies each delivery (Standard Webhooks signature, five-minute timestamp window, duplicate ids) before calling `onDelivery`. Either way it refuses methods other than POST (405), bodies over `maxBodyBytes` (413) and unknown or closed endpoints (404).
 
@@ -484,5 +484,5 @@ A `cron()` trigger (`35-connections` § Triggers) needs neither: on the alarm pr
 ## Future Considerations
 
 - **`@noetic/platform-deno` / `@noetic/platform-bun`**: if divergence between runtimes grows large enough, per-runtime packages with their own adapter implementations may land. The current `createLocalFsAdapter` works under Bun via Node API compatibility, so this is not yet needed.
-- **Native OPFS / IndexedDB adapters**: `@noetic/platform-browser` today re-exports in-memory adapters. A standalone `createOpfsFsAdapter` may be added once a consumer needs an OPFS-backed filesystem.
+- **Native OPFS / IndexedDB adapters**: `@noetic-tools/platform-browser` today re-exports in-memory adapters. A standalone `createOpfsFsAdapter` may be added once a consumer needs an OPFS-backed filesystem.
 - **Worker-side adapters**: Web Worker and Service Worker environments may warrant a third `@noetic/platform-worker` package if their API surface diverges enough from the main-thread browser runtime. Current assumption: browser platform package covers them.

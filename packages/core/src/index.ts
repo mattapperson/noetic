@@ -541,6 +541,7 @@ export type {
   FunctionCallOutputItem,
   ImageGenerationItem,
   InferExtendedItem,
+  InputAudioPart,
   InputContentPart,
   InputFilePart,
   InputImagePart,

@@ -85,4 +85,14 @@ if [[ $version == *-* ]]; then
   prerelease=${version#*-}
   dist_tag=${prerelease%%.*}
 fi
-npm publish "$publish_dir" --access public "$provenance" --workspaces=false --tag "$dist_tag" "$@"
+
+# npm says why it refused the trusted publisher only in its debug log, and then
+# fails with an unrelated error about the missing or unusable token.
+status=0
+npm publish "$publish_dir" --access public "$provenance" --workspaces=false --tag "$dist_tag" --logs-dir "$tmp/logs" "$@" || status=$?
+if ((status != 0)); then
+  echo "npm's trusted publishing (oidc) log for $name@$version:" >&2
+  # These lines carry npm's reason, never a token.
+  grep -rhE '^[0-9]+ [a-z]+ oidc ' "$tmp/logs" >&2 || echo '(no oidc lines)' >&2
+fi
+exit "$status"

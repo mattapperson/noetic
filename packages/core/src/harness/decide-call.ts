@@ -136,7 +136,7 @@ export async function callDecide(
   if (!canEstimate(request)) {
     throw new NoeticConfigError({
       code: 'NATIVE_DECISION_REQUIRED',
-      message: 'Box questions, audio, and image assets require a native decision model.',
+      message: 'Box questions and image assets require a native decision model.',
       hint: 'Choose a native decision model that supports the requested question and media types.',
     });
   }
@@ -848,9 +848,7 @@ function describeLevels(question: ScoreQuestion): string {
 
 function canEstimate(request: DecideRequest): request is EstimateRequest {
   return (
-    !request.assets &&
-    request.state.every((part) => part.type !== 'audio') &&
-    Object.values(request.questions).every((question) => question.type !== 'box')
+    !request.assets && Object.values(request.questions).every((question) => question.type !== 'box')
   );
 }
 
@@ -883,7 +881,13 @@ function stateMessage(parts: ReadonlyArray<DecideStatePart>) {
       };
     }
     if (part.type === 'audio') {
-      throw new Error('Audio reached the estimated decisions path.');
+      return {
+        type: 'input_audio',
+        inputAudio: {
+          data: part.data,
+          format: part.format,
+        },
+      };
     }
     return {
       type: 'input_text',

@@ -781,6 +781,50 @@ describe('callDecide — estimated path', () => {
     });
   });
 
+  it('sends audio to a model that hears it as an audio part', async () => {
+    const chat = scriptedChat([
+      JSON.stringify({
+        damaged: {
+          yes: 0.8,
+        },
+      }),
+    ]);
+    const response = await callDecide(
+      {
+        model: 'audio-model',
+        questions: {
+          damaged: {
+            type: 'boolean',
+            instructions: 'Does the caller say the item is damaged?',
+          },
+        },
+        state: [
+          {
+            type: 'audio',
+            data: 'AAAA',
+            format: 'wav',
+          },
+        ],
+      },
+      {
+        callModel: chat.callModel,
+        nativeModels: new Map(),
+      },
+    );
+    expect(response.source).toBe('estimated');
+    expect(chat.requests[0]?.items[0]).toMatchObject({
+      content: [
+        {
+          type: 'input_audio',
+          inputAudio: {
+            data: 'AAAA',
+            format: 'wav',
+          },
+        },
+      ],
+    });
+  });
+
   it('keeps a remote document URL in the Responses file URL field', async () => {
     const chat = scriptedChat([
       JSON.stringify({

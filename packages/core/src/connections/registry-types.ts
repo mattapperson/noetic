@@ -24,6 +24,7 @@ import type {
   EventStream,
   FreshScope,
 } from '@noetic-tools/types';
+import type { ToolCallHold } from '../runtime/tool-call-result';
 
 //#region Types
 
@@ -76,6 +77,8 @@ export interface GatedCallOptions {
   readonly idempotencyKey: string;
   readonly stepId?: string;
   readonly toolCallId?: string;
+  /** For a model's call: how its tool pipeline holds it. */
+  readonly hold?: ToolCallHold;
   /**
    * For steps and documents: the operations the handle or manifest declares
    * (gate 1). Absent for model tools, which may call anything exposed.

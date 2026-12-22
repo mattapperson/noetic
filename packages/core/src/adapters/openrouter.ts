@@ -115,6 +115,9 @@ function inputContentPartToProvider(part: InputContentPart): ProviderInputConten
       return inputFilePartToProvider(part);
     case 'input_video':
       return part;
+    case 'input_audio':
+      // The SDK types only the formats it knows, and sends any other as it is.
+      return frameworkCast<ProviderInputContentPart>(part);
   }
 }
 
@@ -126,7 +129,10 @@ function contentPartsToProviderContent(
 ): string | ProviderInputContentPart[] {
   const hasStructuredInput = parts.some(
     (part) =>
-      part.type === 'input_image' || part.type === 'input_file' || part.type === 'input_video',
+      part.type === 'input_image' ||
+      part.type === 'input_file' ||
+      part.type === 'input_video' ||
+      part.type === 'input_audio',
   );
   if (!hasStructuredInput) {
     return contentPartsToText(parts);

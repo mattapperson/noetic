@@ -313,7 +313,7 @@ interface Tool<I extends StandardSchemaV1 = StandardSchemaV1, O extends Standard
   presentation?: ToolPresentationDeclaration<I, O>;  // how a call presents to a host; see below
 }
 
-type ToolModelOutput = string | ReadonlyArray<InputContentPart>;  // text, or text, image and file parts
+type ToolModelOutput = string | ReadonlyArray<InputTextPart | InputImagePart | InputFilePart>;  // text, or text, image and file parts
 ```
 
 `execute` receives a `ToolExecutionContext` (`{ ctx, harness, fs, shell, context, assembledView, lastStepMeta, turnContext? }`), not the bare `Context` — the step's `Context` is `toolCtx.ctx`. See `04-spawn` ("Context in Tools") for how tools that spawn sub-agents use it. The base `Tool` in `@noetic-tools/types` types the second argument as `unknown` to stay a dependency leaf; `tool()` and the `Tool` re-exported from `@noetic-tools/core` type it as `ToolExecutionContext`. An async-generator `execute` (built with `toolWithGenerator`) yields streaming events (typed by `event`) and returns the result.

@@ -14,7 +14,7 @@ import type {
   ReanchorReason,
   RecallLayerOutput,
 } from '@noetic-tools/types';
-import { createMessage, estimateTokens, hashItems, hashString } from '@noetic-tools/types';
+import { createMessage, estimateItemTokens, hashItems, hashString } from '@noetic-tools/types';
 import { NoeticAttr } from '../observability/genai-attributes';
 import type { LayerServeInfo } from './action-deps';
 import {
@@ -788,7 +788,7 @@ function itemsToText(items: ReadonlyArray<Item>): string {
 function totalTokens(items: ReadonlyArray<Item>): number {
   let total = 0;
   for (const item of items) {
-    total += estimateTokens(JSON.stringify(item));
+    total += estimateItemTokens(item);
   }
   return total;
 }

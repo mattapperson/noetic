@@ -200,6 +200,13 @@ test('native SDK decisions route and stream identically on strict offline replay
               type: 'input_image',
               imageUrl: 'data:image/png;base64,AAAA',
             },
+            {
+              type: 'input_audio',
+              inputAudio: {
+                data: 'BBBB',
+                format: 'wav',
+              },
+            },
           ],
         },
       ],
@@ -241,6 +248,13 @@ test('native SDK decisions route and stream identically on strict offline replay
           type: 'image_url',
           image_url: {
             url: 'data:image/png;base64,AAAA',
+          },
+        },
+        {
+          type: 'input_audio',
+          input_audio: {
+            data: 'BBBB',
+            format: 'wav',
           },
         },
       ],
