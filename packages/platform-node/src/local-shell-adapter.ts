@@ -71,6 +71,22 @@ function readStream(
 }
 
 /**
+ * Terminate a detached command: the shell and the rest of its process group. A shell
+ * that forks (`sleep 5; true`, or any command under some `/bin/sh`) leaves its
+ * children running when only it is killed, and they hold the output pipes open,
+ * so `exec` would not return until they finished.
+ */
+function killProcessGroup(proc: Bun.Subprocess): void {
+  try {
+    // The shell leads its own group (`detached: true`), so its pid names it.
+    process.kill(-proc.pid, 'SIGTERM');
+  } catch {
+    // Nothing is left in the group, or the platform has no process groups.
+    proc.kill();
+  }
+}
+
+/**
  * Ask `rtk rewrite` to translate the raw command into its filtered form.
  *
  * Returns the rewritten command string when rtk knows how to wrap it
@@ -176,6 +192,8 @@ export function createLocalShellAdapter(opts?: CreateLocalShellAdapterOptions): 
           : undefined,
         stdout: 'pipe',
         stderr: 'pipe',
+        // A process group of its own, so a kill reaches everything it starts.
+        detached: true,
       },
     );
 
@@ -185,12 +203,12 @@ export function createLocalShellAdapter(opts?: CreateLocalShellAdapterOptions): 
     if (timeoutSeconds !== undefined && timeoutSeconds > 0) {
       timeoutHandle = setTimeout(() => {
         timedOut = true;
-        proc.kill();
+        killProcessGroup(proc);
       }, timeoutSeconds * 1e3);
     }
 
     const abortHandler = (): void => {
-      proc.kill();
+      killProcessGroup(proc);
     };
     if (options.signal) {
       options.signal.addEventListener('abort', abortHandler, {
