@@ -100,6 +100,7 @@ function errorCode(error: unknown): string | undefined {
 class Keeper {
   private host?: Socket;
   private agent?: ChildProcess;
+  private launching?: Promise<void>;
   private whenHostExits: 'keep' | 'stop' = 'keep';
   private detachedTimer?: ReturnType<typeof setTimeout>;
   private readonly ports = new Map<string, Port>();
@@ -119,7 +120,10 @@ class Keeper {
     this.control = {
       hello: () => undefined,
       reach: (line) => this.reach(line),
-      launch: (line) => this.launch(line),
+      launch: (line) => {
+        this.launching = this.launch(line);
+        return this.launching;
+      },
       stop: () => {
         // A host that closes its agent leaves nothing to look into later.
         this.keepLog = false;
@@ -327,6 +331,8 @@ class Keeper {
 
   private async shutdown(): Promise<void> {
     clearTimeout(this.detachedTimer);
+    // A stop that comes with the agent still starting stops it all the same.
+    await this.launching?.catch(() => undefined);
     const agent = this.agent;
     this.agent = undefined;
     if (agent) {

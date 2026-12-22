@@ -126,6 +126,24 @@ export function publishStepMeta(
   }
 }
 
+/** What a turn that was cut short failed with: the lost lease, when that is why, else `cancelled`. */
+function cancellation(ctx: Context<ContextData>, fallback: string): NoeticErrorImpl {
+  if (ctx instanceof ContextImpl && ctx.abortReason?.startsWith('lease_lost: ')) {
+    try {
+      ctx.ledger?.assertHeld();
+    } catch (error) {
+      if (error instanceof NoeticErrorImpl) {
+        return error;
+      }
+      throw error;
+    }
+  }
+  return new NoeticErrorImpl({
+    kind: 'cancelled',
+    reason: ctx.abortReason ?? fallback,
+  });
+}
+
 /**
  * Turn a stop reason into the step's outcome. A refusal and a cancellation are
  * genuine failures with dedicated error kinds; a token or turn cap is a normal
@@ -137,10 +155,7 @@ export function assertTurnSucceeded(
   ctx: Context<ContextData>,
 ): void {
   if (result.stopReason === 'cancelled') {
-    throw new NoeticErrorImpl({
-      kind: 'cancelled',
-      reason: ctx.abortReason ?? 'the ACP agent reported a cancelled turn',
-    });
+    throw cancellation(ctx, 'the ACP agent reported a cancelled turn');
   }
   if (result.stopReason === 'refusal') {
     throw new NoeticErrorImpl({
@@ -175,20 +190,7 @@ export function stepFailure(
     });
   }
   if (baseCtx.aborted) {
-    if (baseCtx instanceof ContextImpl && baseCtx.abortReason?.startsWith('lease_lost: ')) {
-      try {
-        baseCtx.ledger?.assertHeld();
-      } catch (error) {
-        if (error instanceof NoeticErrorImpl) {
-          return error;
-        }
-        throw error;
-      }
-    }
-    return new NoeticErrorImpl({
-      kind: 'cancelled',
-      reason: baseCtx.abortReason ?? 'context aborted',
-    });
+    return cancellation(baseCtx, 'context aborted');
   }
   return new NoeticErrorImpl({
     kind: 'step_failed',
@@ -210,6 +212,9 @@ export interface TurnError {
 
 //#region Turn execution
 
+/** Why a shared session's prompt ends with its turn, whatever ended the turn. */
+const SHARED_TURN_STOPPED = 'the turn on the shared session ended';
+
 /** Announce the turn, able to name the step's tools and to stop the agent's subagents. */
 function beginTurn(
   bridge: AcpEventBridge,
@@ -228,6 +233,30 @@ function beginTurn(
   if (cancelChild) {
     bridge.offerChildStops(cancelChild);
   }
+}
+
+/**
+ * What stops the turn's prompt. An agent let go of works on for the next host, but
+ * none can take over a shared session (`session.reuse`): there the prompt is
+ * cancelled, as by any other abort.
+ */
+function promptSignal<TContext, I, O>(
+  step: StepAcpAgent<TContext, I, O>,
+  ctx: Context<ContextData>,
+): AbortSignal | undefined {
+  const signal = abortSignalOf(ctx);
+  if (!signal || step.session?.reuse === undefined) {
+    return signal;
+  }
+  const own = new AbortController();
+  const stop = (): void => own.abort(SHARED_TURN_STOPPED);
+  if (signal.aborted) {
+    stop();
+  }
+  signal.addEventListener('abort', stop, {
+    once: true,
+  });
+  return own.signal;
 }
 
 /**
@@ -262,7 +291,7 @@ export async function runTurn<TContext, I, O>(params: {
   try {
     // Per-turn signal, so a session reused across turns is cancelled by the
     // context running the CURRENT turn rather than the one that opened it.
-    const signal = abortSignalOf(baseCtx);
+    const signal = promptSignal(step, baseCtx);
     if (params.collect) {
       await params.beforeCollect();
     }

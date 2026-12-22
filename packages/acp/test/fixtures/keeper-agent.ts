@@ -27,6 +27,9 @@ function say(conn: AgentSideConnection, sessionId: string, text: string): Promis
   });
 }
 
+/** Ends the question the agent waits on, when its turn is cancelled. */
+let stop = (): void => undefined;
+
 new AgentSideConnection(
   (conn) => ({
     async initialize() {
@@ -54,7 +57,12 @@ new AgentSideConnection(
       };
     },
     async authenticate() {},
-    async cancel() {},
+    async cancel() {
+      if (process.env.KEEPER_AGENT_PIDS) {
+        appendFileSync(`${process.env.KEEPER_AGENT_PIDS}.cancelled`, `${process.pid}\n`);
+      }
+      stop();
+    },
     async setSessionMode() {
       return {};
     },
@@ -62,7 +70,9 @@ new AgentSideConnection(
       const text = params.prompt.map((block) => (block.type === 'text' ? block.text : '')).join('');
       await say(conn, params.sessionId, 'one ');
       if (text.includes('ask')) {
-        const answer = await conn.requestPermission({
+        const cancelled = Promise.withResolvers<undefined>();
+        stop = () => cancelled.resolve(undefined);
+        const asking = conn.requestPermission({
           sessionId: params.sessionId,
           toolCall: {
             toolCallId: 'call-1',
@@ -82,6 +92,15 @@ new AgentSideConnection(
             },
           ],
         });
+        const answer = await Promise.race([
+          asking,
+          cancelled.promise,
+        ]);
+        if (!answer) {
+          return {
+            stopReason: 'cancelled',
+          };
+        }
         const allowed =
           answer.outcome.outcome === 'selected' && answer.outcome.optionId === 'allow';
         await say(conn, params.sessionId, allowed ? 'two' : 'denied');

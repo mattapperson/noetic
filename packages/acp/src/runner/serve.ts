@@ -80,6 +80,10 @@ interface Session {
   readonly ports: Server[];
   readonly responses: Map<string, ServerResponse>;
   next: number;
+  /** Launches the host has no `started` frame for yet. */
+  launching: number;
+  /** The channel has closed. */
+  released: boolean;
   /** Set by a `keep` frame: this channel's agents run through a keeper. */
   keep?: AcpWhenHostExits;
   keeper?: Promise<KeeperLink | undefined>;
@@ -118,6 +122,8 @@ export function serveAcpRunner(link: FrameLink, options: AcpRunnerOptions = {}):
     ports: [],
     responses: new Map(),
     next: 0,
+    launching: 0,
+    released: false,
     kept: new Map(),
   };
   return new Promise<void>((resolve) => {
@@ -241,6 +247,7 @@ const handlers: { [F in HostFrame['t']]: Handler<F> } = {
       return;
     }
     res.writeHead(frame.status, frame.headers.flat());
+    res.flushHeaders();
   },
   body: (session, frame) => {
     session.responses.get(frame.id)?.write(fromBase64(frame.data));
@@ -358,15 +365,20 @@ async function startProcess(
   const checked = checkStart(frame, session.options);
   const keeper = frame.kind === 'launch' ? await openKeeper(session) : undefined;
   if (keeper) {
-    const transport = await keeper.launch({
-      command: frame.command,
-      args: frame.args,
-      cwd: checked.cwd,
-      env: {
-        ...process.env,
-        ...checked.env,
-      },
-    });
+    session.launching += 1;
+    const transport = await keeper
+      .launch({
+        command: frame.command,
+        args: frame.args,
+        cwd: checked.cwd,
+        env: {
+          ...process.env,
+          ...checked.env,
+        },
+      })
+      .finally(() => {
+        session.launching -= 1;
+      });
     carryKept(session, frame.id, transport);
     return;
   }
@@ -391,6 +403,10 @@ async function startProcess(
     child.once('spawn', resolve);
     child.once('error', reject);
   });
+  if (session.released) {
+    child.kill();
+    return;
+  }
   session.children.set(frame.id, child);
   // A write after the process exits must not take the runner down with it.
   child.stdin?.on('error', () => undefined);
@@ -474,6 +490,10 @@ async function attachKept(
     throw new Error('The handle names no keeper on this runner.');
   }
   const link = await attachKeeper('runner', handle, session.keep ?? 'keep');
+  if (session.released) {
+    await letGoOf(session, link);
+    return;
+  }
   session.keeper = Promise.resolve(link);
   carryKept(session, frame.id, link.transport());
 }
@@ -483,6 +503,7 @@ async function attachKept(
 //#region Helpers
 
 function release(session: Session): void {
+  session.released = true;
   for (const child of session.children.values()) {
     child.kill();
   }
@@ -495,9 +516,23 @@ function release(session: Session): void {
     res.destroy();
   }
   session.responses.clear();
-  // A kept agent is let go, not stopped: its keeper decides (`whenHostExits`).
   session.kept.clear();
-  void session.keeper?.then((link) => link?.detach());
+  void session.keeper?.then((link) => letGoOf(session, link)).catch(() => undefined);
+}
+
+/** What a closed channel does with its keeper: a kept agent is let go, not stopped. */
+async function letGoOf(session: Session, link: KeeperLink | undefined): Promise<void> {
+  // No host ever learned how to reach an agent still starting.
+  if (session.launching > 0) {
+    await link?.stop();
+    return;
+  }
+  // `release` also overrides a policy to stop, which the host has since withdrawn.
+  if (session.keep === 'keep') {
+    await link?.release();
+    return;
+  }
+  link?.detach();
 }
 
 function sameSecret(given: string | undefined, expected: string): boolean {

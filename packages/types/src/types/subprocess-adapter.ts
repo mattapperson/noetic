@@ -437,7 +437,7 @@ export interface SubprocessOpenOptions {
   /**
    * Aborting this signal stops what the link started and closes the link. An
    * abort that only lets go of the agent (`letsGoOfAgent(signal.reason)`)
-   * leaves the link open and what it launched or attached to running: whoever
+   * leaves the link open and the agents that can be reattached to running: whoever
    * holds the link then detaches from the agent or closes it.
    */
   signal?: AbortSignal;

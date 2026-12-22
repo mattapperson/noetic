@@ -9,6 +9,7 @@ import assert from 'node:assert';
 import type { FrameLink, HostFrame, RunnerFrame } from '@noetic-tools/types';
 import {
   HostFrameSchema,
+  isAcpConnectError,
   isNoeticConfigError,
   RunnerFrameSchema,
   toBase64,
@@ -87,6 +88,65 @@ function scriptedRunner(
     closed: () => closed,
   };
 }
+
+/** A runner the test answers by hand; `log` holds the frames it got and `closed`, in order. */
+function manualRunner(): {
+  dial: () => Promise<FrameLink>;
+  reply: (frame: RunnerFrame) => void;
+  log: string[];
+} {
+  const log: string[] = [];
+  let deliver: (frame: unknown) => void = () => undefined;
+  const closeListeners: Array<() => void> = [];
+  return {
+    log,
+    reply: (frame) => deliver(RunnerFrameSchema.parse(frame)),
+    dial: async () => ({
+      send(frame) {
+        const sent = HostFrameSchema.parse(frame);
+        log.push(sent.t === 'keep' ? `keep:${sent.whenHostExits}` : `${sent.t} ${sent.id}`);
+      },
+      onFrame(listener) {
+        deliver = listener;
+      },
+      onClose(listener) {
+        closeListeners.push(() => listener());
+      },
+      async close() {
+        log.push('closed');
+        for (const listener of closeListeners) {
+          listener();
+        }
+      },
+    }),
+  };
+}
+
+const REATTACH = {
+  kind: 'test-keeper',
+};
+
+/** An open link to `runner` with one agent (`h2`) launched through it. */
+async function launched(runner: ReturnType<typeof manualRunner>, signal: AbortSignal) {
+  const link = await createRunnerSubprocessAdapter(runner.dial).open({
+    signal,
+    whenHostExits: 'stop',
+  });
+  const launching = link.launch({
+    command: 'agent',
+  });
+  runner.reply({
+    t: 'started',
+    id: 'h2',
+    reattach: REATTACH,
+  });
+  return {
+    link,
+    agent: await launching,
+  };
+}
+
+const tick = () => new Promise((resolve) => setTimeout(resolve, 5));
 
 const quiet = () => ({
   stdout: '',
@@ -192,6 +252,144 @@ describe('createRunnerSubprocessAdapter', () => {
     assert(isNoeticConfigError(refusal));
     expect(refusal.code).toBe('SUBPROCESS_RUNS_NO_STEPS');
     expect(runner.sent).toEqual([]);
+  });
+});
+
+describe('a link to a remote runner, aborted or let go', () => {
+  it('stops the agent and hears it exit before it closes', async () => {
+    const runner = manualRunner();
+    const aborter = new AbortController();
+    await launched(runner, aborter.signal);
+    aborter.abort('interrupted');
+    await tick();
+    expect(runner.log).toEqual([
+      'keep:stop',
+      'start h2',
+      'kill h2',
+    ]);
+    runner.reply({
+      t: 'exit',
+      id: 'h2',
+      code: null,
+    });
+    await tick();
+    expect(runner.log.slice(3)).toEqual([
+      'closed',
+    ]);
+  });
+
+  it.each([
+    'interrupted',
+    // No later host could reach an agent this one never heard had started.
+    'lease_lost: another harness took the lease',
+  ])('stops an agent that was still starting once the runner knows it: %s', async (reason) => {
+    const runner = manualRunner();
+    const aborter = new AbortController();
+    const link = await createRunnerSubprocessAdapter(runner.dial).open({
+      signal: aborter.signal,
+    });
+    const launching = link
+      .launch({
+        command: 'agent',
+      })
+      .catch((e: unknown) => e);
+    aborter.abort(reason);
+    runner.reply({
+      t: 'started',
+      id: 'h2',
+    });
+    expect(isAcpConnectError(await launching)).toBe(true);
+    expect(runner.log).toEqual([
+      'keep:keep',
+      'start h2',
+      'kill h2',
+      'kill h2',
+    ]);
+    runner.reply({
+      t: 'exit',
+      id: 'h2',
+      code: null,
+    });
+    await tick();
+    expect(runner.log.at(-1)).toBe('closed');
+  });
+
+  it('leaves the agent alone when its host lets go, and stops what cannot outlive the link', async () => {
+    const runner = manualRunner();
+    const aborter = new AbortController();
+    const { link, agent } = await launched(runner, aborter.signal);
+    const serving = link.spawn({
+      command: 'mcp-server',
+    });
+    runner.reply({
+      t: 'started',
+      id: 'h3',
+    });
+    await serving;
+    aborter.abort('lease_lost: another harness took the lease');
+    await tick();
+    expect(runner.log.slice(2)).toEqual([
+      'start h3',
+      'kill h3',
+    ]);
+    runner.reply({
+      t: 'exit',
+      id: 'h3',
+      code: 0,
+    });
+    assert(agent.detach);
+    await agent.detach();
+    await link.close();
+    // Kept whatever the link's own policy says, and never killed.
+    expect(runner.log.slice(4)).toEqual([
+      'keep:keep',
+      'closed',
+    ]);
+  });
+
+  it('offers no detach for an agent nothing can reattach to', async () => {
+    const runner = manualRunner();
+    const link = await createRunnerSubprocessAdapter(runner.dial).open({});
+    const launching = link.launch({
+      command: 'agent',
+    });
+    runner.reply({
+      t: 'started',
+      id: 'h2',
+    });
+    expect((await launching).detach).toBeUndefined();
+  });
+
+  it('starts nothing over a link that opens after the abort', async () => {
+    const runner = manualRunner();
+    const dialling = Promise.withResolvers<FrameLink>();
+    const aborter = new AbortController();
+    const opening = createRunnerSubprocessAdapter(() => dialling.promise)
+      .open({
+        signal: aborter.signal,
+      })
+      .catch((e: unknown) => e);
+    aborter.abort('interrupted');
+    expect(isAcpConnectError(await opening)).toBe(true);
+    dialling.resolve(await runner.dial());
+    await tick();
+    expect(runner.log).toEqual([
+      'closed',
+    ]);
+  });
+
+  it('does not dial once aborted', async () => {
+    let dials = 0;
+    const failure = await createRunnerSubprocessAdapter(async () => {
+      dials += 1;
+      return await manualRunner().dial();
+    })
+      .open({
+        signal: AbortSignal.abort('interrupted'),
+      })
+      .catch((e: unknown) => e);
+    expect(isAcpConnectError(failure)).toBe(true);
+    expect(dials).toBe(0);
   });
 });
 

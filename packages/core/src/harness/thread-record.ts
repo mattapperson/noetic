@@ -20,6 +20,7 @@ import type {
 import { NoeticErrorImpl } from '@noetic-tools/types';
 import { ContextImpl } from '../runtime/context-impl';
 import { finishInvocation, isPeer, updateInvocation } from '../runtime/durable/invocations';
+import { TURN_CUT_ABORT } from '../runtime/durable/parking';
 import type { SessionRecord, SessionStore } from '../runtime/durable/session-store';
 import type { LedgerFence } from '../runtime/durable/step-ledger';
 import { uncancelledGuard } from '../runtime/durable/turn-lease';
@@ -810,15 +811,17 @@ export class ThreadRecord {
     if (!turn?.invocationId || turn.executionId !== ctx.id) {
       return false;
     }
+    // A cut aborts the turn too, but nobody withdrew it.
+    const withdrawn = ctx.aborted && ctx.abortReason !== TURN_CUT_ABORT;
     await this.updateHeld(
       ctx,
       (record) =>
         record.turn?.executionId === ctx.id
           ? {
               ...withoutTurn(record),
-              ...finishInvocation(record, ctx.aborted ? 'withdrawn' : 'failed', {
+              ...finishInvocation(record, withdrawn ? 'withdrawn' : 'failed', {
                 ...usageOf(ctx),
-                ...(ctx.aborted
+                ...(withdrawn
                   ? {}
                   : {
                       failure,
@@ -828,7 +831,7 @@ export class ThreadRecord {
           : record,
       {
         mustWrite: true,
-        guard: this.fence?.writeGuard?.(ctx.id, ctx.aborted),
+        guard: this.fence?.writeGuard?.(ctx.id, withdrawn),
         skipRefusedGuard: true,
       },
     );

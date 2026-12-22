@@ -395,19 +395,26 @@ async function runAcpStep<TContext, I, O>(params: {
   const beforePrompt = async (prompt: PromptAttempt): Promise<void> => {
     isAnswered = false;
     checkTranscript(policy);
-    await sessions?.write({
-      sessionId: session.sessionId,
-      agentId: agent.agentId,
-      sent: true,
-      promptHash,
-      transcriptBinding,
-      bridgePath,
-      stableCalls: true,
-      ...prompt,
-      reattach: recoveryHandle ?? reattach,
-      fingerprint: session.fingerprint ?? recorded?.fingerprint,
-      subprocess: adapters.subprocess,
-    });
+    await sessions
+      ?.write({
+        sessionId: session.sessionId,
+        agentId: agent.agentId,
+        sent: true,
+        promptHash,
+        transcriptBinding,
+        bridgePath,
+        stableCalls: true,
+        ...prompt,
+        reattach: recoveryHandle ?? reattach,
+        fingerprint: session.fingerprint ?? recorded?.fingerprint,
+        subprocess: adapters.subprocess,
+      })
+      .catch(async (error: unknown) => {
+        // The lease can be found lost with the record already written.
+        const written = await sessions.load().catch(() => undefined);
+        onRecord ||= written?.sessionId === session.sessionId;
+        throw error;
+      });
     onRecord = true;
     await ledger?.verifyHeld();
     checkTranscript(policy);

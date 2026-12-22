@@ -1595,3 +1595,46 @@ test('an invocation whose setup can never succeed says which setting refused it'
   });
   await harness.close();
 });
+
+test('a turn cut for the last time ends its invocation as failed, not withdrawn', async () => {
+  const harness = new AgentHarness({
+    name: 'context',
+    params: {},
+    version: revision,
+    agentGraph: runCode({
+      id: 'cut',
+      execute: async (_input: string, ctx) => {
+        ctx.abort('turn_cut');
+        throw new NoeticErrorImpl({
+          kind: 'acp_link_lost',
+          stepId: 'cut',
+          cause: new Error('gone'),
+        });
+      },
+    }),
+    environment: {
+      storage: {
+        adapter: createInMemoryStorage({
+          swap: true,
+        }),
+        lease: {
+          cut: {
+            attempts: 0,
+          },
+        },
+      },
+    },
+  });
+  const journal = contextInvocations(harness, async () => true);
+  await journal.prepare(ticket, revision, []);
+  await journal.accept(ticket);
+  await harness.wake({
+    threadId,
+  });
+  await harness.waitForIdle();
+  expect((await journal.receipt(ticket)).unwrap()).toMatchObject({
+    status: 'failed',
+    failure: 'acp_link_lost',
+  });
+  await harness.close();
+});

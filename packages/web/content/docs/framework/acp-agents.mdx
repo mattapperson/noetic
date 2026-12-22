@@ -591,6 +591,8 @@ A tool call that is held, because it needs approval and no approver is set, or b
 
 Aborting the step's context sends `session/cancel`. Per the specification the agent still answers the original prompt with the `cancelled` stop reason, which becomes the typed error.
 
+That stops the agent too, on this machine or on a remote runner. A host that only loses the turn is different: when its [turn lease](/docs/framework/durability#one-writer-per-turn) goes to another host, or the turn is cut to be resumed, it lets go of the agent and leaves it working for the host that takes the turn over. A session shared with `session.reuse` cannot be taken over, so its prompt is cancelled, and its agent is stopped if this step started it.
+
 ## Streaming
 
 Everything the agent emits reaches the harness's event surface, so ACP output streams exactly like a `callModel` step's:
@@ -871,7 +873,7 @@ NOETIC_ACP_RUNNER_TOKEN=… npx @noetic-tools/acp serve --host 0.0.0.0 --port 70
 npx @noetic-tools/acp serve --stdio
 ```
 
-By default, a runner keeps its agents too. When the host connection drops, a recoverable agent keeps working beside the runner. A resumed run reconnects to the same WebSocket runner or through a new `--stdio` runner. `--detached-timeout <ms>` bounds how long a kept agent may wait for a host (no limit by default). Use `killAgentsOnExit` to request stop on host exit. The runner factories do not accept `activity`.
+By default, a runner keeps its agents too. When the host connection drops, a recoverable agent keeps working beside the runner. The leased turn is cut with `acp_link_lost` and resumes in the same agent, over the same WebSocket runner or a new `--stdio` runner. `--detached-timeout <ms>` bounds how long a kept agent may wait for a host (no limit by default). Use `killAgentsOnExit` to request stop on host exit. The runner factories do not accept `activity`.
 
 Over its one channel the runner starts the agent with the preset's launch settings, starts MCP servers beside it, and serves your tools to it on its own loopback port, forwarding each request back to the tool bridge on your host. The agent needs no route back to you, and every WebSocket upgrade must carry the runner's token. `--cwd` sets the working directory for a start that names none. The step's `cwd` must exist where the runner runs.
 
@@ -1037,7 +1039,7 @@ Everything `@noetic-tools/acp` exports. It exports no subprocess adapter: those 
 | `loopbackLink(toAgent)` | The same agent as a subprocess adapter's `open`, so a test step can give it tools: `createInMemorySubprocessAdapter({ open: loopbackLink(toAgent) })`. |
 | `openLocalLink(options?, openOptions?)` | Opens a link to this machine: what `createLocalSubprocessAdapter()` opens its links with. `LocalLinkOptions` are `keeper`, `detachedTimeoutMs`, `wrap`, `onStderr`, `onLaunch` and `agentId`; `KeeperEntry` is the `{ args }` form of `keeper`. Lives at `@noetic-tools/acp/stdio`. |
 | `spawnOn(adapter)` | A `Spawn` that starts a process through `adapter` and returns its stdio; a command agent's `agent.spawn`. |
-| `SubprocessAdapter.open(options)` | Opens a `SubprocessLink` (`reach`, `launch`, `spawn`, `attach?`, `close`): start a process and hold its stdio. On `environment.subprocess`, where an agent that names no `subprocess` adapter runs and reattaches. |
+| `SubprocessAdapter.open(options)` | Opens a `SubprocessLink` (`reach`, `launch`, `spawn`, `attach?`, `close`): start a process and hold its stdio. On `environment.subprocess`, where an agent that names no `subprocess` adapter runs and reattaches. An adapter of your own reads its `signal` with `letsGoOfAgent(signal.reason)`: true means the next host needs the agents that can be reattached to, so leave those running; otherwise stop everything. |
 | `SubprocessChoice` | `{ adapters, name? }`: the harness's subprocess adapters and the one a step names. What `AcpConnectOptions.subprocess`, `SpawnOptions.subprocess` and `ConnectOptions.subprocess` carry. |
 | `listenAcpRunner(opts)`, `serveAcpRunner(link)`, `serveAcpRunnerOverStdio()` | The runner itself, as the `noetic-acp serve` bin uses it. Live at `@noetic-tools/acp/remote`. |
 | `AcpRunnerGrant` | One entry of `AcpRunnerOptions.allow`: a `command`, its exact `args`, and the `env` names a host may set for it. Lives at `@noetic-tools/acp/remote`. |

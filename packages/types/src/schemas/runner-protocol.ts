@@ -57,7 +57,8 @@ export const HostFrameSchema = z.discriminatedUnion('t', [
   /**
    * Run the agents this channel launches through a keeper beside the
    * runner, so they outlive the channel; `whenHostExits` says what happens
-   * to them when it drops. Sent once, first, by hosts that keep agents.
+   * to them when it drops. Sent first by hosts that keep agents, and again
+   * with `keep` by one that lets go of its agent: the last one counts.
    */
   z.object({
     t: z.literal('keep'),
@@ -160,6 +161,9 @@ export interface FrameLink {
   close(): Promise<void>;
 }
 
+/** How long closing a {@link lineFrameLink} waits for its last frames to be written. */
+const FLUSH_WAIT_MS = 2e3;
+
 /**
  * Frames over a byte stream, one JSON object per line.
  * @public
@@ -210,7 +214,14 @@ export function lineFrameLink(
     },
     async close() {
       finish();
-      await writer.close().catch(() => undefined);
+      // Bounded: a far end that has stopped reading would hold the last frames for good.
+      const waited = Promise.withResolvers<void>();
+      const timer = setTimeout(waited.resolve, FLUSH_WAIT_MS);
+      await Promise.race([
+        writer.close().catch(() => undefined),
+        waited.promise,
+      ]);
+      clearTimeout(timer);
       await close();
     },
   };

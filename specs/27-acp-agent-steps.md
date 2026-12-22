@@ -320,6 +320,21 @@ host that lets go of an agent (`AcpAgentConnection.detach`) detaches its
 stream once and then closes the link, which stops only what the link still
 holds: never the agent it let go of.
 
+**Stopping and letting go.** `SubprocessOpenOptions.signal` is the step's
+abort signal. An abort stops everything the link started, waits up to five
+seconds for it to end, and closes the link; a link still opening starts
+nothing. Three aborts are not a wish to stop the agent, because its turn goes
+on elsewhere: a lost lease (`lease_lost: …`), a turn cut to be resumed
+(`turn_cut`) and a lost link (`acp_link_lost`). `letsGoOfAgent(signal.reason)`
+from `@noetic-tools/types` tells the two apart. On those a link leaves the
+agents that can be reattached to alone and stops everything else; the
+step then decides. It detaches from an agent the next host can reattach to:
+the step's session is on record with a handle, and the session is not shared
+(`reuse`) or tracked (`activity`). Any other agent the step started is closed,
+whatever its `keepAlive`, since no host could find it again. On a shared
+session the turn's prompt is cancelled first, as by an abort, and an agent an
+earlier step started stays for the steps that still share it.
+
 `@noetic-tools/acp` exports no subprocess adapter. The adapters live in core
 and the platform packages; `@noetic-tools/acp` exports what they open links
 with (`openLocalLink`, `loopbackLink`) and the runner's server.
@@ -436,7 +451,9 @@ default (`0`) there is no limit, and it runs until a host reattaches and closes
 it, or it exits. Under `'stop'` the keeper stops the agent's whole tree as soon as the
 host's connection drops, whatever ended the host. Closing the connection
 (`close()`, a step's `keepAlive: 'step'` ending, `harness.close()`)
-always stops it. The agent exiting stops the keeper.
+always stops it, and so does aborting the step; losing the turn's lease does
+not (§ The subprocess adapter, Stopping and letting go). A host that detaches
+overrides `'stop'`: that agent is kept. The agent exiting stops the keeper.
 
 **Reattaching.** A connection that can be reattached carries
 `AcpAgentConnection.reattach`: JSON naming the keeper (socket address and
@@ -520,7 +537,11 @@ channel, as JSON frames (`HostFrame` / `RunnerFrame`, whose schemas live in
 `createRunnerSubprocessAdapter`):
 
 - `keep` (first, from a host that keeps agents) says agents launched over this
-  channel run through a keeper, and what `whenHostExits` asks;
+  channel run through a keeper, and what `whenHostExits` asks; sent again with
+  `keep` by a host that lets go of its agent, whatever it asked first;
+- `kill` stops one process, and the runner answers with its `exit`. A host
+  that aborts or closes its link sends one for each process it still holds and
+  waits for the exits, at most five seconds, before it closes the channel;
 - `start` runs a process (the agent, or an MCP server beside it) and carries
   its stdin, stdout and exit — but no end of its stdin; a kept agent's `started` carries its reattach
   handle;
@@ -546,7 +567,8 @@ the bridge to it on the keeper's port, which forwards to the channel's port
 while a channel is open. When the channel drops — the host died, the network
 went, an ssh session ended — the runner lets the keeper go without stopping it,
 so the agent keeps working under the keeper's `whenHostExits`, and holds what
-it sends. A `--stdio` runner exits with its channel; the keeper, in its own
+it sends. An agent the channel's host never heard had started is stopped
+instead: no host could reattach to it. A `--stdio` runner exits with its channel; the keeper, in its own
 session, does not.
 
 A later host reconnects with the link's `attach(handle)`: over a new channel —

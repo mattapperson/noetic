@@ -6,11 +6,15 @@
 
 import { afterAll, beforeAll, describe, expect, it } from 'bun:test';
 import assert from 'node:assert';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { createServer } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type { AcpRunnerListener } from '@noetic-tools/acp/remote';
 import { listenAcpRunner } from '@noetic-tools/acp/remote';
 import type { SubprocessAdapter } from '@noetic-tools/core';
-import { isNoeticConfigError } from '@noetic-tools/core';
+import { isAcpConnectError, isNoeticConfigError } from '@noetic-tools/core';
 import {
   createCommandSubprocessAdapter,
   createWebSocketSubprocessAdapter,
@@ -128,6 +132,80 @@ describe('a process request through a remote runner', () => {
       .catch((e: unknown) => e);
     assert(isNoeticConfigError(refusal));
     expect(refusal.code).toBe('SUBPROCESS_RUNS_NO_STEPS');
+  });
+});
+
+function isRunning(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+describe('an abort before the runner has connected', () => {
+  it('ends a WebSocket still waiting for the runner to answer', async () => {
+    // Takes connections and never answers the upgrade.
+    const silent = createServer();
+    const arrived = Promise.withResolvers<void>();
+    const dropped = Promise.withResolvers<void>();
+    silent.on('connection', (socket) => {
+      arrived.resolve();
+      socket.on('error', () => undefined);
+      socket.on('close', () => dropped.resolve());
+      socket.resume();
+    });
+    await new Promise<void>((resolve) => silent.listen(0, '127.0.0.1', () => resolve()));
+    const address = silent.address();
+    assert(address && typeof address === 'object');
+    const aborter = new AbortController();
+    try {
+      const opening = createWebSocketSubprocessAdapter({
+        url: `ws://127.0.0.1:${address.port}`,
+        token: TOKEN,
+      })
+        .open({
+          signal: aborter.signal,
+        })
+        .catch((e: unknown) => e);
+      await arrived.promise;
+      aborter.abort('interrupted');
+      expect(isAcpConnectError(await opening)).toBe(true);
+      await dropped.promise;
+    } finally {
+      silent.close();
+    }
+  });
+
+  it('stops the command that starts the runner at once', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'noetic-runner-abort-'));
+    const path = join(dir, 'pid');
+    const aborter = new AbortController();
+    try {
+      const opening = createCommandSubprocessAdapter({
+        command: 'sh',
+        args: [
+          '-c',
+          'echo $$ > "$0"; exec sleep 30',
+          path,
+        ],
+      })
+        .open({
+          signal: aborter.signal,
+        })
+        .catch((e: unknown) => e);
+      aborter.abort('interrupted');
+      expect(isAcpConnectError(await opening)).toBe(true);
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      const pid = existsSync(path) ? Number(readFileSync(path, 'utf8')) : undefined;
+      expect(pid !== undefined && isRunning(pid)).toBe(false);
+    } finally {
+      rmSync(dir, {
+        recursive: true,
+        force: true,
+      });
+    }
   });
 });
 
