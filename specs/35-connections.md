@@ -77,7 +77,8 @@ accepted too), with each header and environment variable as `{ name, value }`;
 or `{ transport }` for a caller-built transport. The bridge options sit beside
 those fields: `auth`, `fetch`, `cwd`, `spawn`, `webhooks` (when the server
 delivers events by webhook), `profiles`, `extensions`, `timeoutMs`,
-`requestTimeoutMs`, `pollIntervalMs` and `clientInfo`. A header or environment
+`requestTimeoutMs`, `pollIntervalMs`, `enableUiExtension` (§ MCP Apps) and
+`clientInfo`. A header or environment
 variable given twice is `CONNECTION_INVALID`. The options of an entry —
 `policy`, `expose`, `look`, `pool` — live on the entry, never on `mcp()`. A stdio server that must run
 somewhere else (where an ACP agent runs, a container) takes
@@ -1014,6 +1015,20 @@ are claims, not guarantees: a host may use them to choose a default `policy`
 (a read-only operation allowed, a destructive one approved), but the gates
 never trust them in place of a `policy` or a profile's `guarded`.
 
+An operation may also carry `ui`: the server's own interface for it.
+`resourceUri` names the page that shows its result, and `visibility` who may
+call it — `'model'`, the page (`'app'`), or both; absent means both. An
+operation a model may not call is in no model tool, no `<name>_ops` listing and
+no workflow planner's prompt, and a model-written observation plan may not name
+it. A document that calls it itself does not negotiate (§ Negotiation), and gate
+1 refuses a call to it from a model or a document, whatever the allowlist's globs
+match. The host's own calls may still use it: a step its code wrote, or a node of
+a document it wrote whose arguments a host function gives.
+
+`CallOptions.toolCallId` is the id of the tool call a model's tool ran for, so a
+provider can tie what it keeps to that call. A step that runs such a tool itself
+has no call, and gets an id of its own. It is absent for `step.call`.
+
 `createInMemoryConnection()` implements the whole contract as scripted
 functions, events and tasks for tests; given `provision`, it also backs pools.
 
@@ -1032,6 +1047,33 @@ which is the bridge's own. When such a server's event list cannot be read it
 connects with no events, and one that listed its events before keeps those. It has no reads or verification, and its identity is
 the MCP session.
 
+#### MCP Apps
+
+`mcp()` reads the [MCP Apps extension](https://github.com/modelcontextprotocol/ext-apps)
+(`io.modelcontextprotocol/ui`). A tool's `_meta.ui` becomes its operation's
+`ui` (the older `_meta["ui/resourceUri"]` key is read too); a malformed part is
+dropped, not the tool. An app page is never a read: a `ui://` resource of the MCP
+Apps MIME type, or one a tool names, unless a profile the server declares reads
+it. The rest is opt-in and
+stays on the `McpConnection`, for a host that renders apps:
+
+- `enableUiExtension: true` advertises the extension with the MIME type
+  `text/html;profile=mcp-app`. For a server that has a UI but no declaration it
+  also lists that server's resources, at most five pages under a deadline of
+  their own; a list that cannot be read leaves the pages last listed and never
+  fails the connection.
+- `uiResources` is the listed `ui://` resources by URI, with their checked
+  `_meta.ui` (`csp`, `permissions`, `domain`, `prefersBorder`; other keys as sent).
+- `readUiResource(uri, { signal })` reads one that a tool names or the server
+  listed, and refuses any other URI as `undeclared`.
+- `includeRaw: true` on `call()` and `tasks.result()` returns the MCP result as
+  `raw` beside the output.
+
+Pages and raw results are as the server sent them: the harness neither admits
+nor scrubs them. Rendering an app, its frame's sandbox, and calls its page makes
+back are the host's; the host checks `ui.visibility` includes `'app'` before it
+makes one.
+
 ### Connection registry
 
 Steps, tools and documents never hold a provider's `Connection`. They resolve
@@ -1047,7 +1089,11 @@ the new connection, and nothing can reach a server around the harness.
 
 A handle's or manifest entry's requirements are semver ranges for a profile
 (which imply its parents' ranges, spec 36) and its extensions, plus the
-optional operations, events and senses derived from use. They are checked when
+optional operations, events and senses derived from use. An operation a document
+calls with its own arguments must also be one a model may call (`ui.visibility`),
+so a document that asks for one kept for the server's page is refused before its
+first call on that connection. A named sub-workflow's calls (`ref`) are not part
+of it: gate 1 refuses such a call when it is made. They are checked when
 the harness starts for its own graph, and before a root executes for documents
 and for any other step `run()` is given (after the providers connect). A root
 counts as negotiated only once every connection it needs was checked: one

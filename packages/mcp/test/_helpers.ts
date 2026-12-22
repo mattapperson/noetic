@@ -38,6 +38,8 @@ export interface TestTool {
   taskSupport?: 'required' | 'optional';
   /** Published as the tool's MCP `annotations`. */
   annotations?: Record<string, unknown>;
+  /** Published as the tool's `_meta`. */
+  meta?: Record<string, unknown>;
   handler: ToolHandler;
 }
 
@@ -45,6 +47,8 @@ export interface TestResource {
   uri: string;
   name: string;
   mimeType?: string;
+  /** Published as the resource's `_meta`, in the list and in its contents. */
+  meta?: Record<string, unknown>;
   read: (meta: Record<string, unknown>) => {
     text?: string;
     blob?: string;
@@ -154,6 +158,12 @@ export class TestServer {
   nextPollMs: number | undefined;
   /** The most events one poll answers with; the rest wait behind `hasMore`. */
   pollPage: number | undefined;
+  /** How many `resources/list` requests were answered. */
+  resourceLists = 0;
+  /** Runs before each `resources/list` answer. */
+  beforeResourceList?: () => Promise<void>;
+  /** Every `resources/list` page names a next one. */
+  endlessResources = false;
   /** Runs when a webhook subscription is made, before the server answers. */
   onSubscribe?: (id: string) => Promise<void>;
   tools: TestTool[];
@@ -361,6 +371,11 @@ export class TestServer {
           : {
               annotations: tool.annotations,
             }),
+        ...(tool.meta === undefined
+          ? {}
+          : {
+              _meta: tool.meta,
+            }),
       })),
     }));
     server.setRequestHandler(CallToolRequestSchema, async (request) => {
@@ -397,17 +412,31 @@ export class TestServer {
     if (resources === undefined) {
       return;
     }
-    server.setRequestHandler(ListResourcesRequestSchema, async () => ({
-      resources: resources.map((r) => ({
-        uri: r.uri,
-        name: r.name,
-        ...(r.mimeType === undefined
-          ? {}
-          : {
-              mimeType: r.mimeType,
-            }),
-      })),
-    }));
+    server.setRequestHandler(ListResourcesRequestSchema, async () => {
+      this.resourceLists += 1;
+      await this.beforeResourceList?.();
+      return {
+        resources: resources.map((r) => ({
+          uri: r.uri,
+          name: r.name,
+          ...(r.mimeType === undefined
+            ? {}
+            : {
+                mimeType: r.mimeType,
+              }),
+          ...(r.meta === undefined
+            ? {}
+            : {
+                _meta: r.meta,
+              }),
+        })),
+        ...(this.endlessResources
+          ? {
+              nextCursor: String(this.resourceLists),
+            }
+          : {}),
+      };
+    });
     server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
       const uri = request.params.uri;
       const resource = resources.find((r) => uri === r.uri || uri.startsWith(`${r.uri}?`));
@@ -421,6 +450,11 @@ export class TestServer {
             uri,
             mimeType: content.mimeType ?? resource.mimeType ?? 'application/json',
             ...content,
+            ...(resource.meta === undefined
+              ? {}
+              : {
+                  _meta: resource.meta,
+                }),
           },
         ],
       };

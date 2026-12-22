@@ -18,7 +18,6 @@ import type {
   ConnectionErrorPayload,
   ConnectionIdentity,
   ConnectionManifest,
-  ConnectionTasks,
   EventStream,
   ListenRequest,
 } from '@noetic-tools/types';
@@ -31,15 +30,17 @@ import {
 import type { Anomaly, BlindSpot } from '@noetic-tools/types/verify';
 import type { McpOptions } from './config';
 import { DEFAULT_POLL_INTERVAL_MS } from './config';
-import { resourceValue, toolResultOutput } from './content';
+import { resourceValue } from './content';
 import type { Catalog, Discovery, ServedParts } from './declaration';
 import { discover } from './declaration';
 import { connectionError, requestErrorPayload, toolErrorPayload } from './errors';
 import { openEventStream, terminatedEventStream } from './events';
 import { coverageUri, parseAnomalies, parseCoverage } from './evidence';
 import type { McpSession } from './session';
-import { createTasks } from './tasks';
-import type { ToolResult } from './wire';
+import type { McpResult, McpTasks } from './tasks';
+import { createTasks, okResult } from './tasks';
+import { isUiUri } from './ui';
+import type { ResourceContent, ResourceInfo, ToolResult } from './wire';
 import {
   CallResponseSchema,
   COVERAGE_URI,
@@ -70,6 +71,12 @@ export interface McpConnectionInit {
   readonly instance?: string;
   /** Called once by `release()`. */
   readonly onRelease: () => Promise<void>;
+}
+
+/** @public Options for one `McpConnection` call. */
+export interface McpCallOptions extends CallOptions {
+  /** Return the MCP result beside the output (`raw`), as an MCP App's host needs it. */
+  readonly includeRaw?: boolean;
 }
 
 type ChangeListener = (change: 'manifest' | 'identity') => void;
@@ -158,7 +165,7 @@ export async function readIdentity(source: {
 /** @public A connection over one MCP session. */
 export class McpConnection implements Connection {
   readonly id: string;
-  readonly tasks: ConnectionTasks;
+  readonly tasks: McpTasks;
   readonly closed: Promise<{
     reason: string;
   }>;
@@ -186,6 +193,9 @@ export class McpConnection implements Connection {
   private unavailableReason: string | undefined;
   /** Set when a re-read of `noetic://identity` failed; cleared by the next successful one. */
   private identityUnreadable = false;
+  /** Manifest re-lists started, and the latest of them that has been applied. */
+  private refreshes = 0;
+  private appliedRefresh = 0;
   private readonly listeners = new Set<ChangeListener>();
   private readonly lifetime = new AbortController();
   private readonly offs: Array<() => void> = [];
@@ -225,6 +235,15 @@ export class McpConnection implements Connection {
     return this.discovery.manifest;
   }
 
+  /**
+   * @public
+   * The `ui://` resources the server listed, by URI: every one of a declaring
+   * server, and with `enableUiExtension` those of any server that has a UI.
+   */
+  get uiResources(): ReadonlyMap<string, ResourceInfo> {
+    return this.discovery.uiResources;
+  }
+
   /** @public The OVP subject it drives. */
   get identity(): ConnectionIdentity {
     return this.currentIdentity;
@@ -236,7 +255,7 @@ export class McpConnection implements Connection {
   }
 
   /** @public Runs one operation. */
-  async call(op: string, args: unknown, opts: CallOptions): Promise<CallResult> {
+  async call(op: string, args: unknown, opts: McpCallOptions): Promise<McpResult<CallResult>> {
     const down = this.unavailable;
     if (down !== undefined) {
       return {
@@ -302,6 +321,51 @@ export class McpConnection implements Connection {
         connectionError('undeclared', `'${resource}' is not a read of this connection.`),
       );
     }
+    return this.readContents(resource, uri, {
+      signal: opts.signal,
+      as: (contents) => resourceValue(contents, this.init.artifacts),
+    });
+  }
+
+  /**
+   * @public
+   * Reads an MCP App's page: a `ui://` resource a tool names or the server
+   * listed. The contents are as the server sent them, not scrubbed of secrets.
+   *
+   * @throws NoeticError `connection_failed` for any other URI, or when the
+   *   read fails.
+   */
+  async readUiResource(
+    uri: string,
+    opts: {
+      signal: AbortSignal;
+    },
+  ): Promise<ReadonlyArray<ResourceContent>> {
+    const known =
+      isUiUri(uri) &&
+      (this.uiResources.has(uri) ||
+        Object.values(this.manifest.operations).some((op) => op.ui?.resourceUri === uri));
+    if (!known) {
+      throw failed(
+        this.init.name,
+        uri,
+        connectionError('undeclared', `'${uri}' is not a UI resource of this connection.`),
+      );
+    }
+    return this.readContents(uri, uri, {
+      signal: opts.signal,
+      as: async (contents) => contents,
+    });
+  }
+
+  private async readContents<T>(
+    name: string,
+    uri: string,
+    opts: {
+      readonly signal: AbortSignal;
+      readonly as: (contents: ReadonlyArray<ResourceContent>) => Promise<T>;
+    },
+  ): Promise<T> {
     try {
       const result = await this.init.session.request(
         McpMethod.ResourcesRead,
@@ -314,10 +378,10 @@ export class McpConnection implements Connection {
           signal: opts.signal,
         },
       );
-      return await resourceValue(result.contents, this.init.artifacts);
+      return await opts.as(result.contents);
     } catch (error) {
       opts.signal.throwIfAborted();
-      throw failed(this.init.name, resource, requestErrorPayload(error));
+      throw failed(this.init.name, name, requestErrorPayload(error));
     }
   }
 
@@ -391,9 +455,9 @@ export class McpConnection implements Connection {
     tool: string,
     call: {
       args: Readonly<Record<string, unknown>>;
-      opts: CallOptions;
+      opts: McpCallOptions;
     },
-  ): Promise<CallResult> {
+  ): Promise<McpResult<CallResult>> {
     const { args, opts } = call;
     const params = {
       name: tool,
@@ -440,10 +504,7 @@ export class McpConnection implements Connection {
         error: toolErrorPayload(response),
       };
     }
-    return {
-      status: 'ok',
-      output: await toolResultOutput(response, this.init.artifacts),
-    };
+    return okResult(response, this.init.artifacts, opts.includeRaw);
   }
 
   /**
@@ -566,8 +627,15 @@ export class McpConnection implements Connection {
   }
 
   private async refreshManifest(): Promise<void> {
+    this.refreshes += 1;
+    const order = this.refreshes;
     try {
       const served = await this.init.session.listServed(this.lifetime.signal);
+      if (order < this.appliedRefresh) {
+        // One that started later has already been applied.
+        return;
+      }
+      this.appliedRefresh = order;
       const outcome = discover(this.init.session.capabilities, served, this.init.catalog);
       this.served = served;
       if (!outcome.ok) {

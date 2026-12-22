@@ -14,6 +14,7 @@ import type { ServedParts } from './declaration';
 import { hasDeclaration } from './declaration';
 import type { TransportHooks } from './transports';
 import { createTransport } from './transports';
+import { isUiUri, toolUi, UI_EXTENSION, UI_RESOURCE_MIME_TYPE } from './ui';
 import type { EventInfo, ResourceInfo, ToolInfo } from './wire';
 import {
   EVENTS_EXTENSION,
@@ -46,6 +47,9 @@ const DEFAULT_CLIENT_INFO = {
 
 /** Pages read per list before discovery gives up on a server that never stops paginating. */
 const MAX_PAGES = 100;
+
+/** Pages of `resources/list` read for the UI resources of a server that declared no profile. */
+const MAX_UI_PAGES = 5;
 
 //#endregion
 
@@ -91,6 +95,8 @@ export class McpSession {
   private readonly handlers = new Map<string, Set<NotificationHandler>>();
   /** What `events/list` last answered: what a server with no declaration keeps when it cannot be asked again. */
   private listedEvents: EventInfo[] = [];
+  /** The `ui://` resources last listed for a server with no declaration, likewise. */
+  private listedUi: ResourceInfo[] = [];
   private closeReason: string | undefined;
   private settleClosed: (value: { reason: string }) => void = () => {};
 
@@ -133,6 +139,15 @@ export class McpSession {
           extensions: {
             [TASKS_EXTENSION]: {},
             [EVENTS_EXTENSION]: {},
+            ...(options.enableUiExtension === true
+              ? {
+                  [UI_EXTENSION]: {
+                    mimeTypes: [
+                      UI_RESOURCE_MIME_TYPE,
+                    ],
+                  },
+                }
+              : {}),
           },
         },
       },
@@ -311,11 +326,51 @@ export class McpSession {
         events,
       };
     };
-    return withDeadline(
+    const served = await withDeadline(
       work(),
       this.options.timeoutMs ?? DEFAULT_MCP_TIMEOUT_MS,
       'Capability discovery',
     );
+    if (!this.listsUiAlone(served.tools)) {
+      return served;
+    }
+    return {
+      ...served,
+      resources: await this.listUiResources(signal),
+    };
+  }
+
+  /** Whether the server has UI resources that discovery has not listed: one with no declaration has no reads. */
+  private listsUiAlone(tools: ReadonlyArray<ToolInfo>): boolean {
+    return (
+      this.options.enableUiExtension === true &&
+      this.capabilities.resources !== undefined &&
+      !hasDeclaration(this.capabilities) &&
+      (this.extension(UI_EXTENSION) !== undefined ||
+        tools.some((tool) => toolUi(tool).ui?.resourceUri !== undefined))
+    );
+  }
+
+  /**
+   * The `ui://` resources of a server with no declaration, under a deadline of
+   * their own. They only describe what its tools already name, so a list that
+   * cannot be read leaves the ones last listed.
+   */
+  private async listUiResources(signal: AbortSignal): Promise<ResourceInfo[]> {
+    const deadline = AbortSignal.timeout(this.options.timeoutMs ?? DEFAULT_MCP_TIMEOUT_MS);
+    try {
+      const listed = await this.listResources(
+        AbortSignal.any([
+          signal,
+          deadline,
+        ]),
+        MAX_UI_PAGES,
+      );
+      this.listedUi = listed.filter((resource) => isUiUri(resource.uri));
+    } catch {
+      signal.throwIfAborted();
+    }
+    return this.listedUi;
   }
 
   /** @public Closes the session. Idempotent. */
@@ -357,10 +412,11 @@ export class McpSession {
     schema: S,
     pick: (page: z.output<S>) => ReadonlyArray<T>,
     signal: AbortSignal,
+    maxPages = MAX_PAGES,
   ): Promise<T[]> {
     const out: T[] = [];
     let cursor: string | undefined;
-    for (let page = 0; page < MAX_PAGES; page++) {
+    for (let page = 0; page < maxPages; page++) {
       const result = await this.request(method, cursorParams(cursor), schema, {
         signal,
       });
@@ -377,12 +433,13 @@ export class McpSession {
     return this.paginate(McpMethod.ToolsList, ToolListSchema, (page) => page.tools, signal);
   }
 
-  private listResources(signal: AbortSignal): Promise<ResourceInfo[]> {
+  private listResources(signal: AbortSignal, maxPages?: number): Promise<ResourceInfo[]> {
     return this.paginate(
       McpMethod.ResourcesList,
       ResourceListSchema,
       (page) => page.resources,
       signal,
+      maxPages,
     );
   }
 

@@ -29,6 +29,7 @@ import type {
   WorkflowValue,
 } from '../schemas/workflow';
 import { isWorkflowOpShorthand, stepListEntries } from '../schemas/workflow';
+import type { DocumentRequirement } from '../util/model-visibility';
 import type { ParamUse } from './workflow-params';
 import { paramFor } from './workflow-params';
 
@@ -47,8 +48,17 @@ export interface SecretUse {
 /** What a document uses of one manifest entry, worked out from its nodes. */
 export interface ConnectionUse {
   ops: Set<string>;
+  /** The `ops` called with arguments the document wrote, not a function of the host's. */
+  documentOps: Set<string>;
   events: Set<string>;
   secrets: SecretUse[];
+}
+
+/** What a document uses of the entry a node runs on. */
+interface DocumentUse {
+  use: ConnectionUse | undefined;
+  /** The document runs under a host's grants, so a call is its own even with a host function's arguments. */
+  bounded: boolean;
 }
 
 /** Manifest name → what the document uses of it. */
@@ -69,7 +79,7 @@ interface WalkScope {
 
 /** The internal requirement a document handle carries in place of a profile object. */
 interface DocumentHandleFields {
-  _requirement?: ConnectionRequirement;
+  _requirement?: DocumentRequirement;
 }
 
 //#endregion
@@ -268,16 +278,21 @@ function namesOf(
   throw noConnection(where, scope.manifest);
 }
 
+function emptyUse(): ConnectionUse {
+  return {
+    ops: new Set(),
+    documentOps: new Set(),
+    events: new Set(),
+    secrets: [],
+  };
+}
+
 function useOf(scope: WalkScope, name: string): ConnectionUse {
   const existing = scope.uses.get(name);
   if (existing) {
     return existing;
   }
-  const created: ConnectionUse = {
-    ops: new Set(),
-    events: new Set(),
-    secrets: [],
-  };
+  const created = emptyUse();
   scope.uses.set(name, created);
   return created;
 }
@@ -324,14 +339,19 @@ function recordCall(
   call: {
     op: string;
     args: WorkflowArgs | undefined;
+    /** The arguments come from a host function in the harness params. */
+    hostArgs?: boolean;
   },
   names: ReadonlyArray<string>,
   scope: WalkScope,
 ): void {
-  const { op, args } = call;
+  const { op, args, hostArgs } = call;
   for (const name of names) {
     const use = useOf(scope, name);
     use.ops.add(op);
+    if (!hostArgs) {
+      use.documentOps.add(op);
+    }
     for (const secret of secretsIn(args, [])) {
       use.secrets.push({
         name: secret.name,
@@ -486,6 +506,7 @@ function walkNode(node: WorkflowNode, scope: WalkScope): void {
         {
           op: node.op,
           args: node.args,
+          hostArgs: paramFor(node, 'args') !== undefined,
         },
         namesOf(paramFor(node, 'connection') ?? node.connection, `call node '${node.id}'`, scope),
         scope,
@@ -630,8 +651,8 @@ export function checkDocumentConnections(doc: WorkflowDocument): ConnectionUses 
  */
 export function manifestRequirement(
   entry: WorkflowConnectionRequirement,
-  use: ConnectionUse | undefined,
-): ConnectionRequirement {
+  { use, bounded }: DocumentUse,
+): DocumentRequirement {
   const profile = entry.profile === undefined ? undefined : parseProfileRequirement(entry.profile);
   const events = new Set([
     ...(entry.events ?? []),
@@ -657,6 +678,9 @@ export function manifestRequirement(
     ...(operations.length > 0
       ? {
           operations,
+          documentOperations: [
+            ...((bounded ? use?.ops : use?.documentOps) ?? []),
+          ],
         }
       : {}),
     ...(events.size > 0
@@ -676,7 +700,7 @@ export function manifestRequirement(
 export function documentHandle(
   name: string,
   entry: WorkflowConnectionRequirement,
-  use: ConnectionUse | undefined,
+  documentUse: DocumentUse,
 ): ConnectionHandle {
   const handle: ConnectionHandle & DocumentHandleFields = {
     kind: 'connection-handle',
@@ -699,7 +723,7 @@ export function documentHandle(
           }
         : {}),
     },
-    _requirement: manifestRequirement(entry, use),
+    _requirement: manifestRequirement(entry, documentUse),
   };
   return handle;
 }
@@ -812,15 +836,7 @@ export function checkConnectionAllowlist(
       );
     }
     checkSetup(name, entry.setup, allowed);
-    checkUse(
-      name,
-      uses.get(name) ?? {
-        ops: new Set(),
-        events: new Set(),
-        secrets: [],
-      },
-      allowed,
-    );
+    checkUse(name, uses.get(name) ?? emptyUse(), allowed);
   }
 }
 

@@ -3,7 +3,8 @@
  * step, or a document — passes the same gates, in order:
  *
  * 1. The operation exists on the connection, and for steps and documents is
- *    declared by the manifest or handle.
+ *    declared by the manifest or handle. A model or a document may not call
+ *    one the server keeps for its own page (`ui.visibility`).
  * 2. Its arguments match the operation's schema. Nothing is defaulted.
  * 3. Its refs were issued by this harness to this thread, for this connection.
  * 4. The connection's `policy`; `guarded` operations need approval unless the
@@ -31,6 +32,7 @@ import type {
 import { SteeringAction } from '@noetic-tools/types';
 import { PARK_REASON, TURN_CUT_ABORT } from '../runtime/durable/parking';
 import type { EarlierApproval, ToolCallHold } from '../runtime/tool-call-result';
+import { isForModel } from '../util/model-visibility';
 import { attachBlobs, checkBlobs } from './blobs';
 import { deniedError, failedError, inputRequiredError } from './errors';
 import { validateJsonSchema } from './json-schema';
@@ -125,6 +127,11 @@ function operationInfo(
   if (opts.declaredOps && !opts.declaredOps.includes(op)) {
     throw deniedError(
       `operation '${op}' on connection '${gc.name}' is not declared by the handle or manifest`,
+    );
+  }
+  if (opts.caller !== 'step' && !isForModel(info)) {
+    throw deniedError(
+      `operation '${op}' on connection '${gc.name}' is for the server's own page, not a model or a document`,
     );
   }
   return info;
@@ -268,6 +275,11 @@ async function send(
           confirmed: true,
         }
       : {}),
+    ...(request.opts.toolCallId === undefined
+      ? {}
+      : {
+          toolCallId: request.opts.toolCallId,
+        }),
   });
   if (result.status === 'error' && result.error.code !== 'unavailable') {
     await request.opts.onRefused?.();

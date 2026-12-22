@@ -9,12 +9,11 @@
 
 import type { ArtifactStore, BlobRef } from '@noetic-tools/types';
 import type { z } from 'zod';
-import type { ContentBlockSchema, ResourceContentSchema, ToolResult } from './wire';
+import type { ContentBlockSchema, ResourceContent, ToolResult } from './wire';
 
 //#region Types
 
 type ContentBlock = z.infer<typeof ContentBlockSchema>;
-type ResourceContent = z.infer<typeof ResourceContentSchema>;
 
 //#endregion
 

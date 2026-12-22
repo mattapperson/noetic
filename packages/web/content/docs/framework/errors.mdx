@@ -906,7 +906,7 @@ The invocation is pinned to another compiled entry revision. Select the matching
 
 #### CONNECTION_UNSATISFIED
 
-**Cause:** A connection does not offer what is required of it. The error's `missing` field says which: a profile or extension version, an operation, an event, or a sense a `verify` step needs.
+**Cause:** A connection does not offer what is required of it. The error's `missing` field says which: a profile or extension version, an operation, an event, or a sense a `verify` step needs. A JSON workflow that calls an operation the server keeps for its own page (`ui.visibility` without `'model'`) gets it too, at the latest before its first call on that connection. (A call in a named sub-workflow is refused as `steering_denied` when it is made.)
 
 **Fix:** Point the handle or manifest entry at a connection whose server offers what is missing, or relax the requirement (a wider version range, fewer operations).
 

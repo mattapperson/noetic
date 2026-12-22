@@ -20,9 +20,11 @@ import {
 } from '../../src/builders/workflow-connections';
 import { hydrateNode, hydrateStepList } from '../../src/builders/workflow-hydrator';
 import { hydrateWorkflow } from '../../src/builders/workflow-source';
+import { workflow } from '../../src/builders/workflow-step';
 import { createInMemoryConnection } from '../../src/connections/in-memory-connection';
 import { expressionErrors } from '../../src/expression/check';
 import { AgentHarness } from '../../src/harness/agent-harness';
+import { WorkflowDocumentSchema } from '../../src/schemas/workflow';
 import { setHarnessInternals } from '../../src/util/harness-internals';
 import { createDynamicCallModel, makeLLMResponse } from '../_helpers';
 import { FakeRegistry, harnessWith } from './_helpers';
@@ -1012,6 +1014,15 @@ describe('dynamicWorkflow with connections', () => {
               eager: true,
               run: () => 'tapped',
             },
+            'ui.find.more': {
+              profile: 'ui',
+              ui: {
+                visibility: [
+                  'app',
+                ],
+              },
+              run: () => 'more',
+            },
           },
         }),
       },
@@ -1028,7 +1039,7 @@ describe('dynamicWorkflow with connections', () => {
         connections: {
           app: {
             ops: [
-              'ui.find',
+              'ui.find*',
             ],
           },
         },
@@ -1044,6 +1055,112 @@ describe('dynamicWorkflow with connections', () => {
     expect(prompt).toContain('ui.find args:');
     expect(prompt).toContain('profiles: ui');
     expect(prompt).not.toContain('ui.tap args:');
+    // Kept for the server's own page.
+    expect(prompt).not.toContain('ui.find.more');
+    await harness.close();
+  });
+
+  it("refuses a document that calls an operation kept for the server's page before its first call on the connection", async () => {
+    const ran: string[] = [];
+    const harness = new AgentHarness({
+      name: 'page-only',
+      params: {
+        hostArgs: () => ({}),
+      },
+      connections: {
+        app: createInMemoryConnection({
+          profiles: {
+            ui: '1.3.0',
+          },
+          operations: {
+            'ui.save': {
+              run: () => ran.push('save'),
+            },
+            'ui.more': {
+              ui: {
+                visibility: [
+                  'app',
+                ],
+              },
+              run: () => ran.push('more'),
+            },
+          },
+        }),
+      },
+    });
+    const document = (more: object) => ({
+      version: 1,
+      connections: {
+        app: {
+          profile: 'ui@^1.0',
+        },
+      },
+      root: {
+        kind: 'sequence',
+        id: 'root',
+        steps: [
+          {
+            kind: 'call',
+            id: 'save',
+            connection: 'app',
+            op: 'ui.save',
+          },
+          {
+            kind: 'call',
+            id: 'more',
+            connection: 'app',
+            op: 'ui.more',
+            ...more,
+          },
+        ],
+      },
+    });
+    const run = (more: object) =>
+      parseAndRunWorkflow({
+        json: document(more),
+        harness,
+        ctx: harness.createContext(),
+        tools: [],
+        input: '',
+        maxDepth: 10,
+        params: [
+          'hostArgs',
+        ],
+        connections: {
+          app: {
+            ops: [
+              '*',
+            ],
+          },
+        },
+      });
+    const hostArgs = {
+      fromParams: {
+        args: 'hostArgs',
+      },
+    };
+    for (const more of [
+      {},
+      hostArgs,
+    ]) {
+      expect(await expectConfig(run(more), 'CONNECTION_UNSATISFIED')).toContain(
+        "operation 'ui.more'",
+      );
+      expect(ran).toEqual([]);
+    }
+    // In a document the host wrote, arguments from its own function make it the host's call.
+    await harness.run(
+      workflow({
+        id: 'host-written',
+        document: WorkflowDocumentSchema.parse(document(hostArgs)),
+      }),
+      '',
+      harness.createContext(),
+    );
+    expect(ran).toEqual([
+      'save',
+      'more',
+    ]);
     await harness.close();
   });
 

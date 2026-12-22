@@ -19,7 +19,8 @@
  *
  * The tools are built once per turn, from the harness's connections and the
  * ones the turn attached, so a connection gives the same tools wherever it is
- * attached. `connectionTools(handle, { ops })` picks part of them for a step,
+ * attached. An operation the server keeps for its own page (`ui.visibility`) is
+ * in none of them. `connectionTools(handle, { ops })` picks part of them for a step,
  * and each tool cuts itself to what the step picked (`cutForStep`).
  */
 
@@ -40,6 +41,7 @@ import { z } from 'zod';
 import { rootIdOf } from '../runtime/context-impl';
 import { callHoldOf, keyScopeOf } from '../runtime/tool-context';
 import { harnessInternal } from '../util/harness-internals';
+import { isForModel } from '../util/model-visibility';
 import { orderedCallId, toolIdempotencyKey } from './durability';
 import { entryName } from './entries';
 import { deniedError, invalidConnectionError, toolCollisionError } from './errors';
@@ -358,7 +360,7 @@ function listOps(
       ),
     )
     .map((op) => manifest?.operations[op])
-    .filter((info): info is ConnectionOperationInfo => info !== undefined)
+    .filter((info): info is ConnectionOperationInfo => info !== undefined && isForModel(info))
     .map((info) => ({
       op: info.name,
       description: info.description,
@@ -619,6 +621,9 @@ function exposuresFor(
   const direct: DirectExposure[] = [];
   const hidden: string[] = [];
   for (const [op, info] of Object.entries(manifest.operations)) {
+    if (!isForModel(info)) {
+      continue;
+    }
     const own = expose !== 'call' && (expose === 'all' || !hasProfile || info.eager === true);
     if (own) {
       direct.push({
