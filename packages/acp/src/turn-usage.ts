@@ -17,8 +17,8 @@ function count(value: unknown): number | undefined {
 }
 
 /**
- * The turn's own `usage`, as claude-agent-acp and codex-acp report it: both
- * tally the turn alone, and both leave the tokens read from and written to the
+ * The turn's own `usage`, as claude-agent-acp, codex-acp and `agy acp` report it:
+ * each tallies the turn alone, and leaves the tokens read from and written to the
  * cache out of `inputTokens`, so they are added back to make the turn's input,
  * as a model round counts it. `thoughtTokens` are part of the turn's output already:
  * codex-acp counts them there, and claude-agent-acp reports none apart from it.
