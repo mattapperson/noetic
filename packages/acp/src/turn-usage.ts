@@ -21,7 +21,7 @@ function count(value: unknown): number | undefined {
  * each tallies the turn alone, and leaves the tokens read from and written to the
  * cache out of `inputTokens`, so they are added back to make the turn's input,
  * as a model round counts it. `thoughtTokens` are part of the turn's output already:
- * codex-acp counts them there, and claude-agent-acp reports none apart from it.
+ * codex-acp and `agy acp` count them there, and claude-agent-acp reports none.
  * @public
  */
 export const turnUsage: TurnUsageOf = (answer) => {
