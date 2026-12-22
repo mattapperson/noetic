@@ -15,8 +15,10 @@ import type {
   StepAcpAgent,
 } from '@noetic-tools/types';
 import {
+  AcpConnectError,
   frameworkCast,
   isAcpConnectError,
+  isNoeticError,
   NoeticConfigError,
   NoeticErrorImpl,
 } from '@noetic-tools/types';
@@ -28,7 +30,12 @@ import type {
 } from '../runtime/acp-session-store';
 import { acpSessionsOf } from '../runtime/acp-session-store';
 import { ContextImpl } from '../runtime/context-impl';
+import { TURN_CUT_ABORT } from '../runtime/durable/parking';
+import type { FollowingSignal } from '../util/abort-signals';
+import { ABORT_ANSWER_MS, answeredBeforeAbort, followAbort } from '../util/abort-signals';
+import { isHarnessClosing } from '../util/harness-internals';
 import type { SessionSettings } from './acp-request';
+import { wasCut } from './acp-resume';
 import type { AcpToolRunner } from './acp-tools';
 import { resolveLazy } from './action-tools';
 import { abortSignalOf } from './typeguards';
@@ -211,12 +218,34 @@ export interface SessionResolution {
 
 //#region Session acquisition
 
+/**
+ * The signal a session is opened with: the turn's, until the connection stops following it.
+ * An abort stops the agent. The one a step reattaches to outlives a turn that is only cut,
+ * so another host can take it.
+ */
+export function openingSignal(ctx: Context<ContextData>, isReattaching: boolean): FollowingSignal {
+  return followAbort(
+    abortSignalOf(ctx),
+    isReattaching
+      ? [
+          TURN_CUT_ABORT,
+        ]
+      : [],
+  );
+}
+
 export async function openSession<TContext, I, O>(opts: {
   step: StepAcpAgent<TContext, I, O>;
   agent: AcpAgent;
   baseCtx: Context<ContextData>;
   cwd: string;
   host: AcpClientHost;
+  /**
+   * Ends the connection with the turn that opens it. A session kept past the
+   * run stops following that turn once it is open: from then on an abort
+   * cancels a turn, and the connection is the harness's.
+   */
+  opening: FollowingSignal;
   /** Per-turn host binding, reapplied when an existing session is reused. */
   rebind(host: AcpClientHost): void;
   tools?: AcpToolRunner;
@@ -264,10 +293,10 @@ export async function openSession<TContext, I, O>(opts: {
   // its step has to be reachable, or nothing can ever close it.
   const key = store.keyFor(parts);
 
-  const { live, fresh } = await store.acquire(key, parts, async () => {
+  const open = async (): Promise<AcpLiveSession> => {
     const connectOptions: AcpConnectOptions = {
       host: opts.host,
-      signal: abortSignalOf(opts.baseCtx),
+      signal: opts.opening.signal,
       whenHostExits: opts.host.subprocesses ? 'stop' : whenHostExitsOf(opts.baseCtx),
       subprocess: {
         adapters: opts.baseCtx.adapters.subprocess,
@@ -280,6 +309,7 @@ export async function openSession<TContext, I, O>(opts: {
       fingerprint: opts.fingerprint,
       request: sessionRequest(opts.cwd, opts.settings),
       stepId: opts.step.id,
+      isCut: () => wasCut(opts.baseCtx),
     });
     if (kept) {
       reattached = true;
@@ -293,6 +323,7 @@ export async function openSession<TContext, I, O>(opts: {
         tools: opts.tools?.tools,
         // Checked equal to this step's when it reattached.
         fingerprint: opts.fingerprint,
+        turns: new Set(),
       };
     }
     if (opts.resumeId !== undefined) {
@@ -354,12 +385,34 @@ export async function openSession<TContext, I, O>(opts: {
         cwd: opts.cwd,
         tools: opts.tools?.tools,
         fingerprint: session.fingerprint,
+        turns: new Set(),
       };
     } catch (e) {
       await connection.close().catch(() => undefined);
       throw e;
     }
-  });
+  };
+  const { live, fresh } = await store
+    .acquire(key, parts, {
+      signal: abortSignalOf(opts.baseCtx),
+      open,
+      // The agent an earlier host left running is only let go of: an abort would stop it.
+      ...(opts.reattach
+        ? {
+            stop: () => undefined,
+            discard: ({ connection }) => letGo(connection),
+          }
+        : {
+            stop: opts.opening.stop,
+            discard: ({ connection }) => connection.close(),
+          }),
+    })
+    .catch((error: unknown) => {
+      throw unsentIfClosing(error, opts.baseCtx, opts.agent.agentId);
+    });
+  if (!fresh || keepAlive === 'harness') {
+    opts.opening.release();
+  }
 
   if (!fresh) {
     if (opts.resumeId !== undefined) {
@@ -383,7 +436,7 @@ export async function openSession<TContext, I, O>(opts: {
     opts.rebind(live.host);
   }
 
-  return {
+  const resolution: SessionResolution = {
     live,
     key,
     keepAlive,
@@ -391,6 +444,8 @@ export async function openSession<TContext, I, O>(opts: {
     reattached,
     loaded,
   };
+  live.turns.add(resolution);
+  return resolution;
 }
 
 /** The harness's choice for agents its process leaves behind. */
@@ -414,6 +469,8 @@ async function reattachTo(
     /** What this step would open it with. */
     request: AcpNewSessionOptions;
     stepId: string;
+    /** Whether the turn was cut meanwhile, and leaves the agent to another host. */
+    isCut(): boolean;
   },
 ): Promise<
   | {
@@ -442,6 +499,9 @@ async function reattachTo(
       return undefined;
     }
     assertSameSettings(opts, connection);
+    if (opts.isCut()) {
+      throw new Error('The turn was cut while the step reattached to its agent.');
+    }
     return {
       connection,
       session,
@@ -544,19 +604,21 @@ function holdingConnections(
 /**
  * Tear the connection down per policy. Nothing is kept unless the step asked
  * for it: only `keepAlive: 'run' | 'harness'` survives the step, and the run
- * scope is collected by the harness when the root run finishes.
+ * scope is collected by the harness when the root run finishes. A connection
+ * nothing can be asked on any more is closed whatever its scope.
  */
 export async function finalizeSession(
   resolution: SessionResolution,
   baseCtx: Context<ContextData>,
 ): Promise<void> {
-  if (resolution.keepAlive !== 'step') {
+  const { connection } = resolution.live;
+  if (resolution.keepAlive !== 'step' && !connection.closed) {
     return;
   }
   // Teardown must not fail a turn whose work already landed in the item log —
   // the stdio transport throws from `close()` if the child ever errored.
-  await resolution.live.connection.close().catch(() => undefined);
-  sessionStore(baseCtx).forget(resolution.key);
+  await connection.close().catch(() => undefined);
+  sessionStore(baseCtx).forget(resolution.key, resolution.live);
 }
 
 /** Release the attachment and leave the keeper available for recovery. */
@@ -565,7 +627,18 @@ export async function detachSession(
   ctx: Context<ContextData>,
 ): Promise<void> {
   await letGo(resolution.live.connection);
-  sessionStore(ctx).forget(resolution.key);
+  sessionStore(ctx).forget(resolution.key, resolution.live);
+}
+
+/**
+ * Take the step's turn off the session, once however often it is called.
+ * Returns whether no other turn is on it, so of several turns leaving, the
+ * last one is told.
+ */
+export function leaveSession(resolution: SessionResolution): boolean {
+  const { turns } = resolution.live;
+  turns.delete(resolution);
+  return turns.size === 0;
 }
 
 /** Close what this step opened after setup failed. Leave shared connections intact. */
@@ -573,11 +646,36 @@ export async function discardIfFresh(
   resolution: SessionResolution,
   baseCtx: Context<ContextData>,
 ): Promise<void> {
-  if (!resolution.fresh) {
+  if (!leaveSession(resolution) || !resolution.fresh) {
     return;
   }
   await resolution.live.connection.close().catch(() => undefined);
-  sessionStore(baseCtx).forget(resolution.key);
+  sessionStore(baseCtx).forget(resolution.key, resolution.live);
+}
+
+/**
+ * Wait for the agent to take a setting. One that still has not answered some
+ * time after the turn was aborted has its connection closed, whoever opened
+ * it: a later turn would only wait on it too. While another turn is on the
+ * session, the agent may only be busy: just this wait ends.
+ */
+async function selectOrGiveUp(
+  resolution: SessionResolution,
+  baseCtx: Context<ContextData>,
+  selection: Promise<void>,
+): Promise<void> {
+  const answered = await answeredBeforeAbort(selection, abortSignalOf(baseCtx), ABORT_ANSWER_MS);
+  if (answered) {
+    return;
+  }
+  if (leaveSession(resolution)) {
+    sessionStore(baseCtx).forget(resolution.key, resolution.live);
+    await resolution.live.connection.close().catch(() => undefined);
+  }
+  throw new NoeticErrorImpl({
+    kind: 'cancelled',
+    reason: baseCtx.abortReason ?? 'context aborted',
+  });
 }
 
 /**
@@ -598,17 +696,61 @@ export async function applySessionSelection<TContext, I, O>(
   try {
     const mode = selected ? selected.mode : await resolveLazy(step.mode, ctx);
     if (mode) {
-      await resolution.live.session.setMode(mode);
+      await selectOrGiveUp(resolution, baseCtx, resolution.live.session.setMode(mode));
     }
     const model = selected ? selected.model : await resolveLazy(step.model, ctx);
     if (model) {
-      await resolution.live.session.setModel(model);
+      await selectOrGiveUp(resolution, baseCtx, resolution.live.session.setModel(model));
     }
     return model || undefined;
   } catch (e) {
+    const failure = unsentIfEnded(e, resolution.live);
     await discardIfFresh(resolution, baseCtx);
-    throw e;
+    throw failure;
   }
+}
+
+/** A connection that ended before the turn's prompt leaves the turn free to take another session. */
+function unsentIfEnded(error: unknown, live: AcpLiveSession): unknown {
+  return live.connection.closed && isAcpConnectError(error) ? unsent(error, live.agentId) : error;
+}
+
+/**
+ * No prompt goes to an agent this harness started once it is closing: `close()` stops the
+ * agent, and what it did with the prompt would be unknown. The agent is stopped here, for a
+ * step that fails with a record would leave it to the next host.
+ */
+export async function assertMayPrompt(
+  { live, reattached }: SessionResolution,
+  ctx: Context<ContextData>,
+  stepId: string,
+): Promise<void> {
+  const isCancelled = ctx.aborted && !wasCut(ctx);
+  if (reattached || isCancelled || !isHarnessClosing(ctx.harness)) {
+    return;
+  }
+  await live.connection.close().catch(() => undefined);
+  // A Noetic error, so a path that a sibling cut fails with this and not as cancelled.
+  throw new NoeticErrorImpl({
+    kind: 'step_failed',
+    stepId,
+    cause: unsent(new Error('The harness closed before the prompt was sent.'), live.agentId),
+    retriesExhausted: false,
+  });
+}
+
+/** Closing the harness took the session away before it had a prompt. */
+function unsentIfClosing(error: unknown, ctx: Context<ContextData>, agentId: string): unknown {
+  return isHarnessClosing(ctx.harness) && !isNoeticError(error) ? unsent(error, agentId) : error;
+}
+
+function unsent(error: unknown, agentId: string): AcpConnectError {
+  return new AcpConnectError({
+    agentId,
+    message: error instanceof Error ? error.message : String(error),
+    cause: error,
+    unsent: true,
+  });
 }
 
 //#endregion

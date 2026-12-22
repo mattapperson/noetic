@@ -479,4 +479,44 @@ describe.skipIf(!POSIX)('the keeper bridge port', () => {
     );
     expect(String(error)).toContain('no longer running');
   });
+
+  it('leaves no agent when it is told to stop while it starts one', async () => {
+    const link = await startKeeper('early-stop-test', {
+      whenHostExits: 'keep',
+      detachedTimeoutMs: 0,
+    });
+    assert(link);
+    // Names the process, so it is found though the keeper never reports it.
+    const marker = `noetic-early-stop-${crypto.randomUUID()}`;
+    const launched = link
+      .launch({
+        command: process.execPath,
+        args: [
+          '-e',
+          'setInterval(() => {}, 1000)',
+          marker,
+        ],
+        env: {
+          PATH: process.env.PATH,
+        },
+      })
+      .catch(() => undefined);
+    // Written right behind the launch: the keeper reads both at once.
+    await link.stop();
+    await launched;
+    const { stdout } = Bun.spawnSync([
+      'pgrep',
+      '-f',
+      marker,
+    ]);
+    const left = stdout.toString().trim();
+    if (left) {
+      Bun.spawnSync([
+        'pkill',
+        '-f',
+        marker,
+      ]);
+    }
+    expect(left).toBe('');
+  });
 });

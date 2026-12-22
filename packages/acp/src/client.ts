@@ -125,6 +125,8 @@ export class NoeticAcpClient implements acp.Client {
   /** Each `tool_call` the agent announced, by id, to recognize bridged calls. */
   private readonly announced = new Map<string, acp.RequestPermissionRequest['toolCall']>();
   private readonly permitsBridged?: BridgedPermissionCheck;
+  /** The permission requests not answered yet: whose they are, and how to end the wait. */
+  private readonly asking = new Map<() => void, string>();
 
   constructor(opts: NoeticAcpClientOptions) {
     this.permitsBridged = opts.permitsBridged;
@@ -168,7 +170,20 @@ export class NoeticAcpClient implements acp.Client {
         },
       };
     }
-    const outcome = await resolvePermission(params, this.permissions);
+    const withdrawn = Promise.withResolvers<undefined>();
+    const withdraw = (): void => withdrawn.resolve(undefined);
+    this.asking.set(withdraw, params.sessionId);
+    const outcome = await Promise.race([
+      resolvePermission(params, this.permissions),
+      withdrawn.promise,
+    ]).finally(() => this.asking.delete(withdraw));
+    if (!outcome) {
+      return {
+        outcome: {
+          outcome: 'cancelled',
+        },
+      };
+    }
     const selected = selectPermissionOption(
       outcome,
       params.options,
@@ -186,6 +201,19 @@ export class NoeticAcpClient implements acp.Client {
     return {
       outcome: selected,
     };
+  }
+
+  /**
+   * Answer the permission requests still open in the sessions `of` accepts as
+   * cancelled, as the protocol asks of a client that cancels a turn: the agent
+   * must not wait for one before it answers the cancelled prompt.
+   */
+  withdrawPermissions(of: (sessionId: string) => boolean): void {
+    for (const [withdraw, sessionId] of this.asking) {
+      if (of(sessionId)) {
+        withdraw();
+      }
+    }
   }
 
   /**

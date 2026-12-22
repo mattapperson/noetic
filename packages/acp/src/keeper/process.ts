@@ -188,6 +188,7 @@ function isEventStream(response: IncomingMessage): boolean {
 class Keeper {
   private host?: Socket;
   private agent?: ChildProcess;
+  /** Set while the agent starts. */
   private launching?: Promise<void>;
   private whenHostExits: 'keep' | 'stop' = 'keep';
   private detachedTimer?: ReturnType<typeof setTimeout>;
@@ -356,6 +357,9 @@ class Keeper {
     if (this.agent) {
       throw new Error('The keeper already runs an agent.');
     }
+    if (this.stopping) {
+      throw new Error('The keeper is stopping.');
+    }
     const agent = spawn(line.command, line.args, {
       cwd: line.cwd,
       env: line.env,
@@ -411,7 +415,7 @@ class Keeper {
 
   private async shutdown(): Promise<void> {
     clearTimeout(this.detachedTimer);
-    // A stop that comes with the agent still starting stops it all the same.
+    // An agent still starting is a process already: it is stopped once it can be.
     await this.launching?.catch(() => undefined);
     const agent = this.agent;
     this.agent = undefined;
