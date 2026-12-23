@@ -1,3 +1,7 @@
+## @noetic-tools/acp-v2.0.0-next.20 (2026-12-23)
+
+* fix(acp): give up a session whose aborted turn left a steer unanswered (#217) ([5fde1f1](https://github.com/mattapperson/noetic/commit/5fde1f1)), closes [#217](https://github.com/mattapperson/noetic/issues/217)
+
 ## @noetic-tools/acp-v2.0.0-next.19 (2026-12-23)
 
 * fix: keep ACP agents with the right host and turn, and stop abandoned ones (#216) ([6a4a216](https://github.com/mattapperson/noetic/commit/6a4a216)), closes [#216](https://github.com/mattapperson/noetic/issues/216) [#215](https://github.com/mattapperson/noetic/issues/215) [#211](https://github.com/mattapperson/noetic/issues/211)
