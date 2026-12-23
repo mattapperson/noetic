@@ -19,6 +19,7 @@ import { createInMemorySubprocessAdapter } from '../../src/adapters/in-memory-su
 import { parseAndRunWorkflow } from '../../src/builders/dynamic-workflow';
 import { workflow } from '../../src/builders/workflow-step';
 import { AgentHarness } from '../../src/harness/agent-harness';
+import { rootCause } from '../_helpers';
 
 //#region Helpers
 
@@ -189,15 +190,6 @@ async function sum(n: number, maxRecursionDepth?: number): Promise<string> {
     workflows: SUM_WORKFLOWS,
     maxRecursionDepth,
   });
-}
-
-/** Each recursion level is a step, so a deep failure nests one `step_failed` per level. */
-function rootCause(error: unknown): unknown {
-  let current = error;
-  while (isNoeticError(current) && current.noeticError.kind === 'step_failed') {
-    current = current.noeticError.cause;
-  }
-  return current;
 }
 
 async function expectConfigError(promise: Promise<unknown>, code: string): Promise<void> {

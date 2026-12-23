@@ -12,7 +12,6 @@ import { heldCallsOf, heldScopeOf } from '../runtime/held-calls';
 import type { PathRun } from './parallel-run';
 import { underLease } from './parallel-run';
 import { pendingPlaces } from './path-renewal';
-import type { PathSchedule } from './path-schedule';
 
 /** The places at which `child`'s execution left something pending, or holds a call. */
 async function openPlaces(child: ContextImpl): Promise<string[]> {
@@ -26,9 +25,8 @@ async function openPlaces(child: ContextImpl): Promise<string[]> {
 /** The indices of the paths that recorded, left pending or hold something. */
 export async function startedPaths<TContext, I, O>(
   run: PathRun<TContext, I, O>,
-  dependsOn: PathSchedule<unknown>['dependsOn'],
 ): Promise<number[]> {
-  const { childContexts, concurrency } = run;
+  const { childContexts, concurrency, dependsOn } = run;
   const [first] = childContexts;
   const ledger = first?.ledger;
   // Without dependencies paths start as declared, on a resume too; and with a place for every

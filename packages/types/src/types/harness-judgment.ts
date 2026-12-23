@@ -3,8 +3,17 @@ import type { Context } from './context';
 import type { ContextLayer } from './context-layer';
 import type { DecideRequest, DecideResponse, DecisionRecord } from './decide';
 import type { HeldCall, ParallelPath } from './held-call';
+import type { DecisionItem, ExecuteInput, Item } from './items';
+import type { PathsItem } from './paths-item';
 import type { OnSteerParams, SteerVerdict } from './steering';
 import type { SteeringDecision } from './steering-decision';
+
+/** @public What `AgentHarness.execute()` takes: a message, a decision, a change to a graph's paths, or several of them. */
+export type ExecuteArgument =
+  | ExecuteInput
+  | DecisionItem
+  | PathsItem
+  | ReadonlyArray<Item | DecisionItem | PathsItem>;
 
 /**
  * @public The judgment calls an agent harness makes for a step: the steering

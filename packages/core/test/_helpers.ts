@@ -13,6 +13,7 @@ import type {
   ShellAdapter,
   ToolContext,
 } from '@noetic-tools/types';
+import { isNoeticError } from '@noetic-tools/types';
 import { z } from 'zod';
 import { createInMemorySubprocessAdapter } from '../src/adapters/in-memory-subprocess-adapter';
 import { callDecide } from '../src/harness/decide-call';
@@ -652,6 +653,15 @@ export function runThenCrash<I, O>(
   ctx: Context,
 ): Promise<O> {
   return crashAfter(harness, ctx, (execCtx) => harness.run(step, input, execCtx));
+}
+
+/** What a chain of `step_failed` errors was caused by. */
+export function rootCause(error: unknown): unknown {
+  let current = error;
+  while (isNoeticError(current) && current.noeticError.kind === 'step_failed') {
+    current = current.noeticError.cause;
+  }
+  return current;
 }
 
 /** Wall-clock sleep for tests that exercise real timers. */

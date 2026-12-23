@@ -17,7 +17,7 @@ They are mandatory, not optional.
 | Spec | Source | Docs |
 |------|--------|------|
 | `01-step-type.md`, `02-step-variants.md` | `types/`, `builders/` (including `extract-builder.ts`), `interpreter/execute-extract.ts`, `harness/extract-call.ts`, `harness/extract-reply.ts`, `packages/types/src/types/extract.ts` | `steps/`, `api/step-types.mdx` |
-| `03-control-flow.md` | `interpreter/execute-control`, `interpreter/execute-all`, `interpreter/execute-race`, `interpreter/parallel-*`, `interpreter/path-schedule`, `interpreter/path-failures`, `interpreter/path-renewal`, `interpreter/path-progress`, `runtime/path-records`, `packages/types/src/util/path-dependencies.ts` | `operators/conditional.mdx`, `operators/in-parallel.mdx` |
+| `03-control-flow.md` | `interpreter/execute-control`, `interpreter/execute-all`, `interpreter/execute-race`, `interpreter/parallel-*`, `interpreter/path-schedule`, `interpreter/path-failures`, `interpreter/path-renewal`, `interpreter/path-progress`, `runtime/path-records`, `runtime/graph-records`, `harness/graph-changes`, `builders/workflow-open-graphs`, `packages/types/src/util/path-dependencies.ts` | `operators/conditional.mdx`, `operators/in-parallel.mdx` |
 | `04-spawn.md` | `interpreter/execute-spawn` | `operators/spawn.mdx` |
 | `05-loop-and-until.md` | `until/`, `interpreter/execute-control`, `interpreter/loop-until` | `operators/loop-and-until.mdx`, `api/until-types.mdx` |
 | `06-channels.md` | `runtime/channel-store` | `operators/channels.mdx`, `api/channel-types.mdx` |

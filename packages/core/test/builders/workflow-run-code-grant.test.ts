@@ -12,12 +12,12 @@ import type {
   SubprocessHandle,
   WorkflowDocument,
 } from '@noetic-tools/types';
-import { frameworkCast, isNoeticConfigError, isNoeticError } from '@noetic-tools/types';
+import { frameworkCast, isNoeticConfigError } from '@noetic-tools/types';
 import { createInMemorySubprocessAdapter } from '../../src/adapters/in-memory-subprocess-adapter';
 import { dynamicWorkflow, parseAndRunWorkflow } from '../../src/builders/dynamic-workflow';
 import { hydrateNode } from '../../src/builders/workflow-hydrator';
 import { AgentHarness } from '../../src/harness/agent-harness';
-import { makeLLMResponse } from '../_helpers';
+import { makeLLMResponse, rootCause } from '../_helpers';
 
 //#region Helpers
 
@@ -129,14 +129,6 @@ function runDocument(hosts: Hosts, subprocess?: string, runCode?: RunCodeGrant):
     tools: [],
     runCode,
   });
-}
-
-function rootCause(error: unknown): unknown {
-  let current = error;
-  while (isNoeticError(current) && current.noeticError.kind === 'step_failed') {
-    current = current.noeticError.cause;
-  }
-  return current;
 }
 
 async function refusal(run: Promise<unknown>, code: string): Promise<string> {

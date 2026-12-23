@@ -146,7 +146,7 @@ It is all separate from the `emit` event filter on `callModel`/`decide`/`acpAgen
 | Multi-attempt with verification | Ralph Wiggum | outer `loop` + `until.verified(fn)` around a fresh-context `spawn` of the inner ReAct loop |
 | Parallel perspectives, merged | Parallel Research | `inParallel(all)` + `spawn` |
 | Tasks that need each other's results | Path Dependencies | `inParallel(settle)` with `{ step, dependsOn: [...] }` paths; a failure skips only its dependents |
-| A long-lived task graph people can repair | Open Graph | the same with `onFailure: 'hold'`; decisions through `execute()`, statuses in `getStoredThread().paths` |
+| A long-lived task graph people can repair | Open Graph | the same with `onFailure: 'hold'`; decisions through `execute()`, statuses in `getStoredThread().paths`; in JSON, `"open": true` takes more paths while it runs (`noetic:paths` items) |
 | Background sub-agents | Async Delegation | `detachedSpawn` + inbox channel |
 | Sequential pipeline | Phase Router | `conditional` + `loop` + `prepareNext` |
 | Classify input, then route by the answer | Decide and Route | `decide` + `routeSwitch` + `decisionsHistoryLayer()` |

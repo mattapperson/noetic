@@ -2,16 +2,14 @@
 // reaches a parked turn, and is not lost when the object is killed before it is acted on.
 // See specs/03-control-flow § Open Graphs and specs/25-platform-packages.
 
-import { Database } from 'bun:sqlite';
 import { describe, expect, it } from 'bun:test';
-import assert from 'node:assert';
 import type { ContextData, DecisionItem, StorageAdapter } from '@noetic-tools/core';
 import { AgentHarness, inParallel, runCode } from '@noetic-tools/core';
 import { alarmWake } from '../src/alarm-wake';
-import { createD1Storage } from '../src/d1-storage';
-import { createDurableObjectStorage } from '../src/durable-object-storage';
 import type { Clock, FakeAlarm } from './_helpers';
-import { fakeAlarm, fakeD1, fakeObjectSql, HOUR } from './_helpers';
+import { fakeAlarm, HOUR } from './_helpers';
+import type { Life } from './_mortal-storage';
+import { isAlive, mortal, pause, storages } from './_mortal-storage';
 
 //#region Fixtures
 
@@ -24,55 +22,6 @@ const DONE: DecisionItem = {
   callId: 'a',
   output: 'by hand',
 };
-
-const storages: Record<string, () => () => StorageAdapter> = {
-  D1: () => {
-    const db = new Database(':memory:');
-    return () =>
-      createD1Storage({
-        database: fakeD1(db),
-      });
-  },
-  'Durable Object SQL': () => {
-    const db = new Database(':memory:');
-    return () =>
-      createDurableObjectStorage({
-        sql: fakeObjectSql(db),
-      });
-  },
-};
-
-const never = <T>(): Promise<T> => new Promise<T>(() => {});
-
-/** Counts writes, and dies at one of them: from then on nothing it does lands or comes back. */
-interface Life {
-  writes: number;
-  readonly dieAt: number;
-}
-
-function isAlive(life: Life): boolean {
-  return life.writes < life.dieAt;
-}
-
-function mortal(storage: StorageAdapter, life: Life): StorageAdapter {
-  const write = <T>(run: () => Promise<T>): Promise<T> => {
-    life.writes += 1;
-    return isAlive(life) ? run() : never<T>();
-  };
-  const read = <T>(run: () => Promise<T>): Promise<T> => (isAlive(life) ? run() : never<T>());
-  const { swap, swapGuarded } = storage;
-  assert(swap);
-  return {
-    get: (key) => read(() => storage.get(key)),
-    list: (prefix) => read(() => storage.list(prefix)),
-    set: (key, value) => write(() => storage.set(key, value)),
-    delete: (key) => write(() => storage.delete(key)),
-    swap: (key, prev, next) => write(() => swap.call(storage, key, prev, next)),
-    ...(swapGuarded && {
-      swapGuarded: (request) => write(() => swapGuarded.call(storage, request)),
-    }),
-  };
-}
 
 interface World {
   readonly storage: () => StorageAdapter;
@@ -183,8 +132,6 @@ async function parkedWorld(storage: () => StorageAdapter): Promise<World> {
 
 const isOver = async (w: World): Promise<boolean> =>
   (await comeUp(w).harness.getStoredThread('t'))?.turn === undefined;
-
-const pause = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
 //#endregion
 

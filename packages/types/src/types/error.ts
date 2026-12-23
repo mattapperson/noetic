@@ -2,6 +2,19 @@ import type { StandardSchemaV1 } from '@standard-schema/spec';
 import type { ZodError } from 'zod';
 import type { BlobRef, ConnectionErrorPayload, ConnectionInputRequest } from './connection';
 
+/**
+ * @public Why a change to an open graph's paths was refused.
+ *
+ * - `not_open`: the thread has no graph of this id that takes additions now. One whose turn
+ *   has only just begun may still open.
+ * - `closed`: the graph was closed.
+ * - `key_reused`: the key is that of an addition with other content.
+ * - `id_used`: the graph has, or had, a path with one of the ids.
+ * - `in_use`: a path to drop has not ended, or a path that remains depends on it.
+ * - `invalid`: the item, or a node in it, cannot be taken.
+ */
+export type PathsRefusal = 'not_open' | 'closed' | 'key_reused' | 'id_used' | 'in_use' | 'invalid';
+
 /** @public Discriminated union of all structured error kinds raised by the runtime. */
 export type NoeticError =
   | {
@@ -199,6 +212,18 @@ export type NoeticError =
       threadId: string;
       /** The action the decision carried. */
       action: string;
+      reason: string;
+    }
+  | {
+      /**
+       * A change to an open graph's paths could not be made, and nothing changed (spec 03
+       * § Adding Paths).
+       */
+      kind: 'paths_refused';
+      threadId: string;
+      /** The id of the `inParallel` the change was for. */
+      parallel: string;
+      code: PathsRefusal;
       reason: string;
     }
   | {

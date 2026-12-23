@@ -10,7 +10,6 @@ import {
   frameworkCast,
   hashString,
   isNoeticConfigError,
-  isNoeticError,
   WorkflowNodeSchema,
   walkWorkflow,
   workflowDepth,
@@ -21,7 +20,7 @@ import type { HydrationContext } from '../../src/builders/workflow-hydrator';
 import { hydrateNode } from '../../src/builders/workflow-hydrator';
 import { compileExpression, compute } from '../../src/expression/jsonata';
 import { AgentHarness } from '../../src/harness/agent-harness';
-import { makeMockContext } from '../_helpers';
+import { makeMockContext, rootCause } from '../_helpers';
 
 //#region Helpers
 
@@ -53,15 +52,6 @@ async function run(
     input,
     workflows,
   });
-}
-
-/** The first error in a `step_failed` chain that is not itself a step failure. */
-function rootCause(error: unknown): unknown {
-  let current = error;
-  while (isNoeticError(current) && current.noeticError.kind === 'step_failed') {
-    current = current.noeticError.cause;
-  }
-  return current;
 }
 
 /** Asserts `promise` rejects with a config error of `code`, unwrapping step failures. */

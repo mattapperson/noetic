@@ -11,7 +11,7 @@ import type {
   WorkflowDocument,
   WorkflowNode,
 } from '@noetic-tools/types';
-import { frameworkCast, isNoeticConfigError, isNoeticError } from '@noetic-tools/types';
+import { frameworkCast, isNoeticConfigError } from '@noetic-tools/types';
 import { dynamicWorkflow, parseAndRunWorkflow } from '../../src/builders/dynamic-workflow';
 import {
   checkConnectionAllowlist,
@@ -26,7 +26,7 @@ import { expressionErrors } from '../../src/expression/check';
 import { AgentHarness } from '../../src/harness/agent-harness';
 import { WorkflowDocumentSchema } from '../../src/schemas/workflow';
 import { setHarnessInternals } from '../../src/util/harness-internals';
-import { createDynamicCallModel, makeLLMResponse } from '../_helpers';
+import { createDynamicCallModel, makeLLMResponse, rootCause } from '../_helpers';
 import { FakeRegistry, harnessWith } from './_helpers';
 
 //#region Helpers
@@ -63,15 +63,6 @@ async function runDoc(
     maxDepth: 10,
     connections: opts.allowlist,
   });
-}
-
-/** The first error in a `step_failed` chain that is not itself a step failure. */
-function rootCause(error: unknown): unknown {
-  let current = error;
-  while (isNoeticError(current) && current.noeticError.kind === 'step_failed') {
-    current = current.noeticError.cause;
-  }
-  return current;
 }
 
 async function expectConfig(promise: Promise<unknown>, code: string): Promise<string> {

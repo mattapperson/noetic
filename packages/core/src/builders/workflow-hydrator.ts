@@ -27,8 +27,9 @@ import {
   hydrateScheduleNode,
 } from './workflow-control-nodes';
 import { documentScope, everyDocumentItem } from './workflow-custom-items';
-import type { HydrationContext } from './workflow-hydration';
+import type { HydrationContext, OpenGraphSite } from './workflow-hydration';
 import { hydrateNode, registerNodeHydrators } from './workflow-hydration';
+import { setOpenGraphs } from './workflow-open-graphs';
 import {
   hydrateCallModelNode,
   hydrateComputeNode,
@@ -86,13 +87,16 @@ export function hydrateDocument(
   customItems?: CustomItemMap,
 ): Step<ContextData, string, string> {
   const connectionUses = checkDocumentConnections(doc);
+  const openGraphs = new Map<string, OpenGraphSite>();
   const root = hydrateNode(doc.root, {
     ...ctx,
     documentScope: {},
     customItems: documentScope(doc, ctx.customItems, customItems),
     connections: doc.connections ?? {},
     connectionUses,
+    openGraphs,
   });
+  setOpenGraphs(root, () => openGraphs);
   // The root's dispatch accepts every item the document declares before anything
   // runs or replays; keyed by type, they cannot shadow the root's own names.
   root.customItems = {

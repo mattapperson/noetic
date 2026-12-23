@@ -6,6 +6,7 @@
 
 import type {
   AgentHarness,
+  AgentHarnessContract,
   ExecuteInput,
   ExecuteOptions,
   StorageAdapter,
@@ -26,7 +27,7 @@ export interface CronTurnOptions {
   /** Unique among the harness's cron jobs. */
   name: string;
   /** The harness the object's other messages go to. */
-  harness: Pick<AgentHarness, 'execute' | 'getAgentResponse'>;
+  harness: Pick<AgentHarnessContract, 'execute'> & Pick<AgentHarness, 'getAgentResponse'>;
   /** The object's alarm preset, over the same harness. */
   wake: Pick<AlarmWake, 'alarm'>;
   /** What the turn is given. */

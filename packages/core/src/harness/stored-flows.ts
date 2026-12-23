@@ -69,6 +69,27 @@ export class StoredFlows {
     };
   }
 
+  /**
+   * The flow the turn goes on with. One that began under another version runs the flow it
+   * stored, rebuilt here; one that stored none runs the harness's. A failure means that it
+   * could not be rebuilt, and runs the harness's too.
+   */
+  async ofTurn(turn: {
+    executionId: string;
+    version?: string;
+    flow?: string;
+  }): Promise<TurnFlow | FlowRebuildFailure> {
+    const { own } = this;
+    if (
+      turn.version === undefined ||
+      turn.flow === undefined ||
+      (turn.version === own.version && turn.flow === own.stored?.hash)
+    ) {
+      return own;
+    }
+    return (await this.rebuild(turn.executionId, turn.version, turn.flow)) ?? own;
+  }
+
   ownsTurn(turn: { invocationId?: string; version?: string }): boolean {
     return turn.invocationId === undefined || turn.version === this.own.version;
   }

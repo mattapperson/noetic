@@ -15,7 +15,7 @@ import { hashText } from '../util/hash-text';
 //#region Helpers
 
 /** Every step in the tree under `root`, itself included, as far as it is statically known. */
-function stepsIn(root: Step): Step[] {
+export function stepsIn(root: Step): Step[] {
   const found: Step[] = [];
   const seen = new Set<Step>();
   const queue: Step[] = [

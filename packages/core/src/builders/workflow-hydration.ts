@@ -22,6 +22,7 @@ import type {
   RunCodeGrant,
   Step,
   StepEmitItemsResult,
+  StoredPath,
   SubprocessAdapter,
   Tool,
 } from '@noetic-tools/types';
@@ -42,6 +43,24 @@ import { fromParamSync, paramFor, paramFunction } from './workflow-params';
 import { workflowReplayKey } from './workflow-replay-key';
 
 //#region Types
+
+/** An open graph as its document holds it: the place its added nodes are hydrated at. */
+export interface OpenGraphSite {
+  /**
+   * The step of a stored path. When it cannot be made any more, one that replays the path's
+   * result, and fails when there is none.
+   */
+  open(path: StoredPath): Step<ContextData, string, string>;
+  /**
+   * The nodes as the document would hold them, and every step they make.
+   *
+   * @throws `NoeticConfigError` for nodes the document could not have.
+   */
+  check(nodes: ReadonlyArray<unknown>): {
+    readonly nodes: ReadonlyArray<WorkflowNode>;
+    readonly steps: ReadonlyArray<Step<ContextData, string, string>>;
+  };
+}
 
 /** @public Context required to hydrate a JSON workflow into live steps. */
 export interface HydrationContext {
@@ -126,6 +145,11 @@ export interface HydrationContext {
   connections?: ConnectionManifestEntries;
   /** What the document uses of each connection, for negotiation and gate 1. Threaded by `hydrateDocument`. */
   connectionUses?: ConnectionUses;
+  /**
+   * The document's open graphs, which each `open` node adds itself to. Threaded by
+   * `hydrateDocument`; absent where no graph may be open.
+   */
+  openGraphs?: Map<string, OpenGraphSite>;
   /**
    * The connection an operation written by name, or a node without
    * `connection`, runs on: a `verify` subject or a `wait`'s connection. Without
@@ -234,6 +258,25 @@ export function hydrateNode(
   setReplay(hydrated, node);
   setEmitItems(hydrated, node, ctx);
   return hydrated;
+}
+
+/** Stands in for the step of a path that could not be made because of `error`: it replays `result`. */
+export function replayOnly(
+  path: StoredPath,
+  error: unknown,
+  ctx: HydrationContext,
+): Step<ContextData, string, string> {
+  const result = path.result();
+  const replayKey = result?.replayKey;
+  const step = frameworkCast<Step<ContextData, string, string>>({
+    kind: result?.kind ?? 'runCode',
+    id: path.id,
+    context: result?.context,
+    replayKey: replayKey === undefined ? undefined : () => replayKey,
+    execute: () => Promise.reject(error),
+  });
+  markRecorded(step, documentScopeOf(ctx));
+  return step;
 }
 
 /** Sets a node's replay options on its step, in place: builders register the step object itself. */

@@ -4,13 +4,13 @@
 import { describe, expect, it } from 'bun:test';
 import assert from 'node:assert';
 import type { DecideResponse, WorkflowDocument, WorkflowNode } from '@noetic-tools/types';
-import { isNoeticConfigError, isNoeticError } from '@noetic-tools/types';
+import { isNoeticConfigError } from '@noetic-tools/types';
 import { parseAndRunWorkflow } from '../../src/builders/dynamic-workflow';
 import { hydrateNode } from '../../src/builders/workflow-hydrator';
 import { expressionErrors } from '../../src/expression/check';
 import { AgentHarness } from '../../src/harness/agent-harness';
 import { WorkflowNodeSchema } from '../../src/schemas/workflow';
-import { makeMockContext, noRun } from '../_helpers';
+import { makeMockContext, noRun, rootCause } from '../_helpers';
 
 //#region Helpers
 
@@ -98,15 +98,6 @@ async function pick(node: WorkflowNode, input: string): Promise<string | null> {
   assert(step.kind === 'conditional');
   const target = await step.route(input, makeMockContext(), noRun);
   return target ? target.id : null;
-}
-
-/** Each recursion level is a step, so a failure nests one `step_failed` per level. */
-function rootCause(error: unknown): unknown {
-  let current = error;
-  while (isNoeticError(current) && current.noeticError.kind === 'step_failed') {
-    current = current.noeticError.cause;
-  }
-  return current;
 }
 
 function triageAnswer(destination: string): DecideResponse {

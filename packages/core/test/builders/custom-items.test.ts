@@ -18,7 +18,6 @@ import {
   isCustomItem,
   isCustomItemEvent,
   isNoeticConfigError,
-  isNoeticError,
 } from '@noetic-tools/types';
 import { z } from 'zod';
 import { customItem } from '../../src/builders/custom-item';
@@ -29,6 +28,7 @@ import { AgentHarness } from '../../src/harness/agent-harness';
 import { createCheckpointStore } from '../../src/runtime/durable/checkpoint-store';
 import { createInMemoryStorage } from '../../src/runtime/in-memory-storage';
 import { until } from '../../src/until/predicates';
+import { rootCause } from '../_helpers';
 
 //#region Helpers
 
@@ -107,14 +107,6 @@ async function expectConfigError(promise: Promise<unknown> | (() => unknown), co
     assert(isNoeticConfigError(cause), String(cause));
     expect(cause.code).toBe(code);
   }
-}
-
-function rootCause(error: unknown): unknown {
-  let current = error;
-  while (isNoeticError(current) && current.noeticError.kind === 'step_failed') {
-    current = current.noeticError.cause;
-  }
-  return current;
 }
 
 function counter(emitItems: Parameters<typeof runCode>[0]['emitItems']) {

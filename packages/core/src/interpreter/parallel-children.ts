@@ -7,6 +7,7 @@ import { frameworkCast } from '@noetic-tools/types';
 import { NoeticAttr } from '../observability/genai-attributes';
 import { ContextImpl, PathNode } from '../runtime/context-impl';
 import { snapshotCwdState } from '../runtime/cwd-helpers';
+import { pathSegment } from '../runtime/path-records';
 import { closeUnstartedSpan, openChildSpan, traceChild } from './child-span';
 import { cloneWithGuard } from './clone-guard';
 import { getContextChannelStore, isContextImpl } from './typeguards';
@@ -17,15 +18,14 @@ export type PathDependsOn = ReadonlyArray<ReadonlyArray<number> | undefined> | u
 /**
  * Each path's place in the execution path: its id, so a resumed run finds it in whatever
  * order the paths are listed and whatever else was added. Paths that share an id are told
- * apart by their order: `[a]`, `[a,2]`. Characters that delimit a place are escaped.
+ * apart by their order: `[a]`, `[a,2]`.
  */
 export function pathSegments(ids: ReadonlyArray<string>): string[] {
   const seen = new Map<string, number>();
   return ids.map((id) => {
     const count = (seen.get(id) ?? 0) + 1;
     seen.set(id, count);
-    const name = id.replace(/[%/,[\]]/g, encodeURIComponent);
-    return count === 1 ? `[${name}]` : `[${name},${count}]`;
+    return pathSegment(id, count);
   });
 }
 

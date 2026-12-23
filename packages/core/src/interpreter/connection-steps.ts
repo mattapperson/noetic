@@ -33,7 +33,6 @@ import type {
   ResolvedConnection,
 } from '../connections/registry-types';
 import { ownValue } from '../connections/values';
-import { emitFrameworkEvent, getBroadcaster } from '../runtime/broadcaster-utils';
 import { ContextImpl } from '../runtime/context-impl';
 import { StepIntent } from '../runtime/durable/step-intent';
 import type { StepLedger } from '../runtime/durable/step-ledger';
@@ -956,24 +955,6 @@ async function dropReplacedPending({
       await intent.clear();
     }
   }
-}
-
-//#endregion
-
-//#region Events
-
-/** Emits a connection framework event (`connection_event`, `connection_task`, `stream_changed`). */
-export function emitConnectionEvent(
-  ctx: Context,
-  eventType: string,
-  data: Record<string, unknown>,
-): void {
-  emitFrameworkEvent({
-    broadcaster: getBroadcaster(ctx),
-    agentName: ctx.harness.config.name,
-    eventType,
-    data,
-  });
 }
 
 //#endregion

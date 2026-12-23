@@ -412,6 +412,7 @@ interface InParallelWorkflowNode {
   merge?: MergeStrategy;
   concurrency?: number;
   onFailure?: 'hold';
+  open?: true;
 }
 ```
 
@@ -422,6 +423,7 @@ interface InParallelWorkflowNode {
 | `merge`       | No       | How to combine results. Default: `last`.                    |
 | `concurrency` | No       | Maximum number of paths running simultaneously.             |
 | `onFailure`   | No       | `hold` keeps a failed path open for a decision. `settle` only. |
+| `open`        | No       | The graph takes more paths while it runs, and stays open until it is closed. With `onFailure: 'hold'` and `paths` only. |
 
 #### Path dependencies
 
@@ -445,6 +447,8 @@ Scheduling, skipping and fail-fast are those of `03-control-flow` § Path Depend
 #### Open graphs
 
 `"onFailure": "hold"` keeps a `settle` graph open when a path fails, as `03-control-flow` § Open Graphs describes. It works with `each` too, where a path is named by the `inParallel` node's id and its item (`tasks-item-0`). An output given by a decision is a node's output, so it is text: a value that is not a string is written as JSON. `$steps` holds it under the path's node id; for an `each` path, whose template node did not complete, only the graph's result has it. In any other mode the field is refused with `WORKFLOW_VALIDATION_FAILED`.
+
+`"open": true` beside it has the graph take more paths while it is open, and keeps it open until it is closed (`03-control-flow` § Adding Paths). `paths` may then be empty. What is added are nodes of this schema, checked against the document's own grants. The id of an `open` node is unique among the document's open graphs, and so are the ids of its paths. `WORKFLOW_VALIDATION_FAILED` refuses `open` without `onFailure: 'hold'`, with `each`, in a subflow, and in a document given to `dynamicWorkflow` or `parseAndRunWorkflow`.
 
 ### `spawn`
 

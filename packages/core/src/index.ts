@@ -148,8 +148,10 @@ export {
   isDecisionItem,
   isNoeticConfigError,
   isNoeticError,
+  isPathsItem,
   NoeticConfigError,
   NoeticErrorImpl,
+  PATHS_ITEM_TYPE,
   readHeldCallEvent,
 } from '@noetic-tools/types';
 
@@ -527,7 +529,7 @@ export {
 //#region Types — Error
 
 /** @public */
-export type { NoeticError } from '@noetic-tools/types';
+export type { NoeticError, PathsRefusal } from '@noetic-tools/types';
 
 //#endregion
 
@@ -560,6 +562,8 @@ export type {
   MessageItem,
   OutputItem,
   OutputTextPart,
+  PathsItem,
+  PathsReceipt,
   ReasoningItem,
   ReasoningTextPart,
   RefusalPart,

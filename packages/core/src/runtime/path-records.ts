@@ -14,6 +14,7 @@ import type { HeldCall, ParallelPath } from '@noetic-tools/types';
 import { z } from 'zod';
 import { hashStepInput } from './durable/step-ledger';
 import { KeyedQueue } from './keyed-queue';
+import { changeStored } from './stored-record';
 
 //#region Types
 
@@ -40,6 +41,10 @@ const PathRecordShape = z.object({
   graph: z.string(),
   parallel: z.string(),
   dependsOn: z.array(z.string()),
+  /** Those of `dependsOn` that had completed and were dropped before this path was made. */
+  gone: z.array(z.string()).optional(),
+  /** The JSON node of a path that was added while the graph was open. */
+  node: z.unknown().optional(),
   /** The path's position among the graph's paths. */
   index: z.number(),
   /** Hash of the graph's input: what is decided for one input does not count for another. */
@@ -319,10 +324,16 @@ export function heldCallOf(record: PathRecord): HeldCall {
 
 //#endregion
 
-//#region PathRecords
+/**
+ * @internal The place of a path within its graph's: its id, with the characters that delimit a
+ * place escaped, and for the second and later of several with one id, which of them it is.
+ */
+export function pathSegment(id: string, count = 1): string {
+  const name = id.replace(/[%/,[\]]/g, encodeURIComponent);
+  return count === 1 ? `[${name}]` : `[${name},${count}]`;
+}
 
-/** Tries at a compare-and-set before giving up on a record that keeps changing. */
-const MAX_TRIES = 20;
+//#region PathRecords
 
 function pathPrefix(executionId: string): string {
   return `execution:${executionId}:path:`;
@@ -333,6 +344,12 @@ export class PathRecords {
   private readonly queue = new KeyedQueue();
 
   constructor(private readonly storage: StorageAdapter) {}
+
+  /** The record of the path at `callId`, when there is one. */
+  async load(executionId: string, callId: string): Promise<PathRecord | undefined> {
+    const raw = await this.storage.get<unknown>(`${pathPrefix(executionId)}${callId}`);
+    return PathRecordSchema.safeParse(raw).data;
+  }
 
   /** Every path of the execution's open graphs, graph by graph, as each lists them. */
   async list(executionId: string): Promise<PathRecord[]> {
@@ -362,25 +379,7 @@ export class PathRecords {
   ): Promise<PathRecord | undefined> {
     const key = `${pathPrefix(executionId)}${callId}`;
     // Without `swap`, only this queue keeps two changes in this process apart.
-    return this.queue.run(key, async () => {
-      for (let tries = 0; tries < MAX_TRIES; tries += 1) {
-        const raw = await this.storage.get<unknown>(key);
-        const parsed = raw === null ? undefined : PathRecordSchema.safeParse(raw);
-        const record = parsed?.success ? parsed.data : undefined;
-        const changed = next(record);
-        if (!changed) {
-          return record;
-        }
-        if (!this.storage.swap) {
-          await this.storage.set(key, changed);
-          return changed;
-        }
-        if (await this.storage.swap(key, raw, changed)) {
-          return changed;
-        }
-      }
-      throw new Error(`The record of path '${callId}' kept changing.`);
-    });
+    return this.queue.run(key, () => changeStored(this.storage, key, PathRecordSchema, next));
   }
 
   /**
@@ -459,11 +458,12 @@ export class PathRecords {
         (record) => record.graph === graph && record.id === id && record.state === 'done',
       );
     return records.some(
-      ({ state, callId, graph, dependsOn }) =>
+      ({ state, callId, graph, dependsOn, gone }) =>
         opened.has(graph) &&
         !hasPath(callId) &&
         (state === 'running' ||
-          (state === 'pending' && dependsOn.every((dependency) => isDone(graph, dependency)))),
+          (state === 'pending' &&
+            dependsOn.every((id) => gone?.includes(id) || isDone(graph, id)))),
     );
   }
 

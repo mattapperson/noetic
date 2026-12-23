@@ -23,7 +23,7 @@ import { buildTextFormat } from '../../src/harness/model-request';
 import { execute } from '../../src/interpreter/execute';
 import { createInMemoryStorage } from '../../src/runtime/in-memory-storage';
 import { WorkflowDocumentSchema } from '../../src/schemas/workflow';
-import { makeLLMResponse } from '../_helpers';
+import { makeLLMResponse, rootCause } from '../_helpers';
 import { FakeRegistry, harnessWith } from '../steps-connections/_helpers';
 
 //#region Helpers
@@ -107,15 +107,6 @@ async function caught(promise: Promise<unknown>): Promise<unknown> {
     () => expect.unreachable('expected a failure'),
     (error: unknown) => error,
   );
-}
-
-/** The first error in a `step_failed` chain that is not itself a step failure. */
-function rootCause(error: unknown): unknown {
-  let current = error;
-  while (isNoeticError(current) && current.noeticError.kind === 'step_failed') {
-    current = current.noeticError.cause;
-  }
-  return current;
 }
 
 class HostError extends Error {

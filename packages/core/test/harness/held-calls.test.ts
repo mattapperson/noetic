@@ -512,7 +512,9 @@ describe('a decision that does not fit', () => {
       held,
       runs,
       // A caller without types: the fields are whatever it sent.
-      send: (decision) => h.execute(JSON.parse(JSON.stringify(decision)), THREAD),
+      send: async (decision) => {
+        await h.execute(JSON.parse(JSON.stringify(decision)), THREAD);
+      },
     };
   }
 

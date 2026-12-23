@@ -48,6 +48,8 @@ import type {
   ListStoredOptions,
   LLMResponse,
   OnSteerParams,
+  PathsItem,
+  PathsReceipt,
   PendingSpend,
   RecallLayerOutput,
   RecallOptions,
@@ -86,6 +88,7 @@ import type {
 import {
   frameworkCast,
   isDecisionItem,
+  isPathsItem,
   NoeticConfigError,
   NoeticErrorImpl,
 } from '@noetic-tools/types';
@@ -132,28 +135,42 @@ import {
   snapshotCwdState,
   wrapHarnessForCassetteTracking,
 } from './deps/runtime';
-import type { OutputSnapshot, ReadDecision, Session, StoredTurnRecord } from './deps/turns';
+import type {
+  OutputSnapshot,
+  ReadDecision,
+  ReadPathsItem,
+  Session,
+  StoredTurnRecord,
+} from './deps/turns';
 import {
   answerRecorded,
+  asPathsRefusal,
   awaitApproval,
   bindContextRunHost,
   buildItemSchemaRegistry,
   closeHarness,
   closeThreadAgents,
   createSession,
+  graphChangeOf,
   harnessItemSchemas,
   isContextThread,
   isHarnessClosing,
+  isRebuildFailure,
   isTurnOf,
   keepForLater,
   LEASE_WAIT_MARGIN_MS,
   OutputStore,
+  openGraphsIn,
+  pathsRefused,
   queuedInvocation,
   readDecision,
+  readPathsItem,
   SessionStoreOps,
   StoredFlows,
+  setHarnessInternals,
   stopNestedAgent,
   storedTurnOf,
+  unreachableGraph,
   wakeKept,
 } from './deps/turns';
 import { HarnessLayers } from './harness-layers';
@@ -467,6 +484,9 @@ export class AgentHarness<
       callModelLive: (request) => this.callModelLive(request),
       saveCheckpoint: (ctx) => this.roots.durable.save(ctx),
     });
+    setHarnessInternals(this, {
+      openGraphProblem: (ctx: Context, parallel: string) => this.openGraphProblem(ctx, parallel),
+    });
     this.layerStateStore = this.layers.store;
     this.recallCache = this.layers.recallCache;
     this.contextCache = this.layers.contextCache;
@@ -684,6 +704,11 @@ export class AgentHarness<
    * nothing, and then taken in order: one the thread's state refuses throws, and
    * those before it stay taken. `options` reach the turn a decision resumes.
    *
+   * A {@link PathsItem} changes the paths of an open graph the thread's turn runs: it adds
+   * paths, closes the graph, or drops paths that have ended. It resolves a
+   * {@link PathsReceipt} once the change is stored, whether the turn runs, here or
+   * elsewhere, or is parked. In a list it is read and acted on in order, as a decision is.
+   *
    * @throws NoeticError `hold_refused` when an answer to a held call cannot be
    *   taken: the thread holds no such call, `argsHash` names other arguments, the
    *   answer is the wrong kind for the hold, the call was already answered
@@ -693,15 +718,25 @@ export class AgentHarness<
    *   thread is waiting on: no turn is stuck, it carries both an `action` and an
    *   `output`, or its action is the wrong kind for a decision with, or without,
    *   a `callId`.
+   * @throws NoeticError `paths_refused` when such a change cannot be made. Its `code` says why.
    * @public
    */
-  async execute(input: ExecuteArgument, options?: ExecuteOptions): Promise<void> {
+  execute(input: PathsItem, options?: ExecuteOptions): Promise<PathsReceipt>;
+  execute(input: ExecuteArgument, options?: ExecuteOptions): Promise<void>;
+  async execute(input: ExecuteArgument, options?: ExecuteOptions): Promise<unknown> {
     assertLayerBudgets(options?.contextLayers, options?.extraContextLayers);
+    if (isPathsItem(input)) {
+      return this.changePaths(
+        readPathsItem(options?.threadId ?? DEFAULT_THREAD_ID, input),
+        options,
+      );
+    }
     const message = await this.takeDecisions(input, options);
     if (message === undefined) {
-      return;
+      return undefined;
     }
-    return this.deliverInput(message, options);
+    await this.deliverInput(message, options);
+    return undefined;
   }
 
   /**
@@ -726,8 +761,12 @@ export class AgentHarness<
           input,
         ];
     const rest: Item[] = [];
-    const decisions: ReadDecision[] = [];
+    const decisions: Array<ReadDecision | ReadPathsItem> = [];
     for (const item of given) {
+      if (isPathsItem(item)) {
+        decisions.push(readPathsItem(threadId, item));
+        continue;
+      }
       if (isDecisionItem(item)) {
         decisions.push(readDecision(threadId, item));
         continue;
@@ -736,7 +775,9 @@ export class AgentHarness<
     }
     await this.refuseResultsForHeldCalls(threadId, rest);
     for (const decision of decisions) {
-      await this.takeDecision(decision, options);
+      await ('change' in decision
+        ? this.changePaths(decision, options)
+        : this.takeDecision(decision, options));
     }
     if (rest.length === given.length) {
       return frameworkCast<ExecuteInput>(input);
@@ -789,6 +830,74 @@ export class AgentHarness<
       action: decision.settle,
       reason: 'the thread has no stuck turn',
     });
+  }
+
+  /** Change the paths of an open graph of the thread's turn, which then goes on. */
+  private async changePaths(
+    item: ReadPathsItem,
+    options: ExecuteOptions | undefined,
+  ): Promise<PathsReceipt> {
+    const { threadId, change } = item;
+    const executionId = await this.turnExecutionId(threadId);
+    const place = {
+      threadId,
+      parallel: change.parallel,
+    };
+    if (executionId === undefined) {
+      throw pathsRefused(place, {
+        code: 'not_open',
+        reason: 'the thread has no turn',
+      });
+    }
+    const site =
+      'add' in change
+        ? openGraphsIn(await this.turnGraph(threadId, executionId)).get(change.parallel)
+        : undefined;
+    const holds = heldCallsOf(this);
+    const receipt = await holds.graphs
+      .apply(
+        executionId,
+        change.parallel,
+        graphChangeOf(item, site, {
+          params: this.config.params,
+          refusalOf: (step) => this.roots.refusalOf(step),
+        }),
+      )
+      .catch((error: unknown) => {
+        throw asPathsRefusal(place, error);
+      });
+    holds.notify(executionId);
+    // Paths that were dropped are no reason to resume a turn at rest: what is left of them goes
+    // when it next runs. Nor is a change the turn has acted on already.
+    if (await holds.hasAnswer(executionId)) {
+      await this.markAnswered(threadId, executionId);
+      await this.wakeAnswered(threadId, executionId, options);
+    }
+    return receipt;
+  }
+
+  /** The flow the turn on `executionId` runs, or will go on with here. */
+  private async turnGraph(threadId: string, executionId: string): Promise<Step | undefined> {
+    const session = this.#sessions.get(threadId);
+    const running = session?.runner.context;
+    if (session?.turnFlow && running && rootIdOf(running) === executionId) {
+      return session.turnFlow.graph;
+    }
+    const turn = (await this.storedSessions.store?.load(threadId))?.turn;
+    const flow = turn?.executionId === executionId ? await this.#flows.ofTurn(turn) : undefined;
+    return flow && !isRebuildFailure(flow) ? flow.graph : this.#flows.own.graph;
+  }
+
+  /** Why nobody could add to the open graph `parallel` of the turn on `ctx`, or close it. */
+  private openGraphProblem(ctx: Context, parallel: string): Error | undefined {
+    if (this.cassetteManager) {
+      return unreachableGraph(parallel, 'a cassette cannot replay what is added to it');
+    }
+    const threadId = this.heldThreadOf(ctx);
+    const session = threadId === undefined ? undefined : this.#sessions.get(threadId);
+    return openGraphsIn(session?.turnFlow?.graph).has(parallel)
+      ? undefined
+      : unreachableGraph(parallel, "it is not in the workflow of a thread's turn");
   }
 
   private deliverInput(input: ExecuteInput, options?: ExecuteOptions): Promise<void> {
@@ -1614,7 +1723,7 @@ export class AgentHarness<
     options?: ExecuteOptions,
   ): Promise<void> {
     const runner = this.#sessions.get(threadId)?.runner;
-    if (runner?.context === undefined) {
+    if (!runner || runner.getStatus().kind === 'idle') {
       await this.wake({
         threadId,
         executionId,
@@ -1622,12 +1731,14 @@ export class AgentHarness<
       });
       return;
     }
-    // The turn is running here and was told. But it may have been parking as the
-    // answer landed, too late to hear it: once it has come to rest, look again.
+    // The turn is running here and was told, or is about to run and reads it then. But it
+    // may have been parking as the answer landed, too late to hear it: once it has come to
+    // rest, look again. The caller does not wait for that, which may take as long as the turn.
     void runner
       .whenIdle()
       .then(async () => {
-        if ((await this.storedSessions.store?.load(threadId))?.turn?.parked) {
+        const parked = (await this.storedSessions.store?.load(threadId))?.turn?.parked;
+        if (parked && (await heldCallsOf(this).hasAnswer(executionId))) {
           await this.wake({
             threadId,
             executionId,

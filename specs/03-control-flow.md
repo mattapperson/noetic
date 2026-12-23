@@ -208,11 +208,56 @@ interface ParallelPath {
 }
 ```
 
-A path that the flow the turn runs does not have is not run, and its record stays as it is. Nothing tells an older flow from a newer one, so a host still on an older release does not cost the paths a newer one added; a run on a flow that has the path finds it as it was. Until then the path stays listed and can be decided on, and the next run on a flow that has it acts on the decision. While such a path of a graph that the turn has open could go on (it was running, or it is pending and what it depends on is done), a turn that parks is due again within a minute, so that a routine `wake()` on a host that has the path brings it back. For a path that a flow dropped for good, that goes on until the graph completes or, if the path has not started, a person denies it. The graph does not wait for such a path: it completes once the paths of the flow it runs have all ended, which drops what was held or pending beneath the others. The records are deleted when the graph completes; what became of each path is then in `merge`'s results.
+A path that the flow the turn runs does not have is not run, and its record stays as it is, unless an added path depends on it (§ Adding Paths). Nothing tells an older flow from a newer one, so a host still on an older release does not cost the paths a newer one added; a run on a flow that has the path finds it as it was. Until then the path stays listed and can be decided on, and the next run on a flow that has it acts on the decision. While such a path of a graph that the turn has open could go on (it was running, or it is pending and what it depends on is done), a turn that parks is due again within a minute, so that a routine `wake()` on a host that has the path brings it back. For a path that a flow dropped for good, that goes on until the graph completes or, if the path has not started, a person denies it. The graph does not wait for such a path: it completes once the paths of the flow it runs have all ended, which drops what was held or pending beneath the others. The records are deleted when the graph completes; what became of each path is then in `merge`'s results.
 
 **What an open graph does not hold.** Only a path's own failure is held. A path whose result, or what a step in it gave, cannot be stored, tried twice, counts as failed (`23a-step-level-resume` § Results of an open graph's paths). An error that ends the turn (a cancelled turn, a lost lease, storage that failed) ends it as anywhere else, and a turn that resumes goes by the records. A call, agent or subprocess whose outcome is unknown, and that nothing can pick up again, would end the turn elsewhere; here its path is held, since a person can find out. A turn that is aborted, or a graph that loses an enclosing `race`, leaves no path behind. A graph cancelled because a sibling failed holds no path either, but keeps what was decided on its paths, for when what encloses it runs it again.
 
 **Prerequisites outside the graph.** A path can stand for work that is done elsewhere. It checks whether that work is done and throws when it is not; it is then held, and whoever finishes the work sends the decision: `allow` to have the path check again, or `{ output }` to complete it. Where the work announces itself as a connection event, a `wait` with no `timeoutMs` does the same (`35-connections`).
+
+### Adding Paths
+
+A graph in a JSON workflow (`26-json-workflow-runtime` § `inParallel`) can take more paths while it is open. `"open": true` beside `"onFailure": "hold"` says so. Such a graph does not end when its paths have: it stays open until it is closed, also when it has no paths at all. With nothing to do but wait, its turn parks and holds no process.
+
+A change to its paths is an item passed to `execute()` on the graph's thread, as a decision is. It names the graph by the id of its node:
+
+```typescript
+type PathsItem = { type: 'noetic:paths'; parallel: string } & (
+  | { key: string; add: ReadonlyArray<WorkflowNode> }  // more paths, each with an id and maybe `dependsOn`
+  | { close: true }                                    // no more paths: end once they have
+  | { drop: ReadonlyArray<string> }                    // forget paths that have ended
+);
+
+harness.execute(item: PathsItem, options?): Promise<PathsReceipt>;  // { status: 'applied' | 'duplicate' }
+```
+
+`execute()` resolves as soon as the change is stored. It waits for no path, for no turn and not for the graph. A change is taken at any moment of the turn: running here or in another process, coming to rest, parked, or left behind by a process that died. A parked turn is woken by an addition and by the close. One that cannot be made fails with `paths_refused` and changes nothing:
+
+| `code` | Because |
+|---|---|
+| `not_open` | the thread has no turn, its turn has not reached the graph yet or is past it, or the node is not `open` |
+| `closed` | the graph was closed |
+| `key_reused` | the key was used for an addition with other content |
+| `id_used` | the graph has, or had, a path with that id |
+| `in_use` | a path to be dropped has not ended, or another path depends on it |
+| `invalid` | the item is malformed, a node is not valid or asks for something the document does not have, or its dependencies cannot run |
+
+**Adding.**
+
+- **All or nothing.** Every node of an item is checked before any is added.
+- **As the document's own.** An added node is checked and run as if the document had it in the graph's `paths`. It can use the tools, connections, agents, named workflows and params the document can, and no others. Two things only the document can have: `customItems`, which the harness accepts by what its flow declared, and a further `open` graph.
+- **`dependsOn`** names paths of the graph, of the same item, or both. A path that has completed counts as satisfied, and its output is in `outputs`. One that is held or has not started is waited for. One that was left failed, withdrawn or skipped has the added path skipped in the end. The `dependsOn` of a path does not change once it is there.
+- **`key`** names the addition. The same key with the same content is a `duplicate`: nothing changes, also after a restart, from another process, after the graph was closed, and when the paths were dropped since. Keys and ids are remembered until the graph is over: one that a loop runs again is a new graph, with none. Content is compared as JSON, whatever the order of fields. So a sender that was not told what became of an addition sends it again.
+- **From then on** an added path is like a declared one: it is listed, decided on, held, and kept over a restart. A turn that a host takes up without something the node needs (a tool that a later release dropped) holds the path instead of running it. A path that has completed keeps its result there. The same goes for a path that an earlier release declared and an added path depends on, when the workflow no longer has it.
+
+**Closing.** After `close` the graph takes no more paths. It ends, and `merge` runs, once every path has ended; a held path still waits for its decision. Closing twice is a `duplicate`.
+
+**Dropping.** A graph that is open for weeks gathers paths that ended long ago. `drop` forgets them: their records, their results and their nodes. Only a path that has ended can be dropped, and only when each path that depends on it is dropped before or with it, since a resumed run gives a path the outputs it had. What stays is the id and the key, a few bytes each, so neither runs again. A dropped path is no longer in `getStoredThread().paths` and not in `merge`'s results. A later path may still depend on one that had completed: it is satisfied, and `outputs` is without it. Dropping what was dropped is a `duplicate`. A drop does not wake a parked turn: the results are deleted when it next runs.
+
+**Several changes at once.** Each graph has one record, and a change is made by one compare-and-set on it: the change is written there whole, then carried out on the records of the paths, then taken off again. Whoever comes upon a change that its process never carried out does so first. So additions from several processes are all kept, of two with one id one is refused, and a process that dies leaves either all of an addition or none. A change has to fit in one value of the storage, and one with a path id that the storage has no key for (a file name has a length) is refused before anything is written.
+
+**In order.** In a list, every item is read before any is acted on; then decisions and changes are taken in order. One that is refused throws, and those before it stay. Only an item passed on its own is answered with a receipt.
+
+**Where a graph can be open.** In the document that a thread's turn runs, at a place whose ids are known beforehand: not in a subflow, in an `each` template, or in a document a model wrote (`dynamicWorkflow`, `parseAndRunWorkflow`). A graph that nobody could add to or close does not start: a harness with a `cassette`, or a run outside a thread, fails with `OPEN_GRAPH_UNREACHABLE`. So does a flow in which two workflows have an open graph with the same id, since a change names its graph by that id alone. A turn that is restarted from the top (`23-durable-execution` § Versions) starts its graph over, without what was added.
 
 ### Dynamic Fan-Out
 

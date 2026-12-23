@@ -8,7 +8,12 @@
  * twice, replays from the step ledger and repeats nothing.
  */
 
-import type { AgentHarness, ExecuteInput, ExecuteOptions } from '@noetic-tools/core';
+import type {
+  AgentHarness,
+  AgentHarnessContract,
+  ExecuteInput,
+  ExecuteOptions,
+} from '@noetic-tools/core';
 
 //#region Types
 
@@ -44,7 +49,8 @@ export interface TurnParams {
 }
 
 /** @public The harness methods the Workflows preset calls. An `AgentHarness` fits. */
-export type TurnHarness = Pick<AgentHarness, 'execute' | 'wake' | 'getAgentResponse' | 'getStatus'>;
+export type TurnHarness = Pick<AgentHarnessContract, 'execute'> &
+  Pick<AgentHarness, 'wake' | 'getAgentResponse' | 'getStatus'>;
 
 /** @public Options for `runTurn`. */
 export interface RunTurnOptions {

@@ -29,6 +29,8 @@ export interface HarnessInternalSlots {
   initLayerNamespace: unknown;
   disposeNamespaces: unknown;
   recallCacheFor: unknown;
+  /** Says why an open graph could not be added to where it is about to run. */
+  openGraphProblem: unknown;
 }
 
 type HarnessInternalKey = keyof HarnessInternalSlots;

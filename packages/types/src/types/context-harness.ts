@@ -12,10 +12,10 @@ import type {
 } from './context-layer';
 import type { ContextObservation, ContextStreamEvent, ContextWindow } from './context-window';
 import type { ContextDetachedSpawnOverrides, DetachedHandle } from './detached';
-import type { HarnessJudgmentContract } from './harness-judgment';
+import type { ExecuteArgument, HarnessJudgmentContract } from './harness-judgment';
 import type { HarnessPlatform } from './harness-platform';
 import type { HarnessResponse, StreamEvent, StreamingItem } from './harness-result';
-import type { ExecuteArgument, Item } from './items';
+import type { Item } from './items';
 import type { Span, TraceExporter } from './observability';
 import type {
   AgentHooks,

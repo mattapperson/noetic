@@ -254,14 +254,6 @@ export function anchoringAttributes(
   return attributes;
 }
 
-/** Tokens the prompt prefix was expected to have cached — what `noteCacheOutcome` judges against. */
-export function expectedCachedTokens(
-  systemPromptItems: ReadonlyArray<Item>,
-  view: BandedView,
-): number {
-  return totalTokens(systemPromptItems) + (view.epoch?.anchorTokens ?? 0);
-}
-
 //#endregion
 
 //#region Epoch resolution

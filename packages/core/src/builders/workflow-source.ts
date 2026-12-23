@@ -14,6 +14,7 @@ import { WorkflowDocumentSchema } from '../schemas/workflow';
 import { flowFrom } from './flow-source';
 import type { HydrationContext } from './workflow-hydrator';
 import { hydrateDocument } from './workflow-hydrator';
+import { checkSubflowGraphs } from './workflow-open-graphs';
 
 //#region Types
 
@@ -89,6 +90,17 @@ export function workflowSource(from: {
   ref?: string;
   workflows?: ReadonlyMap<string, WorkflowDocument>;
 }): WorkflowSource {
+  checkSubflowGraphs(
+    [
+      ...(from.document
+        ? [
+            from.document,
+          ]
+        : []),
+      ...(from.workflows?.values() ?? []),
+    ],
+    (ref) => from.workflows?.get(ref),
+  );
   return {
     document: from.document ?? null,
     ref: from.ref ?? null,

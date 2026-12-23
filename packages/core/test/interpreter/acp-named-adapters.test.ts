@@ -20,7 +20,7 @@ import type {
   SubprocessAdapter,
   SubprocessChoice,
 } from '@noetic-tools/types';
-import { isNoeticConfigError, isNoeticError } from '@noetic-tools/types';
+import { isNoeticConfigError } from '@noetic-tools/types';
 import { createInMemoryFsAdapter } from '../../src/adapters/in-memory-fs-adapter';
 import { createInMemoryShellAdapter } from '../../src/adapters/in-memory-shell-adapter';
 import { createInMemorySubprocessAdapter } from '../../src/adapters/in-memory-subprocess-adapter';
@@ -31,7 +31,7 @@ import { createInMemoryConnection } from '../../src/connections/in-memory-connec
 import { AgentHarness } from '../../src/harness/agent-harness';
 import { execute } from '../../src/interpreter/execute';
 import { createInMemoryStorage } from '../../src/runtime/in-memory-storage';
-import { makeMessage } from '../_helpers';
+import { makeMessage, rootCause } from '../_helpers';
 
 //#region Fixtures
 
@@ -205,14 +205,6 @@ function coder(agent: AcpAgent, names: Names = {}) {
     prompt: 'Add the feature.',
     ...names,
   });
-}
-
-function rootCause(error: unknown): unknown {
-  let current = error;
-  while (isNoeticError(current) && current.noeticError.kind === 'step_failed') {
-    current = current.noeticError.cause;
-  }
-  return current;
 }
 
 async function until(done: () => boolean): Promise<void> {

@@ -53,6 +53,7 @@ export * from './types/observability';
 export * from './types/observation';
 export * from './types/observation-planner';
 export * from './types/output-codec';
+export * from './types/paths-item';
 export * from './types/profile';
 export * from './types/runtime';
 export * from './types/schema';

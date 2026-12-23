@@ -2853,7 +2853,6 @@
               ]
             },
             "paths": {
-              "minItems": 1,
               "type": "array",
               "items": {
                 "$ref": "#/$defs/WorkflowNode"
@@ -2895,6 +2894,10 @@
             "onFailure": {
               "type": "string",
               "const": "hold"
+            },
+            "open": {
+              "type": "boolean",
+              "const": true
             }
           },
           "required": [
