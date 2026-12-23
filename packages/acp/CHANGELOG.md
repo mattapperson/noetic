@@ -1,3 +1,7 @@
+## @noetic-tools/acp-v2.0.0-next.21 (2026-12-23)
+
+* feat(core): add paths to an open graph while it runs (#219) ([fe414c4](https://github.com/mattapperson/noetic/commit/fe414c4)), closes [#219](https://github.com/mattapperson/noetic/issues/219)
+
 ## @noetic-tools/acp-v2.0.0-next.20 (2026-12-23)
 
 * fix(acp): give up a session whose aborted turn left a steer unanswered (#217) ([5fde1f1](https://github.com/mattapperson/noetic/commit/5fde1f1)), closes [#217](https://github.com/mattapperson/noetic/issues/217)
