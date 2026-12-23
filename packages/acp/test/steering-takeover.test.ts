@@ -13,6 +13,7 @@ import type {
   AcpSteerResult,
   AcpTransport,
 } from '@noetic-tools/types';
+import { isAcpConnectError } from '@noetic-tools/types';
 import { openAcpConnection } from '../src/connection';
 import { LineSplitter } from '../src/keeper/protocol';
 import { AcpRelay } from '../src/keeper/relay';
@@ -475,6 +476,43 @@ describe('a steer an earlier host left', () => {
       'prompt',
     ]);
   });
+});
+
+describe('a steer an earlier host left that the agent never answers', () => {
+  for (const [when, abortsFirst] of [
+    [
+      'while it runs',
+      true,
+    ],
+    [
+      'once it was answered',
+      false,
+    ],
+  ] as const) {
+    test(`ends the connection 5 seconds after the collected turn is aborted ${when}`, async () => {
+      const agent = await abandonedSteer();
+      const { session } = await takeOver(agent);
+      assert(session.resumeTurn);
+      const abort = new AbortController();
+      const turn = session.resumeTurn({
+        signal: abort.signal,
+      });
+      await Bun.sleep(20);
+      if (abortsFirst) {
+        abort.abort();
+      }
+      agent.finishFirst();
+      await turn;
+      abort.abort();
+      const error = await session.prompt(CONTENT).then(
+        () => undefined,
+        (cause: unknown) => cause,
+      );
+      assert(isAcpConnectError(error));
+      expect(error.unsent).toBe(true);
+      expect(agent.received.filter((method) => method === 'prompt')).toHaveLength(1);
+    }, 15e3);
+  }
 });
 
 describe('a steer with an id, sent again by the next host', () => {

@@ -48,6 +48,8 @@ const MODES: acp.SessionModeState = {
 /** One started agent process, as the test sees it from outside. */
 interface Started {
   readonly prompts: string[];
+  /** Messages it was sent into a running turn. */
+  steers: number;
   cancels: number;
   closed: boolean;
   /** End the agent's stream, as a crash does. */
@@ -55,6 +57,8 @@ interface Started {
 }
 
 interface FakeOptions {
+  /** The first agent can be steered, and never answers a steer. */
+  ignoresSteers?: boolean;
   /** Holds `session/new` until it resolves. */
   opening?: Promise<void>;
   /** Holds `session/set_mode` until it resolves. */
@@ -107,6 +111,7 @@ class FakeAgents {
     const pair = createAcpLoopbackPair();
     const agent: Started = {
       prompts: [],
+      steers: 0,
       cancels: 0,
       closed: false,
       die: () => pair.agent.close(),
@@ -145,7 +150,16 @@ class FakeAgents {
       initialize: async () => ({
         protocolVersion: 1,
         agentCapabilities: {},
+        _meta: {
+          steering: {
+            supported: this.opts.ignoresSteers === true && number === 1,
+          },
+        },
       }),
+      extMethod: async () => {
+        agent.steers += 1;
+        return await new Promise<never>(() => undefined);
+      },
       newSession: async () => {
         await this.opts.opening;
         return {
@@ -450,6 +464,60 @@ describe('a session kept across turns', () => {
     await harness.execute('after', THREAD);
     expect(await answer(harness)).toBe('agent 2: after');
   }, 15e3);
+
+  for (const prompt of [
+    'hold',
+    'wait',
+  ]) {
+    const when = prompt === 'hold' ? 'while its prompt runs' : 'after its prompt was answered';
+    it(`is replaced when the agent never answers a steer and the turn is interrupted ${when}`, async () => {
+      const agents = new FakeAgents({
+        ignoresSteers: true,
+      });
+      const harness = harnessOn(agents.adapter);
+      await harness.execute(prompt, THREAD);
+      await until(() => agents.started[0]?.prompts.length === 1);
+      const said = collectText(harness, THREAD.threadId);
+      await harness.execute('steered', {
+        ...THREAD,
+        deliveryMode: 'between-rounds',
+      });
+      await until(() => agents.started[0]?.steers === 1);
+      await harness.execute('others', OTHER);
+      if (prompt === 'wait') {
+        agents.go.resolve();
+        await until(() => said().includes('agent 1: wait'));
+        // The answer follows what was said.
+        await Bun.sleep(50);
+      }
+      await harness.execute('after', {
+        ...THREAD,
+        deliveryMode: 'interrupt',
+      });
+
+      for (let i = 0; i < 80 && agents.started[1]?.prompts.length !== 2; i += 1) {
+        await Bun.sleep(100);
+      }
+      const { items } = await harness.getAgentResponse(THREAD);
+      // One turn took both messages, and prompts with the last.
+      expect(JSON.stringify(items)).toContain('after');
+      const requests = agents.started.map(({ prompts }) =>
+        prompts.map((text) => text.split('\n').at(-1)),
+      );
+      expect(requests).toEqual([
+        [
+          prompt,
+        ],
+        [
+          'others',
+          'steered',
+        ],
+      ]);
+      expect(agents.started[1]?.prompts[0]).not.toContain('steered');
+      expect(agents.started[0]?.cancels).toBe(prompt === 'hold' ? 1 : 0);
+      expect(agents.started[0]?.closed).toBe(true);
+    }, 2e4);
+  }
 
   it('is closed and replaced when the agent never answers the mode it was asked for', async () => {
     const agents = new FakeAgents({
