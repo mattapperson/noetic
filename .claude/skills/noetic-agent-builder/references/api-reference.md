@@ -701,7 +701,8 @@ Requests are a queue (subscribe ONCE — a second subscriber steals them); decis
 ### Interrupting and releasing live agents
 
 ```typescript
-harness.abort(scope)    // interrupts a running turn; the agent is sent session/cancel
+harness.abort(scope)    // interrupts a running turn; the agent is sent session/cancel,
+                        // and its open permission requests are answered 'cancelled'
 harness.close()         // closes every agent connection the harness holds or is opening; no agent starts after it
 ```
 

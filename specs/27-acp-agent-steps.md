@@ -1178,14 +1178,23 @@ understands what was already established. A reused session is not re-seeded.
 
 Aborting the step's context sends `session/cancel`; per the specification the
 agent still answers the original `session/prompt` with the `cancelled` stop
-reason, which the handler turns into the typed error. The client answers the
-turn's open permission requests as `cancelled` first, so the agent waits on
-none of them. An agent that has not answered the prompt 5 seconds after
+reason, which the handler turns into the typed error. An agent that has not answered the prompt 5 seconds after
 `session/cancel` has its connection closed, so an abort always ends. So has one
 that answered the prompt and still owes the answer to a steer 5 seconds after the
 abort (§ Steering a running turn); the abort does not wait for that. A turn
 that waits for another turn to open their shared session stops waiting as
 soon as it is aborted, and the open goes on.
+
+**Permission requests of a cancelled turn.** Whatever cancels a turn (an abort,
+an interrupt, `AcpSession.cancel()`), the client first answers every
+`session/request_permission` the turn still waits on, its subagents' included,
+with `{ outcome: { outcome: 'cancelled' } }`, so the agent waits on none of them.
+One that arrives between the cancel and the agent's answer to the prompt is
+answered the same way, and nobody is asked. So are those of a turn the agent
+started for a steer, which is stopped (§ Steering a running turn). The answer an approver or handler
+gives later is dropped. Requests of other sessions on the connection, and of the
+session's next turn, are untouched. A turn this host only lets go of (a lost
+lease, a cut) is not cancelled, so its requests are not answered.
 
 ### Live subprocesses
 
