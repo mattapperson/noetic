@@ -37,6 +37,8 @@ export interface SteeringLink {
   cancel(): Promise<void>;
   /** Rejects if the agent dies, so a steer cannot outlive it. */
   death: Promise<never>;
+  /** Ends the connection, for a steer left without its agent's answer. */
+  giveUp(reason: string): void;
 }
 
 /** How a cancelled turn is judged to have stopped. */
@@ -96,6 +98,12 @@ export function advertisesSteering(initialized: Pick<acp.InitializeResponse, '_m
 
 //#region Steering
 
+/**
+ * How long an agent may take, once a turn is aborted, to answer
+ * `session/cancel` and the turn's steers before its connection is given up.
+ */
+export const ABORT_ANSWER_MS = 5e3;
+
 const DEFAULT_TIMINGS: SteeringTimings = {
   quietMs: 5e2,
   limitMs: 3e4,
@@ -117,6 +125,10 @@ export class SessionSteering {
   /** The agent's last word on whether it is working; undefined if it gives none. */
   private isBusy?: boolean;
   private lastUpdateAt = 0;
+  /** A request about a steer is on the wire, unanswered. */
+  private isAsking = false;
+  /** Set once an abort limits how long that request may go unanswered. */
+  private overdue?: ReturnType<typeof setTimeout>;
 
   constructor(
     private readonly link: SteeringLink,
@@ -181,9 +193,31 @@ export class SessionSteering {
   }
 
   /**
+   * The turn a steer was sent into, or one that waits for it, was aborted: the
+   * connection is given up unless the steer is answered in time. A turn it
+   * started has its own limit to stop in ({@link SteeringTimings.limitMs}).
+   */
+  limitAnswer(): void {
+    if (!this.isAsking) {
+      return;
+    }
+    this.overdue ??= setTimeout(
+      () => this.link.giveUp('did not answer a steering request'),
+      ABORT_ANSWER_MS,
+    );
+  }
+
+  /** Has an abort of `signal`, whose turn is over, still limit the steers it left unanswered. */
+  limitOnAbort(signal: AbortSignal | undefined): void {
+    if (this.tail) {
+      void this.orAborted(this.tail, signal);
+    }
+  }
+
+  /**
    * Resolves once no steer is unanswered and no turn it started is running, or
-   * `signal` aborts. Rejects when such a turn does not stop: a turn started
-   * then would collect its output.
+   * `signal` aborts, which limits the steer ({@link limitAnswer}). Rejects when
+   * such a turn does not stop: a turn started then would collect its output.
    */
   async clear(signal?: AbortSignal): Promise<void> {
     await this.orAborted(
@@ -213,10 +247,28 @@ export class SessionSteering {
 
   //#region internals
 
+  /** Send a request about a steer; its answer, or the agent's death, ends any limit on it. */
+  private async ask(method: string, params: Record<string, unknown>): Promise<unknown> {
+    this.isAsking = true;
+    try {
+      return await Promise.race([
+        this.link.request(method, params),
+        this.link.death,
+      ]);
+    } finally {
+      this.isAsking = false;
+      clearTimeout(this.overdue);
+      this.overdue = undefined;
+    }
+  }
+
   /** Waits for `work`, or until `signal` aborts; the work itself goes on. */
   private async orAborted(work: Promise<void>, signal?: AbortSignal): Promise<void> {
     const aborted = Promise.withResolvers<void>();
-    const onAbort = () => aborted.resolve();
+    const onAbort = () => {
+      this.limitAnswer();
+      aborted.resolve();
+    };
     signal?.addEventListener('abort', onAbort, {
       once: true,
     });
@@ -279,12 +331,9 @@ export class SessionSteering {
   /** Learn what became of an earlier host's steers, and stop a turn left running. */
   private async settle(): Promise<void> {
     if (this.hasSteersLeft) {
-      const answer = await Promise.race([
-        this.link.request(KEEPER_METHODS.steers, {
-          sessionId: this.link.sessionId,
-        }),
-        this.link.death,
-      ]);
+      const answer = await this.ask(KEEPER_METHODS.steers, {
+        sessionId: this.link.sessionId,
+      });
       const { strayed, steers } = SteersLeftSchema.parse(answer);
       this.hasStray = strayed;
       this.keepAnswers(steers);
@@ -299,25 +348,22 @@ export class SessionSteering {
     content: ReadonlyArray<AcpContentBlock>,
     steerId: string | undefined,
   ): Promise<boolean> {
-    const raw = await Promise.race([
-      this.link.request(STEERING_METHOD, {
-        sessionId: this.link.sessionId,
-        prompt: [
-          ...content,
-        ],
-        _meta: {
-          steering: {
-            idleBehavior: 'promptRequired',
-          },
-          ...(steerId === undefined
-            ? {}
-            : {
-                [KEEPER_STEER_ID]: steerId,
-              }),
+    const raw = await this.ask(STEERING_METHOD, {
+      sessionId: this.link.sessionId,
+      prompt: [
+        ...content,
+      ],
+      _meta: {
+        steering: {
+          idleBehavior: 'promptRequired',
         },
-      }),
-      this.link.death,
-    ]);
+        ...(steerId === undefined
+          ? {}
+          : {
+              [KEEPER_STEER_ID]: steerId,
+            }),
+      },
+    });
     const outcome = this.outcomeOf(raw);
     if (outcome === 'startedNewTurn') {
       await this.stopStray();

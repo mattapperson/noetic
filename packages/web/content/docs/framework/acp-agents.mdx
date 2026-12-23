@@ -556,7 +556,7 @@ try {
 
 An abort or an interrupt cancels the running turn only. The next message runs in the same live session, with its history. An abort while the agent is still starting stops the launch.
 
-If the agent has died, or does not answer the cancel within 5 seconds, the harness closes that connection. The next message then starts a new agent and gives it the thread's history. A turn from another thread that was still queued on that session moves to the new agent too. A path that loses a race is cancelled the same way: its kept agent stays with the harness until `close()`.
+If the agent has died, or does not answer the cancel or a message sent into the turn within 5 seconds, the harness closes that connection. The next message then starts a new agent and gives it the thread's history. A turn from another thread that was still queued on that session moves to the new agent too. A path that loses a race is cancelled the same way: its kept agent stays with the harness until `close()`.
 
 `harness.close()` stops every agent, also one that is still starting, and starts no other: a queued message, a later step, a child run or a parallel path that needs an agent then fails with `step_failed`. Nothing retries it. The agent never saw that prompt, so with durable storage you can deliver the message again and another host runs it. `close()` waits up to 5 seconds for an agent that is still starting; one that comes up later is closed then. An agent that an earlier host left running, and that a resumed turn was only reattaching to, keeps running for the next host, also when parallel paths each have one. The turn waits up to 5 seconds for such an agent to answer, and then goes on without it. A message queued behind a turn that `close()` cut off does not replace that turn: deliver both again, the cut-off one first.
 
@@ -622,7 +622,7 @@ A tool call that is held, because it needs approval and no approver is set, or b
 | `refusal` | Throws a `NoeticError` of kind `model_refused` |
 | `cancelled` | Throws a `NoeticError` of kind `cancelled` |
 
-Aborting the step's context sends `session/cancel`. Per the specification the agent still answers the original prompt with the `cancelled` stop reason, which becomes the typed error. If the agent does not answer within 5 seconds, the runtime closes its connection, so an abort always ends.
+Aborting the step's context sends `session/cancel`. Per the specification the agent still answers the original prompt with the `cancelled` stop reason, which becomes the typed error. If the agent does not answer within 5 seconds, the runtime closes its connection, so an abort always ends. The same limit holds for a message sent into the turn that the agent has not answered.
 
 That stops the agent too, on this machine or on a remote runner. A host that only loses the turn is different: when its [turn lease](/docs/framework/durability#one-writer-per-turn) goes to another host, or the turn is cut to be resumed, it lets go of the agent and leaves it working for the host that takes the turn over. It does not wait for a Noetic tool the agent called that is still running, unless the agent has already answered and no other host can reattach to it. A session shared with `session.reuse` cannot be taken over, so its prompt is cancelled, and its agent is stopped if this step started it.
 
@@ -1131,7 +1131,7 @@ async function say(session: AcpSession, text: string): Promise<void> {
 }
 ```
 
-`session.steerable` says whether the agent advertised it, as Claude Code's and Codex's bridges do. `taken: false` always means the message is yours to send as a prompt: the agent cannot be steered, no turn was in flight, or the turn ended first. A transport or agent error rejects instead, because the agent may have received the message. Content is checked as `prompt()` checks it.
+`session.steerable` says whether the agent advertised it, as Claude Code's and Codex's bridges do. `taken: false` always means the message is yours to send as a prompt: the agent cannot be steered, no turn was in flight, or the turn ended first. A transport or agent error rejects instead, because the agent may have received the message. The next prompt waits until the steer is answered. If you abort the steered turn, or that next prompt, the agent has 5 seconds to answer the steer before the connection closes. Content is checked as `prompt()` checks it.
 
 If the turn ends just as the message arrives, an older Codex bridge (2.2.2, for one) starts a new turn for it, which nothing would collect. The session cancels that turn, waits for it to stop, keeps its output out of your next turn, and reports `taken: false`. The message stays in the agent's history, so it appears there twice after you prompt with it.
 

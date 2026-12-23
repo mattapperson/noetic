@@ -49,7 +49,7 @@ import { clientCapabilitiesFor, NoeticAcpClient } from './client';
 import { isTurnOutput, KEEPER_METHODS, KEEPER_PROMPT_ID } from './keeper/relay';
 import type { WatchedTransport } from './liveness';
 import { watchTransport } from './liveness';
-import { advertisesSteering, SessionSteering } from './steering';
+import { ABORT_ANSWER_MS, advertisesSteering, SessionSteering } from './steering';
 import type { ToolBridge } from './tool-bridge';
 import { AcpTurnAccumulator } from './turn';
 import type { TurnUsageOf } from './turn-usage';
@@ -243,12 +243,6 @@ export function announcedChild(update: AcpSessionNotification['update']): string
   return typeof draft.subagentSessionId === 'string' ? draft.subagentSessionId : undefined;
 }
 
-/**
- * How long an agent may take to answer `session/cancel` before its connection
- * is given up. An abort waits for the answer, so this bounds the abort too.
- */
-const CANCEL_ANSWER_MS = 5e3;
-
 /** JSON-RPC's "method not found". */
 const METHOD_NOT_FOUND = -32601;
 
@@ -323,6 +317,7 @@ class AcpSessionImpl implements AcpSession {
         });
       },
       death,
+      giveUp: (reason) => this.giveUp(reason),
     });
   }
 
@@ -444,6 +439,10 @@ class AcpSessionImpl implements AcpSession {
   }
 
   private async runTurn(opts: AcpPromptOptions): Promise<AcpTurnResult> {
+    // Aborted in the queue: it never waited for a steer, so it limits none.
+    if (opts.signal?.aborted) {
+      return cancelledTurn();
+    }
     this.assertOpen(opts.signal);
     // A steer still unanswered may yet start a turn of its own, and updates
     // carry no turn id: this turn starts once nothing else can be running.
@@ -530,7 +529,7 @@ class AcpSessionImpl implements AcpSession {
     // follow this one, and its output is nobody's. The next prompt settles
     // again, and reports a failure.
     if (!this.steering.isClear) {
-      void this.steering.clear().catch(() => undefined);
+      void this.steering.clear(opts.signal).catch(() => undefined);
     }
     return result;
   }
@@ -599,9 +598,11 @@ class AcpSessionImpl implements AcpSession {
         this.giveUp('was let go of');
         return;
       }
-      // The original prompt answers with a cancelled stop reason.
+      // The original prompt answers with a cancelled stop reason. The abort
+      // waits for that answer, so the limit bounds the abort too.
       void this.cancel().catch(() => undefined);
-      unanswered = setTimeout(() => this.giveUp('did not answer session/cancel'), CANCEL_ANSWER_MS);
+      unanswered = setTimeout(() => this.giveUp('did not answer session/cancel'), ABORT_ANSWER_MS);
+      this.steering.limitAnswer();
     };
     opts.signal?.addEventListener('abort', onAbort, {
       once: true,
@@ -633,6 +634,8 @@ class AcpSessionImpl implements AcpSession {
       clearTimeout(unanswered);
       opts.signal?.removeEventListener('abort', onAbort);
       this.activeTurn = undefined;
+      // The turn's owner may still wait for a steer the agent has not answered.
+      this.steering.limitOnAbort(signal);
     }
   }
 

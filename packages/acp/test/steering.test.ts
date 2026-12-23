@@ -557,6 +557,193 @@ describe('a steer that fails', () => {
   }
 });
 
+/** Longer than an agent has to answer a steer once its turn was aborted. */
+const PAST_LIMIT_MS = 5.5e3;
+
+// Each waits out the real limit, so they wait together.
+describe.concurrent('a steer the agent never answers', () => {
+  const NEVER = new Promise<never>(() => undefined);
+
+  /** A steered first turn; `end()` has the agent answer its prompt. */
+  async function steeredTurn(script: FakeAgentScript = {}) {
+    const abort = new AbortController();
+    const { rig, session, started, finish } = await steerableRig({
+      onSteer: () => NEVER,
+      ...script,
+    });
+    const turn = session.prompt({
+      content: text('go'),
+      signal: abort.signal,
+    });
+    await started;
+    const steered = session.steer?.({
+      content: text('left'),
+    });
+    assert(steered);
+    // Awaited only where the test asks what became of it.
+    steered.catch(() => undefined);
+    return {
+      rig,
+      session,
+      abort,
+      steered,
+      end: async () => {
+        finish();
+        await turn;
+      },
+    };
+  }
+
+  function next(session: AcpSession, signal?: AbortSignal) {
+    return session.prompt({
+      content: text('next'),
+      signal,
+    });
+  }
+
+  async function expectGivenUp(
+    { rig, steered }: Pick<Awaited<ReturnType<typeof steeredTurn>>, 'rig' | 'steered'>,
+    waiting: Promise<unknown>,
+  ): Promise<void> {
+    const error = await rejection(waiting);
+    assert(isAcpConnectError(error));
+    expect(error.unsent).toBe(true);
+    expect(isAcpConnectError(await rejection(steered))).toBe(true);
+    expect(rig.connection.closed).toBe(true);
+    expect(rig.calls.prompt).toHaveLength(1);
+    await rig.close();
+  }
+
+  test('ends the connection 5 seconds after its turn was aborted, though the prompt was answered', async () => {
+    const steering = await steeredTurn();
+    const began = Date.now();
+    steering.abort.abort();
+    // Counted from the abort, not from the prompt's answer.
+    await Bun.sleep(2e3);
+    await steering.end();
+    const waiting = next(steering.session);
+    await expectGivenUp(steering, waiting);
+    expect(Date.now() - began).toBeGreaterThanOrEqual(4.9e3);
+    expect(Date.now() - began).toBeLessThan(6.5e3);
+  }, 15e3);
+
+  test('ends it as well when the turn is aborted once its prompt was answered', async () => {
+    const steering = await steeredTurn();
+    await steering.end();
+    const waiting = next(steering.session);
+    steering.abort.abort();
+    await expectGivenUp(steering, waiting);
+    expect(steering.rig.calls.cancel).toEqual([]);
+  }, 15e3);
+
+  test('ends it as well when a prompt that waits for it is aborted', async () => {
+    const steering = await steeredTurn();
+    await steering.end();
+    const abort = new AbortController();
+    const aborted = next(steering.session, abort.signal);
+    const waiting = next(steering.session);
+    await Bun.sleep(20);
+    abort.abort();
+    expect((await aborted).stopReason).toBe('cancelled');
+    await expectGivenUp(steering, waiting);
+  }, 15e3);
+
+  test('is waited for without a limit when nothing was aborted', async () => {
+    const answer = Promise.withResolvers<Record<string, unknown>>();
+    const { rig, session, abort, steered, end } = await steeredTurn({
+      onSteer: () => answer.promise,
+    });
+    await end();
+    const waiting = next(session);
+    await Bun.sleep(PAST_LIMIT_MS);
+    expect(rig.calls.prompt).toHaveLength(1);
+    answer.resolve({
+      outcome: 'injected',
+    });
+    expect(await steered).toEqual(TAKEN);
+    expect((await waiting).stopReason).toBe('end_turn');
+    // Its steer was answered: an abort of that turn now concerns nothing.
+    abort.abort();
+    expect(rig.connection.closed).toBe(false);
+    await rig.close();
+  }, 15e3);
+
+  test('leaves the session alone when it is answered in time, whatever runs there later', async () => {
+    const answer = Promise.withResolvers<Record<string, unknown>>();
+    const rigged = await steeredTurn({
+      onSteer: () => (rigged.rig.calls.steer.length === 1 ? answer.promise : NEVER),
+    });
+    const { rig, session, abort, steered, end } = rigged;
+    abort.abort();
+    await end();
+    const waiting = session.prompt({
+      content: text('next'),
+      onStart: (own) => {
+        void own({
+          content: text('late'),
+        }).catch(() => undefined);
+      },
+    });
+    await Bun.sleep(50);
+    answer.resolve({
+      outcome: 'promptRequired',
+    });
+    expect(await steered).toEqual(NOT_TAKEN);
+    expect((await waiting).stopReason).toBe('end_turn');
+    // The limit was the first steer's: another one unanswered then ends nothing.
+    await Bun.sleep(PAST_LIMIT_MS);
+    expect(rig.calls.steer).toHaveLength(2);
+    expect(rig.connection.closed).toBe(false);
+    expect(rig.calls.prompt).toHaveLength(2);
+    await rig.close();
+  }, 15e3);
+
+  test('is not limited by a prompt aborted before it came to wait', async () => {
+    const { rig, session, end } = await steeredTurn();
+    const abort = new AbortController();
+    const queued = next(session, abort.signal);
+    abort.abort();
+    expect((await queued).stopReason).toBe('cancelled');
+    await end();
+    await Bun.sleep(PAST_LIMIT_MS);
+    expect(rig.connection.closed).toBe(false);
+    await rig.close();
+  }, 15e3);
+
+  for (const when of [
+    'before it is answered',
+    'while that turn stops',
+  ] as const) {
+    test(`leaves a turn started for it the longer limit it has, aborted ${when}`, async () => {
+      const { rig, session, abort, steered, end } = await steeredTurn({
+        onSteer: async (conn) => {
+          await conn.sessionUpdate(threadStatus('session-1', 'active'));
+          return {
+            outcome: 'startedNewTurn',
+          };
+        },
+        onCancel: async (conn, params) => {
+          await Bun.sleep(PAST_LIMIT_MS);
+          await conn.sessionUpdate(threadStatus(params.sessionId, 'idle'));
+        },
+      });
+      if (when === 'before it is answered') {
+        abort.abort();
+      }
+      await end();
+      if (when === 'while that turn stops') {
+        await Bun.sleep(100);
+        expect(rig.calls.cancel).toHaveLength(1);
+        abort.abort();
+      }
+      expect((await next(session)).stopReason).toBe('end_turn');
+      expect(await steered).toEqual(NOT_TAKEN);
+      expect(rig.connection.closed).toBe(false);
+      await rig.close();
+    }, 15e3);
+  }
+});
+
 describe('a started turn that does not stop', () => {
   const TIMINGS: SteeringTimings = {
     quietMs: 20,
@@ -576,6 +763,7 @@ describe('a started turn that does not stop', () => {
           cancels += 1;
         },
         death: new Promise<never>(() => undefined),
+        giveUp: () => undefined,
       },
       TIMINGS,
     );

@@ -185,6 +185,13 @@ That turn has no `session/prompt` to collect it or to say when it ends, so:
 - the session's next prompt is not sent while a steer is unanswered or such a
   turn is running, since updates name no turn. With no steer, turns queue as they
   always do. Aborting that prompt's signal ends its wait, and it is never sent;
+- a steer may go unanswered for as long as no turn is aborted. Once the turn it
+  was sent into is aborted, also after its prompt was answered, or the prompt it
+  holds up is (the next in line, not those behind it), the agent has 5 seconds to
+  answer it. Otherwise the connection is closed: the steer rejects, and the
+  prompts that still wait reject unsent. A steer an earlier host left has 5
+  seconds too, from when the aborted turn was answered if that is later. An answer
+  in time keeps the session, and a turn the steer started has the limit below;
 - its output from then on reaches neither a turn's result nor
   `onSessionUpdate`. Updates of the session's state still do;
 - one that has not stopped after 30 seconds rejects the steer, and the next
@@ -1174,7 +1181,9 @@ agent still answers the original `session/prompt` with the `cancelled` stop
 reason, which the handler turns into the typed error. The client answers the
 turn's open permission requests as `cancelled` first, so the agent waits on
 none of them. An agent that has not answered the prompt 5 seconds after
-`session/cancel` has its connection closed, so an abort always ends. A turn
+`session/cancel` has its connection closed, so an abort always ends. So has one
+that answered the prompt and still owes the answer to a steer 5 seconds after the
+abort (§ Steering a running turn); the abort does not wait for that. A turn
 that waits for another turn to open their shared session stops waiting as
 soon as it is aborted, and the open goes on.
 
@@ -1273,9 +1282,9 @@ another host's. The agent of a step whose result is stored never is, as another 
 replays that step: it is closed or kept as `keepAlive` says.
 
 **No turn is given a session it cannot use.** A kept connection is replaced
-when its agent's stream ended, when the agent answered neither a cancelled
-prompt nor a cancelled mode or model
-selection within 5 seconds, or when its host let go of a prompt still running
+when its agent's stream ended, when the agent did not answer a cancelled
+prompt, a cancelled mode or model selection, or the steer of an aborted turn
+within 5 seconds, or when its host let go of a prompt still running
 (a cut turn, a lost lease). The next turn that asks for the session closes what
 is left of the old connection and opens a new one, whose first prompt carries
 the thread's history. The turn the agent died in fails as § Resuming a step
