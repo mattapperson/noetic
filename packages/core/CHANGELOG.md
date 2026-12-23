@@ -1,3 +1,7 @@
+## @noetic-tools/core-v5.22.0-next.40 (2026-12-23)
+
+* feat(core): add paths to an open graph while it runs (#219) ([fe414c4](https://github.com/mattapperson/noetic/commit/fe414c4)), closes [#219](https://github.com/mattapperson/noetic/issues/219)
+
 ## @noetic-tools/core-v5.22.0-next.39 (2026-12-23)
 
 * fix: keep ACP agents with the right host and turn, and stop abandoned ones (#216) ([6a4a216](https://github.com/mattapperson/noetic/commit/6a4a216)), closes [#216](https://github.com/mattapperson/noetic/issues/216) [#215](https://github.com/mattapperson/noetic/issues/215) [#211](https://github.com/mattapperson/noetic/issues/211)
