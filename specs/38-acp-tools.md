@@ -161,6 +161,40 @@ its held record (`HeldCall.callId`), a durable tool's intent, and its
 idempotency key (`<execution>:tool:acp:<record path>`). The approver, the
 events and the items keep the agent's id.
 
+### Handing a call over
+
+The agent makes a call once, and its MCP client waits on that one request. So
+when the host answering it goes away, the keeper keeps the agent's request open
+(`27-acp-agent-steps` § A local agent outlives its host) and sends it to the
+next host's bridge with the header `x-noetic-redelivered`. The bridge answers it
+on the stream the agent still reads, outside any MCP session, since the session
+it was made in ended with the first host. The call carries
+`AcpToolCall.redelivered`. It can arrive while the new host is still attaching:
+where the turn was on a guidance prompt, it waits until the host knows which
+prompt it collects.
+
+What happens to it depends on what the first host recorded:
+
+| The first host's record | On the next host |
+|---|---|
+| the call's result | the agent gets that result |
+| the call was held, or had not started | it is held again, or runs |
+| a `durable: true` tool had started | held as `outcome` for a person |
+| another tool had started, or no record can say | not run again: the agent gets an error saying that the outcome is unknown and to check before repeating it |
+| the tool is `durable: false` | it runs again |
+
+The record of a call says whether its tool's body is running: it is written
+before the body starts and again when the body asks to be held. This is stricter
+than a `callModel` round, which repeats a cut call with the same idempotency
+key: there the framework repeats its own round, while here the agent can look
+for itself what the call did.
+
+A host that lets go of a turn (`27-acp-agent-steps` § Stopping and letting go)
+answers none of its calls and closes none of their holds: they are the next
+host's. A shared session (`session.reuse`) has no next host, so its calls are
+answered. A call the agent cancels meanwhile, or whose MCP session it ends, is
+dropped.
+
 ### Held calls
 
 A bridged call that is held, for approval with no approver, by a tool that
@@ -173,7 +207,11 @@ while the host was down is found when the resumed agent makes the call again.
 A call the agent cancels while it runs, or one still running when the agent
 ends its turn, runs to completion and is recorded: the turn ends only once the
 runner is idle, as an in-flight `callModel` call belongs to its aborted round.
-Tools take no abort signal.
+Tools take no abort signal. A turn that leaves its agent to another host (it lost the
+lease, or was cut) waits for no call: the
+tool's body may run on here, but the turn is the next host's, and the agent never gets
+what the tool returns here. A cut turn still waits when its agent has already answered and
+no host can reattach to it, because that answer can only be recorded here.
 
 If the pipeline itself throws — a result item that fails its schema, a layer
 hook configured to throw — rather than the tool, the agent gets an

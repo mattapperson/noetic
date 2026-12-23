@@ -108,7 +108,7 @@ By default, the local adapter runs an agent through a small *keeper* process tha
 
 On a [durable](/docs/framework/durability) run with a saved reattach handle, resuming the run reattaches. The resumed step reaches the same agent, gets its live session back (modes and config options included), and collects the turn that was running. Every update of that turn streams again as the step's output, from the first, and requests the agent is still waiting on are answered by the new host's policy and handlers. The step's result is that turn's result. The keeper also keeps the answer after delivering it, so a host that dies before saving the step leaves the answer for the next attachment. The step prompts only when the keeper confirms the session is idle. A leased turn whose recoverable link drops returns `cut.reason: 'acp_link_lost'` and wakes to collect the same prompt.
 
-When a thread's cut-off turn is dropped instead of resumed, the host that drops it stops the agent the turn left running. That covers a different message, an `interrupt`, an `abort()`, a decision to `abandon` or `restart` a stuck turn, and `forget({ threadId })`. It runs in the background and is best-effort: a new turn never waits for it, and an agent that cannot be reached is given up. Agents shared under `session.reuse` have no stored handle, so they are not found this way.
+When a thread's cut-off turn is dropped instead of resumed, the host that drops it stops the agent the turn left running. That covers a different message, an `interrupt`, an `abort()`, a decision to `abandon` or `restart` a stuck turn, and `forget({ threadId })`. A turn that finishes stops such agents too, for example that of a parallel path that lost a race before the host had reattached to it. It runs in the background and is best-effort: a new turn never waits for it, and an agent that cannot be reached is given up. Agents shared under `session.reuse` have no stored handle, so they are not found this way.
 
 ```ts
 import { AgentHarness } from '@noetic-tools/core';
@@ -123,7 +123,7 @@ const harness = new AgentHarness({
 });
 ```
 
-With `killAgentsOnExit: true`, a kept agent stops as soon as its host's connection drops, whatever ended the host. A kept agent runs until a host reattaches and closes it, its turn is dropped, or it exits; set `createLocalSubprocessAdapter({ detachedTimeoutMs })` to stop one no host has reattached to after a while. `createLocalSubprocessAdapter({ keeper: false })` starts the agent as a plain child process that ends with your host. A host compiled into a single file (`bun build --compile`, a Node single executable) has no keeper script to run, so it does the same unless you let it start itself as the keeper:
+With `killAgentsOnExit: true`, a kept agent stops as soon as its host's connection drops, whatever ended the host. A kept agent runs until a host reattaches and closes it, its turn is dropped, or it exits. One that no host comes back for is stopped too: after ten minutes when it was never prompted, otherwise once it has sent nothing for a day. Set `createLocalSubprocessAdapter({ detachedTimeoutMs })` for a limit of your own, counted from when the host went away, or `0` for none. `createLocalSubprocessAdapter({ keeper: false })` starts the agent as a plain child process that ends with your host. A host compiled into a single file (`bun build --compile`, a Node single executable) has no keeper script to run, so it does the same unless you let it start itself as the keeper:
 
 ```ts validate=none
 // main.ts, before anything else runs. Built with:
@@ -556,12 +556,15 @@ try {
 
 An abort or an interrupt cancels the running turn only. The next message runs in the same live session, with its history. An abort while the agent is still starting stops the launch.
 
-If the agent has died, or does not answer the cancel within 5 seconds, the harness closes that connection. The next message then starts a new agent and gives it the thread's history. A turn from another thread that was still queued on that session moves to the new agent too. `harness.close()` does not move it: a turn waiting on a shared session then fails, and its message can be delivered again.
+If the agent has died, or does not answer the cancel within 5 seconds, the harness closes that connection. The next message then starts a new agent and gives it the thread's history. A turn from another thread that was still queued on that session moves to the new agent too. A path that loses a race is cancelled the same way: its kept agent stays with the harness until `close()`.
+
+`harness.close()` stops every agent, also one that is still starting, and starts no other: a queued message, a later step, a child run or a parallel path that needs an agent then fails with `step_failed`. Nothing retries it. The agent never saw that prompt, so with durable storage you can deliver the message again and another host runs it. `close()` waits up to 5 seconds for an agent that is still starting; one that comes up later is closed then. An agent that an earlier host left running, and that a resumed turn was only reattaching to, keeps running for the next host, also when parallel paths each have one. The turn waits up to 5 seconds for such an agent to answer, and then goes on without it. A message queued behind a turn that `close()` cut off does not replace that turn: deliver both again, the cut-off one first.
 
 Close a connection kept across runs with `harness.close()` in a `finally` block. Otherwise its agent process can keep the host from exiting.
 
-Two more things to know about sharing a session:
+Three more things to know about sharing a session:
 
+- **One turn at a time.** A step that joins while another step has the session waits until that step ends. Its mode, model, handlers and tools apply only once its own turn comes, so a permission request or an update always reaches the turn that caused it. A mode or model stays on the session: a step that names none runs in the one the step before it left, so give every step a `mode` if any of them has one. A tool must not run a step on the session of the step that called it: that throws `ACP_REUSE_NESTED`.
 - **Each step gets its own policy.** The permission policy, steering hook, handler, and event stream are rebound before every turn, so the pattern above really works: `fix`'s broader permissions do apply, even though `investigate` opened the connection.
 - **The agent and `clientCapabilities` are fixed per connection.** ACP negotiates capabilities once, and a connection speaks to one agent. A step joining an existing session with a different agent or different `clientCapabilities` throws `ACP_SESSION_AGENT_CONFLICT` / `ACP_SESSION_CAPABILITY_CONFLICT` rather than silently getting something other than it asked for.
 
@@ -589,6 +592,12 @@ agent could have changed before sending a new prompt.
 
 When a reattached agent redelivers a tool call with its original call ID,
 Noetic returns the saved result or keeps waiting on that call's approval.
+A tool call that was unanswered when the host died is handed to the next host,
+so the agent does not wait on it forever. If the call was still held, or its
+tool had not started, it goes on as usual. If the tool had started, Noetic does
+not run it again, because it might act twice. The agent gets an error saying
+that the outcome is unknown. Set `durable: true` on the tool to have a person
+settle such a call instead, or `durable: false` if it is safe to run again.
 For an interrupted tool call without a stable ID, Noetic reports an unknown
 outcome when it cannot safely assign the earlier receipt or approval. This
 check applies within the prompt that made the call. A new guidance prompt
@@ -602,7 +611,7 @@ A step reattaches only through the subprocess adapter that started its agent. Th
 
 The check compares names, not adapter instances. Keep the same adapter behind the name between runs. A replacement adapter decides what the stored handle means to it; enabling `activity` on that adapter prevents reattachment even if the name matches.
 
-A tool call that is held, because it needs approval and no approver is set, or because the tool returned `hold()`, waits inside the agent's turn until a decision passed to `harness.execute()` answers it. The turn stays live while it waits, since the agent's process is waiting on the call.
+A tool call that is held, because it needs approval and no approver is set, or because the tool returned `hold()`, waits inside the agent's turn until a decision passed to `harness.execute()` answers it. The turn stays live while it waits, since the agent's process is waiting on the call. If the host goes away meanwhile, the agent waits a day for one to come back, then is stopped. Set `detachedTimeoutMs: 0` on the subprocess adapter (`--detached-timeout 0` on a runner) if a person may take longer while no host runs.
 
 ## Stop reasons
 
@@ -614,6 +623,8 @@ A tool call that is held, because it needs approval and no approver is set, or b
 | `cancelled` | Throws a `NoeticError` of kind `cancelled` |
 
 Aborting the step's context sends `session/cancel`. Per the specification the agent still answers the original prompt with the `cancelled` stop reason, which becomes the typed error. If the agent does not answer within 5 seconds, the runtime closes its connection, so an abort always ends.
+
+That stops the agent too, on this machine or on a remote runner. A host that only loses the turn is different: when its [turn lease](/docs/framework/durability#one-writer-per-turn) goes to another host, or the turn is cut to be resumed, it lets go of the agent and leaves it working for the host that takes the turn over. It does not wait for a Noetic tool the agent called that is still running, unless the agent has already answered and no other host can reattach to it. A session shared with `session.reuse` cannot be taken over, so its prompt is cancelled, and its agent is stopped if this step started it.
 
 ## Streaming
 
@@ -895,7 +906,7 @@ NOETIC_ACP_RUNNER_TOKEN=… npx @noetic-tools/acp serve --host 0.0.0.0 --port 70
 npx @noetic-tools/acp serve --stdio
 ```
 
-By default, a runner keeps its agents too. When the host connection drops, a recoverable agent keeps working beside the runner. A resumed run reconnects to the same WebSocket runner or through a new `--stdio` runner. `--detached-timeout <ms>` bounds how long a kept agent may wait for a host (no limit by default). Use `killAgentsOnExit` to request stop on host exit. The runner factories do not accept `activity`.
+By default, a runner keeps its agents too. When the host connection drops, a recoverable agent keeps working beside the runner. The leased turn is cut with `acp_link_lost` and resumes in the same agent, over the same WebSocket runner or a new `--stdio` runner. `--detached-timeout <ms>` bounds how long a kept agent may wait for a host (`0` for no limit); by default only an abandoned one is stopped, as with the local adapter. Use `killAgentsOnExit` to request stop on host exit. The runner factories do not accept `activity`.
 
 Over its one channel the runner starts the agent with the preset's launch settings, starts MCP servers beside it, and serves your tools to it on its own loopback port, forwarding each request back to the tool bridge on your host. The agent needs no route back to you, and every WebSocket upgrade must carry the runner's token. `--cwd` sets the working directory for a start that names none. The step's `cwd` must exist where the runner runs.
 
@@ -1061,7 +1072,7 @@ Everything `@noetic-tools/acp` exports. It exports no subprocess adapter: those 
 | `loopbackLink(toAgent)` | The same agent as a subprocess adapter's `open`, so a test step can give it tools: `createInMemorySubprocessAdapter({ open: loopbackLink(toAgent) })`. |
 | `openLocalLink(options?, openOptions?)` | Opens a link to this machine: what `createLocalSubprocessAdapter()` opens its links with. `LocalLinkOptions` are `keeper`, `detachedTimeoutMs`, `wrap`, `onStderr`, `onLaunch` and `agentId`; `KeeperEntry` is the `{ args }` form of `keeper`. Lives at `@noetic-tools/acp/stdio`. |
 | `spawnOn(adapter)` | A `Spawn` that starts a process through `adapter` and returns its stdio; a command agent's `agent.spawn`. |
-| `SubprocessAdapter.open(options)` | Opens a `SubprocessLink` (`reach`, `launch`, `spawn`, `attach?`, `close`): start a process and hold its stdio. On `environment.subprocess`, where an agent that names no `subprocess` adapter runs and reattaches. |
+| `SubprocessAdapter.open(options)` | Opens a `SubprocessLink` (`reach`, `launch`, `spawn`, `attach?`, `close`): start a process and hold its stdio. On `environment.subprocess`, where an agent that names no `subprocess` adapter runs and reattaches. An adapter of your own reads its `signal` with `letsGoOfAgent(signal.reason)`: true means the next host needs the agents that can be reattached to, so leave those running and the link open for its holder to detach from or close. If an `attach` is still waiting, let go of its agent at once, fail the attach and close the link. Otherwise stop everything and close the link. |
 | `SubprocessChoice` | `{ adapters, name? }`: the harness's subprocess adapters and the one a step names. What `AcpConnectOptions.subprocess`, `SpawnOptions.subprocess` and `ConnectOptions.subprocess` carry. |
 | `listenAcpRunner(opts)`, `serveAcpRunner(link)`, `serveAcpRunnerOverStdio()` | The runner itself, as the `noetic-acp serve` bin uses it. Live at `@noetic-tools/acp/remote`. |
 | `AcpRunnerGrant` | One entry of `AcpRunnerOptions.allow`: a `command`, its exact `args`, and the `env` names a host may set for it. Lives at `@noetic-tools/acp/remote`. |

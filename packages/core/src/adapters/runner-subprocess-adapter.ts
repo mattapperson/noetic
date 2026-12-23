@@ -23,6 +23,7 @@ import {
   AcpConnectError,
   chunksOf,
   fromBase64,
+  letsGoOfAgent,
   NoeticConfigError,
   RunnerFrameSchema,
   toBase64,
@@ -36,7 +37,11 @@ interface Waiter {
   reject(error: Error): void;
 }
 
+/** `launch` and `attach` carry an agent, which may outlive the link; `spawn` a process that may not. */
+type StreamKind = 'launch' | 'attach' | 'spawn';
+
 interface Stream {
+  readonly kind: StreamKind;
   controller: ReadableStreamDefaultController<Uint8Array>;
   exited: Promise<number | null>;
   exit(code: number | null): void;
@@ -49,7 +54,7 @@ type OpenedStream = Pick<Stream, 'exited'> & {
 
 /** How long a runner may take to answer a reattach. */
 const ATTACH_TIMEOUT_MS = 1e4;
-/** How long closing a stream waits for the runner to report it stopped. */
+/** How long stopping a stream waits for the runner to report it stopped. */
 const KILL_WAIT_MS = 5e3;
 
 /** Request headers that belong to one hop, which `fetch` sets for itself. */
@@ -84,7 +89,8 @@ export function createRunnerSubprocessAdapter(
 } {
   const adapter = createLinkSubprocessAdapter(
     async ({ signal, whenHostExits = 'keep' }) => {
-      const peer = new RunnerPeer(await dial(signal), signal);
+      const link = await dialUnlessAborted(dial, signal);
+      const peer = new RunnerPeer(link, signal);
       // Processes this channel launches run through a keeper beside the
       // runner, so they outlive the channel and a later one can reattach.
       peer.keep(whenHostExits);
@@ -121,6 +127,7 @@ class RunnerPeer {
   private readonly bridges = new Map<string, string>();
   private readonly requests = new Map<string, AbortController>();
   private lost: Error | undefined;
+  private closing: Promise<void> | undefined;
 
   constructor(
     private readonly link: FrameLink,
@@ -128,15 +135,13 @@ class RunnerPeer {
   ) {
     link.onFrame((raw) => this.receive(raw));
     link.onClose((reason) => this.drop(reason ?? new Error('The runner closed the connection.')));
-    signal?.addEventListener(
-      'abort',
-      () => {
-        void link.close();
-      },
-      {
-        once: true,
-      },
-    );
+    const onAbort = (): void => this.end(signal?.reason);
+    if (signal?.aborted) {
+      onAbort();
+    }
+    signal?.addEventListener('abort', onAbort, {
+      once: true,
+    });
   }
 
   subprocessLink(): SubprocessLink {
@@ -145,8 +150,86 @@ class RunnerPeer {
       launch: (command) => this.start(command, 'launch'),
       spawn: (command) => this.start(command, 'spawn'),
       attach: (handle) => this.attach(handle),
-      close: () => this.link.close(),
+      close: () => this.close(),
     };
+  }
+
+  /** What an abort for `reason` does to this link. */
+  private end(reason: unknown): void {
+    if (!letsGoOfAgent(reason)) {
+      void this.close();
+      return;
+    }
+    const streams = [
+      ...this.streams,
+    ];
+    if (streams.some(([id, { kind }]) => kind === 'attach' && this.waiters.has(id))) {
+      // The runner may never answer. Whatever the host asked for at first: this agent is not to stop.
+      this.keep('keep');
+      void this.hangUp();
+      return;
+    }
+    // A running agent is the next host's: whoever holds this link detaches from it, or
+    // closes it. What cannot outlive the link stops.
+    const hasAgent = streams.some(([id, { kind }]) => kind !== 'spawn' && !this.waiters.has(id));
+    void (hasAgent ? this.stopStreams('spawn') : this.close());
+  }
+
+  /**
+   * Stop everything this link still carries, then close it. The runner lets
+   * go of a kept agent when its channel closes, so closing alone would leave
+   * the agent running. Shared by every caller.
+   */
+  private close(): Promise<void> {
+    this.closing ??= this.stopStreams().then(() => this.hangUp());
+    return this.closing;
+  }
+
+  /** Close the channel. What still waits for the runner fails, also when the channel says nothing. */
+  private hangUp(): Promise<void> {
+    this.drop(
+      new AcpConnectError({
+        agentId: 'runner',
+        message: 'The connection to the remote runner was closed.',
+      }),
+    );
+    return this.link.close();
+  }
+
+  /** Stop the streams of `kind` (default: all) and wait, bounded, for the runner to say so. */
+  private async stopStreams(kind?: StreamKind): Promise<void> {
+    await Promise.all(
+      [
+        ...this.streams,
+      ]
+        .filter(([, stream]) => kind === undefined || stream.kind === kind)
+        .map(([id]) => this.stopStream(id)),
+    );
+  }
+
+  private async stopStream(id: string): Promise<void> {
+    const stream = this.streams.get(id);
+    // A process that has exited left nothing to stop.
+    if (!stream) {
+      return;
+    }
+    this.kill(id);
+    const waited = Promise.withResolvers<void>();
+    const timer = setTimeout(waited.resolve, KILL_WAIT_MS);
+    await Promise.race([
+      stream.exited,
+      waited.promise,
+    ]);
+    clearTimeout(timer);
+    // One that never said so is given up: closing the link does not wait for it again.
+    this.ended(id, null);
+  }
+
+  private kill(id: string): void {
+    this.link.send({
+      t: 'kill',
+      id,
+    });
   }
 
   private async reach(bridge: ToolBridgeAddress): Promise<ToolBridgeAddress> {
@@ -165,6 +248,7 @@ class RunnerPeer {
     };
   }
 
+  /** What becomes of this link's agents when it drops. The runner goes by the last one sent. */
   keep(whenHostExits: AcpWhenHostExits): void {
     this.link.send({
       t: 'keep',
@@ -176,7 +260,7 @@ class RunnerPeer {
   /** The stream of an agent an earlier channel launched and the runner kept. */
   private async attach(handle: AcpReattachHandle): Promise<AcpTransport> {
     const id = this.id();
-    const stream = this.openStream(id);
+    const stream = this.openStream(id, 'attach');
     // A runner that does not keep agents never answers an attach.
     const timeout = new Promise<never>((_, reject) => {
       const timer = setTimeout(
@@ -201,18 +285,16 @@ class RunnerPeer {
       ),
       timeout,
     ]).catch((e: unknown) => {
-      this.streams.delete(id);
+      this.ended(id, null);
       throw e;
     });
-    if (reply.t !== 'started') {
-      throw unexpected(reply);
-    }
+    this.assertStarted(id, reply);
     return this.transportFor(id, stream, handle);
   }
 
   private async start(command: SpawnCommand, kind: 'launch' | 'spawn'): Promise<AcpTransport> {
     const id = this.id();
-    const stream = this.openStream(id);
+    const stream = this.openStream(id, kind);
     const reply = await this.ask(
       {
         t: 'start',
@@ -226,17 +308,40 @@ class RunnerPeer {
       },
       id,
     ).catch((e: unknown) => {
-      this.streams.delete(id);
+      this.ended(id, null);
       throw e;
     });
-    if (reply.t !== 'started') {
-      throw unexpected(reply);
-    }
+    this.assertStarted(id, reply);
     return this.transportFor(id, stream, reply.reattach);
   }
 
+  /** The runner started stream `id`, and the link was not closed meanwhile. */
+  private assertStarted(
+    id: string,
+    reply: RunnerFrame,
+  ): asserts reply is Extract<
+    RunnerFrame,
+    {
+      t: 'started';
+    }
+  > {
+    if (reply.t !== 'started') {
+      this.ended(id, null);
+      throw unexpected(reply);
+    }
+    if (!this.closing) {
+      return;
+    }
+    // The runner knew no such process when the link's closing asked it to stop this one.
+    this.kill(id);
+    throw new AcpConnectError({
+      agentId: 'runner',
+      message: 'The link to the remote runner was closed while a process was starting.',
+    });
+  }
+
   /** The readable for stream `id`, registered before the runner can answer. */
-  private openStream(id: string): OpenedStream {
+  private openStream(id: string, kind: StreamKind): OpenedStream {
     let exit = (_code: number | null): void => undefined;
     const exited = new Promise<number | null>((resolve) => {
       exit = resolve;
@@ -244,6 +349,7 @@ class RunnerPeer {
     const readable = new ReadableStream<Uint8Array>({
       start: (controller) => {
         this.streams.set(id, {
+          kind,
           controller,
           exited,
           exit,
@@ -256,7 +362,10 @@ class RunnerPeer {
     };
   }
 
-  /** Stream `id` as a transport; closing it stops what it carries. */
+  /**
+   * Stream `id` as a transport: closing it stops what it carries, detaching
+   * leaves an agent with a reattach handle to the next host.
+   */
   private transportFor(
     id: string,
     stream: OpenedStream,
@@ -271,30 +380,21 @@ class RunnerPeer {
         });
       },
     });
-    let closed = false;
     return {
       readable: stream.readable,
       writable,
       reattach,
       exited: stream.exited,
-      close: async () => {
-        if (closed) {
-          return;
-        }
-        closed = true;
-        // A process that has exited left nothing to stop.
-        if (!this.streams.has(id)) {
-          return;
-        }
-        this.link.send({
-          t: 'kill',
-          id,
-        });
-        await Promise.race([
-          stream.exited,
-          new Promise((resolve) => setTimeout(resolve, KILL_WAIT_MS)),
-        ]);
-      },
+      close: () => this.stopStream(id),
+      ...(reattach
+        ? {
+            detach: async () => {
+              // Whatever the host asked for at first: this agent is not to stop.
+              this.keep('keep');
+              this.ended(id, null);
+            },
+          }
+        : {}),
     };
   }
 
@@ -472,6 +572,42 @@ class RunnerPeer {
 //#endregion
 
 //#region Helpers
+
+/** The dialled link; one that opens after `signal` aborted is closed, with nothing started. */
+async function dialUnlessAborted(
+  dial: (signal?: AbortSignal) => Promise<FrameLink>,
+  signal: AbortSignal | undefined,
+): Promise<FrameLink> {
+  const aborted = Promise.withResolvers<never>();
+  const onAbort = (): void => {
+    aborted.reject(
+      new AcpConnectError({
+        agentId: 'runner',
+        message: 'The link to the remote runner was aborted before it opened.',
+        cause: signal?.reason,
+      }),
+    );
+  };
+  if (signal?.aborted) {
+    onAbort();
+    return await aborted.promise;
+  }
+  signal?.addEventListener('abort', onAbort, {
+    once: true,
+  });
+  const dialled = dial(signal);
+  try {
+    return await Promise.race([
+      dialled,
+      aborted.promise,
+    ]);
+  } catch (error) {
+    void dialled.then((link) => link.close()).catch(() => undefined);
+    throw error;
+  } finally {
+    signal?.removeEventListener('abort', onAbort);
+  }
+}
 
 /**
  * The bridge URL a request path forwards to, or none. The URL is built from

@@ -43,6 +43,9 @@ type RunnerSubprocessAdapter = SubprocessAdapter & {
   open: SubprocessOpen;
 };
 
+/** How long a runner's command may take to end on its own once its input has ended. */
+const END_WAIT_MS = 2e3;
+
 //#endregion
 
 //#region Public API
@@ -62,7 +65,7 @@ export function createWebSocketSubprocessAdapter(
       `createWebSocketSubprocessAdapter needs a wss:// URL for ${url.host}; ws:// is allowed only to a loopback host.`,
     );
   }
-  return createRunnerSubprocessAdapter(async () => {
+  return createRunnerSubprocessAdapter(async (signal) => {
     const socket = new WebSocket(url, {
       headers: {
         Authorization: `Bearer ${options.token}`,
@@ -74,6 +77,11 @@ export function createWebSocketSubprocessAdapter(
           ca: options.ca,
         },
       },
+    });
+    // Only while it connects: an open link stops what it carries before it closes.
+    const giveUp = (): void => socket.terminate();
+    signal?.addEventListener('abort', giveUp, {
+      once: true,
     });
     await new Promise<void>((resolve, reject) => {
       const refused = (detail: string, cause?: unknown): void => {
@@ -89,7 +97,7 @@ export function createWebSocketSubprocessAdapter(
       socket.once('unexpected-response', (_req, res) => refused(`HTTP ${res.statusCode}`));
       // Kept for the socket's life: a second error must not go unhandled.
       socket.on('error', (cause) => refused(cause.message, cause));
-    });
+    }).finally(() => signal?.removeEventListener('abort', giveUp));
     return webSocketFrameLink(socket);
   });
 }
@@ -118,7 +126,6 @@ export function createCommandSubprocessAdapter(
           'pipe',
           'inherit',
         ],
-        signal,
       },
     );
     await new Promise<void>((resolve, reject) => {
@@ -133,6 +140,14 @@ export function createCommandSubprocessAdapter(
         ),
       );
     });
+    if (signal?.aborted) {
+      child.kill();
+      throw new AcpConnectError({
+        agentId: 'runner',
+        message: `The start of the runner with '${options.command}' was aborted.`,
+        cause: signal.reason,
+      });
+    }
     const { stdin, stdout } = child;
     if (!stdin || !stdout) {
       child.kill();
@@ -142,11 +157,24 @@ export function createCommandSubprocessAdapter(
       });
     }
     stdin.on('error', () => undefined);
+    const exited = new Promise<void>((resolve) => {
+      child.once('exit', () => resolve());
+    });
+    // Without it a failure after the start would go unhandled.
+    child.on('error', () => undefined);
     return lineFrameLink(
       // `node:stream`'s web streams are the global ones in all but name.
       frameworkCast<ReadableStream<Uint8Array>>(Readable.toWeb(stdout)),
       frameworkCast<WritableStream<Uint8Array>>(Writable.toWeb(stdin)),
       async () => {
+        // The end of its input ends a runner once it has read the last frames.
+        const waited = Promise.withResolvers<void>();
+        const timer = setTimeout(waited.resolve, END_WAIT_MS);
+        await Promise.race([
+          exited,
+          waited.promise,
+        ]);
+        clearTimeout(timer);
         child.kill();
       },
     );

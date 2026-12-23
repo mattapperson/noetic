@@ -119,7 +119,8 @@ export interface HostBindingOptions<TContext, I, O> {
  * permissions, steering, the async handler, the event sink — must be rebound
  * before each turn. Without this, a session shared by several steps answers
  * every later step with the FIRST step's policy and streams its output to the
- * first step's (already finalized) event bridge.
+ * first step's (already finalized) event bridge. Never while another turn's prompt is out:
+ * a shared session is bound by the turn that has its place (`takePlace`).
  */
 export function bindHostToStep<TContext, I, O>(
   host: AcpClientHost,
@@ -162,6 +163,7 @@ export function bindHostToStep<TContext, I, O>(
     layers: opts.layers,
     events: opts.events,
     fail: opts.failTurn,
+    shared: opts.step.session?.reuse !== undefined,
   });
 }
 

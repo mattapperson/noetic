@@ -216,6 +216,35 @@ describe('serveToolsOverHttp', () => {
   });
 });
 
+describe('a handed-over call no one settles', () => {
+  it('does not keep the process alive once the server is closed', async () => {
+    const script = `
+      const { serveToolsOverHttp } = await import(${JSON.stringify(import.meta.resolve('../src/mcp/node'))});
+      const asked = Promise.withResolvers();
+      const server = await serveToolsOverHttp(() => ({
+        serverName: 'noetic',
+        tools: [],
+        call: () => (asked.resolve(), new Promise(() => undefined)),
+      }));
+      void fetch(server.url, {
+        method: 'POST',
+        headers: { authorization: 'Bearer ' + server.token, 'x-noetic-redelivered': '1' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'act' } }),
+      }).then((res) => res.text()).catch(() => undefined);
+      await asked.promise;
+      await server.close();
+    `;
+    const child = Bun.spawn([
+      process.execPath,
+      '-e',
+      script,
+    ]);
+    const timer = setTimeout(() => child.kill('SIGKILL'), 5e3);
+    expect(await child.exited).toBe(0);
+    clearTimeout(timer);
+  }, 10e3);
+});
+
 describe('agentCallIdOf', () => {
   it('reads Claude and Codex call ids and ignores everything else', () => {
     expect(

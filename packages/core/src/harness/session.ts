@@ -167,6 +167,8 @@ interface SessionHost {
   wakeIfAnswered(threadId: string, executionId: string): Promise<void>;
   wake(opts: { threadId: string; options?: ExecuteOptions }): Promise<string[]>;
   now(): number;
+  /** Whether `close()` has begun. */
+  isClosing(): boolean;
 }
 
 //#endregion
@@ -359,6 +361,11 @@ async function openTurn({
     ) {
       return undefined;
     }
+    await keepCutTurn({
+      host,
+      record,
+      messages,
+    });
     const items = messages.flatMap((message) => inputToItems(message.input));
     const ctx = await buildTurnContext({
       host,
@@ -387,6 +394,38 @@ async function openTurn({
     if (!opened) {
       await releaseLease(host, session);
     }
+  }
+}
+
+/**
+ * A turn that `close()` cut off is for another host to go on with, so a message queued
+ * behind it does not abandon it as it would on a harness that stays: it is refused, and can
+ * be delivered again. An `interrupt` was sent to replace the turn, and still does.
+ */
+async function keepCutTurn({
+  host,
+  record,
+  messages,
+}: {
+  host: SessionHost;
+  record: ThreadRecord | undefined;
+  messages: readonly QueuedMessage[];
+}): Promise<void> {
+  if (!host.isClosing() || messages.some(({ deliveryMode }) => deliveryMode === 'interrupt')) {
+    return;
+  }
+  const turn = await record?.turn();
+  if (
+    turn &&
+    !isSameDelivery(
+      turn.messageIds,
+      messages.map((message) => message.id),
+    )
+  ) {
+    throw new NoeticErrorImpl({
+      kind: 'cancelled',
+      reason: 'The harness closed before the message had its turn.',
+    });
   }
 }
 

@@ -65,6 +65,7 @@ export * from './types/subprocess-adapter';
 export * from './types/tool';
 export * from './types/tool-activity';
 export * from './types/tool-context';
+export * from './util/acp-let-go';
 export * from './util/content-hash';
 export * from './util/framework-cast';
 export * from './util/harness-facade';

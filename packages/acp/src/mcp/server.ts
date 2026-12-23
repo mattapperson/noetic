@@ -6,9 +6,9 @@
  * does. Nothing here knows how a Noetic tool executes.
  */
 
-import type { CallToolResult, Tool } from '@modelcontextprotocol/server';
+import type { CallToolRequest, CallToolResult, Tool } from '@modelcontextprotocol/server';
 import { Server } from '@modelcontextprotocol/server';
-import type { AcpTool, AcpToolHost } from '@noetic-tools/types';
+import type { AcpTool, AcpToolCall, AcpToolHost } from '@noetic-tools/types';
 
 //#region Agent hints
 
@@ -84,6 +84,24 @@ function textResult(output: string, isError: boolean): CallToolResult {
 
 //#region Public API
 
+/** Run one `tools/call` on the tool host. */
+export async function runToolCall(
+  host: AcpToolHost | undefined,
+  params: CallToolRequest['params'],
+  call: Pick<AcpToolCall, 'signal' | 'redelivered'>,
+): Promise<CallToolResult> {
+  if (!host) {
+    return textResult(`Error: unknown tool '${params.name}'`, true);
+  }
+  const result = await host.call({
+    name: params.name,
+    args: params.arguments ?? {},
+    agentCallId: agentCallIdOf(params._meta),
+    ...call,
+  });
+  return textResult(result.output, result.isError);
+}
+
 /**
  * Build an MCP server over the tool host. `getHost` is read on every request,
  * so a host rebound between turns takes effect without reconnecting.
@@ -105,19 +123,11 @@ export function createToolServer(getHost: () => AcpToolHost | undefined): Server
     tools: (getHost()?.tools ?? []).map(toMcpTool),
   }));
 
-  server.setRequestHandler('tools/call', async (request, ctx) => {
-    const host = getHost();
-    if (!host) {
-      return textResult(`Error: unknown tool '${request.params.name}'`, true);
-    }
-    const result = await host.call({
-      name: request.params.name,
-      args: request.params.arguments ?? {},
-      agentCallId: agentCallIdOf(request.params._meta),
+  server.setRequestHandler('tools/call', (request, ctx) =>
+    runToolCall(getHost(), request.params, {
       signal: ctx.mcpReq.signal,
-    });
-    return textResult(result.output, result.isError);
-  });
+    }),
+  );
 
   return server;
 }

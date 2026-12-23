@@ -29,9 +29,14 @@ function say(conn: AgentSideConnection, sessionId: string, text: string): Promis
   });
 }
 
-/** Asks permission, and says "two" once allowed. */
-async function ask(conn: AgentSideConnection, sessionId: string): Promise<void> {
-  const answer = await conn.requestPermission({
+/** Ends what the prompt waits on, when its turn is cancelled. */
+let stop = (): void => undefined;
+
+/** Asks permission, and says "two" once allowed. False when the turn was cancelled first. */
+async function ask(conn: AgentSideConnection, sessionId: string): Promise<boolean> {
+  const cancelled = Promise.withResolvers<undefined>();
+  stop = () => cancelled.resolve(undefined);
+  const asking = conn.requestPermission({
     sessionId,
     toolCall: {
       toolCallId: 'call-1',
@@ -51,8 +56,16 @@ async function ask(conn: AgentSideConnection, sessionId: string): Promise<void> 
       },
     ],
   });
+  const answer = await Promise.race([
+    asking,
+    cancelled.promise,
+  ]);
+  if (!answer) {
+    return false;
+  }
   const allowed = answer.outcome.outcome === 'selected' && answer.outcome.optionId === 'allow';
   await say(conn, sessionId, allowed ? 'two' : 'denied');
+  return true;
 }
 
 /** Tests that must know what reached the agent list it here. */
@@ -69,8 +82,6 @@ function textOf(prompt: unknown): string {
   const blocks = Array.isArray(prompt) ? prompt : [];
   return blocks.map((block) => (block.type === 'text' ? block.text : '')).join('');
 }
-
-let onCancel: () => void = () => undefined;
 
 new AgentSideConnection(
   (conn) => ({
@@ -105,7 +116,10 @@ new AgentSideConnection(
     },
     async authenticate() {},
     async cancel() {
-      onCancel();
+      if (process.env.KEEPER_AGENT_PIDS) {
+        appendFileSync(`${process.env.KEEPER_AGENT_PIDS}.cancelled`, `${process.pid}\n`);
+      }
+      stop();
     },
     async setSessionMode() {
       return {};
@@ -131,14 +145,18 @@ new AgentSideConnection(
       await say(conn, params.sessionId, 'one ');
       if (text.includes('hold')) {
         await new Promise<void>((resolve) => {
-          onCancel = resolve;
+          stop = resolve;
         });
         return {
           stopReason: 'cancelled',
         };
       }
       if (text.includes('ask')) {
-        await ask(conn, params.sessionId);
+        if (!(await ask(conn, params.sessionId))) {
+          return {
+            stopReason: 'cancelled',
+          };
+        }
       }
       if (text.includes('slow')) {
         await new Promise((resolve) => setTimeout(resolve, 600));
@@ -149,8 +167,10 @@ new AgentSideConnection(
           steered = resolve;
         });
         await say(conn, params.sessionId, taken);
-        if (text.includes('confirm')) {
-          await ask(conn, params.sessionId);
+        if (text.includes('confirm') && !(await ask(conn, params.sessionId))) {
+          return {
+            stopReason: 'cancelled',
+          };
         }
       }
       return {

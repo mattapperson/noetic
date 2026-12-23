@@ -152,6 +152,7 @@ export async function promptAgent<TContext, I, O>(params: {
       promptId: prompt.promptId,
       collectRequired,
       recovery,
+      isReattached: resolution.reattached,
       beforeCollect,
       beforePrompt: () =>
         preparePrompt({

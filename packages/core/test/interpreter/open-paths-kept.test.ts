@@ -23,7 +23,7 @@ import { defineSource } from '../../src/connections/sources';
 import { AgentHarness } from '../../src/harness/agent-harness';
 import type { StepLedgerRetention } from '../../src/runtime/durable/step-ledger';
 import { createInMemoryStorage } from '../../src/runtime/in-memory-storage';
-import { assistantMessage, sleep } from '../_helpers';
+import { assistantMessage, newRun, sleep, toolCallingAgent } from '../_helpers';
 import type { Dependent, Named, Path } from './_path-fixtures';
 import { after, eventually, failing, gate, path } from './_path-fixtures';
 
@@ -876,6 +876,49 @@ describe('a path in which storage refuses what a step gave', () => {
     ]);
     const held = (await host(storage, paths).getStoredThread('t'))?.paths?.[0];
     expect(held?.error?.message).toContain("Step 'ask' of the path ran, but its result could not");
+  });
+
+  it("is held when it is an agent's tool call, and the rest of the graph goes on", async () => {
+    const storage = cappedStorage(128 * 1024);
+    let runs = 0;
+    const paths: Paths = [
+      step.acpAgent<ContextData, string, string>({
+        id: 'code',
+        agent: toolCallingAgent(
+          [
+            {
+              name: 'look',
+              args: {},
+              agentCallId: 'c1',
+            },
+          ],
+          newRun(),
+        ),
+        prompt: 'go',
+        tools: [
+          tool({
+            name: 'look',
+            description: 'Look.',
+            input: z.object({}),
+            output: z.string(),
+            execute: async () => {
+              runs += 1;
+              return 'x'.repeat(200 * 1024);
+            },
+          }),
+        ],
+      }),
+      failing('b', []),
+    ];
+    expect(
+      await visit(storage, paths, {
+        ...UNCAPPED,
+        start: true,
+      }),
+    ).toBe('code:held b:held');
+    const held = (await host(storage, paths).getStoredThread('t'))?.paths?.[0];
+    expect(held?.error?.message).toContain('could not');
+    expect(runs).toBe(1);
   });
 
   it('goes on when the second try gets past', async () => {

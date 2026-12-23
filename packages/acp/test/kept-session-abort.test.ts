@@ -485,7 +485,7 @@ describe('a session kept across turns', () => {
     expect(await answer(harness)).toBe('agent 1: wait');
   }, 15e3);
 
-  it('is not closed under a running turn when the turn that opened it gives up on its mode', async () => {
+  it('is replaced for the turn that waits for it when the one before gives up on its mode', async () => {
     const agents = new FakeAgents({
       takingMode: new Promise(() => undefined),
     });
@@ -496,12 +496,13 @@ describe('a session kept across turns', () => {
     await until(() => agents.started.length === 1);
     await Bun.sleep(50);
     await harness.execute('wait', THREAD);
-    await until(() => agents.started[0]?.prompts.length === 1);
+    await Bun.sleep(50);
+    expect(agents.started[0]?.prompts).toEqual([]);
     await harness.abort(OTHER);
-    expect(agents.started[0]?.closed).toBe(false);
-
     agents.go.resolve();
-    expect(await answer(harness)).toBe('agent 1: wait');
+    expect(await answer(harness)).toBe('agent 2: wait');
+    expect(agents.started[0]?.closed).toBe(true);
+    expect(agents.started[0]?.prompts).toEqual([]);
   }, 15e3);
 
   it('is not closed under the turn that opened it, still waiting on its mode, when another gives up', async () => {
@@ -581,7 +582,7 @@ describe('a session kept across turns', () => {
     expect(await answer(harness)).toBe('agent 1: one');
   }, 15e3);
 
-  it('is replaced for the turn that opened it, still waiting on its mode, when another ends it', async () => {
+  it('is replaced for the turn that opened it when it ends as that turn waits on its mode', async () => {
     const agents = new FakeAgents({
       takingMode: new Promise(() => undefined),
     });
@@ -592,9 +593,7 @@ describe('a session kept across turns', () => {
     const answered = answer(harness, 'other');
     await until(() => agents.started.length === 1);
     await Bun.sleep(50);
-    await harness.execute('deaf', THREAD);
-    await until(() => agents.started[0]?.prompts.length === 1);
-    await harness.abort(THREAD);
+    await agents.started[0]?.die();
     expect(await answered).toBe('agent 2: two');
   }, 15e3);
 
@@ -746,14 +745,11 @@ describe('a session kept across turns', () => {
     });
     await harness.execute('first', OTHER);
     await until(() => decisions === 1);
-    await harness.execute('deaf', THREAD);
-    await until(() => agents.started[0]?.prompts.length === 2);
+    await agents.started[0]?.die();
     deciding.resolve();
-    await Bun.sleep(50);
-    await harness.abort(THREAD);
 
     expect(await answer(harness, 'other')).toBe('agent 2: say more');
-    expect(agents.started[0]?.prompts).toHaveLength(2);
+    expect(agents.started[0]?.prompts).toHaveLength(1);
     expect(agents.started[1]?.prompts).toHaveLength(1);
     const prompt = agents.started[1]?.prompts[0] ?? '';
     expect(prompt).toContain('User: first');

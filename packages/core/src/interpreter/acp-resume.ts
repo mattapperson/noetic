@@ -123,6 +123,18 @@ export interface BridgedCallRecord {
   take(): ToolCallResult | undefined;
   /** Record what the call produced. Resolves whether the record was stored. */
   store(result: ToolCallResult): Promise<boolean>;
+  /** Record whether the tool's body is running, so a host this call is handed to knows. */
+  running?(running: boolean): Promise<void>;
+  /** An earlier host was given the call, and no record rules out that the tool ran there. */
+  readonly mayHaveRun?: boolean;
+}
+
+/** The record a call leaves before it runs: what it is, and how far it got. */
+interface CallIdentity {
+  /** Rewrite the record with whether the tool's body is running. */
+  running(running: boolean): Promise<void>;
+  /** What the record an earlier host left says. */
+  readonly wasRunning: boolean;
 }
 
 /** A bridged call as the agent made it, to place in the step's records. */
@@ -134,6 +146,8 @@ interface BridgedCallRequest {
   agentCallId?: string;
   args: unknown;
   attributed?: boolean;
+  /** The keeper took the call back from an earlier host and gave it to this one. */
+  redelivered?: boolean;
 }
 
 export type BridgeMode = 'fresh' | 'resume' | 'legacy' | 'collect' | 'attach';
@@ -409,34 +423,51 @@ export class BridgedCallRecords {
     }
     const impl = ctx instanceof ContextImpl ? ctx : undefined;
     const ledger = impl?.ledger;
-    // `durable: false` records nothing; unhashable arguments cannot be matched.
-    if (!ledger || tool?.durable === false || inputHash === undefined) {
+    // `durable: false` records nothing, and may run again.
+    if (tool?.durable === false) {
       return unrecordedCall(path);
     }
-    const prompt = this.prompt;
-    if (!prior) {
-      await this.bindInput({
-        ctx,
-        ledger,
-        step,
-        path,
-        anonymous,
-        stable,
-        inputHash,
-        stepId,
-        otherPrompts,
-      });
+    // Unhashable arguments cannot be matched to a record.
+    if (!ledger || inputHash === undefined) {
+      return {
+        ...unrecordedCall(path),
+        mayHaveRun: opts.redelivered,
+      };
     }
-    return recordedCall({
-      ctx: impl,
-      ledger,
-      path,
-      stepId,
-      inputHash,
-      prompt,
-      agentCallId,
-      hasEffect: tool?.durable === true,
-    });
+    const prompt = this.prompt;
+    const identity = prior
+      ? undefined
+      : await this.bindInput({
+          ctx,
+          ledger,
+          step,
+          path,
+          anonymous,
+          stable,
+          inputHash,
+          stepId,
+          otherPrompts,
+        });
+    const hasEffect = tool?.durable === true;
+    return {
+      ...recordedCall({
+        ctx: impl,
+        ledger,
+        path,
+        stepId,
+        inputHash,
+        prompt,
+        agentCallId,
+        hasEffect,
+      }),
+      // A `durable: true` tool's intent record says whether it was running.
+      ...(hasEffect
+        ? {}
+        : {
+            running: identity?.running,
+            mayHaveRun: opts.redelivered && identity?.wasRunning !== false,
+          }),
+    };
   }
 
   /** The call's path in the step's records: an earlier attempt's when it is the same call. */
@@ -520,16 +551,27 @@ export class BridgedCallRecords {
     inputHash: string;
     stepId: string;
     otherPrompts: boolean;
-  }): Promise<void> {
+  }): Promise<CallIdentity | undefined> {
     const storage = storageOf(ctx);
     if (!storage) {
-      return;
+      return undefined;
     }
     const guard = ctx instanceof ContextImpl ? ctx.namedWriterGuard() : undefined;
     const intent = (path: string) =>
       new StepIntent(storage, pendingEntryKey(runRootOf(ctx).id, `${path}/tool`), ledger, guard);
     const identity = intent(path);
     const saved = await identity.read();
+    const prompt = this.prompt;
+    const running = (running: boolean): Promise<void> =>
+      identity.write({
+        inputHash,
+        running,
+        ...(prompt === undefined
+          ? {}
+          : {
+              prompt,
+            }),
+      });
     if (otherPrompts && saved === null) {
       await this.checkEarlierIntent(storage, runRootOf(ctx).id, step, inputHash, stepId, stable);
     }
@@ -540,18 +582,18 @@ export class BridgedCallRecords {
       saved === null &&
       (this.mode === 'fresh' || !stable || (await intent(anonymous).read()) === null)
     ) {
-      await identity.write({
-        inputHash,
-        ...(this.prompt === undefined
-          ? {}
-          : {
-              prompt: this.prompt,
-            }),
-      });
-      return;
+      await running(false);
+      return {
+        running,
+        wasRunning: false,
+      };
     }
     if (stable && this.isSameCall(saved, inputHash)) {
-      return;
+      return {
+        running,
+        // A record from before this was kept cannot rule it out.
+        wasRunning: Reflect.get(Object(saved), 'running') !== false,
+      };
     }
     throw new NoeticErrorImpl({
       kind: 'acp_outcome_unknown',

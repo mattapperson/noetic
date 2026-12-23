@@ -17,6 +17,7 @@ import {
   isAcpCapabilityError,
   isAcpConnectError,
   isNoeticError,
+  letsGoOfAgent,
   NoeticConfigError,
   NoeticErrorImpl,
 } from '@noetic-tools/types';
@@ -24,6 +25,7 @@ import { ContextImpl } from '../runtime/context-impl';
 import { TURN_CUT_ABORT } from '../runtime/durable/parking';
 import { holdSteers } from '../runtime/steer-inbox';
 import { isRpcError, RpcFailure } from '../util/error-message';
+import { isHarnessClosing } from '../util/harness-internals';
 import { modelOf } from './acp-activity';
 import type { AcpEventBridge } from './acp-events';
 import { AcpSteers } from './acp-steers';
@@ -130,6 +132,29 @@ export function publishStepMeta(
   }
 }
 
+/** Whether the turn was stopped because another host has it. */
+function hasLostLease(ctx: Context<ContextData>): boolean {
+  return ctx.abortReason?.startsWith('lease_lost: ') === true;
+}
+
+/** What a turn that was cut short failed with: the lost lease, when that is why, else `cancelled`. */
+function cancellation(ctx: Context<ContextData>, fallback: string): NoeticErrorImpl {
+  if (ctx instanceof ContextImpl && hasLostLease(ctx)) {
+    try {
+      ctx.ledger?.assertHeld();
+    } catch (error) {
+      if (error instanceof NoeticErrorImpl) {
+        return error;
+      }
+      throw error;
+    }
+  }
+  return new NoeticErrorImpl({
+    kind: 'cancelled',
+    reason: ctx.abortReason ?? fallback,
+  });
+}
+
 /**
  * Turn a stop reason into the step's outcome. A refusal and a cancellation are
  * genuine failures with dedicated error kinds; a token or turn cap is a normal
@@ -141,10 +166,7 @@ export function assertTurnSucceeded(
   ctx: Context<ContextData>,
 ): void {
   if (result.stopReason === 'cancelled') {
-    throw new NoeticErrorImpl({
-      kind: 'cancelled',
-      reason: ctx.abortReason ?? 'the ACP agent reported a cancelled turn',
-    });
+    throw cancellation(ctx, 'the ACP agent reported a cancelled turn');
   }
   if (result.stopReason === 'refusal') {
     throw new NoeticErrorImpl({
@@ -179,20 +201,7 @@ export function stepFailure(
     });
   }
   if (baseCtx.aborted) {
-    if (baseCtx instanceof ContextImpl && baseCtx.abortReason?.startsWith('lease_lost: ')) {
-      try {
-        baseCtx.ledger?.assertHeld();
-      } catch (error) {
-        if (error instanceof NoeticErrorImpl) {
-          return error;
-        }
-        throw error;
-      }
-    }
-    return new NoeticErrorImpl({
-      kind: 'cancelled',
-      reason: baseCtx.abortReason ?? 'context aborted',
-    });
+    return cancellation(baseCtx, 'context aborted');
   }
   return new NoeticErrorImpl({
     kind: 'step_failed',
@@ -232,6 +241,9 @@ export interface TurnError {
 
 //#region Turn execution
 
+/** Why a shared session's prompt ends with its turn, whatever ended the turn. */
+const SHARED_TURN_STOPPED = 'the turn on the shared session ended';
+
 /**
  * Hold the turn's steers while `run` does an ACP step: from before the agent can
  * call a tool until its last call is over, so a model or an agent one of them runs
@@ -270,6 +282,30 @@ function beginTurn(
 }
 
 /**
+ * What stops the turn's prompt. An agent let go of works on for the next host, but
+ * none can take over a shared session (`session.reuse`): there the prompt is
+ * cancelled, as by any other abort.
+ */
+function promptSignal<TContext, I, O>(
+  step: StepAcpAgent<TContext, I, O>,
+  ctx: Context<ContextData>,
+): AbortSignal | undefined {
+  const signal = abortSignalOf(ctx);
+  if (!signal || step.session?.reuse === undefined) {
+    return signal;
+  }
+  const own = new AbortController();
+  const stop = (): void => own.abort(SHARED_TURN_STOPPED);
+  if (signal.aborted) {
+    stop();
+  }
+  signal.addEventListener('abort', stop, {
+    once: true,
+  });
+  return own.signal;
+}
+
+/**
  * One agent turn: prompt, wait for every bridged call the turn started, and
  * fold the bridge's records into the turn's items.
  */
@@ -282,6 +318,8 @@ export async function runTurn<TContext, I, O>(params: {
   collectId?: string;
   promptId?: string;
   recovery?: 'reattach' | 'unavailable';
+  /** Whether an earlier host started the agent. */
+  isReattached: boolean;
   collectRequired: boolean;
   layers: ContextLayer[] | undefined;
   /** Whether the messages sent into the turn are this step's to take. */
@@ -313,7 +351,7 @@ export async function runTurn<TContext, I, O>(params: {
   try {
     // Per-turn signal, so a session reused across turns is cancelled by the
     // context running the CURRENT turn rather than the one that opened it.
-    const signal = abortSignalOf(baseCtx);
+    const signal = promptSignal(step, baseCtx);
     if (params.collect) {
       await params.beforeCollect();
     }
@@ -366,31 +404,26 @@ export async function runTurn<TContext, I, O>(params: {
       session,
       cause: turnError.error ?? e,
       recovery: params.recovery,
+      isReattached: params.isReattached,
     });
-    if (
-      baseCtx.abortReason === TURN_CUT_ABORT ||
-      (isNoeticError(failure) && failure.noeticError.kind === 'acp_link_lost')
-    ) {
-      // Calls still waiting on the old host must not block a new attachment.
-      tools?.unbind();
+    if (isNoeticError(failure) && failure.noeticError.kind === 'acp_link_lost') {
       baseCtx.abort(TURN_CUT_ABORT);
-    } else {
-      await settle(tools);
-      tools?.takeFinished();
     }
+    await settle(tools, baseCtx, false);
+    tools?.takeFinished();
     bridge.abort(failure);
     throw failure;
   }
   // The agent answered: its turn is over, whatever its bridged calls still do.
   bridge.withdrawChildStops();
-  await settle(tools);
-  if (turnError.error !== undefined) {
+  const isSettled = await settle(tools, baseCtx, params.recovery !== 'reattach');
+  if (turnError.error !== undefined || !isSettled) {
     tools?.takeFinished();
     const failure = promptFailure({
       step,
       ctx: baseCtx,
       session,
-      cause: turnError.error,
+      cause: turnError.error ?? cancellation(baseCtx, 'the turn was let go of'),
     });
     bridge.abort(failure);
     throw failure;
@@ -414,6 +447,7 @@ interface TurnFailure {
   session: AcpSession;
   cause: unknown;
   recovery?: 'reattach' | 'unavailable';
+  isReattached?: boolean;
 }
 
 /** A failure before the prompt was handed to the session. */
@@ -423,12 +457,14 @@ function setupFailure({ step, cause, ctx }: TurnFailure): NoeticErrorImpl | Noet
 
 /**
  * A failure once it was. A prompt the session never sent can go to another one,
- * unless a later attempt can reattach to the agent and prompt it there.
+ * unless a later attempt can reattach to the agent and prompt it there. None can once
+ * the harness that started the agent is closing.
  */
 function sendFailure(failure: TurnFailure): NoeticErrorImpl | NoeticConfigError {
-  return isUnsent(failure.cause) && failure.recovery !== 'reattach'
-    ? setupFailure(failure)
-    : promptFailure(failure);
+  const canReattach =
+    failure.recovery === 'reattach' &&
+    (failure.isReattached || !isHarnessClosing(failure.ctx.harness));
+  return isUnsent(failure.cause) && !canReattach ? setupFailure(failure) : promptFailure(failure);
 }
 
 /** A failure after dispatch leaves the agent's effects in doubt. */
@@ -462,13 +498,42 @@ function promptFailure({
   });
 }
 
-/** Let every bridged call the turn started finish, then stop taking calls. */
-async function settle(tools: AcpToolRunner | undefined): Promise<void> {
-  if (!tools) {
-    return;
+/**
+ * Let every bridged call the turn started finish, then stop taking calls. A turn that leaves
+ * its agent to another host waits for none: they are the next host's to answer. With
+ * `isRecordable`, the agent answered and no other host can collect that, so a cut turn waits:
+ * its result can still be recorded here.
+ * Returns whether all of them finished.
+ */
+async function settle(
+  tools: AcpToolRunner | undefined,
+  ctx: Context<ContextData>,
+  isRecordable: boolean,
+): Promise<boolean> {
+  if (!tools || tools.isIdle) {
+    tools?.unbind();
+    return true;
   }
-  await tools.idle();
+  const letGo = Promise.withResolvers<false>();
+  const onAbort = (): void => {
+    if (hasLostLease(ctx) || (!isRecordable && letsGoOfAgent(ctx.abortReason))) {
+      letGo.resolve(false);
+    }
+  };
+  const signal = abortSignalOf(ctx);
+  signal?.addEventListener('abort', onAbort, {
+    once: true,
+  });
+  if (ctx.aborted) {
+    onAbort();
+  }
+  const isIdle = await Promise.race([
+    letGo.promise,
+    tools.idle().then(() => true),
+  ]);
+  signal?.removeEventListener('abort', onAbort);
   tools.unbind();
+  return isIdle;
 }
 
 export async function stepOutput<TContext, I, O>(

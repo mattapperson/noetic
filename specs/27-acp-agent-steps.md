@@ -405,6 +405,22 @@ host that lets go of an agent (`AcpAgentConnection.detach`) detaches its
 stream once and then closes the link, which stops only what the link still
 holds: never the agent it let go of.
 
+**Stopping and letting go.** `SubprocessOpenOptions.signal` is the step's
+abort signal. An abort stops everything the link started, waits up to five
+seconds for it to end, and closes the link; a link still opening starts
+nothing. Three aborts are not a wish to stop the agent, because its turn goes
+on elsewhere: a lost lease (`lease_lost: …`), a turn cut to be resumed
+(`turn_cut`) and a lost link (`acp_link_lost`). `letsGoOfAgent(signal.reason)`
+from `@noetic-tools/types` tells the two apart. On those a link leaves the
+agents that can be reattached to alone and stops everything else; the
+step then decides. Only an `attach` that still waits lets go of its agent and
+closes the link by itself, since the far end may never answer. The step detaches
+from an agent the next host can reattach to: the step's session is on record
+with a handle, and the session is not shared (`reuse`) or tracked (`activity`). Any other agent the step started is closed,
+whatever its `keepAlive`, since no host could find it again. On a shared
+session the turn's prompt is cancelled first, as by an abort, and an agent an
+earlier step started stays for the steps that still share it.
+
 `@noetic-tools/acp` exports no subprocess adapter. The adapters live in core
 and the platform packages; `@noetic-tools/acp` exports what they open links
 with (`openLocalLink`, `loopbackLink`) and the runner's server.
@@ -515,13 +531,27 @@ waiting on, and a turn result no host was there to take.
 detaches and, under `whenHostExits: 'keep'` (the default), lets the agent work
 on: its updates are kept, its permission, `fs/*` and `terminal/*` requests wait,
 and the bridge port holds the agent's tool calls until a host serves the bridge
-again (a call that was mid-way in the dead host fails with `502`). A kept agent
-with no host is stopped after `detachedTimeoutMs` only when one is set; by
-default (`0`) there is no limit, and it runs until a host reattaches and closes
-it, or it exits. Under `'stop'` the keeper stops the agent's whole tree as soon as the
+again. A call the dead host had not answered is held the same way: the agent's
+request stays open, and the next host is given it, marked as one an earlier
+host may already have acted on (`38-acp-tools` § Handing a call over). A host
+that serves the bridge while an earlier one still holds a request, its process
+stalled, takes that request over. A kept agent
+with no host is stopped once it is abandoned: ten minutes after its host went away
+when it was never prompted, else when it has sent nothing for a day, neither ACP nor a
+tool call. The first is an agent whose host died as it started it, most often on nobody's
+record; the second one whose turn failed for good and whose message was not delivered
+again, or that no record names (A dropped turn's agent is stopped, below). An agent waiting for a person is silent
+too, so a hold outlives its host by a day unless the limit is lifted. So a host
+that dies between storing the step's session record and sending its first prompt, and is
+not replaced within the ten minutes, leaves a turn that ends with `acp_outcome_unknown`:
+the record cannot tell that the prompt never went out. A `detachedTimeoutMs` replaces both with one
+limit from when the host went away, whatever the agent does, and `0` with none. Under `'stop'` the keeper stops the agent's whole tree as soon as the
 host's connection drops, whatever ended the host. Closing the connection
 (`close()`, a step's `keepAlive: 'step'` ending, `harness.close()`)
-always stops it. The agent exiting stops the keeper.
+always stops it, also one the keeper has only begun to start, and so does aborting the
+step; losing the turn's lease does
+not (§ The subprocess adapter, Stopping and letting go). A host that detaches
+overrides `'stop'`: that agent is kept. The agent exiting stops the keeper.
 
 **Reattaching.** A connection that can be reattached carries
 `AcpAgentConnection.reattach`: JSON naming the keeper (socket address and
@@ -545,10 +575,12 @@ record (§ Resuming a step). With adapter `activity`, the harness requests
 `acp_outcome_unknown` on link loss after dispatch instead of scheduling recovery.
 
 **A dropped turn's agent is stopped.** A thread's turn that ended unfinished keeps its
-agent for as long as the turn may resume. The host that drops the turn for good stops
+agent while the turn may resume, until it is abandoned (Agents outlive the host, above). The host that drops the turn for good stops
 the agent: different messages abandon it, an `interrupt` replaces it, a wake or a
 delivery ends it after an `abort()`, a decision settles it with `abandon` or `restart`
-(which starts new agents), or the thread is forgotten. An `abort()` of a turn no host
+(which starts new agents), or the thread is forgotten. A turn that finishes stops the
+agents still on its record too, such as that of a path that lost a race before the host
+had reached it. An `abort()` of a turn no host
 holds stops the agent at once. The host reaches it with the stored handle, through the
 stored subprocess adapter's `open` and `attach`, and closes that stream.
 
@@ -561,8 +593,11 @@ stored subprocess adapter's `open` and `attach`, and closes that stream.
   left to its own lifetime.
 - Only an agent with a stored handle can be found. One shared under `session.reuse`,
   one kept past a step that had already finished, and one the agent definition runs
-  through a transport of its own are not: `detachedTimeoutMs` bounds those.
-  `clearCheckpoint()` stops nothing.
+  through a transport of its own are not: their keeper stops them once abandoned.
+- The agent of a turn that failed, one cut as often as it may be included, is not stopped
+  at once: its message delivered again resumes the turn (`23a-step-level-resume`) and can
+  collect its answer. A turn with an invocation receipt ends for good, and its agent with it.
+- `clearCheckpoint()` stops nothing.
 
 **`killAgentsOnExit`** on the harness asks every agent it starts for
 `whenHostExits: 'stop'`: a kept agent stops when its host's connection drops,
@@ -625,7 +660,11 @@ channel, as JSON frames (`HostFrame` / `RunnerFrame`, whose schemas live in
 `createRunnerSubprocessAdapter`):
 
 - `keep` (first, from a host that keeps agents) says agents launched over this
-  channel run through a keeper, and what `whenHostExits` asks;
+  channel run through a keeper, and what `whenHostExits` asks; sent again with
+  `keep` by a host that lets go of its agent, whatever it asked first;
+- `kill` stops one process, and the runner answers with its `exit`. A host
+  that aborts or closes its link sends one for each process it still holds and
+  waits for the exits, at most five seconds, before it closes the channel;
 - `start` runs a process (the agent, or an MCP server beside it) and carries
   its stdin, stdout and exit — but no end of its stdin; a kept agent's `started` carries its reattach
   handle;
@@ -651,7 +690,8 @@ the bridge to it on the keeper's port, which forwards to the channel's port
 while a channel is open. When the channel drops — the host died, the network
 went, an ssh session ended — the runner lets the keeper go without stopping it,
 so the agent keeps working under the keeper's `whenHostExits`, and holds what
-it sends. A `--stdio` runner exits with its channel; the keeper, in its own
+it sends. An agent the channel's host never heard had started is stopped
+instead: no host could reattach to it. A `--stdio` runner exits with its channel; the keeper, in its own
 session, does not.
 
 A later host reconnects with the link's `attach(handle)`: over a new channel —
@@ -663,7 +703,8 @@ the new channel. From there it is the local reattach: `attachSession`, then
 keeper directory, and the keeper still demands its token. A runner that keeps
 no agents never answers `attach`; the host gives up after ten seconds with
 `AcpConnectError`. `--detached-timeout <ms>` (`AcpRunnerOptions.detachedTimeoutMs`)
-bounds how long a kept agent may run with no host; the default is no limit.
+bounds how long a kept agent may run with no host, as `detachedTimeoutMs` does on this
+machine; by default only an abandoned one is stopped.
 
 The runner listens on `127.0.0.1` by default; any other address needs
 `--tls-cert` and `--tls-key`. Its token comes from `NOETIC_ACP_RUNNER_TOKEN`
@@ -1194,6 +1235,24 @@ session: { reuse: 'bugfix', keepAlive: 'run' }
 session: { reuse: 'assistant', keepAlive: 'harness' }
 ```
 
+**A shared session has one turn at a time.** A step that joins a `session.reuse`
+session while another step has it waits for its place, first come first
+served. Only when it has the place is the session made its own: its handlers and tools
+are bound (Per-turn state, below), its `mode` and `model` are selected, and its prompt is
+stored as sent and sent. It keeps the place until it ends: through the tools the agent
+left running, and each prompt a layer's guidance adds, which is about the answer just
+given. So a permission request, a
+tool call or an update always reaches the turn whose prompt caused it, and a turn's mode
+never changes under it. The mode and model stay on the session: a step that names none
+runs in those the step before it left. A step run by a tool of the step that has the
+session would wait for itself, and fails with `ACP_REUSE_NESTED`. One started on another
+run (a layer hook or a tool calling `harness.execute()`) cannot be told apart from any
+other turn: it waits until one of the two is aborted. A turn aborted while it waits leaves at once, and the agent
+never hears of it. An agent that does not answer a mode or model selection holds up the
+turns behind it until that turn is aborted; they then get a new agent. Two shared
+sessions can wait on each other as any two locks can: a step that has one must not wait
+for the other while a step that has the other waits for it.
+
 **An abort ends a turn, not a kept session.** A connection kept with
 `'harness'` follows the turn that opens it only until it is open: an abort or
 an interrupt during the open stops the launch and leaves no process, and from
@@ -1205,9 +1264,17 @@ the agent has not answered the aborted turn's mode or model selection. A
 `'step'` or `'run'` connection still closes at once when the turn that opened
 it is aborted.
 
+**A path that lost a race may wind down after its turn.** The race returns once it has a
+winner, so the turn can end and hand its lease back before the loser's agent answers the
+cancel. A `'harness'` session stays with the harness all the same, for a later turn to
+reuse and for `close()` to stop. The host lets go of the agent only when it lost the lease,
+or another harness took it before the turn could hand it back: the agent may then be
+another host's. The agent of a step whose result is stored never is, as another host
+replays that step: it is closed or kept as `keepAlive` says.
+
 **No turn is given a session it cannot use.** A kept connection is replaced
 when its agent's stream ended, when the agent answered neither a cancelled
-prompt nor, with no other turn on the session, a cancelled mode or model
+prompt nor a cancelled mode or model
 selection within 5 seconds, or when its host let go of a prompt still running
 (a cut turn, a lost lease). The next turn that asks for the session closes what
 is left of the old connection and opens a new one, whose first prompt carries
@@ -1220,14 +1287,51 @@ connection ends has not reached the agent. A queued `prompt` rejects with an
 prompts there: its message, or the guidance it was on, with the conversation up
 to it. The stored session no longer counts the message as sent. A step opens at
 most two sessions this way and then fails with `step_failed`, which leaves the
-message free to be delivered again. `harness.close()` is the exception: a turn
-waiting on a session it closes is not moved to another one and fails with
-`step_failed`, which no step around it retries. A replacement still starting is
-stopped. `close()` waits 5 seconds at most for that, and one that comes up later
-is closed then. A step that can reattach to its agent does that instead
-(§ Resuming a step). A turn moved off a queued prompt emits a
+message free to be delivered again. A step that can reattach to its agent does
+that instead (§ Resuming a step). A turn moved off a queued prompt emits a
 `response.completed` with `stopReason: 'error'` for the unsent attempt before
 the real answer.
+
+**A closing harness stops the agents it starts, and starts none.** From the
+moment `harness.close()` begins (on a harness with a `cassette`, once its turns in
+flight have settled), whatever the `keepAlive`:
+
+- Every agent whose session is open is stopped, at work or not, started here or
+  reattached. All of them go at once and before anything else `close()` waits for, so
+  a turn it cuts off lets go of none of them.
+- An agent still starting is stopped. `close()` waits 5 seconds at most for that,
+  and one that comes up later is closed then.
+- No step is given a session, new or kept: not a queued message's, a later step's,
+  a child run's or a parallel path's, nor that of a turn waiting on a session
+  `close()` ends.
+- No prompt goes to an agent this harness started, also one that is up and whose
+  step still recalls context for it. The stored session no longer counts the
+  message as sent.
+- A message queued behind a turn on record that is not finished does not abandon
+  it. It is refused as `cancelled`, or kept behind a cut turn (`23-durable-execution`
+  § Cut turns), and can be delivered again. An `interrupt` still replaces the turn.
+
+Such a step fails with `step_failed`, whose cause is an `AcpConnectError` with
+`unsent` true, and no step around it retries it. The agent never had the prompt,
+so on durable storage the turn is like any other that lost a connection to
+`close()`: the message can be delivered again, and another host goes on after the
+steps that are on record. A step that was reattaching to the agent an earlier
+host left running, or was about to, lets go of it without stopping it. It ends
+with `acp_link_lost`, so another host can take the turn (§ Resuming a step). A
+parallel path that this ends while it still reattaches lets go of its agent too.
+
+**A turn that ends does not wait for the agent it reattaches to.** The signal the
+connection is opened with (`AcpConnectOptions.signal`, `SubprocessOpenOptions.signal`)
+aborts with the turn, and its reason says what becomes of the agent. When it only lets
+go of the agent (`letsGoOfAgent`: another path cut the turn, the harness closes, or the
+host lost its lease) the step lets go of the agent it is still reattaching to, and
+leaves it running for the next host. With any other reason, such as an
+abort, an interrupt or a race won by another path, the link stops the agent, and waits up
+to 5 seconds for it. Either way the link closes, also when the far end says nothing. The
+step waits 5 seconds at most for a connection that does not hear the signal. One that
+comes up all the same is let go of or closed by the same rule. A later abort does not
+change a cut: the agent stays with the turn's record, and is stopped when that turn is
+dropped.
 
 **A session is on one set of adapters.** A connection is one agent process,
 served by one filesystem and one shell, so the adapters a step resolves to —
@@ -1283,7 +1387,9 @@ to this dispatch can all leave `acp_outcome_unknown`. The step refuses to
 send another prompt. A transient failure to reach the keeper only retries the attachment.
 
 The tool bridge records completed calls in the step ledger and uses the
-agent's original call ID to match a redelivery. If a matching receipt lacks
+agent's original call ID to match a redelivery. A call that was unanswered when
+the host went away is handed to the replacement (`38-acp-tools` § Handing a
+call over), so the agent's turn never waits on a host that is gone. If a matching receipt lacks
 enough identity to tell a redelivery from a new call, the outcome is unknown
 (`38-acp-tools` § Replay). The keeper does not establish whether an agent's own tools, files,
 terminal commands or third-party services finished their writes. A host
@@ -1298,7 +1404,8 @@ the turn releases its entries when it ends.
 
 **Per-turn state follows the current step.** The client host carries the
 permission policy, the steering hook, the async handler, and the event sink, and
-the runtime rebinds it before every turn. A session shared by several steps
+the runtime binds it to a step when that step has its place on the session (§ Session
+reuse and lifetime), never while another turn's prompt is out. A session shared by several steps
 answers each step with *that step's* configuration and streams its output to
 *that step's* event bridge — not the ones belonging to whichever step happened
 to open the connection. The host is held by reference the whole way down; the

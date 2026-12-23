@@ -9,6 +9,7 @@ import assert from 'node:assert';
 import type { FrameLink, HostFrame, RunnerFrame } from '@noetic-tools/types';
 import {
   HostFrameSchema,
+  isAcpConnectError,
   isNoeticConfigError,
   RunnerFrameSchema,
   toBase64,
@@ -87,6 +88,65 @@ function scriptedRunner(
     closed: () => closed,
   };
 }
+
+/** A runner the test answers by hand; `log` holds the frames it got and `closed`, in order. */
+function manualRunner(): {
+  dial: () => Promise<FrameLink>;
+  reply: (frame: RunnerFrame) => void;
+  log: string[];
+} {
+  const log: string[] = [];
+  let deliver: (frame: unknown) => void = () => undefined;
+  const closeListeners: Array<() => void> = [];
+  return {
+    log,
+    reply: (frame) => deliver(RunnerFrameSchema.parse(frame)),
+    dial: async () => ({
+      send(frame) {
+        const sent = HostFrameSchema.parse(frame);
+        log.push(sent.t === 'keep' ? `keep:${sent.whenHostExits}` : `${sent.t} ${sent.id}`);
+      },
+      onFrame(listener) {
+        deliver = listener;
+      },
+      onClose(listener) {
+        closeListeners.push(() => listener());
+      },
+      async close() {
+        log.push('closed');
+        for (const listener of closeListeners) {
+          listener();
+        }
+      },
+    }),
+  };
+}
+
+const REATTACH = {
+  kind: 'test-keeper',
+};
+
+/** An open link to `runner` with one agent (`h2`) launched through it. */
+async function launched(runner: ReturnType<typeof manualRunner>, signal: AbortSignal) {
+  const link = await createRunnerSubprocessAdapter(runner.dial).open({
+    signal,
+    whenHostExits: 'stop',
+  });
+  const launching = link.launch({
+    command: 'agent',
+  });
+  runner.reply({
+    t: 'started',
+    id: 'h2',
+    reattach: REATTACH,
+  });
+  return {
+    link,
+    agent: await launching,
+  };
+}
+
+const tick = () => new Promise((resolve) => setTimeout(resolve, 5));
 
 const quiet = () => ({
   stdout: '',
@@ -195,6 +255,144 @@ describe('createRunnerSubprocessAdapter', () => {
   });
 });
 
+describe('a link to a remote runner, aborted or let go', () => {
+  it('stops the agent and hears it exit before it closes', async () => {
+    const runner = manualRunner();
+    const aborter = new AbortController();
+    await launched(runner, aborter.signal);
+    aborter.abort('interrupted');
+    await tick();
+    expect(runner.log).toEqual([
+      'keep:stop',
+      'start h2',
+      'kill h2',
+    ]);
+    runner.reply({
+      t: 'exit',
+      id: 'h2',
+      code: null,
+    });
+    await tick();
+    expect(runner.log.slice(3)).toEqual([
+      'closed',
+    ]);
+  });
+
+  it.each([
+    'interrupted',
+    // No later host could reach an agent this one never heard had started.
+    'lease_lost: another harness took the lease',
+  ])('stops an agent that was still starting once the runner knows it: %s', async (reason) => {
+    const runner = manualRunner();
+    const aborter = new AbortController();
+    const link = await createRunnerSubprocessAdapter(runner.dial).open({
+      signal: aborter.signal,
+    });
+    const launching = link
+      .launch({
+        command: 'agent',
+      })
+      .catch((e: unknown) => e);
+    aborter.abort(reason);
+    runner.reply({
+      t: 'started',
+      id: 'h2',
+    });
+    expect(isAcpConnectError(await launching)).toBe(true);
+    expect(runner.log).toEqual([
+      'keep:keep',
+      'start h2',
+      'kill h2',
+      'kill h2',
+    ]);
+    runner.reply({
+      t: 'exit',
+      id: 'h2',
+      code: null,
+    });
+    await tick();
+    expect(runner.log.at(-1)).toBe('closed');
+  });
+
+  it('leaves the agent alone when its host lets go, and stops what cannot outlive the link', async () => {
+    const runner = manualRunner();
+    const aborter = new AbortController();
+    const { link, agent } = await launched(runner, aborter.signal);
+    const serving = link.spawn({
+      command: 'mcp-server',
+    });
+    runner.reply({
+      t: 'started',
+      id: 'h3',
+    });
+    await serving;
+    aborter.abort('lease_lost: another harness took the lease');
+    await tick();
+    expect(runner.log.slice(2)).toEqual([
+      'start h3',
+      'kill h3',
+    ]);
+    runner.reply({
+      t: 'exit',
+      id: 'h3',
+      code: 0,
+    });
+    assert(agent.detach);
+    await agent.detach();
+    await link.close();
+    // Kept whatever the link's own policy says, and never killed.
+    expect(runner.log.slice(4)).toEqual([
+      'keep:keep',
+      'closed',
+    ]);
+  });
+
+  it('offers no detach for an agent nothing can reattach to', async () => {
+    const runner = manualRunner();
+    const link = await createRunnerSubprocessAdapter(runner.dial).open({});
+    const launching = link.launch({
+      command: 'agent',
+    });
+    runner.reply({
+      t: 'started',
+      id: 'h2',
+    });
+    expect((await launching).detach).toBeUndefined();
+  });
+
+  it('starts nothing over a link that opens after the abort', async () => {
+    const runner = manualRunner();
+    const dialling = Promise.withResolvers<FrameLink>();
+    const aborter = new AbortController();
+    const opening = createRunnerSubprocessAdapter(() => dialling.promise)
+      .open({
+        signal: aborter.signal,
+      })
+      .catch((e: unknown) => e);
+    aborter.abort('interrupted');
+    expect(isAcpConnectError(await opening)).toBe(true);
+    dialling.resolve(await runner.dial());
+    await tick();
+    expect(runner.log).toEqual([
+      'closed',
+    ]);
+  });
+
+  it('does not dial once aborted', async () => {
+    let dials = 0;
+    const failure = await createRunnerSubprocessAdapter(async () => {
+      dials += 1;
+      return await manualRunner().dial();
+    })
+      .open({
+        signal: AbortSignal.abort('interrupted'),
+      })
+      .catch((e: unknown) => e);
+    expect(isAcpConnectError(failure)).toBe(true);
+    expect(dials).toBe(0);
+  });
+});
+
 describe('bridgeTarget', () => {
   const bridges = new Map([
     [
@@ -223,5 +421,146 @@ describe('bridgeTarget', () => {
 
   it('forwards nothing for a path no bridge serves', () => {
     expect(bridgeTarget(bridges, '/other')).toBeUndefined();
+  });
+});
+
+describe('a turn that ends while it reattaches through a runner', () => {
+  /** A channel that takes every frame and says nothing, not even that it closed. */
+  function silentLink(): {
+    link: FrameLink;
+    closed(): number;
+  } {
+    let closed = 0;
+    return {
+      closed: () => closed,
+      link: {
+        send: () => undefined,
+        onFrame: () => undefined,
+        onClose: () => undefined,
+        close: async () => {
+          closed += 1;
+        },
+      },
+    };
+  }
+
+  const HANDLE = {
+    kind: 'kept',
+    address: 'agent',
+  };
+
+  it('drops the channel and fails the attach at once', async () => {
+    const { link, closed } = silentLink();
+    const turn = new AbortController();
+    const opened = await createRunnerSubprocessAdapter(async () => link).open({
+      signal: turn.signal,
+    });
+    const attached = opened.attach?.(HANDLE);
+    turn.abort('turn_cut');
+    await expect(attached).rejects.toMatchObject({
+      name: 'AcpConnectError',
+      gone: false,
+    });
+    expect(closed()).toBe(1);
+  });
+
+  it.each([
+    [
+      'lets go of the agent when the host lost its lease',
+      'lease_lost: another host took it',
+      [
+        'keep',
+        'attach',
+        'keep',
+      ],
+    ],
+    [
+      'has the agent stopped when the turn is aborted',
+      'aborted',
+      [
+        'keep',
+        'attach',
+        'kill',
+      ],
+    ],
+  ])(
+    '%s, also when the runner is silent',
+    async (_name, reason, sent) => {
+      const { link, closed } = silentLink();
+      const frames: string[] = [];
+      const turn = new AbortController();
+      const opened = await createRunnerSubprocessAdapter(async () => ({
+        ...link,
+        send: (frame) => {
+          frames.push(HostFrameSchema.parse(frame).t);
+        },
+      })).open({
+        signal: turn.signal,
+        whenHostExits: 'stop',
+      });
+      const attached = opened.attach?.(HANDLE);
+      turn.abort(reason);
+      await expect(attached).rejects.toMatchObject({
+        name: 'AcpConnectError',
+        gone: false,
+      });
+      expect(frames).toEqual(sent);
+      expect(closed()).toBe(1);
+    },
+    10e3,
+  );
+
+  it('leaves an agent it has reached, and the channel, to whoever holds the link', async () => {
+    const { link, closed } = silentLink();
+    const frames: string[] = [];
+    let answer: (frame: unknown) => void = () => undefined;
+    const turn = new AbortController();
+    const opened = await createRunnerSubprocessAdapter(async () => ({
+      ...link,
+      onFrame: (listener) => {
+        answer = listener;
+      },
+      send: (raw) => {
+        const frame = HostFrameSchema.parse(raw);
+        frames.push(frame.t);
+        if (frame.t === 'attach') {
+          answer({
+            t: 'started',
+            id: frame.id,
+          });
+        }
+      },
+    })).open({
+      signal: turn.signal,
+    });
+    const transport = await opened.attach?.(HANDLE);
+    assert(transport);
+    turn.abort('turn_cut');
+    expect(closed()).toBe(0);
+    expect(frames).not.toContain('kill');
+    // Its step was over: no host comes back for the agent.
+    const closing = transport.close();
+    expect(frames.at(-1)).toBe('kill');
+    await closing;
+    // The runner had its time to answer: closing the link does not wait for it again.
+    const started = Date.now();
+    await opened.close();
+    expect(Date.now() - started).toBeLessThan(1e3);
+    expect(frames.filter((frame) => frame === 'kill')).toHaveLength(1);
+  }, 15e3);
+
+  it('drops a channel that comes up after it ended', async () => {
+    const { link, closed } = silentLink();
+    const turn = new AbortController();
+    const opened = await createRunnerSubprocessAdapter(async () => {
+      turn.abort('turn_cut');
+      return link;
+    }).open({
+      signal: turn.signal,
+    });
+    await expect(opened.attach?.(HANDLE)).rejects.toMatchObject({
+      name: 'AcpConnectError',
+    });
+    expect(closed()).toBe(1);
   });
 });

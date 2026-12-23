@@ -419,6 +419,11 @@ export interface AcpToolCall {
   readonly agentCallId?: string;
   /** Set by a transport that can prove which prompt originated the call. */
   readonly promptId?: string;
+  /**
+   * An earlier host was already given this very request and went away before it
+   * answered: whether the tool ran there is for the host's records to say.
+   */
+  readonly redelivered?: boolean;
   /** Aborted when the agent cancels the call. */
   readonly signal: AbortSignal;
 }
@@ -784,6 +789,10 @@ export interface AcpResumeTurnOptions {
 export interface AcpConnectOptions {
   /** The runtime surface backing client-side ACP methods. */
   host: AcpClientHost;
+  /**
+   * Aborting it ends the connection. When its reason only lets go of the
+   * agent (`letsGoOfAgent`), one reached with {@link reattach} keeps running for another host.
+   */
   signal?: AbortSignal;
   /**
    * The MCP servers the step will attach. Agents that must declare servers at
@@ -922,7 +931,8 @@ export interface AcpSessionPolicy {
    * Share one live connection + session under this id, so later steps take
    * their turns against the same agent. Requires {@link keepAlive} `'run'` or
    * `'harness'` — a connection closed at the end of its step has nothing left
-   * to share.
+   * to share. The steps take the session one at a time, each until it ends, so a
+   * tool must not run a step on the session of the step that called it.
    */
   reuse?: string;
   /**

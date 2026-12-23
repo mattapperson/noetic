@@ -723,7 +723,8 @@ stays synchronous. `harness.getConnectionStatus(name?)` reports each
 connection's state, `harness.artifacts` is the artifact store, and
 `harness.restore(id, { rerun })` names connections a restored run may drive
 again although they were replaced. `harness.close()` shuts down everything
-the harness holds open — triggers, connections, pool leases and ACP sessions.
+the harness holds open — triggers, connections, pool leases and ACP sessions —
+and starts no ACP agent from then on.
 The registry, secret resolver and verifier are private to the harness. Connections are not adapters: the runtime never calls one,
 only the model, steps and workflows do. See `35-connections`.
 

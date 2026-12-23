@@ -41,8 +41,13 @@ export interface KeeperStartOptions {
   /** Run this in place of the keeper script beside this module. */
   entry?: KeeperEntry;
   whenHostExits: AcpWhenHostExits;
-  /** How long the agent may run with no host attached; 0 = no limit. */
-  detachedTimeoutMs: number;
+  /**
+   * How long the agent may run with no host attached; 0 = no limit. Left out, it is
+   * stopped once it is abandoned.
+   */
+  detachedTimeoutMs?: number;
+  /** @internal When it counts as abandoned. Shortened by tests. */
+  abandonedAfter?: KeeperConfig['abandonedAfter'];
 }
 
 interface Waiter {
@@ -74,6 +79,15 @@ export function keeperHandleOf(handle: AcpReattachHandle): KeeperHandle | undefi
 
 //#region Constants
 
+/**
+ * When an agent with no host is abandoned. One never prompted is most often on nobody's
+ * record, so a host that keeps dying as it starts one must not pile them up. One that
+ * was may still be collected, by a redelivered message or a host that comes back.
+ */
+const ABANDONED_AFTER = {
+  unpromptedMs: 6e5,
+  silentMs: 8.64e7,
+};
 /** How long a keeper may take to start listening. */
 const START_TIMEOUT_MS = 1e4;
 /** How long `stop` waits for the keeper to close its end. */
@@ -225,7 +239,8 @@ export class KeeperLink {
   private readonly early: Uint8Array[] = [];
   private readonly encoder = new TextEncoder();
   private closed = false;
-  private stopping?: Promise<void>;
+  /** Settles once this host has stopped the agent or let go of it, whichever it did first. */
+  private ending?: Promise<void>;
   /** Where the agent's stderr goes. Default: this process's stderr. */
   onStderr: (chunk: string) => void = (chunk) => {
     process.stderr.write(chunk);
@@ -335,10 +350,13 @@ export class KeeperLink {
     };
   }
 
-  /** Stop the agent's tree and the keeper. Shared by every caller. */
+  /**
+   * Stop the agent's tree and the keeper. Shared by every caller; an agent already let go
+   * of is not stopped.
+   */
   stop(): Promise<void> {
-    this.stopping ??= this.shutdown();
-    return this.stopping;
+    this.ending ??= this.shutdown();
+    return this.ending;
   }
 
   /** Let go of the keeper without stopping it, as a host that goes away does. */
@@ -350,7 +368,12 @@ export class KeeperLink {
    * Let go of an agent this host did not adopt: the keeper keeps it running
    * whatever exit policy this host's hello set, then the connection drops.
    */
-  async release(): Promise<void> {
+  release(): Promise<void> {
+    this.ending ??= this.letGo();
+    return this.ending;
+  }
+
+  private async letGo(): Promise<void> {
     if (this.closed) {
       return;
     }
@@ -490,6 +513,7 @@ export async function startKeeper(
     token: handle.token,
     log,
     detachedTimeoutMs: opts.detachedTimeoutMs,
+    abandonedAfter: opts.abandonedAfter ?? ABANDONED_AFTER,
   };
   // Its own process group and session: the host's Ctrl-C or crash does not
   // reach it, so it can keep the agent for the next host.
@@ -549,7 +573,14 @@ export function keeperIsGone(cause: unknown): boolean {
 export async function attachKeeper(
   agentId: string,
   handle: KeeperHandle,
-  whenHostExits: AcpWhenHostExits,
+  {
+    whenHostExits,
+    onConnected,
+  }: {
+    whenHostExits: AcpWhenHostExits;
+    /** Called with the link before the keeper has welcomed this host, which it may never do. */
+    onConnected?: (link: KeeperLink) => void;
+  },
 ): Promise<KeeperLink> {
   let socket: net.Socket;
   try {
@@ -565,7 +596,9 @@ export async function attachKeeper(
     });
   }
   const link = new KeeperLink(socket, handle, agentId);
-  const agent = await link.hello(whenHostExits);
+  const welcomed = link.hello(whenHostExits);
+  onConnected?.(link);
+  const agent = await welcomed;
   if (agent !== 'running') {
     await link.stop();
     throw new AcpConnectError({

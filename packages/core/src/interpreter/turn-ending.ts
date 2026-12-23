@@ -9,7 +9,7 @@ import type { Context, NoeticError, TurnCutReason } from '@noetic-tools/types';
 import { isAcpConnectError, isNoeticError, NoeticErrorImpl } from '@noetic-tools/types';
 import { TURN_CUT_ABORT } from '../runtime/durable/parking';
 import { RefusedEntry } from '../runtime/durable/step-ledger';
-import { harnessInternal } from '../util/harness-internals';
+import { isHarnessClosing } from '../util/harness-internals';
 import { rootOf } from '../util/root-context';
 import { isContextImpl } from './typeguards';
 
@@ -89,9 +89,7 @@ export function turnEndingIn(error: unknown): NoeticErrorImpl | undefined {
 
 /** The lost connection inside `error`, when `harness.close()` is what took it away. */
 function closeCutIn(error: unknown, ctx: Context): NoeticErrorImpl | undefined {
-  return harnessInternal<true>(ctx.harness, 'closing')
-    ? findError(error, lostConnection)
-    : undefined;
+  return isHarnessClosing(ctx.harness) ? findError(error, lostConnection) : undefined;
 }
 
 /**

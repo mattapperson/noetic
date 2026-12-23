@@ -63,7 +63,13 @@ function agentThat(fails?: 'initialize' | 'newSession'): acp.Agent {
 }
 
 /** Connect options over a counting link whose `fault` step throws, to an agent that fails `agentFails`. */
-function rig(opts: { fault?: Fault; agentFails?: 'initialize' | 'newSession'; tools?: boolean }): {
+function rig(opts: {
+  fault?: Fault;
+  agentFails?: 'initialize' | 'newSession';
+  tools?: boolean;
+  /** The far end never answers `reach`. */
+  isSilent?: boolean;
+}): {
   counts: Counts;
   connect: AcpConnectOptions;
 } {
@@ -93,7 +99,7 @@ function rig(opts: { fault?: Fault; agentFails?: 'initialize' | 'newSession'; to
       ...link,
       async reach(bridge) {
         refuse('reach');
-        return bridge;
+        return opts.isSilent ? await new Promise(() => undefined) : bridge;
       },
       async launch(command) {
         refuse('launch');
@@ -276,6 +282,34 @@ describe('a link opened to reattach', () => {
         reattach: HANDLE,
       }),
     );
+    expect(counts).toEqual({
+      opened: 1,
+      closed: 1,
+      detached: 1,
+    });
+  });
+
+  it.each([
+    'turn_cut',
+    'aborted',
+  ])('closes when the turn ends (%s) while a reattached agent leaves its bridge unanswered', async (reason) => {
+    const { counts, connect } = rig({
+      tools: true,
+      isSilent: true,
+    });
+    const turn = new AbortController();
+    const connecting = failureOf(
+      agent.connect({
+        ...connect,
+        reattach: HANDLE,
+        signal: turn.signal,
+      }),
+    );
+    await Bun.sleep(50);
+    turn.abort(reason);
+    expect(await connecting).toMatchObject({
+      name: 'AcpConnectError',
+    });
     expect(counts).toEqual({
       opened: 1,
       closed: 1,

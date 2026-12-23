@@ -72,6 +72,11 @@ export function canSwap(storage: StorageAdapter | undefined): storage is SwapSto
 /** How often `take` looks again at a lease it is waiting on. */
 const LEASE_POLL_MS = 100;
 
+/** Why a lease is no longer held once its turn handed it back. */
+const RELEASED = 'released';
+/** Why it is not when another harness has it. */
+const TAKEN = 'another harness took the lease';
+
 /** Resolves after `ms`, or as soon as `signal` aborts. */
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
@@ -287,6 +292,8 @@ export class TurnLease implements LedgerFence {
   private boundTo: string | undefined;
   /** The renewal in flight, if one is. */
   private renewing: Promise<void> | undefined;
+  /** The hand-back, once it began. */
+  private releasing: Promise<void> | undefined;
 
   private constructor(
     private readonly opts: TurnLeaseOptions,
@@ -423,6 +430,15 @@ export class TurnLease implements LedgerFence {
     return this.lostReason !== undefined;
   }
 
+  /**
+   * Whether the turn handed the lease back itself, with no other harness on the turn before
+   * that. False while it is held, and for one that was lost.
+   */
+  async wasReleased(): Promise<boolean> {
+    await this.releasing;
+    return this.lostReason === RELEASED;
+  }
+
   assert(): void {
     if (this.lostReason === undefined && this.record.heldUntil <= this.opts.now()) {
       this.markLost('the lease ran out before it was renewed');
@@ -485,7 +501,7 @@ export class TurnLease implements LedgerFence {
         this.record = own;
         return;
       }
-      this.markLost('another harness took the lease');
+      this.markLost(TAKEN);
       return;
     }
     this.record = next;
@@ -522,7 +538,7 @@ export class TurnLease implements LedgerFence {
     this.assert();
     const { record } = await readLease(this.opts.storage, this.threadId);
     if (!sameLease(record, this.record)) {
-      this.markLost('another harness took the lease');
+      this.markLost(TAKEN);
     } else if (record.heldUntil <= this.opts.now()) {
       this.markLost('the lease expired');
     }
@@ -536,11 +552,18 @@ export class TurnLease implements LedgerFence {
   }
 
   /** Hand the lease back so the next turn need not wait for it to run out. */
-  async release(): Promise<void> {
+  release(): Promise<void> {
+    this.releasing ??= this.handBack();
+    return this.releasing;
+  }
+
+  private async handBack(): Promise<void> {
     await this.stop();
     if (this.lostReason !== undefined) {
       return;
     }
+    // Before the swap: a late check must not take the turn's own hand-back for a loss.
+    this.lostReason = RELEASED;
     const key = leaseKey(this.threadId);
     const held = this.record;
     let current: StoredLease = {
@@ -559,16 +582,21 @@ export class TurnLease implements LedgerFence {
         ) {
           break;
         }
+        // A cancellation may have updated this lease while it was being released.
+        current = await readLease(this.opts.storage, this.threadId);
         if (!this.opts.storage.swapGuarded) {
           break;
         }
-        // A cancellation may have updated this lease while it was being released.
-        current = await readLease(this.opts.storage, this.threadId);
+      }
+      if (!sameLease(current.record, held)) {
+        this.lostReason = TAKEN;
       }
     } catch {
-      // The lease runs out on its own.
+      // The lease runs out on its own. Past that, another harness may have it already.
+      if (held.heldUntil <= this.opts.now()) {
+        this.lostReason = TAKEN;
+      }
     }
-    this.lostReason = 'released';
   }
 
   private markLost(reason: string): void {

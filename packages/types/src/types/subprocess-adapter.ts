@@ -434,7 +434,14 @@ export interface ToolBridgeAddress {
 
 /** @public What {@link SubprocessAdapter.open} is given. */
 export interface SubprocessOpenOptions {
-  /** Aborting this signal closes the link. */
+  /**
+   * Aborting this signal stops what the link started and closes the link. An
+   * abort that only lets go of the agent (`letsGoOfAgent(signal.reason)`)
+   * leaves the agents that can be reattached to running, and the link open:
+   * whoever holds the link then detaches from the agent or closes it. An
+   * `attach` that still waits lets go of its agent at once, fails, and closes
+   * the link.
+   */
   signal?: AbortSignal;
   /** See {@link AcpWhenHostExits}. */
   whenHostExits?: AcpWhenHostExits;

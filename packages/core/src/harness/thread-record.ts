@@ -20,6 +20,7 @@ import type {
 import { NoeticErrorImpl } from '@noetic-tools/types';
 import { ContextImpl } from '../runtime/context-impl';
 import { finishInvocation, isPeer, updateInvocation } from '../runtime/durable/invocations';
+import { TURN_CUT_ABORT } from '../runtime/durable/parking';
 import type { SessionRecord, SessionStore } from '../runtime/durable/session-store';
 import type { LedgerFence } from '../runtime/durable/step-ledger';
 import { uncancelledGuard } from '../runtime/durable/turn-lease';
@@ -38,10 +39,9 @@ export interface ThreadRecordHost {
   /** The flow version this harness runs, when it names one. */
   readonly version?: string;
   restore(executionId: string, opts: TurnRestoreOptions): Promise<Context | null>;
-  clearCheckpoint(executionId: string): Promise<void>;
   /**
-   * `clearCheckpoint` for a turn just dropped from the record, which also stops the
-   * agents it left running. `fence` is the lease it was dropped under, if any.
+   * Discard what a turn just taken off the record stored to resume from, and stop the
+   * agents it left running. `fence` is the lease it was taken off under, if any.
    */
   dropExecution(executionId: string, fence: LedgerFence | undefined): Promise<void>;
   parseItems(raw: unknown[]): Item[];
@@ -801,13 +801,9 @@ export class ThreadRecord {
     }
     // History and the receipt are already committed. A failed cleanup cannot
     // turn that answer into a cut. The execution is still listed for forget().
-    // A turn that ended unanswered was interrupted: its steps may have left agents
-    // running that it had not got back to.
-    const cleared =
-      answer === undefined
-        ? this.host.dropExecution(ctx.id, fence)
-        : this.host.clearCheckpoint(ctx.id);
-    await cleared.catch((error: unknown) => {
+    // An interrupted turn, or a path that lost a race, may have left agents running that
+    // it had not got back to: they are stopped.
+    await this.host.dropExecution(ctx.id, fence).catch((error: unknown) => {
       console.warn(`[noetic] could not clear the finished turn '${ctx.id}':`, error);
     });
   }
@@ -875,15 +871,17 @@ export class ThreadRecord {
     if (!turn?.invocationId || turn.executionId !== ctx.id) {
       return false;
     }
+    // A cut aborts the turn too, but nobody withdrew it.
+    const withdrawn = ctx.aborted && ctx.abortReason !== TURN_CUT_ABORT;
     await this.updateHeld(
       ctx,
       (record) =>
         record.turn?.executionId === ctx.id
           ? {
               ...withoutTurn(record),
-              ...finishInvocation(record, ctx.aborted ? 'withdrawn' : 'failed', {
+              ...finishInvocation(record, withdrawn ? 'withdrawn' : 'failed', {
                 ...usageOf(ctx),
-                ...(ctx.aborted
+                ...(withdrawn
                   ? {}
                   : {
                       failure,
@@ -893,7 +891,7 @@ export class ThreadRecord {
           : record,
       {
         mustWrite: true,
-        guard: this.fence?.writeGuard?.(ctx.id, ctx.aborted),
+        guard: this.fence?.writeGuard?.(ctx.id, withdrawn),
         skipRefusedGuard: true,
       },
     );

@@ -15,7 +15,9 @@ import type {
   DeliveryMode,
   SubprocessAdapter,
 } from '@noetic-tools/types';
+import { AcpConnectError } from '@noetic-tools/types';
 import { createInMemorySubprocessAdapter } from '../../src/adapters/in-memory-subprocess-adapter';
+import { inParallel } from '../../src/builders/control-flow-builders';
 import { runCode, step } from '../../src/builders/step-builders';
 import { AgentHarness } from '../../src/harness/agent-harness';
 import { leaseKey } from '../../src/runtime/durable/turn-lease';
@@ -39,6 +41,18 @@ interface Machine {
   readonly reattached: AcpReattachHandle[];
   /** What becomes of a host that connects to stop an agent. Default: it gets through. */
   answer?: () => Promise<void>;
+  /** What the hosts did with the connections they reattached. */
+  readonly ended: Array<'closed' | 'detached'>;
+  /** What the hosts did with the connections they opened afresh. */
+  readonly launched: Array<'closed' | 'detached'>;
+  /** Holds the agent's answer to a cancel until it resolves. */
+  cancelling?: Promise<void>;
+  /** Holds a host that reattaches until it resolves. */
+  reattaching?: Promise<void>;
+  /** Set while no host can reach the machine. */
+  unreachable?: boolean;
+  /** Set while a host's link only dials: it gives up when aborted, with nothing said to the agent. */
+  dialling?: boolean;
 }
 
 function adapterOn(machine: Machine): SubprocessAdapter {
@@ -77,6 +91,7 @@ function agentOn(machine: Machine, prompted?: () => void): AcpAgent {
         first = false;
         prompted?.();
         await new Promise((resolve) => signal?.addEventListener('abort', resolve));
+        await machine.cancelling;
         return {
           stopReason: 'cancelled',
           items: [],
@@ -110,10 +125,27 @@ function agentOn(machine: Machine, prompted?: () => void): AcpAgent {
   return {
     specificationVersion: 'acp-v1',
     agentId: 'left',
-    async connect({ reattach }) {
-      if (reattach) {
-        machine.reattached.push(reattach);
+    async connect({ reattach, signal }) {
+      if (reattach && machine.dialling) {
+        await new Promise((resolve) => signal?.addEventListener('abort', resolve));
+        throw new AcpConnectError({
+          agentId: 'left',
+          message: 'aborted before it opened',
+        });
       }
+      if (reattach) {
+        if (machine.unreachable) {
+          throw new AcpConnectError({
+            agentId: 'left',
+            message: 'cannot be reached',
+          });
+        }
+        machine.reattached.push(reattach);
+        await machine.reattaching;
+      }
+      const end = (how: 'closed' | 'detached') => async (): Promise<void> => {
+        (reattach ? machine.ended : machine.launched).push(how);
+      };
       return {
         agentCapabilities: {},
         authMethods: [],
@@ -124,8 +156,8 @@ function agentOn(machine: Machine, prompted?: () => void): AcpAgent {
         newSession: async () => session(false),
         loadSession: async () => session(false),
         attachSession: async () => session(true),
-        async close() {},
-        async detach() {},
+        close: end('closed'),
+        detach: end('detached'),
       };
     },
   };
@@ -138,8 +170,19 @@ function hostOn(
     prompted?: () => void;
     session?: AcpSessionPolicy;
     before?: (ctx: Context) => Promise<void>;
+    /** How often a turn may be cut before it fails. */
+    attempts?: number;
+    /** A path beside the agent's, in a race with it. */
+    rival?: () => Promise<string>;
   } = {},
 ): AgentHarness {
+  const { rival } = opts;
+  const code = step.acpAgent<ContextData, string, string>({
+    id: 'code',
+    agent: agentOn(machine, opts.prompted),
+    prompt: 'Work.',
+    session: opts.session,
+  });
   return new AgentHarness({
     name: 'left',
     params: {},
@@ -152,12 +195,19 @@ function hostOn(
           return input;
         },
       }),
-      step.acpAgent<ContextData, string, string>({
-        id: 'code',
-        agent: agentOn(machine, opts.prompted),
-        prompt: 'Work.',
-        session: opts.session,
-      }),
+      rival
+        ? inParallel<ContextData, string, string>({
+            id: 'race',
+            mode: 'race',
+            paths: [
+              code,
+              runCode<ContextData, string, string>({
+                id: 'rival',
+                execute: rival,
+              }),
+            ],
+          })
+        : code,
     ],
     environment: {
       subprocess: adapterOn(machine),
@@ -166,6 +216,9 @@ function hostOn(
         lease: {
           ttlMs: TTL,
           waitMs: TTL * 5,
+          cut: {
+            attempts: opts.attempts,
+          },
         },
       },
     },
@@ -176,6 +229,8 @@ function newMachine(answer?: () => Promise<void>): Machine {
   return {
     stopped: [],
     reattached: [],
+    ended: [],
+    launched: [],
     answer,
   };
 }
@@ -188,17 +243,8 @@ function send(harness: AgentHarness, text: string, deliveryMode?: DeliveryMode):
   });
 }
 
-/** The disk of a host that died while its agent worked on `go`. */
-async function crashedOnGo(swap = true): Promise<StorageAdapter> {
-  const storage = createInMemoryStorage({
-    swap,
-  });
-  const prompted = Promise.withResolvers<void>();
-  const dying = hostOn(storage, newMachine(), {
-    prompted: prompted.resolve,
-  });
-  await send(dying, 'go');
-  await prompted.promise;
+/** What is on `storage` now, for a host that starts after this one died. */
+async function copyOf(storage: StorageAdapter, swap = true): Promise<StorageAdapter> {
   const disk = createInMemoryStorage({
     swap,
   });
@@ -206,6 +252,21 @@ async function crashedOnGo(swap = true): Promise<StorageAdapter> {
     await disk.set(key, structuredClone(await storage.get(key)));
   }
   return disk;
+}
+
+/** The disk of a host that died while its agent worked on `go`. */
+async function crashedOnGo(swap = true, session?: AcpSessionPolicy): Promise<StorageAdapter> {
+  const storage = createInMemoryStorage({
+    swap,
+  });
+  const prompted = Promise.withResolvers<void>();
+  const dying = hostOn(storage, newMachine(), {
+    prompted: prompted.resolve,
+    session,
+  });
+  await send(dying, 'go');
+  await prompted.promise;
+  return await copyOf(storage, swap);
 }
 
 /** Mark the disk's turn stuck, as a host with another flow version leaves it. */
@@ -368,6 +429,159 @@ describe('the agent a crashed turn left running', () => {
     });
   });
 
+  it('is left alone when the turn fails for good, and collected when its message comes again', async () => {
+    const disk = await crashedOnGo();
+    const machine = newMachine();
+    machine.unreachable = true;
+    const failing = hostOn(disk, machine, {
+      attempts: 0,
+    });
+    await send(failing, 'go');
+    await expect(failing.getAgentResponse(scope)).rejects.toThrow();
+    await failing.close();
+    expect(machine.stopped).toEqual([]);
+
+    machine.unreachable = false;
+    const next = hostOn(disk, machine);
+    await send(next, 'go');
+    expect((await next.getAgentResponse(scope)).text).toBe('collected');
+    await next.close();
+    expect(machine.stopped).toEqual([]);
+  });
+
+  it('is left running for another host when the harness closes while it reattaches', async () => {
+    const disk = await crashedOnGo();
+    const machine = newMachine();
+    const attached = Promise.withResolvers<void>();
+    machine.reattaching = attached.promise;
+    const closing = hostOn(disk, machine);
+    await send(closing, 'go');
+    while (machine.reattached.length === 0) {
+      await sleep(5);
+    }
+    const closed = closing.close();
+    await sleep(20);
+    attached.resolve();
+    await closed;
+    expect(machine).toMatchObject({
+      stopped: [],
+      ended: [
+        'detached',
+      ],
+      reattached: [
+        HANDLE,
+      ],
+    });
+
+    const next = hostOn(disk, machine);
+    await send(next, 'go');
+    expect((await next.getAgentResponse(scope)).text).toBe('collected');
+    await next.close();
+  });
+
+  it.each([
+    true,
+    false,
+  ])('is left alone by a message queued behind its turn as the harness closes (storage with swap: %p)', async (swap) => {
+    const disk = await crashedOnGo(swap);
+    const machine = newMachine();
+    const attached = Promise.withResolvers<void>();
+    machine.reattaching = attached.promise;
+    const closing = hostOn(disk, machine);
+    await send(closing, 'go');
+    while (machine.reattached.length === 0) {
+      await sleep(5);
+    }
+    await send(closing, 'z');
+    const closed = closing.close();
+    await sleep(20);
+    attached.resolve();
+    await closed;
+    await sleep(100);
+    expect(machine.stopped).toEqual([]);
+
+    const next = hostOn(disk, machine);
+    await send(next, 'go');
+    // With `swap`, `z` was kept and is answered right after.
+    expect((await next.getAgentResponse(scope)).text).toBe(swap ? 'done' : 'collected');
+    expect(machine).toMatchObject({
+      stopped: [],
+      reattached: [
+        HANDLE,
+        HANDLE,
+      ],
+    });
+    await next.close();
+  });
+
+  it('is left alone, and its turn to another host, when the harness closes before it reattaches', async () => {
+    const disk = await crashedOnGo();
+    const machine = newMachine();
+    const reached = Promise.withResolvers<void>();
+    const go = Promise.withResolvers<void>();
+    let runs = 0;
+    const closing = hostOn(disk, machine, {
+      before: async () => {
+        runs += 1;
+        reached.resolve();
+        await go.promise;
+      },
+    });
+    await send(closing, 'go');
+    await reached.promise;
+    await closing.close();
+    go.resolve();
+    // Longer than a cut turn waits before it is due again: this host leaves it alone.
+    await sleep(1.5e3);
+    expect(runs).toBe(1);
+    expect(machine).toMatchObject({
+      stopped: [],
+      ended: [],
+      reattached: [],
+    });
+
+    const next = hostOn(disk, machine);
+    await send(next, 'go');
+    expect((await next.getAgentResponse(scope)).text).toBe('collected');
+    await next.close();
+  });
+
+  it('is still known to have the prompt after a host that cannot reach it closed', async () => {
+    // A shared session cannot be reattached to.
+    const session: AcpSessionPolicy = {
+      keepAlive: 'run',
+      reuse: 'k',
+    };
+    const disk = await crashedOnGo(true, session);
+    const reached = Promise.withResolvers<void>();
+    const go = Promise.withResolvers<void>();
+    const closing = hostOn(disk, newMachine(), {
+      session,
+      before: async () => {
+        reached.resolve();
+        await go.promise;
+      },
+    });
+    await send(closing, 'go');
+    const ended = closing.getAgentResponse(scope).catch(() => undefined);
+    await reached.promise;
+    await closing.close();
+    go.resolve();
+    await ended;
+
+    const next = hostOn(disk, newMachine(), {
+      session,
+    });
+    await send(next, 'go');
+    // Not prompted again: what the agent did with the prompt is unknown.
+    await expect(next.getAgentResponse(scope)).rejects.toMatchObject({
+      noeticError: {
+        kind: 'acp_outcome_unknown',
+      },
+    });
+    await next.close();
+  });
+
   it('is left alone when this harness holds its session itself', async () => {
     const machine = newMachine();
     const prompted = Promise.withResolvers<void>();
@@ -449,4 +663,201 @@ describe('the agent a crashed turn left running', () => {
       HANDLE,
     ]);
   });
+
+  it('is stopped by close() when it lost a race and answered after the turn was over', async () => {
+    const machine = newMachine();
+    const cancelled = Promise.withResolvers<void>();
+    machine.cancelling = cancelled.promise;
+    const prompted = Promise.withResolvers<void>();
+    const host = hostOn(
+      createInMemoryStorage({
+        swap: true,
+      }),
+      machine,
+      {
+        prompted: prompted.resolve,
+        session: {
+          keepAlive: 'harness',
+        },
+        rival: async () => {
+          await prompted.promise;
+          return 'won';
+        },
+      },
+    );
+    await send(host, 'go');
+    expect((await host.getAgentResponse(scope)).text).toBe('won');
+    await host.waitForIdle();
+    cancelled.resolve();
+    await sleep(50);
+    expect(machine.launched).toEqual([]);
+    await host.close();
+    expect(machine.launched).toEqual([
+      'closed',
+    ]);
+  });
+
+  it('is stopped when its path loses the race before the host has reached it', async () => {
+    const won = Promise.withResolvers<string>();
+    const storage = createInMemoryStorage({
+      swap: true,
+    });
+    const prompted = Promise.withResolvers<void>();
+    const dying = hostOn(storage, newMachine(), {
+      prompted: prompted.resolve,
+      rival: () => won.promise,
+    });
+    await send(dying, 'go');
+    await prompted.promise;
+    const machine = newMachine();
+    machine.dialling = true;
+    const host = hostOn(await copyOf(storage), machine, {
+      rival: async () => {
+        await sleep(50);
+        return 'won';
+      },
+    });
+    await send(host, 'go');
+    expect((await host.getAgentResponse(scope)).text).toBe('won');
+    await host.close();
+    expect(machine.stopped).toEqual([
+      HANDLE,
+    ]);
+  });
+
+  it('is stopped when another host takes the turn once its result is stored', async () => {
+    const storage = createInMemoryStorage({
+      swap: true,
+    });
+    const taken = Promise.withResolvers<void>();
+    const watched: StorageAdapter = Object.assign(Object.create(storage), {
+      swap: async (key: string, prev: unknown, next: unknown) => {
+        const swapped = await storage.swap?.(key, prev, next);
+        if (key.includes(':ledger:')) {
+          const lease = await storage.get<{
+            term: number;
+          }>(leaseKey(scope.threadId));
+          assert(lease);
+          await storage.set(leaseKey(scope.threadId), {
+            ...lease,
+            id: 'other',
+            term: lease.term + 1,
+            holder: 'other',
+            heldUntil: Date.now() + 6e4,
+          });
+          taken.resolve();
+        }
+        return swapped;
+      },
+    });
+    const machine = newMachine();
+    const host = hostOn(watched, machine);
+    await send(host, 'go');
+    await taken.promise;
+    await host.getAgentResponse(scope).catch(() => undefined);
+    // The other host replays the step, and never attaches to its agent.
+    expect(machine.launched).toEqual([
+      'closed',
+    ]);
+    await host.close();
+  });
+
+  /** Each way a turn can end while its step reattaches, and what becomes of the agent. */
+  const endings: Array<{
+    name: string;
+    end(host: AgentHarness, win: () => void): unknown;
+    agent: 'closed' | 'detached';
+    hasRival?: true;
+  }> = [
+    {
+      name: 'is aborted',
+      end: (host) => host.abort(scope),
+      agent: 'closed',
+    },
+    {
+      name: 'is interrupted',
+      end: (host) => send(host, 'z', 'interrupt'),
+      agent: 'closed',
+    },
+    {
+      name: 'loses a race',
+      end: (_host, win) => win(),
+      agent: 'closed',
+      hasRival: true,
+    },
+    {
+      name: 'is cut off by close()',
+      end: (host) => host.close(),
+      agent: 'detached',
+    },
+  ];
+
+  it.each(
+    endings.flatMap(({ name, agent, end, hasRival }) =>
+      [
+        true,
+        false,
+      ].map(
+        (isLate) =>
+          [
+            `${agent}, answering ${isLate ? 'too late' : 'in time'}, when the turn ${name}`,
+            {
+              agent,
+              end,
+              hasRival,
+              isLate,
+            },
+          ] as const,
+      ),
+    ),
+  )(
+    'is, while it is reattached, %s',
+    async (_name, { agent, end, hasRival, isLate }) => {
+      const machine = newMachine();
+      const attached = Promise.withResolvers<void>();
+      const rival = Promise.withResolvers<string>();
+      machine.reattaching = attached.promise;
+      const prompted = Promise.withResolvers<void>();
+      const storage = createInMemoryStorage({
+        swap: true,
+      });
+      // A path beside the agent's holds the turn, so only the race has one.
+      const withRival = hasRival
+        ? {
+            rival: () => rival.promise,
+          }
+        : {};
+      const dying = hostOn(storage, newMachine(), {
+        ...withRival,
+        prompted: prompted.resolve,
+      });
+      await send(dying, 'go');
+      await prompted.promise;
+      const disk = await copyOf(storage);
+
+      const host = hostOn(disk, machine, withRival);
+      await send(host, 'go');
+      while (machine.reattached.length === 0) {
+        await sleep(5);
+      }
+      const ended = host.getAgentResponse(scope).catch(() => undefined);
+      const ending = Promise.resolve(end(host, () => rival.resolve('won')));
+      if (!isLate) {
+        await sleep(20);
+        attached.resolve();
+      }
+      // An agent that stays silent holds nobody for much longer than it has to answer.
+      await Promise.all([
+        ending,
+        ended,
+      ]);
+      attached.resolve();
+      await sleep(50);
+      expect(machine.ended).toEqual([
+        agent,
+      ]);
+      await host.close();
+    },
+    15e3,
+  );
 });

@@ -191,6 +191,12 @@ export interface ExecuteToolCallParams {
    * presentation reports for it: the caller emits it as `tool_progress`.
    */
   onProgress?: (progress: ToolProgressReport) => void;
+  /**
+   * Awaited once every gate is past, just before the tool's body runs: a caller that
+   * records where a call got to does it here. Not told of a `durable: true` tool,
+   * whose intent record says the same.
+   */
+  onStart?: () => Promise<void>;
   /** @internal Model round index for cassette keying. */
   cassetteRound?: number;
   /** @internal Tool call ordinal within the round for cassette keying. */
@@ -314,6 +320,8 @@ export async function executeToolCall(params: ExecuteToolCallParams): Promise<To
     if (waiting) {
       return waiting;
     }
+  } else {
+    await params.onStart?.();
   }
   const executed = await runMatchedTool(params, {
     tool: matchedTool,

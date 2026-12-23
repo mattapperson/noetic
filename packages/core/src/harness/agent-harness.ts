@@ -143,10 +143,10 @@ import {
   createSession,
   harnessItemSchemas,
   isContextThread,
+  isHarnessClosing,
   isTurnOf,
   keepForLater,
   LEASE_WAIT_MARGIN_MS,
-  markClosing,
   OutputStore,
   queuedInvocation,
   readDecision,
@@ -410,7 +410,6 @@ export class AgentHarness<
         version: () => this.version,
         ownsTurn: (turn) => this.#flows.ownsTurn(turn),
         restore: (id, opts) => this.restore(id, opts),
-        clearCheckpoint: (id) => this.clearCheckpoint(id),
         dropExecution: (id, isOurs) => this.stored.drop(id, isOurs),
         parseItems: (raw) => this.itemSchemas.parseMany(raw),
         layerIds: () => this.layers.ids(),
@@ -627,13 +626,13 @@ export class AgentHarness<
 
   /**
    * Shuts down everything the harness holds open: stops triggers, releases
-   * every connection and pool lease, and closes every ACP session. Call it when
-   * the host is done with the harness; anything left open can keep the process
-   * alive. In cassette mode (`spec 39`), waits for in-flight turns to settle
-   * (ending the event stream of every thread nothing can still write to, so its
-   * readers finish and commit, and abandoning turns still held for a decision
-   * without committing them) and, in
-   * `strict: true` mode, rethrows `unconsumed_turns` or any unobserved/latched
+   * every connection and pool lease, and closes every ACP session, one still
+   * opening too. No ACP agent starts after it. Call it when the host is done with
+   * the harness; anything left open can keep the process alive. In cassette mode
+   * (`spec 39`), waits for in-flight turns to settle (ending the event stream
+   * of every thread nothing can still write to, so its readers finish and commit,
+   * and abandoning turns still held for a decision without committing them) and,
+   * in `strict: true` mode, rethrows `unconsumed_turns` or any unobserved/latched
    * strict replay error. Everything is closed even when one part throws; the
    * first failure is then rethrown. Idempotent.
    * @public
@@ -647,9 +646,8 @@ export class AgentHarness<
         sessions: this.#sessions,
       });
     }
-    markClosing(this);
-    this.storedSessions.parkWatchers?.stopAll();
     await closeHarness(this, [
+      async () => this.storedSessions.parkWatchers?.stopAll(),
       ...[
         ...this.outputs.values(),
       ].map((output) => () => output.flush()),
@@ -1259,6 +1257,7 @@ export class AgentHarness<
         wakeIfAnswered: (id, executionId) => this.wakeIfAnswered(id, executionId),
         wake: (opts) => this.wake(opts),
         now: () => this.now(),
+        isClosing: () => isHarnessClosing(this),
         cassette: this.cassetteManager,
       },
       threadId,

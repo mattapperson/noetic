@@ -17,7 +17,7 @@ import type {
   SubprocessOpenOptions,
   ToolBridgeAddress,
 } from '@noetic-tools/types';
-import { AcpConnectError, frameworkCast } from '@noetic-tools/types';
+import { AcpConnectError, frameworkCast, letsGoOfAgent } from '@noetic-tools/types';
 import type { KeeperEntry, KeeperLink } from './keeper/client';
 import { attachKeeper, keeperHandleOf, startKeeper } from './keeper/client';
 import { serverEnv } from './server-env';
@@ -85,8 +85,8 @@ export interface LocalLinkOptions {
   keeper?: boolean | KeeperEntry;
   /**
    * How long a kept agent may run with no host attached before its keeper
-   * stops it. Default `0`: no limit — it runs until a host reattaches and
-   * closes it, or it exits.
+   * stops it; `0` for no limit. By default only an abandoned agent is stopped: one that
+   * was prompted once it has sent nothing for a day, one that never was after ten minutes.
    */
   detachedTimeoutMs?: number;
   /**
@@ -175,7 +175,7 @@ export async function openLocalLink(
   const keeperOptions = {
     whenHostExits,
     entry: typeof options.keeper === 'object' ? options.keeper : undefined,
-    detachedTimeoutMs: options.detachedTimeoutMs ?? 0,
+    detachedTimeoutMs: options.detachedTimeoutMs,
   };
   const withStderr = (link: KeeperLink | undefined): KeeperLink | undefined => {
     if (link && options.onStderr) {
@@ -218,15 +218,22 @@ export async function openLocalLink(
       env: wrapped.env ?? env,
     };
   };
-  signal?.addEventListener(
-    'abort',
-    () => {
-      void keeper?.then((link) => link?.stop());
-    },
-    {
+  const onAbort = (end: () => void): void => {
+    if (signal?.aborted) {
+      end();
+      return;
+    }
+    signal?.addEventListener('abort', end, {
       once: true,
-    },
-  );
+    });
+  };
+  onAbort(() => {
+    // Let go of, a running agent is the next host's: the connection detaches from
+    // it, or closes it when no host can reach it again.
+    if (!letsGoOfAgent(signal?.reason)) {
+      void keeper?.then((link) => link?.stop()).catch(() => undefined);
+    }
+  });
   const start = async (
     command: SpawnCommand,
     env: Record<string, string | undefined>,
@@ -281,9 +288,26 @@ export async function openLocalLink(
           message: `ACP agent '${agentId}' cannot be reattached: its handle names no keeper.`,
         });
       }
-      const link = attachKeeper(agentId, named, whenHostExits);
+      let isWelcome = false;
+      const link = attachKeeper(agentId, named, {
+        whenHostExits,
+        onConnected: (connected) =>
+          onAbort(() => {
+            if (!letsGoOfAgent(signal?.reason)) {
+              void connected.stop();
+              return;
+            }
+            // Its keeper may never answer. Once it has, the connection decides, as above.
+            if (!isWelcome) {
+              void connected.release();
+            }
+          }),
+      });
       keeper = link.then(withStderr);
+      // Reported by the attach itself; nobody else may be waiting on it.
+      keeper.catch(() => undefined);
       const transport = (await link).transport();
+      isWelcome = true;
       started.add(transport);
       return transport;
     },

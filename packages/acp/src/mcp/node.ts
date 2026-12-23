@@ -14,7 +14,9 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { createServer } from 'node:http';
 import { NodeStreamableHTTPServerTransport } from '@modelcontextprotocol/node';
 import type { AcpToolHost } from '@noetic-tools/types';
-import { createToolServer } from './server';
+import { z } from 'zod';
+import { REDELIVERED_HEADER } from '../redelivery';
+import { createToolServer, runToolCall } from './server';
 
 //#region Types
 
@@ -70,6 +72,90 @@ function refusal(
     return 403;
   }
   return undefined;
+}
+
+//#endregion
+
+//#region Calls handed over from another host
+
+/** A `tools/call` as the agent sent it. Ids and names are checked; the rest is the tool's to check. */
+const ToolCallMessageSchema = z.object({
+  jsonrpc: z.literal('2.0'),
+  id: z.union([
+    z.string(),
+    z.number(),
+  ]),
+  method: z.literal('tools/call'),
+  params: z.object({
+    name: z.string(),
+    arguments: z.record(z.string(), z.unknown()).optional(),
+    _meta: z.record(z.string(), z.unknown()).optional(),
+  }),
+});
+
+type ToolCallMessage = z.infer<typeof ToolCallMessageSchema>;
+
+/** How often an unanswered call says it is still being worked on, as the MCP transport does. */
+const KEEPALIVE_MS = 15e3;
+
+/** JSON-RPC's code for a request that failed on the server's side. */
+const INTERNAL_ERROR = -32603;
+
+async function bodyOf(req: IncomingMessage): Promise<unknown> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of req) {
+    chunks.push(Buffer.from(chunk));
+  }
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Answer a call an earlier host was cut off from. The MCP session it was made in
+ * ended with that host, so it is answered here, on the stream the agent still
+ * reads: the call itself says all the session would.
+ */
+async function answerHandedOver(
+  host: AcpToolHost | undefined,
+  message: ToolCallMessage,
+  res: ServerResponse,
+): Promise<void> {
+  const gone = new AbortController();
+  res.writeHead(200, {
+    'content-type': 'text/event-stream',
+    'cache-control': 'no-cache',
+  });
+  res.write(': keepalive\n\n');
+  const alive = setInterval(() => res.write(': keepalive\n\n'), KEEPALIVE_MS);
+  // A host that lets go of the turn never settles the call: the closed response ends the wait.
+  res.on('close', () => {
+    clearInterval(alive);
+    gone.abort('the agent stopped waiting for the call');
+  });
+  const outcome = await runToolCall(host, message.params, {
+    signal: gone.signal,
+    redelivered: true,
+  }).then(
+    (result) => ({
+      result,
+    }),
+    // An answer all the same: ending with none would hand the call over again.
+    (error: unknown) => ({
+      error: {
+        code: INTERNAL_ERROR,
+        message: error instanceof Error ? error.message : String(error),
+      },
+    }),
+  );
+  const answer = {
+    jsonrpc: '2.0',
+    id: message.id,
+    ...outcome,
+  };
+  res.end(`event: message\ndata: ${JSON.stringify(answer)}\n\n`);
 }
 
 //#endregion
@@ -137,6 +223,15 @@ export async function serveToolsOverHttp(
    * a transport the request did not initialize is closed at once.
    */
   const route = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+    let body: unknown;
+    if (req.headers[REDELIVERED_HEADER] !== undefined) {
+      body = await bodyOf(req);
+      const call = ToolCallMessageSchema.safeParse(body);
+      if (call.success) {
+        await answerHandedOver(getHost(), call.data, res);
+        return;
+      }
+    }
     const sessionId = req.headers['mcp-session-id'];
     if (typeof sessionId === 'string') {
       const existing = sessions.get(sessionId);
@@ -144,7 +239,7 @@ export async function serveToolsOverHttp(
         res.writeHead(404).end();
         return;
       }
-      await existing.handleRequest(req, res);
+      await existing.handleRequest(req, res, body);
       return;
     }
     if (req.method !== 'POST') {
@@ -152,7 +247,7 @@ export async function serveToolsOverHttp(
       return;
     }
     const transport = await open();
-    await transport.handleRequest(req, res);
+    await transport.handleRequest(req, res, body);
     if (!transport.sessionId) {
       await transport.close();
     }
@@ -176,14 +271,17 @@ export async function serveToolsOverHttp(
     url: `http://127.0.0.1:${port}${path}`,
     token,
     async close() {
+      // Connections first: a call still running is cut off, which its agent's
+      // keeper can tell from an answer, not ended with none.
+      const closed = new Promise<void>((resolve) => {
+        http.close(() => resolve());
+        http.closeAllConnections();
+      });
       for (const transport of sessions.values()) {
         await transport.close().catch(() => undefined);
       }
       sessions.clear();
-      await new Promise<void>((resolve) => {
-        http.close(() => resolve());
-        http.closeAllConnections();
-      });
+      await closed;
     },
   };
 }

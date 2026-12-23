@@ -967,6 +967,7 @@ export {
   AcpPermissionDecision,
   isAcpCapabilityError,
   isAcpConnectError,
+  letsGoOfAgent,
 } from '@noetic-tools/types';
 
 //#endregion

@@ -19,21 +19,26 @@ import {
   frameworkCast,
   isAcpConnectError,
   isNoeticError,
+  letsGoOfAgent,
   NoeticConfigError,
   NoeticErrorImpl,
 } from '@noetic-tools/types';
+import { stepPathOf } from '../connections/durability';
 import { runtimeOf } from '../connections/model-tools';
 import type {
   AcpAdapterNames,
   AcpLiveSession,
+  AcpSessionOpening,
   AcpSessionStore,
 } from '../runtime/acp-session-store';
 import { acpSessionsOf } from '../runtime/acp-session-store';
 import { ContextImpl } from '../runtime/context-impl';
+import { TURN_CUT_ABORT } from '../runtime/durable/parking';
 import type { FollowingSignal } from '../util/abort-signals';
 import { ABORT_ANSWER_MS, answeredBeforeAbort, followAbort } from '../util/abort-signals';
-import { harnessInternal } from '../util/harness-internals';
+import { isHarnessClosing } from '../util/harness-internals';
 import type { SessionSettings } from './acp-request';
+import { wasCut } from './acp-resume';
 import type { AcpToolRunner } from './acp-tools';
 import { resolveLazy } from './action-tools';
 import { abortSignalOf } from './typeguards';
@@ -210,13 +215,18 @@ export interface SessionResolution {
    */
   reattached: boolean;
   loaded?: boolean;
+  /** Give up the step's place on a shared session, once however often it is called. */
+  leavePlace?: () => void;
 }
 
 //#endregion
 
 //#region Session acquisition
 
-/** The signal a session is opened with: the turn's, until the connection stops following it. */
+/**
+ * The signal a session is opened with: the turn's, until the connection stops following it.
+ * An abort stops the agent, or only lets go of it (`letsGoOfAgent`), so another host can take it.
+ */
 export function openingSignal(ctx: Context<ContextData>): FollowingSignal {
   return followAbort(abortSignalOf(ctx));
 }
@@ -233,10 +243,6 @@ export async function openSession<TContext, I, O>(opts: {
    * cancels a turn, and the connection is the harness's.
    */
   opening: FollowingSignal;
-  /** Per-turn host binding, reapplied when an existing session is reused. */
-  rebind(host: AcpClientHost): void;
-  /** Whether the step lost a session before this one. */
-  replaces: boolean;
   tools?: AcpToolRunner;
   /** The session an earlier attempt of this step opened, to reload when the agent can. */
   resumeId?: string;
@@ -381,10 +387,10 @@ export async function openSession<TContext, I, O>(opts: {
     }
   };
   const { live, fresh } = await store
-    .acquire(key, parts, open, {
+    .acquire(key, parts, {
       signal: abortSignalOf(opts.baseCtx),
-      stop: opts.opening.stop,
-      replaces: opts.replaces,
+      open,
+      ...closingEnd(opts),
     })
     .catch((error: unknown) => {
       throw unsentIfClosing(error, opts.baseCtx, opts.agent.agentId);
@@ -411,8 +417,6 @@ export async function openSession<TContext, I, O>(opts: {
       });
     }
     assertCapabilitiesCompatible(opts.step, live);
-    // Point the existing connection at THIS step before it takes a turn.
-    opts.rebind(live.host);
   }
 
   const resolution: SessionResolution = {
@@ -432,50 +436,96 @@ function whenHostExitsOf(ctx: Context<ContextData>): AcpWhenHostExits {
   return ctx.harness.config.killAgentsOnExit === true ? 'stop' : 'keep';
 }
 
+interface ReattachOptions {
+  reattach: AcpReattachHandle | undefined;
+  sessionId: string | undefined;
+  /** What the session was opened with, as stored; absent on an older record. */
+  fingerprint: string | undefined;
+  /** What this step would open it with. */
+  request: AcpNewSessionOptions;
+  stepId: string;
+}
+
+interface ReattachedSession {
+  connection: AcpAgentConnection;
+  session: AcpSession;
+}
+
 /**
  * The live session an earlier attempt of the step left in an agent that
  * outlived its host. If the agent is gone or has no such session, the caller
- * decides whether it is safe to open a new connection.
+ * decides whether it is safe to open a new connection. A turn that ends
+ * meanwhile does not wait for an agent that stays silent.
  */
 async function reattachTo(
   agent: AcpAgent,
   connectOptions: AcpConnectOptions,
-  opts: {
-    reattach: AcpReattachHandle | undefined;
-    sessionId: string | undefined;
-    /** What the session was opened with, as stored; absent on an older record. */
-    fingerprint: string | undefined;
-    /** What this step would open it with. */
-    request: AcpNewSessionOptions;
-    stepId: string;
-  },
-): Promise<
-  | {
-      connection: AcpAgentConnection;
-      session: AcpSession;
-    }
-  | undefined
-> {
+  opts: ReattachOptions,
+): Promise<ReattachedSession | undefined> {
   if (!opts.reattach || opts.sessionId === undefined) {
     return undefined;
   }
+  const { signal } = connectOptions;
+  const reattaching = attachTo(agent, connectOptions, {
+    ...opts,
+    reattach: opts.reattach,
+    sessionId: opts.sessionId,
+  });
+  const answered = await answeredBeforeAbort(reattaching, signal, ABORT_ANSWER_MS);
+  if (answered && !signal?.aborted) {
+    return answered.value;
+  }
+  const released = reattaching.then(
+    (late) => late && releaseLate(late.connection, signal?.reason),
+    () => undefined,
+  );
+  if (answered) {
+    await released;
+  }
+  throw new AcpConnectError({
+    agentId: agent.agentId,
+    message: `The turn ended while step '${opts.stepId}' reattached to its agent.`,
+  });
+}
+
+/** Release a connection that came up after its turn ended for `reason`. */
+async function releaseLate(connection: AcpAgentConnection, reason: unknown): Promise<void> {
+  if (letsGoOfAgent(reason)) {
+    await letGo(connection);
+    return;
+  }
+  await connection.close().catch(() => undefined);
+}
+
+async function attachTo(
+  agent: AcpAgent,
+  connectOptions: AcpConnectOptions,
+  {
+    reattach,
+    sessionId,
+    ...opened
+  }: ReattachOptions & {
+    reattach: AcpReattachHandle;
+    sessionId: string;
+  },
+): Promise<ReattachedSession | undefined> {
   // Only "the agent is gone" starts the step over; any other failure fails it.
   const connection = await agent
     .connect({
       ...connectOptions,
-      reattach: opts.reattach,
+      reattach,
     })
     .catch(goneOrThrow);
   if (!connection) {
     return undefined;
   }
   try {
-    const session = await connection.attachSession?.(opts.sessionId).catch(goneOrThrow);
+    const session = await connection.attachSession?.(sessionId).catch(goneOrThrow);
     if (!session?.resumeTurn) {
       await letGo(connection);
       return undefined;
     }
-    assertSameSettings(opts, connection);
+    assertSameSettings(opened, connection);
     return {
       connection,
       session,
@@ -486,6 +536,29 @@ async function reattachTo(
     await letGo(connection);
     throw error;
   }
+}
+
+/**
+ * What a closing harness does to a session that still opens. The agent an earlier host left
+ * running is only let go of.
+ */
+function closingEnd({
+  opening,
+  reattach,
+}: {
+  opening: FollowingSignal;
+  reattach?: AcpReattachHandle;
+}): Pick<AcpSessionOpening, 'stop' | 'discard'> {
+  if (reattach) {
+    return {
+      stop: () => opening.stop(TURN_CUT_ABORT),
+      discard: ({ connection }) => letGo(connection),
+    };
+  }
+  return {
+    stop: () => opening.stop(),
+    discard: ({ connection }) => connection.close(),
+  };
 }
 
 /** Release this host's side of a reattached connection, leaving the agent running. */
@@ -611,8 +684,57 @@ export async function detachSession(
  */
 export function leaveSession(resolution: SessionResolution): boolean {
   const { turns } = resolution.live;
+  resolution.leavePlace?.();
   turns.delete(resolution);
   return turns.size === 0;
+}
+
+/** Whether `ctx` runs a step that the step of `holder` started, as one of its tools can. */
+function isWithin(ctx: Context<ContextData>, holder: Context<ContextData>): boolean {
+  const path = stepPathOf(holder);
+  return (
+    path !== undefined &&
+    rootContextId(ctx) === rootContextId(holder) &&
+    stepPathOf(ctx)?.startsWith(`${path}/`) === true
+  );
+}
+
+/**
+ * Wait for the step's place on a shared session, which has one turn at a time: what the
+ * agent asks or says is for the turn whose place it is. The step has it until it leaves
+ * the session.
+ */
+export async function takePlace(
+  step: {
+    id: string;
+  },
+  resolution: SessionResolution,
+  ctx: Context<ContextData>,
+): Promise<void> {
+  const { live } = resolution;
+  if (live.holder && isWithin(ctx, live.holder)) {
+    leaveSession(resolution);
+    throw new NoeticConfigError({
+      code: 'ACP_REUSE_NESTED',
+      message: `step.acpAgent(${JSON.stringify(step.id)}) runs inside a step that has the same shared session, and each would wait for the other.`,
+      hint: 'Give the inner step its own session, or another `session.reuse` key.',
+    });
+  }
+  const place = Promise.withResolvers<void>();
+  const before = live.lastPlace ?? Promise.resolve();
+  live.lastPlace = before.then(() => place.promise);
+  resolution.leavePlace = () => {
+    if (live.holder === ctx) {
+      live.holder = undefined;
+    }
+    place.resolve();
+  };
+  if (await answeredBeforeAbort(before, abortSignalOf(ctx), 0)) {
+    live.holder = ctx;
+    return;
+  }
+  await discardIfFresh(resolution, ctx);
+  throw new Error('The step was aborted while another turn had the shared session.');
 }
 
 /** Close what this step opened after setup failed. Leave shared connections intact. */
@@ -630,8 +752,8 @@ export async function discardIfFresh(
 /**
  * Wait for the agent to take a setting. One that still has not answered some
  * time after the turn was aborted has its connection closed, whoever opened
- * it: a later turn would only wait on it too. While another turn is on the
- * session, the agent may only be busy: just this wait ends.
+ * it: a turn that waits for its place would only wait on it too, and gets a new
+ * agent instead.
  */
 async function selectOrGiveUp(
   resolution: SessionResolution,
@@ -642,10 +764,10 @@ async function selectOrGiveUp(
   if (answered) {
     return;
   }
-  if (leaveSession(resolution)) {
-    sessionStore(baseCtx).forget(resolution.key, resolution.live);
-    await resolution.live.connection.close().catch(() => undefined);
-  }
+  // Closed before the place is given up, so the next turn finds it closed.
+  sessionStore(baseCtx).forget(resolution.key, resolution.live);
+  await resolution.live.connection.close().catch(() => undefined);
+  leaveSession(resolution);
   throw new NoeticErrorImpl({
     kind: 'cancelled',
     reason: baseCtx.abortReason ?? 'context aborted',
@@ -689,11 +811,33 @@ function unsentIfEnded(error: unknown, live: AcpLiveSession): unknown {
   return live.connection.closed && isAcpConnectError(error) ? unsent(error, live.agentId) : error;
 }
 
+/**
+ * No prompt goes to an agent this harness started once it is closing: `close()` stops the
+ * agent, and what it did with the prompt would be unknown. The agent is stopped here, for a
+ * step that fails with a record would leave it to the next host.
+ */
+export async function assertMayPrompt(
+  { live, reattached }: SessionResolution,
+  ctx: Context<ContextData>,
+  stepId: string,
+): Promise<void> {
+  const isCancelled = ctx.aborted && !wasCut(ctx);
+  if (reattached || isCancelled || !isHarnessClosing(ctx.harness)) {
+    return;
+  }
+  await live.connection.close().catch(() => undefined);
+  // A Noetic error, so a path that a sibling cut fails with this and not as cancelled.
+  throw new NoeticErrorImpl({
+    kind: 'step_failed',
+    stepId,
+    cause: unsent(new Error('The harness closed before the prompt was sent.'), live.agentId),
+    retriesExhausted: false,
+  });
+}
+
 /** Closing the harness took the session away before it had a prompt. */
 function unsentIfClosing(error: unknown, ctx: Context<ContextData>, agentId: string): unknown {
-  return harnessInternal<true>(ctx.harness, 'closing') && !isNoeticError(error)
-    ? unsent(error, agentId)
-    : error;
+  return isHarnessClosing(ctx.harness) && !isNoeticError(error) ? unsent(error, agentId) : error;
 }
 
 function unsent(error: unknown, agentId: string): AcpConnectError {

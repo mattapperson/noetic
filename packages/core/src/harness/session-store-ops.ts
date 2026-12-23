@@ -63,8 +63,7 @@ interface SessionStoreHost {
   version(): string | undefined;
   ownsTurn(turn: StoredTurnRecord): boolean;
   restore(id: string, opts?: TurnRestoreOptions): Promise<Context | null>;
-  clearCheckpoint(id: string): Promise<void>;
-  /** `clearCheckpoint`, and stop the agents the turn left running once `isOurs`. */
+  /** Discard what the turn stored to resume from, and stop the agents it left running once `isOurs`. */
   dropExecution(id: string, isOurs: () => Promise<boolean>): Promise<void>;
   parseItems(raw: unknown[]): Item[];
   layerIds(): string[];
@@ -430,7 +429,6 @@ export class SessionStoreOps {
         store: this.store,
         version: this.#host.version(),
         restore: (executionId, opts) => this.#host.restore(executionId, opts),
-        clearCheckpoint: (executionId) => this.#host.clearCheckpoint(executionId),
         dropExecution: (executionId, fence) =>
           this.#host.dropExecution(executionId, () => this.isOurs(threadId, fence)),
         parseItems: (raw) => this.#host.parseItems(raw),

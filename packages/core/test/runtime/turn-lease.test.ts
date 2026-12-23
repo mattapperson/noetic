@@ -363,6 +363,71 @@ describe('TurnLease', () => {
     expect(second.term).toBe(2);
   });
 
+  it.each([
+    true,
+    false,
+  ])('knows whether its turn handed it back or lost it (guarded storage: %p)', async (guarded) => {
+    const inner = createInMemoryStorage(SWAP);
+    const storage = guarded
+      ? inner
+      : Object.assign(Object.create(inner), {
+          swapGuarded: undefined,
+        });
+    const clock: Clock = {
+      t: 0,
+    };
+    const reasons: string[] = [];
+    const first = await TurnLease.take(leaseOptions(storage, 'a', clock), 't');
+    first.keep((reason) => reasons.push(reason));
+    expect(await first.wasReleased()).toBe(false);
+    const releasing = first.release();
+    // Asked while the hand-back is under way, it is no loss either.
+    await expect(first.verify()).rejects.toThrow();
+    expect(await first.wasReleased()).toBe(true);
+    await releasing;
+    expect(reasons).toEqual([]);
+
+    // Another harness taking the thread afterwards changes nothing about that.
+    const second = await TurnLease.take(leaseOptions(storage, 'b', clock), 't');
+    expect(await first.wasReleased()).toBe(true);
+
+    // Taken before the hand-back, unnoticed until then.
+    clock.t = TTL;
+    await TurnLease.take(leaseOptions(storage, 'c', clock), 't');
+    await second.release();
+    expect(await second.wasReleased()).toBe(false);
+  });
+
+  it.each([
+    [
+      TTL - 1,
+      true,
+    ],
+    [
+      TTL,
+      false,
+    ],
+    [
+      TTL + 1,
+      false,
+    ],
+  ])('at %p ms, a hand-back that storage refuses counts as one: %p', async (at, released) => {
+    const inner = createInMemoryStorage(SWAP);
+    let isDown = false;
+    const storage: typeof inner = Object.assign(Object.create(inner), {
+      swap: (...args: Parameters<NonNullable<typeof inner.swap>>) =>
+        isDown ? Promise.reject(new Error('down')) : inner.swap?.(...args),
+    });
+    const clock: Clock = {
+      t: 0,
+    };
+    const lease = await TurnLease.take(leaseOptions(storage, 'a', clock), 't');
+    isDown = true;
+    clock.t = at;
+    await lease.release();
+    expect(await lease.wasReleased()).toBe(released);
+  });
+
   it('names the bound execution in the error it raises', async () => {
     const storage = createInMemoryStorage(SWAP);
     const clock: Clock = {

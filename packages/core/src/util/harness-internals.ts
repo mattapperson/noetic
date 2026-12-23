@@ -70,4 +70,9 @@ export function harnessInternal<T>(harness: unknown, key: HarnessInternalKey): T
   return frameworkCast<T>(value);
 }
 
+/** Whether `harness.close()` has begun to take connections and agents away. */
+export function isHarnessClosing(harness: unknown): boolean {
+  return harnessInternal<true>(harness, 'closing') === true;
+}
+
 //#endregion
