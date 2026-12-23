@@ -15,7 +15,7 @@ import type {
   WorkflowNode,
   WorkflowToolEntry,
 } from '@noetic-tools/types';
-import { isNoeticConfigError, isNoeticError, WorkflowDocumentSchema } from '@noetic-tools/types';
+import { isNoeticConfigError, WorkflowDocumentSchema } from '@noetic-tools/types';
 import { z } from 'zod';
 import { dynamicWorkflow, parseAndRunWorkflow } from '../../src/builders/dynamic-workflow';
 import { runCode } from '../../src/builders/step-builders';
@@ -23,7 +23,7 @@ import { checkToolConnections, stepTools } from '../../src/builders/workflow-too
 import { createInMemoryConnection } from '../../src/connections/in-memory-connection';
 import { AgentHarness } from '../../src/harness/agent-harness';
 import type { FakeOpenRouter } from '../_helpers';
-import { makeLLMResponse, startFakeOpenRouter } from '../_helpers';
+import { makeLLMResponse, rootCause, startFakeOpenRouter } from '../_helpers';
 
 //#region Fixtures
 
@@ -249,14 +249,6 @@ async function runInTurn(
     error,
     model,
   };
-}
-
-function rootCause(error: unknown): unknown {
-  let current = error;
-  while (isNoeticError(current) && current.noeticError.kind === 'step_failed') {
-    current = current.noeticError.cause;
-  }
-  return current;
 }
 
 function codeOf(error: unknown): string | undefined {

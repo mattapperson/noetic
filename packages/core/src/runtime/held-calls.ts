@@ -33,6 +33,7 @@ import { ContextImpl, rootIdOf } from './context-impl';
 import { isBeneath } from './durable/parking';
 import { hashStepInput } from './durable/step-ledger';
 import { turnStorage } from './durable/turn-storage';
+import { GraphRecords } from './graph-records';
 import { questionAnswerProblem } from './held-question';
 import { createInMemoryStorage } from './in-memory-storage';
 import { KeyedQueue } from './keyed-queue';
@@ -414,6 +415,8 @@ export class HeldCalls {
   private sweeper: ReturnType<typeof setInterval> | undefined;
   /** The paths of open graphs: a failed one is held like a call. */
   readonly paths: PathRecords;
+  /** The open graphs that take additions. */
+  readonly graphs: GraphRecords;
 
   /** The executions that run here under a turn's lease, which storage that fails cuts. */
   readonly leased = new Set<string>();
@@ -429,6 +432,7 @@ export class HeldCalls {
       ].find((id) => key.startsWith(`execution:${id}:`)),
     );
     this.paths = new PathRecords(storage);
+    this.graphs = new GraphRecords(storage, this.paths);
   }
 
   now(): number {
@@ -494,11 +498,12 @@ export class HeldCalls {
     return describePaths(await this.paths.list(executionId));
   }
 
-  /** Whether a decision landed since a run last took the execution up. */
+  /** Whether a decision, or a change to an open graph, landed since a run last took the execution up. */
   async hasAnswer(executionId: string): Promise<boolean> {
     return (
       (await this.list(executionId)).some(isNews) ||
-      (await this.paths.list(executionId)).some((record) => record.isNews === true)
+      (await this.paths.list(executionId)).some((record) => record.isNews === true) ||
+      (await this.graphs.hasNews(executionId))
     );
   }
 
@@ -509,19 +514,23 @@ export class HeldCalls {
    */
   async acknowledge(executionId: string): Promise<void> {
     await this.paths.acknowledge(executionId);
+    await this.graphs.acknowledgeAll(executionId);
     for (const answered of (await this.list(executionId)).filter(isNews)) {
       await this.take(executionId, answered);
     }
   }
 
   /**
-   * Drop the denials that calls under `path` were given: a person lets the path run
-   * again, so those calls are put to a person again too.
+   * Drop the denials that calls under `paths` were given: a person lets a path run again, so
+   * those calls are put to a person again too, or it was dropped.
    */
-  async forgetDenials(executionId: string, path: string): Promise<void> {
+  async forgetDenials(executionId: string, paths: ReadonlyArray<string>): Promise<void> {
     const prefix = heldPrefix(executionId);
-    for (const key of await this.storage.list(`${prefix}${path}/`)) {
+    for (const key of await this.storage.list(prefix)) {
       const callId = key.slice(prefix.length);
+      if (!paths.some((path) => callId.startsWith(`${path}/`))) {
+        continue;
+      }
       await this.exclusive(executionId, callId, async () => {
         if ((await this.read(key)).denied) {
           await this.storage.delete(key);
@@ -711,6 +720,7 @@ export class HeldCalls {
         this.settleWatch(key, 'cancelled');
       }
     }
+    await this.graphs.forget(executionId, () => true);
     await this.paths.clear(executionId);
     for (const prefix of [
       heldPrefix(executionId),

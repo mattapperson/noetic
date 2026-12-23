@@ -1075,6 +1075,7 @@ await harness.execute({ type: 'noetic:decision', callId: 'd', action: 'deny' }, 
 ```
 
   Give such a graph its own thread: a `next-turn` message waits until it ends.
+- To add tasks while it runs, write the graph in JSON with `"open": true` and send `{ type: 'noetic:paths', parallel, key, add }` through `execute()`. `drop` finished paths now and then, and `close` it to end it.
 - In JSON, put `"dependsOn": ["c"]` on the path's node and use `"merge": "results"`.
 
 ## Pattern: Concurrent Workers with Content-Keyed Replay

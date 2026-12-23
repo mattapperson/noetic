@@ -23,7 +23,7 @@ import type {
   Tool,
   WorkflowDocument,
 } from '@noetic-tools/types';
-import { frameworkCast, NoeticConfigError } from '@noetic-tools/types';
+import { frameworkCast, hasOpenGraph, NoeticConfigError } from '@noetic-tools/types';
 import type { ExpressionLimits } from '../expression/jsonata';
 import { realHarnessOf } from '../util/harness-internals';
 import { flowFrom } from './flow-source';
@@ -33,6 +33,7 @@ import { runCode } from './step-builders';
 import { everyDocumentItem } from './workflow-custom-items';
 import type { HydrationContext } from './workflow-hydrator';
 import { hydrateDocument } from './workflow-hydrator';
+import { openGraphsOf, setOpenGraphs } from './workflow-open-graphs';
 import { namedWorkflows, storedWorkflowSource, workflowSource } from './workflow-source';
 
 //#region Types
@@ -161,7 +162,7 @@ function workflowStep(opts: WorkflowOpts): StepRunCode<ContextData, string, stri
       }
     | undefined;
 
-  return runCode({
+  const step: StepRunCode<ContextData, string, string> = runCode({
     id: opts.id,
     execution: opts.execution,
     durable: opts.durable,
@@ -187,6 +188,15 @@ function workflowStep(opts: WorkflowOpts): StepRunCode<ContextData, string, stri
       return outputText(await executeStep(cached.step, input, ctx));
     },
   });
+  // The document hydrates when the step first runs, or to read its graphs before that.
+  let openGraphs: ReturnType<typeof openGraphsOf> | undefined;
+  setOpenGraphs(step, () => {
+    const doc = documentOf(opts);
+    openGraphs ??=
+      doc && hasOpenGraph(doc.root) ? openGraphsOf(hydrate(opts, runsNothing)) : new Map();
+    return openGraphs;
+  });
+  return step;
 }
 
 /**
@@ -210,11 +220,13 @@ function storedOpts(opts: WorkflowOpts, from: unknown): WorkflowOpts {
     ref: stored.ref ?? undefined,
     workflows: namedWorkflows(stored, opts.workflows),
   };
-  hydrate(rebuilt, async () => {
-    throw new Error('a workflow hydrated only to check it runs no step');
-  });
+  hydrate(rebuilt, runsNothing);
   return rebuilt;
 }
+
+const runsNothing: ExecuteStepFn = async () => {
+  throw new Error('a workflow hydrated only to check it runs no step');
+};
 
 function documentIn(opts: WorkflowOpts): WorkflowDocument | undefined {
   return frameworkCast<WorkflowDocument | undefined>(opts.document);
@@ -281,10 +293,12 @@ function hydrate(
   if (opts.isolation !== 'spawn') {
     return hydrated;
   }
-  return spawn({
+  const isolated = spawn({
     id: `${opts.id}-spawn`,
     child: hydrated,
   });
+  setOpenGraphs(isolated, () => openGraphsOf(hydrated));
+  return isolated;
 }
 
 //#endregion

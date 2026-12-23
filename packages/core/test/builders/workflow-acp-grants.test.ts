@@ -13,7 +13,7 @@ import type {
   WorkflowDocument,
   WorkflowNode,
 } from '@noetic-tools/types';
-import { isNoeticConfigError, isNoeticError } from '@noetic-tools/types';
+import { isNoeticConfigError } from '@noetic-tools/types';
 import { dynamicWorkflow, parseAndRunWorkflow } from '../../src/builders/dynamic-workflow';
 import { step } from '../../src/builders/step-builders';
 import {
@@ -23,7 +23,7 @@ import {
   checkAcpAgents,
 } from '../../src/builders/workflow-acp-grants';
 import { AgentHarness } from '../../src/harness/agent-harness';
-import { makeLLMResponse, makeMessage } from '../_helpers';
+import { makeLLMResponse, makeMessage, rootCause } from '../_helpers';
 
 //#region Helpers
 
@@ -174,14 +174,6 @@ function agents(record: AgentRecord): ReadonlyMap<string, AcpAgent> {
       record.agent,
     ],
   ]);
-}
-
-function rootCause(error: unknown): unknown {
-  let current = error;
-  while (isNoeticError(current) && current.noeticError.kind === 'step_failed') {
-    current = current.noeticError.cause;
-  }
-  return current;
 }
 
 async function expectConfig(promise: Promise<unknown>, code: string): Promise<string> {

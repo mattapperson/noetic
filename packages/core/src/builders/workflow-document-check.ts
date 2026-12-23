@@ -4,7 +4,7 @@
  */
 
 import type { Context, SecretResolver } from '@noetic-tools/types';
-import { isNoeticConfigError, NoeticConfigError } from '@noetic-tools/types';
+import { hasOpenGraph, isNoeticConfigError, NoeticConfigError } from '@noetic-tools/types';
 import { expressionErrors } from '../expression/check';
 import type { WorkflowDocument, WorkflowNode } from '../schemas/workflow';
 import {
@@ -110,6 +110,13 @@ export function tryParseWorkflow(
       ok: false,
       error:
         'The first extract node has no input. For the user’s message, set state to { "from": "turn" }.',
+    };
+  }
+
+  if (hasOpenGraph(result.data.root)) {
+    return {
+      ok: false,
+      error: "An 'open' inParallel is only for the document a thread runs. Leave 'open' out.",
     };
   }
 

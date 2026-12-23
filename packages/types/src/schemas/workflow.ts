@@ -697,6 +697,12 @@ export interface InParallelWorkflowNode extends WorkflowNodeBase {
   concurrency?: number;
   /** `settle` only. `hold`: a failed path waits for a person, and its dependents with it (spec 03 § Open Graphs). */
   onFailure?: 'hold';
+  /**
+   * With `onFailure: 'hold'` and `paths` only. The graph takes more paths while it runs
+   * (a `noetic:paths` item) and stays open until it is closed, also with no paths at all
+   * (spec 03 § Adding Paths).
+   */
+  open?: true;
 }
 
 export interface SpawnWorkflowNode extends WorkflowNodeBase {
@@ -1453,7 +1459,7 @@ const InParallelNodeSchema = z
       'all',
       'settle',
     ]),
-    paths: z.array(WorkflowNodeRef).min(1).optional(),
+    paths: z.array(WorkflowNodeRef).optional(),
     each: WorkflowNodeRef.optional(),
     over: z
       .union([
@@ -1464,6 +1470,7 @@ const InParallelNodeSchema = z
     merge: MergeStrategySchema.optional(),
     concurrency: z.number().int().positive().optional(),
     onFailure: z.literal('hold').optional(),
+    open: z.literal(true).optional(),
     fromParams: fromParams([
       'merge',
     ]),
@@ -1476,6 +1483,18 @@ const InParallelNodeSchema = z
   })
   .refine((node) => (node.paths === undefined) !== (node.each === undefined), {
     message: "inParallel node requires exactly one of 'paths' (static) or 'each' (dynamic).",
+  })
+  .refine((node) => node.open || node.paths?.length !== 0, {
+    message: "'paths' needs at least one node, unless the inParallel node is 'open'.",
+    path: [
+      'paths',
+    ],
+  })
+  .refine((node) => !node.open || (node.onFailure === 'hold' && node.paths !== undefined), {
+    message: "'open' only goes on an inParallel node with 'onFailure': 'hold' and 'paths'.",
+    path: [
+      'open',
+    ],
   });
 
 const SpawnNodeSchema = z.object({
@@ -2128,6 +2147,51 @@ export interface WorkflowDocument {
   root: WorkflowNode;
 }
 
+/**
+ * An `open` graph is named by its id from outside the turn, so that id must be there from the
+ * start and name one graph, and so must the ids of its paths.
+ */
+function openGraphProblem(root: WorkflowNode): string | undefined {
+  const seen = new Set<string>();
+  const visit = (node: WorkflowNode, isCopied: boolean): string | undefined => {
+    if (node.kind === 'inParallel' && node.open) {
+      const pathIds = new Set(node.paths?.map(({ id }) => id));
+      if (isCopied) {
+        return `inParallel '${node.id}' is 'open' in a subflow or an 'each' template, whose ids are made as it runs.`;
+      }
+      if (seen.has(node.id)) {
+        return `Two 'open' inParallel nodes have the id '${node.id}'.`;
+      }
+      if (pathIds.size !== node.paths?.length) {
+        return `Two paths of the 'open' inParallel '${node.id}' have the same id.`;
+      }
+      seen.add(node.id);
+    }
+    const copies =
+      isCopied ||
+      node.kind === 'subflow' ||
+      (node.kind === 'inParallel' && node.each !== undefined);
+    for (const child of childNodes(node)) {
+      const problem = visit(child, copies);
+      if (problem) {
+        return problem;
+      }
+    }
+    return undefined;
+  };
+  return visit(root, false);
+}
+
+/** @public Whether a node, or one within it, is an `open` graph. */
+export function hasOpenGraph(root: WorkflowNode): boolean {
+  for (const node of walkWorkflow(root)) {
+    if (node.kind === 'inParallel' && node.open) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /** @public Zod schema validating a complete `WorkflowDocument`. */
 export const WorkflowDocumentSchema: z.ZodType<WorkflowDocument> = z
   .object({
@@ -2142,6 +2206,18 @@ export const WorkflowDocumentSchema: z.ZodType<WorkflowDocument> = z
       'dependsOn',
     ],
     message: MISPLACED_DEPENDS_ON,
+  })
+  .superRefine((doc, issue) => {
+    const problem = openGraphProblem(doc.root);
+    if (problem) {
+      issue.addIssue({
+        code: 'custom',
+        path: [
+          'root',
+        ],
+        message: problem,
+      });
+    }
   })
   .meta({
     id: 'WorkflowDocument',

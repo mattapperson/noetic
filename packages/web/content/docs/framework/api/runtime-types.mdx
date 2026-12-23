@@ -18,7 +18,7 @@ declare interface HarnessApi<TParams extends Record<string, unknown> = Record<st
 
   callModel(request: CallModelRequest): Promise<LLMResponse>;
   decide(request: DecideRequest): Promise<DecideResponse>;
-  execute(input: ExecuteInput, options?: ExecuteOptions): Promise<void>;
+  execute(input: ExecuteArgument, options?: ExecuteOptions): Promise<void>;
   getAgentResponse(scope?: SessionScope): Promise<HarnessResponse>;
   getItemStream(scope?: SessionScope): AsyncIterable<StreamingItem>;
   getTextStream(scope?: SessionScope): AsyncIterable<string>;
@@ -131,7 +131,7 @@ declare interface RerenderRequest {
 | `rootCwdState` | Long-lived shared cwd state, seeded into every root context the harness creates so successive runs and the TUI observe each other's `cd`s. |
 | `callModel(request)` | Issue a single LLM call, bypassing the session/queue runner. Used by plugins that need one-shot generation. |
 | `decide(request)` | Answer a [`DecideRequest`](#deciderequest). Decision models answer natively; any other model answers through a structured-output call that estimates the probabilities. Used by `decide` steps and `aiCondition`. See [Model Paths](/docs/framework/steps/decide#model-paths). |
-| `execute(input, options?)` | Enqueue a message on the session identified by `options.threadId`. Resolves once the message is accepted into the queue — not when the model responds. |
+| `execute(input, options?)` | Enqueue a message on the session identified by `options.threadId`. Resolves once the message is accepted into the queue — not when the model responds. Also takes a [decision](/docs/framework/steps/invoke-tool#human-in-the-loop-approval), and a [change to an open graph's paths](/docs/framework/operators/in-parallel#adding-paths), which `AgentHarness` answers with a `PathsReceipt`. |
 | `getAgentResponse(scope?)` | Resolves with the accumulated response once the session drains. |
 | `getItemStream(scope?)` | Yields cumulative Item snapshots across every turn in the session. |
 | `getTextStream(scope?)` | Yields text deltas across every turn. |

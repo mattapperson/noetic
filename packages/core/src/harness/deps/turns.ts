@@ -10,6 +10,16 @@ export { stopNestedAgent } from '../../runtime/nested-agents';
 export type { OutputSnapshot } from '../../runtime/output-store';
 export { OutputStore } from '../../runtime/output-store';
 export { awaitApproval } from '../../runtime/tool-approval';
+export { setHarnessInternals } from '../../util/harness-internals';
+export type { ReadPathsItem } from '../graph-changes';
+export {
+  asPathsRefusal,
+  graphChangeOf,
+  openGraphsIn,
+  pathsRefused,
+  readPathsItem,
+  unreachableGraph,
+} from '../graph-changes';
 export {
   closeHarness,
   closeThreadAgents,
@@ -21,5 +31,5 @@ export { readDecision } from '../read-decision';
 export type { Session, TurnTools } from '../session';
 export { answerRecorded, createSession, isTurnOf, keepForLater, wakeKept } from '../session';
 export { LEASE_WAIT_MARGIN_MS, SessionStoreOps, storedTurnOf } from '../session-store-ops';
-export { StoredFlows } from '../stored-flows';
+export { isRebuildFailure, StoredFlows } from '../stored-flows';
 export type { StoredTurnRecord } from '../thread-record';

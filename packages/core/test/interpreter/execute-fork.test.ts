@@ -18,7 +18,7 @@ import { executeInParallel } from '../../src/interpreter/execute-control';
 import { ChannelStore } from '../../src/runtime/channel-store';
 import { ContextImpl } from '../../src/runtime/context-impl';
 import { until } from '../../src/until/predicates';
-import { makeMessage, makeMockHarness, simpleExecute } from '../_helpers';
+import { makeMessage, makeMockHarness, simpleExecute, sleep } from '../_helpers';
 
 const _StateSchema = z.record(z.string(), z.unknown());
 
@@ -951,10 +951,6 @@ describe('executeInParallel', () => {
   });
 
   describe('all mode fail-fast cancellation (real execute)', () => {
-    function sleep(ms: number): Promise<void> {
-      return new Promise((resolve) => setTimeout(resolve, ms));
-    }
-
     it("first failure aborts in-flight siblings: the sibling's second step never runs", async () => {
       let siblingSecondStepRan = 0;
       const slowSibling = loop<ContextData, number, number>({

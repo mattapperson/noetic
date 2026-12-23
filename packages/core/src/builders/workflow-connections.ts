@@ -9,7 +9,6 @@ import type {
   ConnectionAllowlist,
   ConnectionAllowlistEntry,
   ConnectionHandle,
-  ConnectionRequirement,
 } from '@noetic-tools/types';
 import { frameworkCast, NoeticConfigError, parseProfileRequirement } from '@noetic-tools/types';
 import type {
@@ -726,11 +725,6 @@ export function documentHandle(
     _requirement: manifestRequirement(entry, documentUse),
   };
   return handle;
-}
-
-/** The requirement a document handle carries, when it is one. */
-export function documentRequirementOf(handle: ConnectionHandle): ConnectionRequirement | undefined {
-  return frameworkCast<DocumentHandleFields>(handle)._requirement;
 }
 
 //#endregion

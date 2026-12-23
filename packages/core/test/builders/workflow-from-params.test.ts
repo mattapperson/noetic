@@ -12,7 +12,7 @@ import type {
   WorkflowDocument,
   WorkflowNode,
 } from '@noetic-tools/types';
-import { isNoeticConfigError, isNoeticError } from '@noetic-tools/types';
+import { isNoeticConfigError } from '@noetic-tools/types';
 import { z } from 'zod';
 import { createInMemorySubprocessAdapter } from '../../src/adapters/in-memory-subprocess-adapter';
 import { channel } from '../../src/builders/channel-builder';
@@ -25,7 +25,7 @@ import { createInMemoryStorage } from '../../src/runtime/in-memory-storage';
 import { lookupStep } from '../../src/runtime/step-registry';
 import { WorkflowDocumentSchema } from '../../src/schemas/workflow';
 import { setHarnessInternals } from '../../src/util/harness-internals';
-import { makeLLMResponse } from '../_helpers';
+import { makeLLMResponse, rootCause } from '../_helpers';
 import { FakeRegistry } from '../steps-connections/_helpers';
 
 //#region Helpers
@@ -111,14 +111,6 @@ async function caught(promise: Promise<unknown>): Promise<unknown> {
     () => expect.unreachable('expected a failure'),
     (error: unknown) => error,
   );
-}
-
-function rootCause(error: unknown): unknown {
-  let current = error;
-  while (isNoeticError(current) && current.noeticError.kind === 'step_failed') {
-    current = current.noeticError.cause;
-  }
-  return current;
 }
 
 const TEAM = {

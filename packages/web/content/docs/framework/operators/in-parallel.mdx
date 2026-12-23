@@ -270,6 +270,92 @@ const migration = runCode<ContextData, string, string>({
 
 The path is held, and its dependents are blocked by it. Whoever finishes the work sends `allow`, and the path checks again, or an `output`. When the work announces itself as an event, use a [`wait`](/docs/framework/connections#steps) with no `timeoutMs` in its place.
 
+## Adding Paths
+
+A graph in a [JSON workflow](/docs/framework/json-runtime#inparallel) can take more paths while it is open. Put `"open": true` beside `"onFailure": "hold"`. The graph may start with no paths, and it stays open until you close it:
+
+```ts
+import { AgentHarness, tool, workflow } from '@noetic-tools/core';
+import { z } from 'zod';
+
+const startWork = tool({
+  name: 'start_work',
+  description: 'Starts work on a task.',
+  input: z.object({ task: z.string() }),
+  output: z.string(),
+  execute: async ({ task }) => `started ${task}`,
+});
+
+const harness = new AgentHarness({
+  name: 'board',
+  params: {},
+  agentGraph: workflow({
+    id: 'board',
+    tools: [startWork],
+    document: {
+      version: 1,
+      root: {
+        kind: 'inParallel',
+        id: 'tasks',
+        mode: 'settle',
+        onFailure: 'hold',
+        open: true,
+        merge: 'results',
+        paths: [],
+      },
+    },
+  }),
+});
+
+const thread = { threadId: 'board-1' };
+await harness.execute('open the board', thread);
+
+// Later, from any process over the same storage:
+const { status } = await harness.execute(
+  {
+    type: 'noetic:paths',
+    parallel: 'tasks', // the id of the inParallel node
+    key: 'plan-1', // sent twice, it is added once
+    add: [
+      { kind: 'invokeTool', id: 'design', toolName: 'start_work', args: { task: 'design' } },
+      { kind: 'invokeTool', id: 'build', toolName: 'start_work', args: { task: 'build' }, dependsOn: ['design'] },
+    ],
+  },
+  thread,
+);
+// status: 'applied', or 'duplicate' when this key was added before
+
+// Once both have ended, as `getStoredThread` lists them:
+const paths = (await harness.getStoredThread('board-1'))?.paths ?? [];
+if (paths.every((path) => path.status === 'done')) {
+  await harness.execute({ type: 'noetic:paths', parallel: 'tasks', drop: ['design', 'build'] }, thread);
+}
+await harness.execute({ type: 'noetic:paths', parallel: 'tasks', close: true }, thread);
+```
+
+`execute()` resolves once the change is stored. It does not wait for the paths, the turn or the graph, and it works while the turn runs, parks, is parked, or was cut off. With storage and [parking](/docs/framework/durability#parked-turns) on, a graph that waits for more paths takes no process.
+
+- **All or nothing.** If one node of an item cannot be added, none is, and `execute()` throws [`paths_refused`](/docs/framework/errors) with a `code` and a `reason`.
+- **Path ids** become part of storage keys. File storage takes names of up to 255 bytes, so keep ids under about 100 plain characters there; a longer one is refused as `invalid`.
+- **What a node can use.** The tools, connections, agents, named workflows and params of the document, as if it had been written there. It cannot declare `customItems` or be an `open` graph itself. If a later release drops something a node needs, the path is held when it comes to run; one that has completed keeps its result. That is also so for a path of the document that added paths depend on and a later release no longer has.
+- **`dependsOn`** names paths of the graph or of the same item. One that has completed counts as satisfied, and its output is in `outputs`. You cannot change the `dependsOn` of a path that is there: add new paths instead.
+- **`key`.** The same key with the same nodes is a `duplicate` and changes nothing, also after a restart, from another process and after the paths were dropped, until the graph is over. (A graph that a loop runs again starts with no paths added and no keys used.) With other nodes it is refused as `key_reused`. If you do not know whether an addition landed, send it again.
+- **Closing.** After `close` the graph takes no more paths. It ends, and `merge` runs, once every path has ended. A held path still waits for its decision.
+- **Dropping.** In a graph that is open for weeks, `drop` the paths that have ended, to keep what is stored small. A path can go once every path that depends on it goes with it or is gone. Its record and output are deleted and it is not in `merge`'s results, but its id and key stay used. A later path that depends on a completed one still starts, without its output. The output of a dropped path is deleted when the turn next runs.
+- **Right after the start.** Until the turn has reached the graph, a change is refused as `not_open`: try again. When the graph has nothing to run, `await harness.getAgentResponse(thread)` resolves as it parks, and the graph is then ready.
+- **In a list,** items are taken in order, with decisions and messages. Only an item passed on its own is answered with a receipt.
+
+| `code` | Why the change was refused |
+| --- | --- |
+| `not_open` | The thread has no turn, its turn is not at the graph (yet, or any more), or the node is not `open` |
+| `closed` | The graph was closed |
+| `key_reused` | The key was used for other nodes |
+| `id_used` | The graph has, or had, a path with that id |
+| `in_use` | A path to drop has not ended, or another path depends on it |
+| `invalid` | The item or a node is not valid, a node uses something the document does not have, or its dependencies cannot run |
+
+A graph can be `open` in the document that a thread runs (the `agentGraph`), but not in a subflow, in an `each` template or in a [planned](/docs/framework/json-runtime) workflow, and not on a harness with a [`cassette`](/docs/framework/durability). One addition has to fit in one value of your storage. A stuck turn that you `restart` loses what was added.
+
 ## SettleResult Type
 
 | Property | Type | Description |

@@ -27,12 +27,19 @@ export interface PathSlot {
   take(): Promise<void>;
 }
 
-/** Decides how a path that has not started ends. `false` when it has started, or has ended. */
-export type SettlePath<T> = (index: number, outcome: PathOutcome<T>) => boolean;
+/** What a graph that stays open tells its schedule. */
+export interface ScheduleControl<T> {
+  /** Decides how a path that has not started ends. `false` when it has started, or has ended. */
+  settle(index: number, outcome: PathOutcome<T>): boolean;
+  /** Takes up the paths from `first` on, which the schedule was given since. */
+  add(first: number): void;
+  /** Looks again whether anything is left to do, once `open.isGrowing` may answer otherwise. */
+  look(): void;
+}
 
 export interface PathSchedule<T> {
   /** The paths to run, by index. One that has an outcome already does not. */
-  readonly indices: ReadonlyArray<number>;
+  readonly indices: number[];
   readonly concurrency: number;
   /** Per path, the indices of the paths it depends on. */
   readonly dependsOn: ReadonlyArray<ReadonlyArray<number> | undefined> | undefined;
@@ -51,7 +58,9 @@ export interface PathSchedule<T> {
    * none, the graph ends.
    */
   readonly open?: {
-    attach(settle: SettlePath<T>): void;
+    attach(control: ScheduleControl<T>): void;
+    /** Whether paths may still be added: the graph does not end meanwhile. */
+    isGrowing(): boolean;
     close(waiting: ReadonlyArray<number>): Promise<ReadonlyMap<number, PathOutcome<T>>>;
   };
 }
@@ -146,7 +155,11 @@ class PathRunner<T> {
 
   run(): Promise<void> {
     this.skipUnlessOpen();
-    this.schedule.open?.attach((index, outcome) => this.settle(index, outcome));
+    this.schedule.open?.attach({
+      settle: (index, outcome) => this.settle(index, outcome),
+      add: (first) => this.add(first),
+      look: () => this.startReady(),
+    });
     this.startReady();
     return this.finished.promise;
   }
@@ -266,8 +279,21 @@ class PathRunner<T> {
     return true;
   }
 
+  private add(first: number): void {
+    for (let index = first; index < this.schedule.outcomes.length; index += 1) {
+      this.schedule.indices.push(index);
+      if (this.schedule.outcomes[index] === undefined) {
+        this.waiting.add(index);
+      }
+    }
+    this.startReady();
+  }
+
   private finish(): void {
     const { open } = this.schedule;
+    if (open?.isGrowing()) {
+      return;
+    }
     if (!open || this.waiting.size === 0) {
       this.conclude();
       return;

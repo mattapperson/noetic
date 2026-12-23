@@ -202,6 +202,7 @@ Durable execution (`23-durable-execution`) adds two `NoeticError` kinds, raised 
 |---|---|---|
 | `decision_refused` | `threadId`, `action`, `reason` | A decision passed to `harness.execute()` does not fit what the thread is waiting on: no turn is stuck, it carries both an `action` and an `output`, or its action is the wrong kind for a decision with, or without, a `callId`. |
 | `hold_refused` | `callId`, `reason` | `harness.execute()` could not take a decision for a held tool call (`08-runtime` § Held tool calls). |
+| `paths_refused` | `threadId`, `parallel`, `code`, `reason` | `harness.execute()` could not make a change to the paths of an open graph. `code` says why: `not_open`, `closed`, `key_reused`, `id_used`, `in_use` or `invalid` (`03-control-flow` § Adding Paths). |
 
 ## Connection Errors
 

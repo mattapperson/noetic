@@ -32,7 +32,7 @@ import {
   tool,
   when,
 } from '../src/index';
-import { startFakeOpenRouter } from './_helpers';
+import { sleep, startFakeOpenRouter } from './_helpers';
 
 function assistantReply(
   text: string,
@@ -6491,7 +6491,6 @@ describe('Cassette Replay Mode (spec 39)', () => {
   });
 
   test('28. close() ends the streams no thread can still write to, and no others', async () => {
-    const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
     const unused = runCode<ContextData, string, string>({
       id: 'unused',
       execute: async () => 'ok',

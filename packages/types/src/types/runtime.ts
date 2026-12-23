@@ -19,6 +19,7 @@ import type {
 } from './context-window';
 import type { ContextDetachedSpawnOverrides, DetachedHandle } from './detached';
 import type {
+  ExecuteArgument,
   HarnessJudgmentContract,
   HeldCallHandler,
   HeldFailureHandler,
@@ -27,7 +28,7 @@ import type {
 } from './harness-judgment';
 import type { HarnessPlatform } from './harness-platform';
 import type { HarnessResponse, StreamEvent, StreamingItem } from './harness-result';
-import type { ExecuteArgument, Item, ItemSchemaExtensions } from './items';
+import type { Item, ItemSchemaExtensions } from './items';
 import type { Span, TraceExporter } from './observability';
 import type { Step, StepLike, StepsInput, StepsOutput, ValidStepChain } from './step';
 import type { Tool } from './tool';

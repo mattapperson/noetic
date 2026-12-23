@@ -34,7 +34,7 @@
 
 import type { StorageAdapter } from '@noetic-tools/context';
 import { storageGetMany } from '@noetic-tools/context';
-import type { StorageGuard } from '@noetic-tools/types';
+import type { PathResult, StorageGuard } from '@noetic-tools/types';
 import { NoeticConfigError, NoeticErrorImpl } from '@noetic-tools/types';
 import { z } from 'zod';
 import { NamespaceLayersSchema } from '../../types/checkpoint';
@@ -941,6 +941,26 @@ export class StepLedger {
         this.results.add(path);
       }
     }
+  }
+
+  /** How the step that gave the result kept for `place` is found again; `undefined` without one. */
+  resultOf(place: string): PathResult | undefined {
+    for (const path of this.results) {
+      const entry = this.entries.get(path);
+      const positions = entry?.positions ?? [
+        path,
+      ];
+      if (entry && positions.some((at) => this.resultPlaceOf(at, entry.stepId) === place)) {
+        return {
+          kind: entry.kind,
+          context: entry.contextNamespace,
+          replayKey: path.startsWith(REPLAY_KEY_PREFIX)
+            ? path.slice(REPLAY_KEY_PREFIX.length)
+            : undefined,
+        };
+      }
+    }
+    return undefined;
   }
 
   /** Whether an open graph of this run has a path at `place`. */

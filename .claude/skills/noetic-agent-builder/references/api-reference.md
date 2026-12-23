@@ -392,6 +392,16 @@ type MergeFn<TContext = ContextData, O = unknown, R = O> = (results: R[], ctx: C
 - waiting to start: `output` completes it unrun, `deny` withdraws it (`skipped` with no `failedDependency`; its dependents name it). `allow` is refused.
 - running: `output` is kept in case it fails. `allow` and `deny` are refused. Ended: all refused. `guide` never fits. Refusals are `hold_refused`; the same decision again is a no-op.
 
+**Adding paths.** A JSON `inParallel` node with `"onFailure": "hold", "open": true` takes paths while it is open, may start with `"paths": []`, and ends only once it is closed and every path has ended. Only in the document a thread's `agentGraph` runs (no subflow, `each`, `dynamicWorkflow` or `cassette`):
+
+```typescript
+await harness.execute({ type: 'noetic:paths', parallel: 'tasks', key: 'plan-1', add: [/* nodes with id, dependsOn? */] }, { threadId });
+await harness.execute({ type: 'noetic:paths', parallel: 'tasks', drop: ['a', 'b'] }, { threadId }); // ended paths, with all that depend on them
+await harness.execute({ type: 'noetic:paths', parallel: 'tasks', close: true }, { threadId });
+```
+
+Each resolves `{ status: 'applied' | 'duplicate' }` once stored, whatever the turn is doing (in a list: nothing). Same `key` and nodes: `duplicate`, until the graph is over. All or nothing: a refusal is `paths_refused` with `code` `'not_open' | 'closed' | 'key_reused' | 'id_used' | 'in_use' | 'invalid'` and `reason`. Just after the start, before the turn reaches the graph, it is `not_open`: retry. Nodes get the document's tools, connections, workflows and params, no others. Dropped ids and keys stay used.
+
 `(await harness.getStoredThread(threadId))?.paths` is `ParallelPath[]` while the graph is open: `{ id, callId, parallel, dependsOn, status: 'pending' | 'running' | 'held' | 'blocked' | 'done' | 'failed' | 'withdrawn' | 'skipped', blockedBy?, error?: { kind, message } }`. Outputs given by hand are not checked against the path's type. A path that depends on work outside the graph checks for it and throws until it is done; the host then sends `allow`.
 
 **Paths run concurrently -- the one exception to array order.** Every other array of steps in Noetic (`loop`'s `steps`, a JSON `sequence`) runs one step at a time, in order, each on the previous step's output. `inParallel` starts all its paths together (up to `concurrency`), and every path gets the same input. Steps *inside* one path still run in order.

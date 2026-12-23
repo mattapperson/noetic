@@ -15,18 +15,29 @@ import type { PathHolds } from './parallel-boundary';
 
 //#region Types
 
+/** A path that is given to a graph while it is open. */
+export interface AddedPath<TContext, I, O> {
+  readonly step: Step<TContext, I, O>;
+  /** The ids of the paths it waits for, when it takes their outputs. */
+  readonly dependsOn: ReadonlyArray<string> | undefined;
+}
+
 /** What running the paths of an `inParallel` step takes. */
 export interface PathRun<TContext, I, O> {
   paths: Step<TContext, I, O>[];
   input: I;
   ctx: Context<TContext>;
   childContexts: ContextImpl[];
+  /** Per path, the indices of the paths it depends on. Absent when no path can have any. */
+  dependsOn: Array<ReadonlyArray<number> | undefined> | undefined;
   executeStep: ExecuteStepFn;
   concurrency: number;
   cassette: ParallelCassetteController | undefined;
   holds: PathHolds;
   /** Gives path `index` a context as new, to run once more. */
   renewChild(index: number): Promise<ContextImpl>;
+  /** Gives the run more paths, after those it has. Resolves the index of the first. */
+  addPaths(added: ReadonlyArray<AddedPath<TContext, I, O>>): number;
   /** Registers what to do once the step has been recorded, or has not (see `StepKindScope`). */
   onRecorded?(cleanup: (stored: boolean, failed: boolean) => Promise<void>): void;
 }
@@ -114,10 +125,10 @@ export function leaveRecording<TContext, I, O>(
  * stored. Without a lease nothing would run the turn again, so the error stays as it is.
  */
 export async function underLease<TContext, I, O, T>(
-  { ctx, childContexts }: Pick<PathRun<TContext, I, O>, 'ctx' | 'childContexts'>,
+  { ctx }: Pick<PathRun<TContext, I, O>, 'ctx'>,
   work: () => Promise<T>,
 ): Promise<T> {
-  const { ledger } = childContexts[0];
+  const { ledger } = frameworkCast<ContextImpl>(ctx);
   try {
     await ledger?.verifyHeld();
     const result = await work();

@@ -36,11 +36,11 @@ import {
 /** What path `index` takes as input: the step's own, or with `dependsOn` its dependencies' outputs too. */
 function pathInput<TContext, I, O>(
   step: StepInParallelAll<TContext, I, O> | StepInParallelSettle<TContext, I, O>,
-  { paths, input }: PathRun<TContext, I, O>,
+  { paths, input, dependsOn }: PathRun<TContext, I, O>,
   outcomes: ReadonlyArray<PathOutcome<O> | undefined>,
   index: number,
 ): I {
-  const dependencies = step._dependsOn?.[index];
+  const dependencies = dependsOn?.[index];
   if (!dependencies) {
     return input;
   }
@@ -68,15 +68,14 @@ function runPathsOf<TContext, I, O>(
   step: StepInParallelAll<TContext, I, O> | StepInParallelSettle<TContext, I, O>,
   run: PathRun<TContext, I, O>,
   opts: {
-    indices: ReadonlyArray<number>;
+    indices: number[];
     outcomes: Array<PathOutcome<O> | undefined>;
     runPath: (index: number, input: I, slot: PathSlot) => Promise<PathOutcome<O>>;
     started?: ReadonlyArray<number>;
     open?: PathSchedule<O>['open'];
   },
 ): Promise<void> {
-  const { childContexts, cassette, holds } = run;
-  const dependsOn = step._dependsOn;
+  const { childContexts, cassette, holds, dependsOn } = run;
   return runPaths<O>({
     indices: opts.indices,
     concurrency: run.concurrency,
@@ -272,7 +271,7 @@ export async function executeAll<TContext, I, O>(
     indices: allIndices.filter((i) => !wasCancelled(run, i)),
     outcomes,
     runPath,
-    started: await startedPaths(run, step._dependsOn),
+    started: await startedPaths(run),
   });
 
   const deferredIndices = allIndices.filter((i) => outcomes[i] === undefined);
@@ -325,12 +324,13 @@ export async function executeAll<TContext, I, O>(
 /** What was decided for an open graph's paths holds until its result is kept, or a race it was in is over. */
 function forgetOnceOver<TContext, I, O>(
   open: OpenGraph<TContext, I, O>,
-  { ctx, childContexts, onRecorded }: PathRun<TContext, I, O>,
+  { ctx, onRecorded }: PathRun<TContext, I, O>,
 ): void {
+  const { ledger } = frameworkCast<ContextImpl>(ctx);
   onRecorded?.(async (stored, failed) => {
     const isGivenUp = failed && ctx.aborted && !isRunStopping(frameworkCast<Context>(ctx));
     const isLost = isGivenUp && ctx.abortReason === RACE_LOST_ABORT;
-    if (stored || isLost || (!failed && !childContexts[0].ledger)) {
+    if (stored || isLost || (!failed && !ledger)) {
       // What storage failed to drop goes with the turn's other records.
       await open.forget().catch(() => undefined);
     } else if (isGivenUp) {
@@ -382,6 +382,8 @@ export async function executeSettle<TContext, I, O>(
         abortOthers(childContexts, i, {
           reason: siblingAbort(failure, frameworkCast<Context>(ctx)),
         });
+        // Nor does it wait for more paths.
+        open?.end();
       }
       throw error;
     }
@@ -394,7 +396,7 @@ export async function executeSettle<TContext, I, O>(
       indices: paths.map((_path, i) => i),
       outcomes,
       runPath,
-      started: open ? open.started : await startedPaths(run, step._dependsOn),
+      started: open ? open.started : await startedPaths(run),
       open: open?.schedule,
     });
   } finally {
@@ -409,7 +411,7 @@ export async function executeSettle<TContext, I, O>(
   assertParentRunning(ctx);
 
   const results = outcomes.flatMap((outcome, i) =>
-    outcome
+    outcome && !open?.dropped.has(i)
       ? [
           settleResult(outcome, i, paths, childContexts),
         ]

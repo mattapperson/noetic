@@ -33,8 +33,9 @@ import { spawn } from './spawn-builder';
 import { runCode } from './step-builders';
 import { checkManifestName } from './workflow-connection-nodes';
 import { documentScope } from './workflow-custom-items';
-import type { HydrationContext } from './workflow-hydration';
+import type { HydrationContext, OpenGraphSite } from './workflow-hydration';
 import { hydrateNode } from './workflow-hydration';
+import { openGraphSite, openNotAllowed } from './workflow-open-graphs';
 import { fromParam, paramFor } from './workflow-params';
 import { namedSubprocess } from './workflow-subprocess-nodes';
 
@@ -151,6 +152,9 @@ export function hydrateInParallelNode(
       ...(node.onFailure && {
         onFailure: node.onFailure,
       }),
+      ...(node.open && {
+        _openPath: openSiteOf(node, ctx).open,
+      }),
       _dependentInput: dependentInput(ctx),
       _givenOutput: outputText,
     });
@@ -164,6 +168,20 @@ export function hydrateInParallelNode(
     concurrency: node.concurrency,
     _dependentInput: dependentInput(ctx),
   });
+}
+
+/**
+ * Adds the `open` node to its document's open graphs.
+ *
+ * @throws `NoeticConfigError` with code `WORKFLOW_VALIDATION_FAILED` where none may be.
+ */
+function openSiteOf(node: InParallelWorkflowNode, ctx: HydrationContext): OpenGraphSite {
+  if (!ctx.openGraphs) {
+    throw openNotAllowed(`inParallel '${node.id}' is 'open'`);
+  }
+  const site = openGraphSite(ctx);
+  ctx.openGraphs.set(node.id, site);
+  return site;
 }
 
 /** The static paths, as the builder takes them: a node, or an entry when it declares `dependsOn`. */
@@ -460,6 +478,7 @@ export function hydrateSubflowNode(
       const { doc, childCtx } = resolveSubflowDocument(node, ctx);
       cached = hydrateNode(suffixNodeIds(doc.root, `-${node.id}`), {
         ...childCtx,
+        openGraphs: undefined,
         // An inline document was suffixed along with the nodes around it; a named one was not.
         idSuffix: `${node.ref === undefined ? (ctx.idSuffix ?? '') : ''}-${node.id}`,
         customItems: documentScope(doc, ctx.customItems),

@@ -288,9 +288,6 @@ export type DecisionItem =
       readonly action: 'continue' | 'restart' | 'abandon';
     };
 
-/** @public What `AgentHarness.execute()` takes: a message, a decision, or both. */
-export type ExecuteArgument = ExecuteInput | DecisionItem | ReadonlyArray<Item | DecisionItem>;
-
 /** @public True for a {@link DecisionItem}. */
 export function isDecisionItem(value: unknown): value is DecisionItem {
   return (

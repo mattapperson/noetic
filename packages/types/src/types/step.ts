@@ -858,6 +858,23 @@ export interface StepInParallelAll<TContext = ContextData, I = unknown, O = unkn
   _fixedPaths?: true;
 }
 
+/** @internal The step that gave the result of a path, as its record names it. */
+export interface PathResult {
+  readonly kind: string;
+  /** The named context it ran in. */
+  readonly context?: string;
+  readonly replayKey?: string;
+}
+
+/** @internal A path of an open graph that this run of it does not have from its document. */
+export interface StoredPath {
+  readonly id: string;
+  /** Its JSON node; `undefined` for one that an earlier release of the document declared. */
+  readonly node: unknown;
+  /** Looks for what gave its result, which only a step that cannot be made needs. */
+  result(): PathResult | undefined;
+}
+
 /** @public An inParallel step that lets every path end and collects fulfilled/rejected/skipped outcomes. */
 export interface StepInParallelSettle<TContext = ContextData, I = unknown, O = unknown>
   extends StepReplay<TContext, I>,
@@ -873,6 +890,11 @@ export interface StepInParallelSettle<TContext = ContextData, I = unknown, O = u
    * then (spec 03 § Open Graphs).
    */
   onFailure?: 'hold';
+  /**
+   * @internal Makes a path that was added while the graph is open from its JSON node. Set, the
+   * graph stays open until it is closed (spec 03 § Adding Paths).
+   */
+  _openPath?: (path: StoredPath) => Step<TContext, I, O>;
   /** @internal Turns an output a person gave for a path into what its step returns; a JSON workflow node returns text. */
   _givenOutput?: (output: unknown) => unknown;
   paths: (input: I, ctx: Context<TContext>) => Step<TContext, I, O>[];

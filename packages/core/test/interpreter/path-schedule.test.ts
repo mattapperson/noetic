@@ -37,6 +37,7 @@ function resume(opts: {
     started: opts.started,
     open: {
       attach: () => {},
+      isGrowing: () => false,
       close: async () => new Map(),
     },
   });

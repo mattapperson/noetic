@@ -6,23 +6,28 @@
  * turn is running, coming to rest or parked.
  */
 
-import type { Context, StepInParallelSettle } from '@noetic-tools/types';
+import type { Context, Step, StepInParallelSettle } from '@noetic-tools/types';
 import { frameworkCast, isNoeticError, NoeticErrorImpl } from '@noetic-tools/types';
 import { recordedScopeOf, recordStepOutput } from '../expression/step-outputs';
 import type { ContextImpl } from '../runtime/context-impl';
 import { isBeneath } from '../runtime/durable/parking';
 import { hashStepInput } from '../runtime/durable/step-ledger';
+import type { GraphRecord } from '../runtime/graph-records';
 import type { HeldCalls } from '../runtime/held-calls';
 import { announcerOf, HELD_POLL_MS, heldCallsOf, heldScopeOf } from '../runtime/held-calls';
 import type { PathRecord } from '../runtime/path-records';
 import { heldCallOf, withoutNews } from '../runtime/path-records';
+import { harnessInternal } from '../util/harness-internals';
 import { releasePathLeases } from './connection-steps';
 import type { PathRun } from './parallel-run';
 import { assertParentRunning, underLease } from './parallel-run';
 import { decodeError, encodeError } from './path-failures';
 import { dropPending, renewPath } from './path-renewal';
-import type { PathOutcome, PathSlot, SettlePath } from './path-schedule';
+import type { PathOutcome, PathSlot, ScheduleControl } from './path-schedule';
 import { needsPerson, refusedEntryIn, runStopIn, toNoeticError } from './turn-ending';
+
+/** @internal Says why nobody could add to the open graph `parallel` of the turn on `ctx`. */
+export type OpenGraphCheck = (ctx: Context, parallel: string) => Error | undefined;
 
 //#region Helpers
 
@@ -125,6 +130,36 @@ function askNext(question: NoeticErrorImpl): Transition {
   return (record) => (runsAgain(record) ? fail(question)(record) : claim(record));
 }
 
+/** The path as new, for another input of the graph. */
+function startedOver(record: PathRecord, inputHash: string | undefined): PathRecord {
+  const { callId, id, graph, parallel, dependsOn, gone, node, index } = record;
+  return {
+    callId,
+    id,
+    graph,
+    parallel,
+    dependsOn,
+    ...(gone && {
+      gone,
+    }),
+    node,
+    index,
+    ...(inputHash !== undefined && {
+      inputHash,
+    }),
+    nonce: crypto.randomUUID(),
+    attempt: 1,
+    state: 'pending',
+  };
+}
+
+/** The dependencies whose outputs an added path is given, or `undefined` when it declares none. */
+function givenDependencies({ node, dependsOn, gone }: PathRecord): string[] | undefined {
+  const isDependent =
+    typeof node === 'object' && node !== null ? 'dependsOn' in node : dependsOn.length > 0;
+  return isDependent ? dependsOn.filter((id) => !gone?.includes(id)) : undefined;
+}
+
 /** What the path failed with; for an error no record can hold, a `step_failed` whose cause bears its kind. */
 function failureOf(record: PathRecord): NoeticErrorImpl {
   const failure = record.failure === undefined ? undefined : decodeError(record.failure);
@@ -148,11 +183,21 @@ export class OpenGraph<TContext, I, O> {
   private readonly executionId: string;
   private readonly graph: string;
   /** Per path, its record's `callId`: its place in the execution, which no other path has. */
-  private readonly callIds: ReadonlyArray<string>;
+  private readonly callIds: string[];
+  /** How many of them the flow has itself: those it was given since come after. */
+  private readonly declared: number;
+  /** Dropped paths of the flow that had completed: what depends on one goes on without its output. */
+  private readonly gone = new Set<number>();
   /** Paths held here, and what to call once one no longer is. */
   private readonly waiters = new Map<number, (record: PathRecord) => void>();
   private readonly watching = new AbortController();
-  private settle: SettlePath<O> | undefined;
+  private control: ScheduleControl<O> | undefined;
+  /** Whether paths may still be added: `open` on the node, and nobody has closed the graph. */
+  private isGrowing: boolean;
+  /** Ends the wait for more paths, during which the turn may park. */
+  private stopWaiting: () => void = () => {};
+  /** The indices of the paths that were dropped after they ended. */
+  readonly dropped = new Set<number>();
   /** The graph is being closed, which looks for decisions itself: none is to start a path meanwhile. */
   private isClosing = false;
   /** How the step fails, once storage failed under a path where no lease lets the turn be cut. */
@@ -165,44 +210,92 @@ export class OpenGraph<TContext, I, O> {
     private readonly run: PathRun<TContext, I, O>,
   ) {
     const ctx = frameworkCast<ContextImpl>(run.ctx);
-    this.holds = heldCallsOf(run.childContexts[0].harness);
+    this.isGrowing = step._openPath !== undefined;
+    this.holds = heldCallsOf(ctx.harness);
     this.executionId = heldScopeOf(ctx);
     this.graph = ctx.currentPath();
     this.callIds = run.childContexts.map((child) => child.currentPath());
+    this.declared = this.callIds.length;
     this.outcomes = new Array<PathOutcome<O> | undefined>(run.paths.length);
   }
 
   /** Finds the graph's records, or makes them, and starts listening for decisions. */
   async open(): Promise<void> {
-    const [first] = this.run.childContexts;
-    first.ledger?.keepResultsOf(this.callIds);
+    if (this.isGrowing) {
+      this.assertReachable();
+    }
+    this.ctx.ledger?.keepResultsOf(this.callIds);
     await this.openPaths().catch((error: unknown) => {
       throw this.stepFailure(error);
     });
     void this.watch();
   }
 
+  private get ctx(): ContextImpl {
+    return frameworkCast<ContextImpl>(this.run.ctx);
+  }
+
+  /** @throws NoeticConfigError when nobody could add to the graph, or close it. */
+  private assertReachable(): void {
+    const check = harnessInternal<OpenGraphCheck>(this.ctx.harness, 'openGraphProblem');
+    const problem = check?.(frameworkCast<Context>(this.ctx), this.step.id);
+    if (problem) {
+      throw problem;
+    }
+  }
+
   private openPaths(): Promise<void> {
     const inputHash = hashStepInput(this.run.input);
     return this.stored(async () => {
+      if (this.step._openPath) {
+        await this.noteDropped();
+      }
       // The records of paths this flow does not have stay as they are. Nobody can tell which of
       // two flows is newer, and an older one must not cost the paths that were added since.
       const records = await Promise.all(
-        this.callIds.map((_callId, index) => this.openPath(index, inputHash)),
+        this.callIds.map((_callId, index) =>
+          this.dropped.has(index) ? undefined : this.openPath(index, inputHash),
+        ),
       );
       for (const [index, record] of records.entries()) {
-        this.outcomes[index] = this.outcomeOf(index, record);
-        if (record.state !== 'pending' && record.state !== 'skipped') {
-          this.started.push(index);
+        if (record) {
+          this.noteOpened(index, record);
         }
       }
+      if (this.step._openPath) {
+        // Last: once the graph has a record, paths may be added beside those it lists.
+        const graph = await this.holds.graphs.open(this.executionId, {
+          graph: this.graph,
+          parallel: this.step.id,
+          inputHash,
+          next: this.callIds.length,
+        });
+        await this.adopt(await this.records(), graph);
+        this.isGrowing = !graph.closed;
+      }
     });
+  }
+
+  private noteOpened(index: number, record: PathRecord): void {
+    this.outcomes[index] = this.outcomeOf(index, record);
+    if (record.state !== 'pending' && record.state !== 'skipped') {
+      this.started.push(index);
+    }
   }
 
   /** Stops listening. The records stay: a run that comes back to this graph goes by them. */
   stop(): void {
     this.watching.abort();
+    this.ctx.abortSignal.removeEventListener('abort', this.end);
+    this.stopWaiting();
   }
+
+  /** Takes no more paths in this run, which is ending. */
+  readonly end = (): void => {
+    this.isGrowing = false;
+    this.stopWaiting();
+    this.control?.look();
+  };
 
   /**
    * Forgets the graph's paths and what was open beneath them, also of paths this flow does not
@@ -215,8 +308,11 @@ export class OpenGraph<TContext, I, O> {
       this.executionId,
       records.filter(({ graph }) => within(graph)),
     );
+    await this.holds.graphs.forget(this.executionId, within);
     await this.holds.dropWithin(this.executionId, this.graph);
-    await dropPending(frameworkCast<ContextImpl>(this.run.ctx), this.graph);
+    await dropPending(this.ctx, [
+      this.graph,
+    ]);
   }
 
   /**
@@ -233,10 +329,13 @@ export class OpenGraph<TContext, I, O> {
         ),
       ),
     );
+    const declared = new Set(this.callIds.slice(0, this.declared));
     await this.holds.dropPaths(
       this.executionId,
       records.flatMap((record) =>
-        record?.state === 'skipped'
+        // One that was added, or that only an earlier release declared, is not in this document:
+        // its record is all there is of it.
+        record?.state === 'skipped' && record.node === undefined && declared.has(record.callId)
           ? [
               record,
             ]
@@ -247,10 +346,14 @@ export class OpenGraph<TContext, I, O> {
 
   /** How the graph is run by `runPaths`. */
   readonly schedule = {
-    attach: (settle: SettlePath<O>): void => {
-      this.settle = settle;
+    attach: (control: ScheduleControl<O>): void => {
+      this.control = control;
+      if (this.isGrowing) {
+        this.waitForMore();
+      }
       this.holds.notify(this.executionId);
     },
+    isGrowing: (): boolean => this.isGrowing,
     close: async (waiting: ReadonlyArray<number>): Promise<ReadonlyMap<number, PathOutcome<O>>> => {
       this.isClosing = true;
       const late = await this.close(waiting).catch((error: unknown) => {
@@ -264,6 +367,28 @@ export class OpenGraph<TContext, I, O> {
       return late;
     },
   };
+
+  /**
+   * While paths may be added the step waits, beside whatever its paths do: with nothing else
+   * running the turn may park, with no time to wake at.
+   */
+  private waitForMore(): void {
+    const { abortSignal, ledger } = this.ctx;
+    const place = `${this.graph}/more`;
+    const leave = ledger?.parking.enter(place);
+    const stopWaiting = ledger?.parking.wait(place, Number.POSITIVE_INFINITY);
+    this.stopWaiting = () => {
+      this.stopWaiting = () => {};
+      stopWaiting?.();
+      leave?.();
+    };
+    abortSignal.addEventListener('abort', this.end, {
+      once: true,
+    });
+    if (abortSignal.aborted) {
+      this.end();
+    }
+  }
 
   /**
    * Runs path `index` until it completes or a person settles it. Storage that fails meanwhile
@@ -389,7 +514,7 @@ export class OpenGraph<TContext, I, O> {
       if (record.state !== 'held') {
         return record;
       }
-      this.announce(record);
+      this.announce(index, record);
       this.holds.notify(this.executionId);
       if (abortSignal.aborted) {
         return undefined;
@@ -401,8 +526,8 @@ export class OpenGraph<TContext, I, O> {
     }
   }
 
-  private announce(record: PathRecord): void {
-    const child = this.run.childContexts[record.index];
+  private announce(index: number, record: PathRecord): void {
+    const child = this.run.childContexts[index];
     announcerOf(child.harness, frameworkCast<Context>(child))(heldCallOf(record));
   }
 
@@ -418,7 +543,9 @@ export class OpenGraph<TContext, I, O> {
       const ending = runStopIn(failureOf(record), frameworkCast<Context>(child));
       const answered = ending && needsPerson(ending) ? ending.noeticError : undefined;
       const question = await this.stored(async () => {
-        await this.holds.forgetDenials(this.executionId, this.callIds[index]);
+        await this.holds.forgetDenials(this.executionId, [
+          this.callIds[index],
+        ]);
         return renewPath(child, answered);
       });
       record = await this.transition(index, question ? askNext(question) : claim);
@@ -454,22 +581,25 @@ export class OpenGraph<TContext, I, O> {
     }
   }
 
-  /** Hands each new decision to the path it is for, if that path is held or has not started. */
+  /**
+   * Hands each new decision to the path it is for, if that path is held or has not started,
+   * and takes up what was changed about the graph itself.
+   */
   private async takeDecisions(): Promise<void> {
-    if (!this.settle || !(await this.hasNews())) {
+    if (!this.control || !(await this.hasNews())) {
       return;
     }
-    const ctx = frameworkCast<ContextImpl>(this.run.ctx);
     // The turn must not come to rest between a decision taken and the paths it starts.
-    const release = ctx.ledger?.parking.enter(undefined);
+    const release = this.ctx.ledger?.parking.enter(undefined);
     try {
-      for (const index of this.callIds.keys()) {
-        const record = await this.read(index);
+      await this.takeChanges();
+      for (const record of (await this.records()).filter(({ isNews }) => isNews)) {
         // At rest already: the decision stays news, which wakes the turn.
-        if (ctx.aborted || this.watching.signal.aborted || this.isClosing) {
+        if (this.isAtRest()) {
           return;
         }
-        if (record.isNews) {
+        const index = this.callIds.indexOf(record.callId);
+        if (index !== -1) {
           // Delivered first: a write that fails here must not cost the decision.
           this.deliver(index, record);
           await this.transition(index, acknowledge);
@@ -477,6 +607,181 @@ export class OpenGraph<TContext, I, O> {
       }
     } finally {
       release?.();
+    }
+  }
+
+  private isAtRest(): boolean {
+    return this.ctx.aborted || this.watching.signal.aborted || this.isClosing;
+  }
+
+  /** Takes up the paths that were added, those that were dropped, and that the graph was closed. */
+  private async takeChanges(): Promise<void> {
+    if (!this.step._openPath) {
+      return;
+    }
+    // Read before the paths: those it knows of are all there by then.
+    const graph = await this.holds.graphs.current(this.executionId, this.graph);
+    const records = await this.records();
+    if (!graph || this.isAtRest()) {
+      return;
+    }
+    await this.stored(() => this.adopt(records, graph));
+    if (graph.closed && this.isGrowing) {
+      this.end();
+    }
+    await this.stored(() => this.holds.graphs.acknowledge(this.executionId, graph));
+  }
+
+  /** Brings the run's paths in line with the graph's `records`, and deletes what dropped ones left. */
+  private async adopt(records: ReadonlyArray<PathRecord>, graph: GraphRecord): Promise<void> {
+    await this.adoptAdded(records, graph);
+    const { leftovers = [] } = graph;
+    if (leftovers.length === 0) {
+      return;
+    }
+    for (const callId of leftovers) {
+      this.leaveOut(this.callIds.indexOf(callId));
+    }
+    // Again: a run that was just opening the path may have made its record anew.
+    await this.holds.paths.clear(this.executionId, leftovers);
+    await this.holds.forgetDenials(this.executionId, leftovers);
+    await dropPending(this.ctx, leftovers);
+    for (const callId of leftovers) {
+      await this.ctx.ledger?.dropWithin(callId);
+    }
+  }
+
+  /** Takes up the added paths, and starts them: what fails later must not cost them that. */
+  private async adoptAdded(
+    records: ReadonlyArray<PathRecord>,
+    { next }: GraphRecord,
+  ): Promise<void> {
+    // One from `next` on is of an addition made since `graph` was read, and may be there without
+    // the others of its item.
+    const unknown = records.filter(
+      ({ node, callId, index }) =>
+        node !== undefined && index < next && !this.callIds.includes(callId),
+    );
+    if (unknown.length === 0) {
+      return;
+    }
+    // A process that was slow to add a path may have done so after the path ran and was dropped.
+    const dropped = await this.holds.graphs.droppedOf(this.executionId, this.graph);
+    await this.holds.paths.clear(
+      this.executionId,
+      unknown.map(({ callId }) => callId).filter((callId) => dropped.has(callId)),
+    );
+    const inputHash = hashStepInput(this.run.input);
+    const added: PathRecord[] = [];
+    for (const record of this.withMissing(
+      unknown.filter(({ callId }) => !dropped.has(callId)),
+      records,
+    )) {
+      added.push(await this.openAdded(record, inputHash));
+    }
+    this.ctx.ledger?.keepResultsOf(added.map(({ callId }) => callId));
+    const first = this.run.addPaths(
+      added.map((record) => ({
+        step: this.stepOf(record),
+        dependsOn: givenDependencies(record),
+      })),
+    );
+    this.callIds.push(...added.map(({ callId }) => callId));
+    this.outcomes.length = this.callIds.length;
+    for (const [offset, record] of added.entries()) {
+      this.noteOpened(first + offset, record);
+    }
+    this.control?.add(first);
+  }
+
+  /**
+   * `added`, and each path they depend on that an earlier release declared and this one does not:
+   * its result still counts, and without one a person has to decide on it.
+   */
+  private withMissing(
+    added: ReadonlyArray<PathRecord>,
+    records: ReadonlyArray<PathRecord>,
+  ): PathRecord[] {
+    const missing = new Map(
+      records
+        .filter(({ callId }) => !this.callIds.includes(callId))
+        .map((record) => [
+          record.id,
+          record,
+        ]),
+    );
+    const all = new Set(added);
+    // Those that are added on the way are gone through as well.
+    for (const { dependsOn } of all) {
+      for (const id of dependsOn) {
+        const record = missing.get(id);
+        if (record) {
+          all.add(record);
+        }
+      }
+    }
+    return [
+      ...all,
+    ];
+  }
+
+  /** An added path's record: as an earlier run left it for the same input, but open again, or started over. */
+  private async openAdded(record: PathRecord, inputHash: string | undefined): Promise<PathRecord> {
+    const opened = await this.holds.paths.change(this.executionId, record.callId, (current) =>
+      current && current.inputHash !== inputHash
+        ? startedOver(current, inputHash)
+        : current && reopen(current),
+    );
+    return opened ?? record;
+  }
+
+  /**
+   * The step of an added path. One this release cannot make fails, which holds the path, but one
+   * that finished has its result all the same.
+   */
+  private stepOf({ callId, id, node, state }: PathRecord): Step<TContext, I, O> {
+    const step = this.step._openPath?.({
+      id,
+      node,
+      result: () => (state === 'done' ? this.ctx.ledger?.resultOf(callId) : undefined),
+    });
+    if (!step) {
+      throw new Error(`Path '${id}' was added to inParallel '${this.step.id}', which is not open.`);
+    }
+    return step;
+  }
+
+  /** Notes which of the flow's own paths were dropped by an earlier run. */
+  private async noteDropped(): Promise<void> {
+    const dropped = await this.holds.graphs.droppedOf(this.executionId, this.graph);
+    for (const [index, callId] of this.callIds.entries()) {
+      if (dropped.has(callId)) {
+        this.leaveOut(index);
+        const path = await this.holds.graphs.dropped(this.executionId, callId);
+        if (path?.isDone) {
+          this.gone.add(index);
+        }
+      }
+    }
+    const { dependsOn } = this.run;
+    for (const [index, dependencies] of (dependsOn ?? []).entries()) {
+      if (dependsOn && dependencies?.some((dependency) => this.gone.has(dependency))) {
+        dependsOn[index] = dependencies.filter((dependency) => !this.gone.has(dependency));
+      }
+    }
+  }
+
+  /** The path was dropped: nothing depends on it, and the graph's result is without it. */
+  private leaveOut(index: number): void {
+    if (index === -1) {
+      return;
+    }
+    this.dropped.add(index);
+    const outcome: PathOutcome<O> = {
+      status: 'withdrawn',
+    };
+    if (!this.control?.settle(index, outcome)) {
+      this.outcomes[index] ??= outcome;
     }
   }
 
@@ -491,11 +796,14 @@ export class OpenGraph<TContext, I, O> {
     }
     const outcome = this.outcomeOf(index, record);
     if (outcome) {
-      this.settle?.(index, outcome);
+      this.control?.settle(index, outcome);
     }
   }
 
   private async hasNews(): Promise<boolean> {
+    if (this.step._openPath && (await this.holds.graphs.isChanged(this.executionId, this.graph))) {
+      return true;
+    }
     // A decision on a path this flow does not have is for a run on one that does.
     return (await this.records()).some(
       ({ isNews, callId }) => isNews && this.callIds.includes(callId),
@@ -513,21 +821,36 @@ export class OpenGraph<TContext, I, O> {
     waiting: ReadonlyArray<number>,
   ): Promise<ReadonlyMap<number, PathOutcome<O>>> {
     const late = new Map<number, PathOutcome<O>>();
-    if (this.run.childContexts.some((child) => child.aborted)) {
+    if (this.ctx.aborted || this.run.childContexts.some((child) => child.aborted)) {
       return late;
     }
     for (const index of waiting) {
-      const outcome = this.outcomeOf(index, await this.transition(index, skip));
+      const record = await this.changeWaiting(index, skip);
+      const outcome = record && this.outcomeOf(index, record);
       if (outcome) {
         late.set(index, outcome);
       }
     }
     if (late.size > 0) {
       for (const index of waiting) {
-        await this.transition(index, reopen);
+        await this.changeWaiting(index, reopen);
       }
     }
     return late;
+  }
+
+  /** `transition` of a path that is behind an ended one: it may have been dropped just now. */
+  private async changeWaiting(index: number, change: Transition): Promise<PathRecord | undefined> {
+    try {
+      return await this.transition(index, change);
+    } catch (error) {
+      const callId = this.callIds[index];
+      if (!this.step._openPath || !(await this.holds.graphs.dropped(this.executionId, callId))) {
+        throw error;
+      }
+      this.dropped.add(index);
+      return undefined;
+    }
   }
 
   //#endregion
@@ -537,12 +860,18 @@ export class OpenGraph<TContext, I, O> {
   /** The path's record: the one an earlier run left for the same input, or a new one. */
   private async openPath(index: number, inputHash: string | undefined): Promise<PathRecord> {
     const { paths, childContexts } = this.run;
+    const dependencies = this.step._dependsOn?.[index] ?? [];
+    const idsOf = (of: ReadonlyArray<number>): string[] => of.map((path) => paths[path].id);
+    const gone = idsOf(dependencies.filter((dependency) => this.gone.has(dependency)));
     const place = {
       callId: this.callIds[index],
       id: paths[index].id,
       graph: this.graph,
       parallel: this.step.id,
-      dependsOn: (this.step._dependsOn?.[index] ?? []).map((dependency) => paths[dependency].id),
+      dependsOn: idsOf(dependencies),
+      ...(gone.length > 0 && {
+        gone,
+      }),
       index,
     };
     const fresh: PathRecord = {
@@ -619,10 +948,6 @@ export class OpenGraph<TContext, I, O> {
       );
     }
     return value;
-  }
-
-  private read(index: number): Promise<PathRecord> {
-    return this.transition(index, () => undefined);
   }
 
   /**

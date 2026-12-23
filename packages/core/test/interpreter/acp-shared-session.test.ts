@@ -19,11 +19,9 @@ import type {
 import { frameworkCast, SteeringAction } from '@noetic-tools/types';
 import { z } from 'zod';
 import { AgentHarness, createInMemorySubprocessAdapter, step, tool } from '../../src/index';
-import { makeMessage } from '../_helpers';
+import { makeMessage, sleep } from '../_helpers';
 
 //#region Agent
-
-const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
 const REQUEST = {
   sessionId: 's',

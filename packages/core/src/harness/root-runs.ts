@@ -20,6 +20,7 @@ import { ContextImpl, collectContextTree, laneBase } from './deps/runtime';
 import type { DurableRunsHost } from './durable-runs';
 import { DurableRuns } from './durable-runs';
 import { unknownFlowParam } from './flow-version';
+import { openGraphRefusal } from './graph-changes';
 import type { HarnessLayers } from './harness-layers';
 import { closeRunAgents } from './harness-lifetime';
 import type { LlmGateway } from './llm-client';
@@ -119,6 +120,13 @@ export class RootRuns {
   /** Why this harness cannot run `root`: no model provider for it, or a param the harness lacks. */
   refusalOf<I, O>(root: Step<ContextData, I, O>): Error | undefined {
     const { harness, llm } = this.#options;
+    const refusal = openGraphRefusal(
+      frameworkCast<Step>(root),
+      harness.cassetteManager !== undefined,
+    );
+    if (refusal) {
+      return refusal;
+    }
     const missingModel = harness.cassetteManager ? undefined : llm.missingModelFor(root);
     return missingModel ?? this.unknownParamOf(root);
   }

@@ -20,7 +20,7 @@ import type {
   WorkflowMcpSecretValue,
   WorkflowMcpServer,
 } from '@noetic-tools/types';
-import { frameworkCast, isNoeticConfigError, isNoeticError } from '@noetic-tools/types';
+import { frameworkCast, isNoeticConfigError } from '@noetic-tools/types';
 import { createInMemorySubprocessAdapter } from '../../src/adapters/in-memory-subprocess-adapter';
 import { dynamicWorkflow, parseAndRunWorkflow } from '../../src/builders/dynamic-workflow';
 import { checkMcpServers, mcpEntry, mcpPrompt } from '../../src/builders/workflow-mcp-servers';
@@ -28,7 +28,7 @@ import { createInMemoryConnection } from '../../src/connections/in-memory-connec
 import { AgentHarness } from '../../src/harness/agent-harness';
 import { createInMemoryArtifactStore } from '../../src/runtime/in-memory-artifact-store';
 import { WorkflowDocumentSchema } from '../../src/schemas/workflow';
-import { makeLLMResponse, makeMessage } from '../_helpers';
+import { makeLLMResponse, makeMessage, rootCause } from '../_helpers';
 
 //#region Helpers
 
@@ -199,14 +199,6 @@ async function runDoc(
     ctx,
     record,
   };
-}
-
-function rootCause(error: unknown): unknown {
-  let current = error;
-  while (isNoeticError(current) && current.noeticError.kind === 'step_failed') {
-    current = current.noeticError.cause;
-  }
-  return current;
 }
 
 async function expectConfig(promise: Promise<unknown>, code: string): Promise<string> {

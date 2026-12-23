@@ -65,7 +65,9 @@ export async function executeInParallel<TContext, I, O>(
 ): Promise<O> {
   const paths = step.paths(input, ctx);
 
-  if (paths.length === 0) {
+  // One that takes additions waits for them, also when it starts with no path.
+  const isGrowing = step.mode === 'settle' && step._openPath !== undefined;
+  if (paths.length === 0 && !isGrowing) {
     if (step.mode === 'all') {
       return step.merge([], ctx);
     }

@@ -52,6 +52,7 @@ Noetic wraps every framework-level failure in a structured `NoeticError` discrim
 | `connection_resume_refused` | `connection`, `reason` | A resumed run's connection was replaced and cannot safely be driven again. |
 | `decision_refused` | `threadId`, `action`, `reason` | A decision passed to `harness.execute()` does not fit what the thread is waiting on: no turn is stuck, it carries both an `action` and an `output`, or its action is the wrong kind for the decision. |
 | `hold_refused` | `callId`, `reason` | `harness.execute()` could not take a decision for a [held tool call](/docs/framework/steps/invoke-tool#human-in-the-loop-approval) or a path of an [open graph](/docs/framework/operators/in-parallel#open-graphs). |
+| `paths_refused` | `threadId`, `parallel`, `code`, `reason` | `harness.execute()` could not [change the paths of an open graph](/docs/framework/operators/in-parallel#adding-paths). `code` is `not_open`, `closed`, `key_reused`, `id_used`, `in_use` or `invalid`. Nothing was changed. |
 | `lease_lost` | `executionId`, `term`, `reason` | Another harness holds or took this thread's turn. See [one writer per turn](/docs/framework/durability#one-writer-per-turn). A turn this stops mid-run is cut, not failed: its response resolves with `cut`. |
 | `turn_stuck` | `executionId`, `path`, `from`, `to` | A turn resumed under a newer flow version would have to redo a step that already had a lasting effect, so it stopped. A turn that began on a JSON workflow resumes on that workflow and does not reach this unless it could not be rebuilt. See [flow versions](/docs/framework/durability#flow-versions). |
 | `ledger_write_failed` | `executionId`, `path`, `cause` | Under a turn lease, a durable record could not be written, or a step's pending record or held call could not be read, so the turn stopped (in a path of an [open graph](/docs/framework/operators/in-parallel#open-graphs), storage that refuses what a step gave holds the path instead). It is cut and runs again after a back-off; only once it has been cut `lease.cut.attempts` times does it fail with this error. Also thrown by `harness.forget()` when a spend record (`path` `spend:<id>`) could not be settled; nothing was deleted. |
@@ -85,6 +86,7 @@ type NoeticError =
   | { kind: 'connection_resume_refused'; connection: string; reason: string }
   | { kind: 'decision_refused'; threadId: string; action: string; reason: string }
   | { kind: 'hold_refused'; callId: string; reason: string }
+  | { kind: 'paths_refused'; threadId: string; parallel: string; code: PathsRefusal; reason: string }
   | { kind: 'lease_lost'; executionId: string; term: number; reason: string }
   | { kind: 'turn_stuck'; executionId: string; path: string; from: string; to: string }
   | { kind: 'ledger_write_failed'; executionId: string; path: string; cause: Error }
@@ -622,6 +624,12 @@ The invocation is pinned to another compiled entry revision. Select the matching
 **Fix:** Pass valid non-negative numbers with finite `min <= max`. `Infinity` is allowed for `totalBudget` and layer `max` (meaning uncapped) when reserves are finite.
 
 ### JSON Workflows
+
+#### OPEN_GRAPH_UNREACHABLE
+
+**Cause:** An `inParallel` node with [`"open": true`](/docs/framework/operators/in-parallel#adding-paths) was about to run where nobody could add paths to it or close it: on a harness with a `cassette`, or in a run that is not a thread's turn (`harness.run()`). Or two workflows of one flow have an open graph with the same id, so nobody could say which one a change is for.
+
+**Fix:** Make the workflow the `agentGraph` of a harness without `cassette`, and start it with `harness.execute()`. Give each open graph of a flow an id of its own. Or leave `open` out.
 
 #### WORKFLOW_VALIDATION_FAILED
 

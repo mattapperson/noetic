@@ -438,6 +438,7 @@ Dynamic fan-out — one child per array item (data-dependent N):
 | `merge` | `'last' \| 'first' \| 'concat' \| 'results'` | `'last'` | How to combine results. `concat` writes object results (such as a `decide` node's answers) as JSON. `results` gives a JSON array in path order: the outputs in `all` mode, or each path's status in `settle` mode. Ignored in `race` mode. |
 | `concurrency` | `number` | `undefined` | Maximum concurrent paths. |
 | `onFailure` | `'hold'` | `undefined` | `settle` only. A failed path [waits for a decision](#paths-that-can-be-put-right) instead of ending its dependents. |
+| `open` | `true` | `undefined` | With `onFailure: 'hold'` and `paths` only. The graph [takes more paths while it runs](#graphs-that-grow), and stays open until it is closed. |
 
 #### Paths that need others
 
@@ -494,6 +495,16 @@ With `"onFailure": "hold"` a failed path of a `settle` graph is held, and the pa
 ```
 
 Decisions and the paths' statuses work as in [Open Graphs](/docs/framework/operators/in-parallel#open-graphs). A node's output is text, so an `output` you give that is not a string is written as JSON. It is also what `$steps` holds for that node. With `each`, a path's id is the fork's id and the item, such as `tasks-item-0`, and an output you give is in the fork's result but not in `$steps`.
+
+#### Graphs that grow
+
+Add `"open": true`, and the graph takes more paths for as long as it is open. `paths` may be empty:
+
+```json
+{ "kind": "inParallel", "id": "tasks", "mode": "settle", "onFailure": "hold", "open": true, "merge": "results", "paths": [] }
+```
+
+You add nodes, close the graph and drop finished paths with a `noetic:paths` item passed to `harness.execute()`. See [Adding Paths](/docs/framework/operators/in-parallel#adding-paths). The ids of the document's `open` nodes must differ, and so must those of one graph's paths. A subflow, an `each` template and a document run by `dynamicWorkflow` or `parseAndRunWorkflow` cannot have an `open` graph.
 
 #### Results by path
 

@@ -257,11 +257,12 @@ export async function pendingPlaces(ctx: ContextImpl): Promise<string[]> {
   return renewal ? (await storedEntries(renewal)).map(placeOf) : [];
 }
 
-/** Drops what the steps beneath `graph` left pending: it is over, and none of them runs again. */
-export async function dropPending(ctx: ContextImpl, graph: string): Promise<void> {
+/** Drops what the steps beneath `places` left pending: they are over, and none of them runs again. */
+export async function dropPending(ctx: ContextImpl, places: ReadonlyArray<string>): Promise<void> {
   const renewal = renewalOf(ctx);
   for (const stored of renewal ? await storedEntries(renewal) : []) {
-    if (isBeneath(placeOf(stored), graph)) {
+    const at = placeOf(stored);
+    if (places.some((place) => isBeneath(at, place))) {
       await stored.intent.clear();
     }
   }

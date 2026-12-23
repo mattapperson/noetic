@@ -6,12 +6,13 @@
 
 import { afterEach, describe, expect, it } from 'bun:test';
 import assert from 'node:assert';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import type { Server } from 'node:http';
 import { createServer } from 'node:http';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { AcpReattachHandle } from '@noetic-tools/types';
 import type { KeeperLink } from '../src/keeper/client';
 import { attachKeeper, startKeeper } from '../src/keeper/client';
@@ -115,12 +116,13 @@ function call(url: string, id: number): Promise<Response> {
 }
 
 /** A keeper with an agent that just waits, and the next host's connection to it. */
-async function keptAgent(): Promise<{
+async function keptAgent(entry?: { args: string[] }): Promise<{
   link: KeeperLink;
   reach: (target: string) => Promise<string>;
   next: () => Promise<KeeperLink>;
 }> {
   const link = await startKeeper('hand-over-test', {
+    entry,
     whenHostExits: 'keep',
     detachedTimeoutMs: 0,
   });
@@ -243,6 +245,54 @@ describe.skipIf(!POSIX)('the keeper bridge port', () => {
     expect(second.redelivered).toEqual([
       '1',
     ]);
+    await close(second.server);
+  }, 20e3);
+
+  it('keeps a call whose host died as it was sent there again', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'noetic-keeper-epipe-'));
+    cleanups.push(async () =>
+      rmSync(dir, {
+        recursive: true,
+        force: true,
+      }),
+    );
+    const failed = join(dir, 'failed');
+    const { link, reach, next } = await keptAgent({
+      args: [
+        '--preload',
+        fileURLToPath(new URL('./fixtures/keeper-epipe.ts', import.meta.url)),
+        fileURLToPath(new URL('../src/keeper/main.ts', import.meta.url)),
+        failed,
+      ],
+    });
+    // Its answer is cut off, and its port still open: the keeper sends the call there again.
+    const first = await callBridge(
+      [
+        ': keepalive\n\n',
+      ],
+      true,
+    );
+    const calling = call(await reach(first.url), 7);
+    while (!existsSync(failed)) {
+      await Bun.sleep(10);
+    }
+    link.detach();
+
+    const second = await callBridge(
+      [
+        ANSWER,
+      ],
+      true,
+    );
+    await (await next()).reach('/mcp/abc', second.url);
+    expect(await (await calling).text()).toBe(`: keepalive\n\n${ANSWER}`);
+    expect(first.redelivered).toEqual([
+      undefined,
+    ]);
+    expect(second.redelivered).toEqual([
+      '1',
+    ]);
+    await close(first.server);
     await close(second.server);
   }, 20e3);
 

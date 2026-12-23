@@ -532,7 +532,7 @@ interface AgentHarness<TParams extends Record<string, unknown> = Record<string, 
   // options.threadId and returns once the message is accepted. The session
   // runner processes queued messages and emits events on the session
   // broadcaster.
-  execute(input: ExecuteInput, options?: ExecuteOptions): Promise<void>;
+  execute(input: ExecuteArgument, options?: ExecuteOptions): Promise<void>;
 
   // Session-scoped accessors. Each session is keyed by threadId (defaulting
   // to a single built-in thread). Accessors may be subscribed BEFORE execute()
@@ -1354,7 +1354,7 @@ A tool call can be left open for a person. Nothing is written to the conversatio
 
 `hold` is the approver's answer only. From a `beforeToolCall` layer it is a denial.
 
-**The record.** A held call is one record under `execution:<root id>:held:<callId>`: the tool name, the validated arguments, a hash of both, why it is held (`approval`, `result` or `outcome`), the deadline, and once it has one, its answer. The harness always has storage, so this is the same in memory and on disk. A path of an open graph has its record from the moment its graph starts, under `execution:<root id>:path:<callId>`.
+**The record.** A held call is one record under `execution:<root id>:held:<callId>`: the tool name, the validated arguments, a hash of both, why it is held (`approval`, `result` or `outcome`), the deadline, and once it has one, its answer. The harness always has storage, so this is the same in memory and on disk. A path of an open graph has its record from the moment its graph starts, under `execution:<root id>:path:<callId>`. A graph that takes additions has its own under `execution:<root id>:graph:<its place>`, with a small one per addition (`…:addition:`) and per dropped path (`…:dropped:`).
 
 **In the round.** The round's other calls run and record as usual (`23a-step-level-resume` § Tool calls in a round). The held call gets no output item. The harness emits `{name}:tool_call_held` with the fields `pending()` returns, then waits. When something changes it walks the held calls again: an answered one is settled, and the round goes back to the model once none is held.
 
@@ -1380,6 +1380,8 @@ There is no separate method to answer with: `execute()` is the one way in. It ac
 A call is looked for in the turn of the thread `execute()` was called on. A run the host started itself, outside a thread (`parseAndRunWorkflow`, or a step run on a context the host built), has no thread: the decision names it with `executionId`, as `pending({ executionId })` does. That run is waiting in the host's process and goes on when told; resuming it after a restart is the host's to do.
 
 The decisions in one list are all read before any is acted on, so a list with a malformed decision changes nothing. They are then taken in order. One the thread's state refuses throws, and those before it stay taken.
+
+`execute()` also takes a `PathsItem`, which adds paths to an open graph of the thread's turn, closes it or drops paths (`03-control-flow` § Adding Paths). It is read and acted on in the same way, is never written to the conversation, and starts no turn. Passed on its own to an `AgentHarness`, it is answered with a `PathsReceipt` once the change is stored; every other input resolves to nothing.
 
 - `allow` runs the tool. `deny` and `guide` give the refusal an approver's would. An `output` becomes the call's result; the tool body does not run again.
 - A `question` takes an `output` — the person's answer — or `deny`, which declines it. An `output` that does not match the question's `schema` is refused (`hold_refused`), and the question stays held. `allow` and `guide` are the wrong kind. Settled any other way (a deadline, a skip, a cancelled turn), it was not answered.

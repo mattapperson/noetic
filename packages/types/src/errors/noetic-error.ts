@@ -146,6 +146,8 @@ function formatMessage(error: NoeticError): string {
       return `Thread '${error.threadId}' refused the decision '${error.action}': ${error.reason}`;
     case 'hold_refused':
       return `Held call '${error.callId}' refused the answer: ${error.reason}`;
+    case 'paths_refused':
+      return `Graph '${error.parallel}' of thread '${error.threadId}' refused the change to its paths: ${error.reason}`;
     case 'verify_act_failed':
       return `Verify '${error.stepId}' act failed: ${error.cause.message}`;
     case 'replay_diverged':

@@ -1095,17 +1095,10 @@ async function turnFlow({
       hint: 'Wake the invocation with a harness built for the saved revision.',
     });
   }
-  if (
-    turn?.version === undefined ||
-    turn.flow === undefined ||
-    (turn.version === own.version && turn.flow === own.stored?.hash)
-  ) {
+  if (!turn) {
     return own;
   }
-  const rebuilt = await host.flows.rebuild(turn.executionId, turn.version, turn.flow);
-  if (rebuilt === undefined) {
-    return own;
-  }
+  const rebuilt = await host.flows.ofTurn(turn);
   if (isRebuildFailure(rebuilt)) {
     emitFrameworkEvent({
       broadcaster: session.runner.broadcaster,
