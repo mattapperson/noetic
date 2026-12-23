@@ -1,3 +1,7 @@
+## @noetic-tools/types-v3.19.0-next.36 (2026-12-23)
+
+* fix: keep ACP agents with the right host and turn, and stop abandoned ones (#216) ([6a4a216](https://github.com/mattapperson/noetic/commit/6a4a216)), closes [#216](https://github.com/mattapperson/noetic/issues/216) [#215](https://github.com/mattapperson/noetic/issues/215) [#211](https://github.com/mattapperson/noetic/issues/211)
+
 ## @noetic-tools/types-v3.19.0-next.35 (2026-12-22)
 
 * feat: send a message into a running ACP step (#213) ([ec2e2d6](https://github.com/mattapperson/noetic/commit/ec2e2d6)), closes [#213](https://github.com/mattapperson/noetic/issues/213) [#211](https://github.com/mattapperson/noetic/issues/211)
