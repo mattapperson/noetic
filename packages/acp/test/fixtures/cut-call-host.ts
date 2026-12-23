@@ -30,6 +30,11 @@ export interface CutCallHost {
   kind: ToolKind;
   /** Whether a tool that starts here ends here. */
   ends: boolean;
+  /**
+   * How long its lease lasts unrenewed. Long by default, so a host stalled on a busy
+   * machine keeps its turn; short for one to be killed, as the next host waits it out.
+   */
+  leaseMs?: number;
   storage?: StorageAdapter;
   subprocess?: SubprocessAdapter;
 }
@@ -62,7 +67,7 @@ export function cutCallHost(opts: CutCallHost): AgentHarness {
             root: join(opts.dir, 'store'),
           }),
         lease: {
-          ttlMs: 500,
+          ttlMs: opts.leaseMs ?? 6e3,
           waitMs: 1e4,
         },
       },
@@ -104,6 +109,7 @@ if (import.meta.main) {
       ])
       .parse(kind),
     ends: false,
+    leaseMs: 2e3,
   });
   await harness.execute('go', TURN);
   setInterval(() => undefined, 1e3);

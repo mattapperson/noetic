@@ -85,8 +85,16 @@ const UNDELIVERED = new Set([
   'ECONNREFUSED',
   'ENOENT',
 ]);
-/** The connection ended with the request sent and no response: a bridge may have acted on it. */
-const CUT_OFF = 'ECONNRESET';
+/**
+ * Connection errors that mean it ended with no response, maybe with the request sent: a
+ * bridge may have acted on it. A host that dies as it is written to gives `EPIPE`, or
+ * `ECONNABORTED` on Windows.
+ */
+const CUT_OFF = new Set([
+  'ECONNRESET',
+  'EPIPE',
+  'ECONNABORTED',
+]);
 
 /** How often a call with no host to answer it says it is still waited on, as the bridge does. */
 const KEEPALIVE_MS = 15e3;
@@ -645,7 +653,7 @@ class Keeper {
       end();
       const code = errorCode(error) ?? '';
       const undelivered = UNDELIVERED.has(code);
-      if (!undelivered && code !== CUT_OFF) {
+      if (!undelivered && !CUT_OFF.has(code)) {
         if (res.headersSent) {
           res.destroy();
         } else {
