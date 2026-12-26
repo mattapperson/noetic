@@ -686,11 +686,18 @@ for (const invoice of invoices) {
 When a turn has stopped like this, check with the service whether the first call went through, and decide. The messages after it wait until then:
 
 ```ts validate=none
-// These are other calls: go on. One decision counts for every such call of the run that follows.
-await harness.execute({ type: 'noetic:decision', action: 'continue' }, { threadId });
+const stuck = (await harness.listStuckRuns()).find((run) => run.threadId === threadId);
+if (stuck) {
+  // After reviewing this stop: these are other calls, so go on.
+  // One decision counts for every such call of the run that follows.
+  await harness.execute(
+    { type: 'noetic:decision', action: 'continue', questionId: stuck.questionId },
+    { threadId: stuck.threadId },
+  );
+}
 ```
 
-If Ann was paid and is gone from the list, `continue` pays Bob and Carl once each, and Ann not again. `restart` runs the turn from the top, with every payment, and `abandon` drops it. [Stuck turns](/docs/framework/durability#flow-versions) has more about the three.
+If submission fails, retry the decision with the same reviewed `questionId`, rather than looking up a newer stop. If Ann was paid and is gone from the list, `continue` pays Bob and Carl once each, and Ann not again. `restart` runs the turn from the top, with every payment, and `abandon` drops it. [Stuck turns](/docs/framework/durability#flow-versions) has more about the three.
 
 ## Errors
 
