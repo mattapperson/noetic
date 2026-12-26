@@ -6,8 +6,8 @@
  * checkpoint or abandoning a turn never discards evidence that money was spent.
  */
 
-import type { StorageAdapter } from '@noetic-tools/context';
 import { storageGetMany } from '@noetic-tools/context';
+import type { StorageAdapter } from '@noetic-tools/types';
 import { z } from 'zod';
 
 //#region Schema

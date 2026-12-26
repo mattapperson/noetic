@@ -86,13 +86,16 @@ describe('streamToChatChunks', () => {
     ]);
   });
 
-  test('follows a turn that parks to the end of the turn that is woken', async () => {
+  test.each([
+    'turn_parked',
+    'turn_cut',
+  ])('follows a turn past its %s to the end of the turn that is woken', async (pause) => {
     const chunks = await collect(
       streamToChatChunks(
         asStream([
           fwEvent('turn_started', TURN),
           delta('Asking for approval.'),
-          fwEvent('turn_parked', {
+          fwEvent(pause, {
             turnId: 'turn-1',
           }),
           // Another message's turn in between is not this reply.
@@ -129,6 +132,34 @@ describe('streamToChatChunks', () => {
       'Asking for approval.',
       '\n\n',
       'Approved, done.',
+    ]);
+  });
+
+  test('posts the answer that another host gave once the turn had parked, and ends', async () => {
+    const chunks = await collect(
+      streamToChatChunks(
+        asStream([
+          fwEvent('turn_started', TURN),
+          delta('Asking for approval.'),
+          fwEvent('turn_parked', {
+            turnId: 'turn-1',
+          }),
+          fwEvent('turn_replayed', {
+            messageIds: [
+              MESSAGE_ID,
+            ],
+            text: 'Approved, done.',
+          }),
+          delta('AFTER-END'),
+        ]),
+        {
+          messageId: MESSAGE_ID,
+        },
+      ),
+    );
+    expect(chunks).toEqual([
+      'Asking for approval.',
+      '\n\nApproved, done.',
     ]);
   });
 

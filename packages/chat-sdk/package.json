@@ -43,6 +43,7 @@
     "access": "public"
   },
   "devDependencies": {
+    "@noetic-tools/core": "workspace:*",
     "ai": "7.0.48",
     "bun-types": "latest",
     "chat": "4.36.0"

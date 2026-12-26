@@ -87,14 +87,16 @@ import type {
 } from '@noetic-tools/types';
 import {
   frameworkCast,
+  hashItems,
   isDecisionItem,
+  isEmptyMessage,
   isPathsItem,
   NoeticConfigError,
   NoeticErrorImpl,
 } from '@noetic-tools/types';
 import type { TriggerOutcome } from '../connections/trigger-outcomes';
-import type { HeldAnswerRequest } from '../runtime/held-calls';
-import { heldCallsOf } from '../runtime/held-calls';
+import type { AcceptedDecision, HeldAnswerRequest } from '../runtime/held-calls';
+import { heldCallsOf, holdIdOf } from '../runtime/held-calls';
 import { ConnectionGate } from './connection-gate';
 import type { LayerStateStore, RecallCache } from './deps/context';
 import { assertLayerBudgets } from './deps/context';
@@ -107,11 +109,14 @@ import type {
   CheckpointStore,
   EventBroadcaster,
   QueuedMessage,
+  QueuedPlain,
   RestoreCheckpointOptions,
+  SentAim,
   StepLedgerRetention,
   StepLedgerStore,
 } from './deps/runtime';
 import {
+  asMissed,
   buildItemStream,
   CassetteManager,
   ChannelStore,
@@ -126,52 +131,104 @@ import {
   filterTextStream,
   heldElsewhereUntil,
   INTERRUPT_REASON,
+  isInterrupt,
   isSteer,
+  NO_AIM,
+  notingFailures,
+  reasonOfHost,
   replayDivergedError,
   resolveStepLedgerRetention,
   restoreFromCheckpoint,
   rootIdOf,
   StepLedger,
   snapshotCwdState,
+  UNKNOWN_AIM,
   wrapHarnessForCassetteTracking,
 } from './deps/runtime';
 import type {
+  GivenUpMark,
+  GivenUpTurn,
   OutputSnapshot,
   ReadDecision,
   ReadPathsItem,
   Session,
   StoredTurnRecord,
+  TurnCause,
 } from './deps/turns';
 import {
+  abortsOf,
+  accepted,
+  addSpent,
   answerRecorded,
+  asKept,
   asPathsRefusal,
   awaitApproval,
   bindContextRunHost,
   buildItemSchemaRegistry,
   closeHarness,
   closeThreadAgents,
+  countSent,
   createSession,
+  decideByLayers,
+  dropGivenUp,
+  expectHeld,
+  followElsewhere,
   graphChangeOf,
   harnessItemSchemas,
+  hasGivenUp,
+  hasInterrupt,
+  hasLostTurn,
+  hasMessage,
+  hasMissed,
+  hasTaken,
+  isAborted,
+  isAbortedInvocation,
   isContextThread,
+  isForNextTurn,
   isHarnessClosing,
+  isNewHere,
+  isNotRun,
+  isParking,
+  isQueued,
   isRebuildFailure,
+  isResting,
+  isResuming,
+  isSentAgain,
+  isToStop,
   isTurnOf,
+  isTurnStopped,
+  isTurnUnderWay,
+  joinsOpening,
+  keepDecision,
   keepForLater,
   LEASE_WAIT_MARGIN_MS,
+  lookElsewhere,
   OutputStore,
   openGraphsIn,
+  optionsToQueue,
   pathsRefused,
   queuedInvocation,
+  queueInterrupt,
   readDecision,
   readPathsItem,
+  runAgainSinceInterrupt,
   SessionStoreOps,
   StoredFlows,
+  saysAnything,
+  sentAfterWaiting,
   setHarnessInternals,
   stopNestedAgent,
+  storedMessagesOf,
   storedTurnOf,
+  takeCopies,
+  tellEnded,
+  tellGivenUp,
+  tellOwed,
+  turnsAtClose,
   unreachableGraph,
   wakeKept,
+  withdrawInterrupt,
+  withoutOvertakenMode,
 } from './deps/turns';
 import { HarnessLayers } from './harness-layers';
 import type { AgentHarnessOpts, WakeTimeListener } from './harness-options';
@@ -193,11 +250,86 @@ import { StoredRuns } from './stored-runs';
 
 const DEFAULT_THREAD_ID = DEFAULT_CASSETTE_THREAD_ID;
 
+const TURN_GONE = 'the turn was replaced or dropped as it was decided about';
+
+const ABORTED_TURN = 'the turn was aborted';
+
+function abortedHold(callId: string): NoeticErrorImpl {
+  return new NoeticErrorImpl({
+    kind: 'hold_refused',
+    callId,
+    reason: ABORTED_TURN,
+  });
+}
+
+/** The call that a result is for. */
+function callIdOf(item: Item): string | undefined {
+  return 'callId' in item && typeof item.callId === 'string' ? item.callId : undefined;
+}
+
 /** True when `execute()` was handed a list. `Array.isArray` does not narrow a readonly one. */
 function isItemList(
   input: Exclude<ExecuteArgument, string>,
 ): input is ReadonlyArray<Item | DecisionItem> {
   return Array.isArray(input);
+}
+
+/**
+ * What `execute()` was handed: the decisions in it, and the message left without
+ * them, undefined when there were only decisions. Every decision is read before
+ * any is acted on, so a list with a malformed one changes nothing.
+ */
+function readInput(
+  threadId: string,
+  input: ExecuteArgument,
+): {
+  decisions: Array<ReadDecision | ReadPathsItem>;
+  message: string | Item[] | undefined;
+} {
+  if (typeof input === 'string') {
+    return {
+      decisions: [],
+      message: input,
+    };
+  }
+  const given = isItemList(input)
+    ? input
+    : [
+        input,
+      ];
+  const rest: Item[] = [];
+  const decisions: Array<ReadDecision | ReadPathsItem> = [];
+  for (const item of given) {
+    if (isPathsItem(item)) {
+      decisions.push(readPathsItem(threadId, item));
+      continue;
+    }
+    if (isDecisionItem(item)) {
+      decisions.push(readDecision(threadId, item));
+      continue;
+    }
+    rest.push(item);
+  }
+  return {
+    decisions,
+    message: decisions.length > 0 && rest.length === 0 ? undefined : rest,
+  };
+}
+
+/** Brings back the turn a decision was for. It can wait for a turn to come to rest. */
+type ResumeTurn = () => Promise<void>;
+
+/** What came of the decisions in an input. */
+interface TakenDecisions {
+  /** The thread's turn that a decision was about. Unset when it gave the turn up: nothing goes on. */
+  readonly executionId?: string;
+  /** What became of the last change to an open graph. */
+  readonly receipt?: PathsReceipt;
+}
+
+/** What came of one decision, and what brings the turn back when it goes on. */
+interface DecidedTurn extends TakenDecisions {
+  readonly resume?: ResumeTurn;
 }
 
 /** Default idle-timeout for a single model call's streaming response. Chosen to be
@@ -305,8 +437,16 @@ export class AgentHarness<
   private readonly outputStorage: StorageAdapter;
   /** The display output each thread of an interactive harness records, by thread id. */
   private readonly outputs = new Map<string, OutputStore>();
-  /** Forgets in progress, by thread id: a turn of the thread waits for its forget. */
-  private readonly forgetting = new Map<string, Promise<unknown>>();
+  /**
+   * Forgets in progress, by thread id: a turn of the thread waits for its forget. Each
+   * promise settles as its entry is removed, never before, so a waiter that looks again
+   * does not find the same one.
+   */
+  private readonly forgetting = new Map<string, Promise<void>>();
+  /** Calls of `execute()`, and wakes nobody else waits for: `waitForIdle()` does. */
+  private readonly background = new Set<Promise<void>>();
+  /** The last input each thread was given that has not reached the thread's deliveries yet. */
+  private readonly preparing = new Map<string, Promise<void>>();
   /** Thread id → what stops recording it. */
   private readonly stopRecording = new Map<string, () => void>();
   /** Threads named by a host-built context's own id, dropped when its run ends. */
@@ -354,7 +494,10 @@ export class AgentHarness<
     this.interactive = opts.interactive ?? false;
     const validatedParams = opts.paramsSchema ? opts.paramsSchema.parse(opts.params) : opts.params;
     const environment = opts.environment;
-    const storageEnv = environment?.storage;
+    const storageEnv = environment?.storage && {
+      ...environment.storage,
+      adapter: environment.storage.adapter && notingFailures(environment.storage.adapter),
+    };
     const cassetteConfig: CassetteConfig | undefined =
       opts.cassette === true ? {} : opts.cassette || undefined;
 
@@ -427,7 +570,9 @@ export class AgentHarness<
         version: () => this.version,
         ownsTurn: (turn) => this.#flows.ownsTurn(turn),
         restore: (id, opts) => this.restore(id, opts),
+        finishedWork: (id, options) => this.stored.finishedWork(id, options),
         dropExecution: (id, isOurs) => this.stored.drop(id, isOurs),
+        restartExecution: (id, isOurs, verify) => this.stored.restart(id, isOurs, verify),
         parseItems: (raw) => this.itemSchemas.parseMany(raw),
         layerIds: () => this.layers.ids(),
         start: () => this.start(),
@@ -435,6 +580,7 @@ export class AgentHarness<
         wake: (opts) => this.wake(opts),
         now: () => this.now(),
         hasAnswer: (executionId) => heldCallsOf(this).hasAnswer(executionId),
+        untaken: (executionId) => heldCallsOf(this).untaken(executionId),
       },
       {
         now: opts.now,
@@ -500,6 +646,13 @@ export class AgentHarness<
       harness: this,
       connections: opts.connections,
       triggerTurnOn: opts.triggerTurnOn,
+      accepted: async (threadId, messageId) => {
+        try {
+          await accepted(this.#getOrCreateSession(threadId), messageId);
+        } finally {
+          this.cassetteManager?.markStrictErrorObserved(threadId);
+        }
+      },
       onSchedule: () => this.announceWakeTimeQuietly(),
       triggerObservation: opts.triggerObservation,
       now: () => this.now(),
@@ -528,7 +681,7 @@ export class AgentHarness<
       harnessTools: opts.tools ?? [],
       connections: this.#connections,
       storesTurns: () => this.storedSessions.store !== undefined,
-      leasesTurns: () => this.storedSessions.leaseOptions !== undefined,
+      leasesTurns: this.leasesTurns,
       saveOutput: (threadId) => this.saveOutputOfRun(threadId),
       runEnded: (threadId) => this.forgetOwnThread(threadId),
       finishCancelledPark: (ctx) => this.finishCancelledPark(ctx),
@@ -539,7 +692,7 @@ export class AgentHarness<
   /**
    * Connects every connection provider and starts triggers. The first `execute()`
    * or `run()` calls it; call it yourself for a harness that only reacts to
-   * triggers. Idempotent.
+   * triggers. Idempotent; after a start that rejected, it tries again.
    * @public
    */
   async start(): Promise<void> {
@@ -603,9 +756,13 @@ export class AgentHarness<
 
   /**
    * Resolves once the harness has nothing in hand: every scheduled event that is
-   * due has been read by its trigger, and every turn has finished or parked. A
-   * serverless host awaits it after `start()` and `wake()`, before it lets its
-   * process go.
+   * due has been read by its trigger, and every turn has finished or parked, those
+   * of messages still waiting to run included. A message counts from the call of
+   * `execute()`, and so does the turn that a decision or a steer wakes; one kept behind
+   * a parked turn does not. A serverless host awaits it after `start()` and `wake()`,
+   * before it lets its process go.
+   *
+   * Do not await it in a turn, a wake time listener or `turnOptions`: turns wait for them.
    * @public
    */
   async waitForIdle(): Promise<void> {
@@ -617,23 +774,47 @@ export class AgentHarness<
     try {
       for (;;) {
         await this.#connections.triggers.idle();
-        const busy = [
-          ...this.#sessions.values(),
-        ].filter((session) =>
-          this.cassetteManager
-            ? !session.runner.isIdle()
-            : session.runner.getStatus().kind !== 'idle',
-        );
-        if (busy.length === 0) {
+        const inHand = [
+          ...this.messagesInHand(),
+          ...this.background,
+        ];
+        if (inHand.length === 0) {
           return;
         }
-        await Promise.all(busy.map((session) => session.runner.whenIdle()));
+        await Promise.all(inHand);
       }
     } finally {
       for (const release of releases) {
         release();
       }
     }
+  }
+
+  /** Work that brings a turn to its runner, which nobody may be waiting for but `waitForIdle()`. */
+  private inBackground(work: Promise<unknown>): void {
+    const settled = work.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.background.add(settled);
+    void settled.then(() => this.background.delete(settled));
+  }
+
+  /** One promise per place a thread's messages are in: prepared, delivered, queued or run. */
+  private messagesInHand(): Promise<void>[] {
+    const inHand = [
+      ...this.preparing.values(),
+    ];
+    for (const { arriving, delivering, runner } of this.#sessions.values()) {
+      if (arriving.size > 0 && delivering) {
+        inHand.push(delivering);
+      }
+      // Not its status, which is `idle` for a moment between two turns.
+      if (!runner.isIdle()) {
+        inHand.push(runner.whenIdle());
+      }
+    }
+    return inHand;
   }
 
   /**
@@ -666,12 +847,31 @@ export class AgentHarness<
         sessions: this.#sessions,
       });
     }
+    const turns = turnsAtClose(
+      this.#sessions.values(),
+      this.#connections.registry,
+      heldCallsOf(this),
+    );
     await closeHarness(this, [
       async () => this.storedSessions.parkWatchers?.stopAll(),
+      () => turns.park(),
+      async () => {
+        // The thread keeps them for another harness.
+        for (const { runner } of this.#sessions.values()) {
+          const setAside = [
+            ...runner.owed,
+          ].filter(([, options]) => options);
+          runner.letGo(
+            setAside.map(([id]) => id),
+            'The harness closed before the message had its turn.',
+          );
+        }
+      },
       ...[
         ...this.outputs.values(),
       ].map((output) => () => output.flush()),
       () => this.#connections.close(),
+      () => turns.end(),
       () => this.stored.agentsStopped(),
     ]);
     await this.cassetteManager?.verifyStrictClose();
@@ -702,13 +902,19 @@ export class AgentHarness<
    *
    * Several decisions in one list are read first, so a malformed one changes
    * nothing, and then taken in order: one the thread's state refuses throws, and
-   * those before it stay taken. `options` reach the turn a decision resumes.
+   * those before it stay taken. A turn goes on with the `options` of a decision about it only
+   * until it next ends, parks or fails, and one that is running keeps its own: see spec 23
+   * § Which options a turn runs with.
    *
    * A {@link PathsItem} changes the paths of an open graph the thread's turn runs: it adds
    * paths, closes the graph, or drops paths that have ended. It resolves a
    * {@link PathsReceipt} once the change is stored, whether the turn runs, here or
    * elsewhere, or is parked. In a list it is read and acted on in order, as a decision is.
    *
+   * @throws NoeticConfigError `EMPTY_MESSAGE` for a message with nothing in it: blank
+   *   text, a user item with no other content, or an empty list. One whose `messageId`
+   *   the thread already has is taken: it resumes or answers that message's turn, or is
+   *   dropped while the message still waits or runs.
    * @throws NoeticError `hold_refused` when an answer to a held call cannot be
    *   taken: the thread holds no such call, `argsHash` names other arguments, the
    *   answer is the wrong kind for the hold, the call was already answered
@@ -724,73 +930,271 @@ export class AgentHarness<
   execute(input: PathsItem, options?: ExecuteOptions): Promise<PathsReceipt>;
   execute(input: ExecuteArgument, options?: ExecuteOptions): Promise<void>;
   async execute(input: ExecuteArgument, options?: ExecuteOptions): Promise<unknown> {
+    const taken = this.take(input, options);
+    this.inBackground(taken);
+    // A promise of the caller's own: `inBackground` handles the failure of `taken`, and one
+    // the caller does not handle must still reach the process.
+    const receipt = await taken;
+    return isPathsItem(input) ? receipt : undefined;
+  }
+
+  /** Resolves what became of the last change to an open graph, when `input` has no message. */
+  private async take(
+    input: ExecuteArgument,
+    options: ExecuteOptions | undefined,
+  ): Promise<PathsReceipt | undefined> {
     assertLayerBudgets(options?.contextLayers, options?.extraContextLayers);
-    if (isPathsItem(input)) {
-      return this.changePaths(
-        readPathsItem(options?.threadId ?? DEFAULT_THREAD_ID, input),
+    const threadId = options?.threadId ?? DEFAULT_THREAD_ID;
+    const { decisions, message } = readInput(threadId, input);
+    const resumes: ResumeTurn[] = [];
+    try {
+      if (message === undefined) {
+        return (await this.takeDecisions(decisions, options, resumes)).receipt;
+      }
+      await this.sendInOrder(threadId, message, {
+        decisions,
         options,
-      );
-    }
-    const message = await this.takeDecisions(input, options);
-    if (message === undefined) {
+        resumes,
+      });
       return undefined;
+    } finally {
+      // Waking can wait for a turn: only now that no other message waits for this one.
+      for (const resume of resumes) {
+        await (message === undefined ? resume() : this.resumeQuietly(threadId, resume));
+      }
     }
-    await this.deliverInput(message, options);
-    return undefined;
   }
 
   /**
-   * Act on the decisions in `input` and resolve what is left of it: the message to
-   * deliver, or undefined when the input was decisions only.
-   *
-   * Every decision is read before any is acted on, so a list with a malformed one
-   * changes nothing. They are then acted on in order: one the thread's state
-   * refuses throws, and those before it stay taken.
+   * Bring back a turn whose decision came with a message. The message has its place and
+   * the turn is marked due, so a failure is not the sender's: sent again, the message
+   * would run twice. The next `wake()` finds the turn.
+   */
+  private async resumeQuietly(threadId: string, resume: ResumeTurn): Promise<void> {
+    try {
+      await resume();
+    } catch (error) {
+      console.warn(`[noetic] could not wake the decided turn of thread '${threadId}':`, error);
+    }
+  }
+
+  /**
+   * Queue a message after those sent before it, though some wait for storage first.
+   * The next one waits until this has its place, so nothing here may wait for a turn:
+   * a turn can itself be waiting to send to the thread.
+   */
+  private async sendInOrder(
+    threadId: string,
+    message: string | Item[],
+    {
+      decisions,
+      options,
+      resumes,
+    }: {
+      decisions: ReadonlyArray<ReadDecision | ReadPathsItem>;
+      options: ExecuteOptions | undefined;
+      resumes: ResumeTurn[];
+    },
+  ): Promise<void> {
+    const ahead = this.preparing.get(threadId);
+    const prepared = Promise.withResolvers<void>();
+    this.preparing.set(threadId, prepared.promise);
+    try {
+      await ahead;
+      // What it is checked against below must be the fresh thread, not the one that goes.
+      await this.forgetting.get(threadId);
+      const known = await this.findEmpty(threadId, message, options?.messageId);
+      await this.refuseResultsForHeldCalls(threadId, message);
+      const { executionId: decidedFor } = await this.takeDecisions(decisions, options, resumes);
+      if (known === 'in-hand') {
+        return;
+      }
+      // It says nothing new, so it must not stop or steer a turn that runs now.
+      const sent =
+        known === 'on-record'
+          ? {
+              ...options,
+              deliveryMode: 'next-turn' as const,
+            }
+          : options;
+      // A forget that began meanwhile is waited for here, where the message still counts as sent.
+      while (this.forgetting.has(threadId)) {
+        await this.forgetting.get(threadId);
+      }
+      // In line once this returns, so the next message need not wait for the delivery.
+      return this.deliverInput(message, sent, decidedFor);
+    } finally {
+      prepared.resolve();
+      if (this.preparing.get(threadId) === prepared.promise) {
+        this.preparing.delete(threadId);
+      }
+    }
+  }
+
+  /**
+   * Where the thread has the message that one with nothing in it names; undefined for a
+   * message with something in it. One in hand is not delivered again: its words must not
+   * be replaced. One whose turn is on record goes on, to resume or answer that turn. Any
+   * other with nothing in it is refused.
+   */
+  private async findEmpty(
+    threadId: string,
+    message: string | Item[],
+    messageId: string | undefined,
+  ): Promise<'in-hand' | 'on-record' | undefined> {
+    if (!isEmptyMessage(message)) {
+      return undefined;
+    }
+    const known = messageId === undefined ? undefined : await this.findMessage(threadId, messageId);
+    if (known === undefined) {
+      throw new NoeticConfigError({
+        code: 'EMPTY_MESSAGE',
+        message: 'harness.execute() was given a message with nothing in it.',
+        hint: 'Pass text that is not only whitespace, or an item with other content.',
+      });
+    }
+    return known;
+  }
+
+  /**
+   * Where the thread has the message with this id: in hand (queued, running, or kept
+   * for after a parked turn), or taken by a turn on record.
+   */
+  private async findMessage(
+    threadId: string,
+    messageId: string,
+  ): Promise<'in-hand' | 'on-record' | undefined> {
+    const session = this.#sessions.get(threadId);
+    // One sent just before this may not have reached the queue yet.
+    await session?.delivering;
+    if (
+      session &&
+      hasMessage(session.runner, messageId) &&
+      !(await hasLostTurn(session, messageId))
+    ) {
+      return 'in-hand';
+    }
+    const record = session?.record ?? this.storedSessions.record(threadId);
+    if ((await record?.steers())?.some((kept) => kept.id === messageId)) {
+      return 'in-hand';
+    }
+    const isOnRecord =
+      (await record?.turn())?.messageIds.includes(messageId) === true ||
+      (await record?.answerFor(messageId)) !== undefined;
+    return isOnRecord ? 'on-record' : undefined;
+  }
+
+  /**
+   * Record decisions in order: one the thread's state refuses throws, and those before
+   * it stay taken. What brings their turns back is added to `resumes`, for the caller.
    */
   private async takeDecisions(
-    input: ExecuteArgument,
+    decisions: ReadonlyArray<ReadDecision | ReadPathsItem>,
     options: ExecuteOptions | undefined,
-  ): Promise<ExecuteInput | undefined> {
-    if (typeof input === 'string') {
-      return input;
-    }
-    const threadId = options?.threadId ?? DEFAULT_THREAD_ID;
-    const given = isItemList(input)
-      ? input
-      : [
-          input,
-        ];
-    const rest: Item[] = [];
-    const decisions: Array<ReadDecision | ReadPathsItem> = [];
-    for (const item of given) {
-      if (isPathsItem(item)) {
-        decisions.push(readPathsItem(threadId, item));
-        continue;
-      }
-      if (isDecisionItem(item)) {
-        decisions.push(readDecision(threadId, item));
-        continue;
-      }
-      rest.push(item);
-    }
-    await this.refuseResultsForHeldCalls(threadId, rest);
+    resumes: ResumeTurn[],
+  ): Promise<TakenDecisions> {
+    let taken: TakenDecisions = {};
+    // Once for all of them: an `abort()` that comes later finds the whole call sent before it.
+    await this.refuseIfAborted(options?.threadId ?? DEFAULT_THREAD_ID, decisions);
     for (const decision of decisions) {
-      await ('change' in decision
-        ? this.changePaths(decision, options)
-        : this.takeDecision(decision, options));
+      const { resume, ...next } =
+        ('change' in decision
+          ? await this.changePaths(decision, options)
+          : await this.takeDecision(decision, options)) ?? {};
+      taken = {
+        ...taken,
+        ...next,
+      };
+      if (resume) {
+        resumes.push(resume);
+      }
     }
-    if (rest.length === given.length) {
-      return frameworkCast<ExecuteInput>(input);
+    return taken;
+  }
+
+  /** @throws NoeticError when the record says that an `abort()` gave up the turn to decide about. */
+  private async refuseIfAborted(
+    threadId: string,
+    decisions: ReadonlyArray<ReadDecision | ReadPathsItem>,
+  ): Promise<void> {
+    const [first] = decisions.flatMap((decision) => {
+      if ('change' in decision) {
+        return pathsRefused(
+          {
+            threadId,
+            parallel: decision.change.parallel,
+          },
+          {
+            code: 'not_open',
+            reason: ABORTED_TURN,
+          },
+        );
+      }
+      return 'answer' in decision && !('executionId' in decision.scope)
+        ? abortedHold(decision.answer.callId)
+        : [];
+    });
+    if (first && (await this.isAbortedOnRecord(threadId))) {
+      // Another host may have aborted the turn that runs here, which finds out as it looks again.
+      const running = this.#sessions.get(threadId)?.runner.context;
+      if (running) {
+        heldCallsOf(this).notify(rootIdOf(running));
+      }
+      throw first;
     }
-    return rest.length === 0 ? undefined : rest;
+    for (const decision of decisions) {
+      if (!('answer' in decision) || !('executionId' in decision.scope)) {
+        continue;
+      }
+      const { callId } = decision.answer;
+      const { executionId } = decision.scope;
+      if (await this.isAbortedRunOf(executionId, callId, threadId)) {
+        heldCallsOf(this).notify(executionId);
+        throw abortedHold(callId);
+      }
+    }
+  }
+
+  /**
+   * Whether `executionId`, which holds `callId`, is a thread's turn that an `abort()` gave up. A
+   * record of an earlier release does not name the thread: then it is the one whose turn runs here,
+   * or `asked`.
+   */
+  private async isAbortedRunOf(
+    executionId: string,
+    callId: string,
+    asked: string = DEFAULT_THREAD_ID,
+  ): Promise<boolean> {
+    const threadId = await this.threadHolding(executionId, callId);
+    return this.isAbortedOnRecord(threadId ?? asked, executionId);
+  }
+
+  /** The thread whose turn `executionId`, which holds `callId`, is. */
+  private async threadHolding(executionId: string, callId: string): Promise<string | undefined> {
+    return (
+      (await heldCallsOf(this).threadOf(executionId, callId)) ?? this.threadRunning(executionId)
+    );
+  }
+
+  /** Whether an `abort()` gave up the thread's turn, or the one on `executionId`. */
+  private async isAbortedOnRecord(threadId: string, executionId?: string): Promise<boolean> {
+    const turn = (await this.storedSessions.store?.load(threadId))?.turn;
+    return isAborted(turn) && (executionId === undefined || turn?.executionId === executionId);
   }
 
   /**
    * A held call's result comes in a decision. A `function_call_output` for one
-   * would go into the conversation and leave the call waiting, so it is refused.
+   * would go into the conversation and leave the call waiting, so it is refused. So is
+   * one for a call that the model was told did not run: it would be a second result.
    */
-  private async refuseResultsForHeldCalls(threadId: string, items: Item[]): Promise<void> {
-    const outputs = items.filter((item) => item.type === 'function_call_output');
+  private async refuseResultsForHeldCalls(
+    threadId: string,
+    message: string | Item[],
+  ): Promise<void> {
+    if (typeof message === 'string') {
+      return;
+    }
+    const outputs = message.filter((item) => item.type === 'function_call_output');
     if (outputs.length === 0) {
       return;
     }
@@ -810,33 +1214,62 @@ export class AgentHarness<
         });
       }
     }
+    await this.refuseResultsForCallsNotRun(threadId, outputs);
+  }
+
+  private async refuseResultsForCallsNotRun(
+    threadId: string,
+    outputs: ReadonlyArray<Item>,
+  ): Promise<void> {
+    const { items = [], turn } = (await this.storedSessions.store?.load(threadId)) ?? {};
+    const stored = this.itemSchemas.parseMany([
+      ...items,
+      ...(turn?.inputItems ?? []),
+    ]);
+    // An id can come again in a later call, also in the turn that runs: the last one with it counts.
+    const wasNotRun = (saved: ReadonlyArray<Item>, id: string | undefined): boolean => {
+      const last = saved.findLast((item) => callIdOf(item) === id);
+      return last !== undefined && isNotRun(last);
+    };
+    const refused = outputs.map(callIdOf).filter((id) => wasNotRun(stored, id));
+    if (refused.length === 0) {
+      return;
+    }
+    const added = turn ? (await this.stored.finishedWork(turn.executionId)).items : [];
+    const callId = refused.find((id) =>
+      wasNotRun(
+        [
+          ...stored,
+          ...added,
+        ],
+        id,
+      ),
+    );
+    if (callId !== undefined) {
+      throw new NoeticErrorImpl({
+        kind: 'hold_refused',
+        callId,
+        reason: 'the call was not run and its turn is over, so it takes no result',
+      });
+    }
   }
 
   /** Act on one decision: an answer to a held call, or the settling of a stuck turn. */
   private async takeDecision(
     decision: ReadDecision,
     options: ExecuteOptions | undefined,
-  ): Promise<void> {
+  ): Promise<DecidedTurn | undefined> {
     if ('answer' in decision) {
-      await this.resolveHeld(decision.scope, decision.answer, options);
-      return;
+      return this.recordAnswer(decision.scope, decision.answer, options);
     }
-    if (await this.settleStuckTurn(decision.threadId, decision.settle, options)) {
-      return;
-    }
-    throw new NoeticErrorImpl({
-      kind: 'decision_refused',
-      threadId: decision.threadId,
-      action: decision.settle,
-      reason: 'the thread has no stuck turn',
-    });
+    return this.settleStuckTurn(decision.threadId, decision.settle, options);
   }
 
   /** Change the paths of an open graph of the thread's turn, which then goes on. */
   private async changePaths(
     item: ReadPathsItem,
     options: ExecuteOptions | undefined,
-  ): Promise<PathsReceipt> {
+  ): Promise<DecidedTurn> {
     const { threadId, change } = item;
     const executionId = await this.turnExecutionId(threadId);
     const place = {
@@ -854,26 +1287,57 @@ export class AgentHarness<
         ? openGraphsIn(await this.turnGraph(threadId, executionId)).get(change.parallel)
         : undefined;
     const holds = heldCallsOf(this);
-    const receipt = await holds.graphs
-      .apply(
-        executionId,
-        change.parallel,
-        graphChangeOf(item, site, {
-          params: this.config.params,
-          refusalOf: (step) => this.roots.refusalOf(step),
+    let receipt: PathsReceipt | undefined;
+    const { decision, isDue } = await this.accept(threadId, options, {
+      executionId,
+      decide: async () => {
+        const applied = await holds.graphs.apply(
+          executionId,
+          change.parallel,
+          graphChangeOf(item, site, {
+            params: this.config.params,
+            refusalOf: (step) => this.roots.refusalOf(step),
+          }),
+        );
+        holds.notify(executionId);
+        receipt = applied.receipt;
+        return applied.decision;
+      },
+      refusal: () =>
+        pathsRefused(place, {
+          code: 'not_open',
+          reason: TURN_GONE,
         }),
-      )
-      .catch((error: unknown) => {
-        throw asPathsRefusal(place, error);
-      });
-    holds.notify(executionId);
+    }).catch((error: unknown) => {
+      throw asPathsRefusal(place, error);
+    });
     // Paths that were dropped are no reason to resume a turn at rest: what is left of them goes
-    // when it next runs. Nor is a change the turn has acted on already.
-    if (await holds.hasAnswer(executionId)) {
-      await this.markAnswered(threadId, executionId);
-      await this.wakeAnswered(threadId, executionId, options);
+    // when it next runs. Nor is a change sent again, once the turn has come to rest after it.
+    const isOver = !decision || (await this.isSpent(threadId, executionId, decision));
+    return {
+      executionId,
+      receipt,
+      ...(!isOver && {
+        resume: () => this.resumeDecided(threadId, executionId, isDue),
+      }),
+    };
+  }
+
+  /** Whether `decision` had been accepted before, and the turn has come to rest after a run took it up. */
+  private async isSpent(
+    threadId: string,
+    executionId: string,
+    { of, isAgain }: AcceptedDecision,
+  ): Promise<boolean> {
+    if (!isAgain) {
+      return false;
     }
-    return receipt;
+    // The record first: it takes one read, and names all but the odd decision that counts.
+    const turn = (await this.storedSessions.store?.load(threadId))?.turn;
+    if (turn?.executionId === executionId && turn.decided?.some((decided) => decided.of === of)) {
+      return false;
+    }
+    return !(await heldCallsOf(this).untaken(executionId)).has(of);
   }
 
   /** The flow the turn on `executionId` runs, or will go on with here. */
@@ -900,7 +1364,12 @@ export class AgentHarness<
       : unreachableGraph(parallel, "it is not in the workflow of a thread's turn");
   }
 
-  private deliverInput(input: ExecuteInput, options?: ExecuteOptions): Promise<void> {
+  /** `decidedFor`: the execution that a decision sent with the message was about. */
+  private deliverInput(
+    input: ExecuteInput,
+    options?: ExecuteOptions,
+    decidedFor?: string,
+  ): Promise<void> {
     if (!this.#agentGraph) {
       return Promise.reject(
         new NoeticConfigError({
@@ -916,13 +1385,14 @@ export class AgentHarness<
     }
 
     const threadId = options?.threadId ?? DEFAULT_THREAD_ID;
-    const forgetting = this.forgetting.get(threadId);
-    if (forgetting) {
-      // A message for a thread being forgotten starts the thread afresh once the forget is done.
-      return forgetting.then(() => this.deliverInput(input, options));
-    }
-    const deliveryMode = options?.deliveryMode ?? this.defaultDeliveryMode;
     const session = this.#getOrCreateSession(threadId);
+    const asked = options?.deliveryMode ?? this.defaultDeliveryMode;
+    // An interrupt would throw away the turn its own decision brings back. That turn
+    // takes the message at its first boundary instead, once what was decided is done.
+    const deliveryMode =
+      asked === 'interrupt' && decidedFor !== undefined && !isTurnUnderWay(session)
+        ? 'next-item'
+        : asked;
     if (
       this.cassetteManager &&
       session.runner.getStatus().kind !== 'idle' &&
@@ -937,29 +1407,181 @@ export class AgentHarness<
         }),
       );
     }
-    const message: QueuedMessage = {
-      id: options?.messageId ?? `msg-${crypto.randomUUID()}`,
+    const id = options?.messageId ?? `msg-${crypto.randomUUID()}`;
+    const sent = {
+      id,
       input,
-      deliveryMode,
       options: options ?? {},
       enqueuedAt: Date.now(),
+      decidedFor,
+      sentAs: countSent(session, id),
     };
+    const message = this.noteSent(session, sent, deliveryMode);
 
-    if ((!session.record || !isContextThread(threadId)) && this.interruptInput(session, message)) {
-      return Promise.resolve();
+    const interrupt: QueuedMessage = {
+      ...message,
+      // Should its turn be opening when that fails, it goes on: sent once more, it is a copy.
+      resent: message.resent?.catch(() => 'first'),
+    };
+    if (
+      (!session.record || !isContextThread(threadId)) &&
+      this.interruptInput(session, interrupt)
+    ) {
+      // Storage has said by then which turn it stops: it is for none that begins after `execute()`.
+      const aimed = isInterrupt(message) ? message.stops : undefined;
+      return Promise.all([
+        message.resent,
+        aimed,
+      ]).then(
+        () => undefined,
+        (error: unknown) => {
+          // Its sender is told, and has to send it again.
+          withdrawInterrupt(session, message);
+          session.sent.delete(message.sentAs ?? 0);
+          throw error;
+        },
+      );
     }
 
     return this.deliver(session, message);
   }
 
+  /**
+   * Record what sending the message changes for others, ahead of all that is done with it here.
+   * `resent` resolves as `ThreadRecord.sendAgain` does.
+   */
+  private noteSent(
+    session: Session,
+    sent: Omit<QueuedPlain, 'deliveryMode' | 'resent'>,
+    deliveryMode: DeliveryMode,
+  ): QueuedMessage {
+    const { id, options } = sent;
+    const isInterrupting = deliveryMode === 'interrupt';
+    const isHere =
+      hasInterrupt(session.runner, id) ||
+      [
+        ...session.arriving,
+      ].some((message) => message.id === id && isInterrupt(message));
+    const aim = isInterrupting && !isHere ? this.aim(session, id) : undefined;
+    const resent = options.messageId === undefined ? undefined : session.record?.sendAgain(id);
+    // Told as the message is delivered.
+    resent?.catch(() => undefined);
+    if (!isInterrupting) {
+      return {
+        ...sent,
+        deliveryMode,
+        resent,
+      };
+    }
+    return {
+      ...sent,
+      deliveryMode,
+      resent,
+      stops: aim ?? this.aimAgain(session, id, resent),
+    };
+  }
+
+  /**
+   * What an `interrupt` that this harness has already is to stop as it comes again. A copy stops what
+   * the first one was sent for, whatever the thread began since, and can take its place in the queue.
+   * One sent after the thread gave it up is new. A message that runs here and was no `interrupt` is a
+   * copy as one, and stops nothing.
+   */
+  private async aimAgain(
+    session: Session,
+    id: string,
+    resent: QueuedMessage['resent'],
+  ): Promise<SentAim> {
+    const first = session.stops.get(id) ?? NO_AIM;
+    const isNew = (await resent?.catch(() => undefined)) === 'first';
+    return isNew ? this.aim(session, id) : first;
+  }
+
+  /**
+   * Give up the turn that the thread has, for the `interrupt` with id `by`, and note which that is.
+   * What storage did not take is ended when the turn is replaced.
+   */
+  private aim(session: Session, by: string): Promise<SentAim> {
+    const aim = this.findAim(session, by);
+    session.stops.set(by, aim);
+    return aim;
+  }
+
+  private async findAim(session: Session, by: string): Promise<SentAim> {
+    const { ids = [], kept, resumeId, executionId = resumeId } = session.runner.delivery ?? {};
+    try {
+      const mark = await this.giveUp(session, by);
+      const aim = {
+        executionId: mark?.executionId ?? executionId,
+        isMarked: mark?.executionId !== undefined && mark.isMarked,
+        // One that is on record is known by its execution: another can begin with its messages since.
+        // What the thread keeps stays kept when the start of its turn ends here, for any host.
+        messageIds: [
+          ...(executionId === undefined && !kept ? ids : []),
+          ...((!mark?.isMarked && mark?.messageIds) || []),
+        ],
+        isMissed: mark?.isMissed,
+      };
+      session.aims.set(by, aim);
+      return aim;
+    } catch {
+      return UNKNOWN_AIM;
+    }
+  }
+
+  /**
+   * Record that an abort, or the `interrupt` with id `by`, gives up what `session` runs, or the
+   * turn on record. What is ending already was given up, but for a start that only an `interrupt`
+   * ends: its messages were to run with that. Resolves which turn on record.
+   */
+  private async giveUp(session: Session, by?: string): Promise<GivenUpMark | undefined> {
+    const { record, runner, givenUp } = session;
+    const sentSince = sentAfterWaiting(session);
+    const { ids, isInterrupted, resumeId, executionId, decidedFor } = runner.delivery ?? {};
+    if (executionId !== undefined || resumeId !== undefined) {
+      return record?.giveUp({
+        // A wake that waits can find another turn on record, which an `interrupt` replaces too.
+        executionId: by === undefined ? (executionId ?? resumeId) : executionId,
+        by,
+        sentSince,
+      });
+    }
+    const { signal } = runner;
+    const isKept = signal?.reason === INTERRUPT_REASON && !givenUp.has(signal);
+    if (runner.getStatus().kind === 'aborting' && (by !== undefined || !isKept)) {
+      // What opened here ends already. The turn on record does not, unless an `interrupt` replaces it.
+      return by === undefined
+        ? undefined
+        : record?.giveUp({
+            by,
+            sentSince,
+          });
+    }
+    return record?.giveUp({
+      opening: ids,
+      isJoined: (turn) => isInterrupted === true && isToStop(session, turn, ids),
+      decidedFor,
+      by,
+      sentSince,
+    });
+  }
+
+  /**
+   * Stop the running turn for an `interrupt`. Returns false when there is none to stop, or the
+   * message came again: the runner has it as an interrupt, or a turn answered it, on this host or
+   * another. A turn that runs here began on the record, which had that answer.
+   */
   private interruptInput(session: Session, message: QueuedMessage): boolean {
     if (message.deliveryMode !== 'interrupt' || session.runner.getStatus().kind !== 'generating') {
       return false;
     }
-    session.runner.queue.prepend(message);
+    if (hasInterrupt(session.runner, message.id) || session.record?.stopsNothing(message.id)) {
+      return false;
+    }
+    queueInterrupt(session, message);
     // Abort kicks the runner via queue subscription after the in-flight turn settles.
     void session.runner.abort(INTERRUPT_REASON, {
-      interrupt: true,
+      interrupt: message.id,
     });
     return true;
   }
@@ -970,57 +1592,157 @@ export class AgentHarness<
    * deliveries doing that at once would each miss the other.
    */
   private deliver(session: Session, message: QueuedMessage): Promise<void> {
-    session.arriving = (session.arriving ?? 0) + 1;
+    session.arriving.add(message);
     const turn = (session.delivering ?? Promise.resolve())
       .catch(() => undefined)
       .then(() => this.deliverOne(session, message))
+      .catch((err: unknown) => {
+        // Its sender is told, and has to send it again.
+        session.sent.delete(message.sentAs ?? 0);
+        throw err;
+      })
       .finally(() => {
-        session.arriving = (session.arriving ?? 1) - 1;
+        session.arriving.delete(message);
       });
-    session.delivering = turn;
-    return turn;
-  }
-
-  private async deliverOne(session: Session, message: QueuedMessage): Promise<void> {
-    if (session.record && isContextThread(session.runner.threadId)) {
-      if (!(await session.record.claimPlain())) {
-        throw new NoeticConfigError({
-          code: 'CONTEXT_INVOCATION_REQUIRED',
-          message: 'Recipient input requires a durable invocation.',
-          hint: 'Route input through contextInvocations() or a durable channel.',
-        });
-      }
-      if (this.interruptInput(session, message)) {
+    session.delivering = turn.then(
+      () => undefined,
+      () => undefined,
+    );
+    // Not part of the delivery: waking can wait for a turn, and the next message must not.
+    return turn.then(async (wakes) => {
+      if (!wakes) {
         return;
       }
+      const { threadId } = session.runner;
+      const wake = (): Promise<void> =>
+        this.wakeFor(
+          {
+            threadId,
+          },
+          [
+            message,
+          ],
+        );
+      await (message.decidedFor === undefined ? wake() : this.resumeQuietly(threadId, wake));
+    });
+  }
+
+  /**
+   * Whether `message` is an `interrupt` that stopped the turn of a message ahead of it, which can
+   * have started since `execute()` looked. Queued as a plain message instead, it would let that
+   * turn take a later steer, and end it when it parks.
+   */
+  private async interruptAhead(session: Session, message: QueuedMessage): Promise<boolean> {
+    const { record, runner } = session;
+    const isRecipient = record !== undefined && isContextThread(runner.threadId);
+    if (isRecipient && !(await record.claimPlain())) {
+      throw new NoeticConfigError({
+        code: 'CONTEXT_INVOCATION_REQUIRED',
+        message: 'Recipient input requires a durable invocation.',
+        hint: 'Route input through contextInvocations() or a durable channel.',
+      });
+    }
+    return this.stopsAhead(session, message);
+  }
+
+  /** The same, at once, for a message that its thread takes. */
+  private stopsAhead(session: Session, message: QueuedMessage): boolean {
+    const isRecipient = session.record !== undefined && isContextThread(session.runner.threadId);
+    const canStopTurn = message.decidedFor === undefined && !this.cassetteManager;
+    return (isRecipient || canStopTurn) && this.interruptInput(session, message);
+  }
+
+  /** Resolves true when the message was kept for a parked turn it wakes. */
+  private async deliverOne(session: Session, delivered: QueuedMessage): Promise<boolean> {
+    // While the record still says that it was given up, no turn would take it.
+    const resent = await delivered.resent;
+    tellGivenUp(session, delivered.id, resent);
+    const message = (await hasMissed(delivered))
+      ? asMissed(delivered)
+      : withoutOvertakenMode(session, delivered);
+    if (session.record && isSteer(message)) {
+      session.steersSentHere.add(message.id);
+    }
+    if (await this.interruptAhead(session, message)) {
+      return false;
+    }
+    // First: kept behind a parked turn, a message answered before would run again after it.
+    if (await this.answerAgain(session, message)) {
+      return false;
     }
     if (await this.deliverToParked(session, message)) {
-      return;
-    }
-    if (await this.answerAgain(session, message)) {
-      return;
+      return isSteer(message);
     }
     if (await this.inHand(session, message)) {
-      return;
+      return false;
     }
-    const steersRunningTurn = session.runner.getStatus().kind === 'generating' && isSteer(message);
-    const stored = steersRunningTurn ? session.record?.keepSteer(message) : undefined;
-    session.runner.enqueue(
+    // The next turn can have started since: with an interrupt before this one, for example.
+    if (this.stopsAhead(session, message)) {
+      return false;
+    }
+    const { runner, record } = session;
+    if (isSteer(message) && isForNextTurn(session, message, resent !== undefined)) {
+      runner.enqueue({
+        ...message,
+        deliveryMode: 'next-turn',
+      });
+      return false;
+    }
+    const steersRunningTurn = runner.getStatus().kind === 'generating' && isSteer(message);
+    const stored = steersRunningTurn && record ? this.keepSteer(session, message) : undefined;
+    runner.enqueue(
       stored
         ? {
             ...message,
             stored,
+            ...(isParking(runner.context) && {
+              missedSteps: true,
+            }),
           }
-        : message,
+        : // Another can have gone ahead of it while the record was read.
+          withoutOvertakenMode(session, message),
     );
     if (steersRunningTurn) {
       // A round waiting on a held call offers the steer to the layers at once.
-      const running = session.runner.context;
+      const running = runner.context;
       if (running) {
         heldCallsOf(this).notify(rootIdOf(running));
       }
       await stored;
     }
+    return false;
+  }
+
+  /**
+   * Put the steer on record, and resolve whether storage has it. When the running turn was given
+   * up, on another host say, it takes no more with it: the message waits here for the next turn.
+   */
+  private async keepSteer(session: Session, message: QueuedMessage): Promise<boolean> {
+    const { record, runner } = session;
+    if (!record) {
+      return false;
+    }
+    const kept = await record.keepSteer(message);
+    if (kept.isGivenUp) {
+      dropGivenUp(session, this.config.name, message);
+      return false;
+    }
+    if (kept.mode === 'next-turn') {
+      runner.queue.change(
+        ({ id, stored }) => id === message.id && stored !== undefined,
+        (queued) => asKept(queued, kept),
+      );
+    }
+    return kept.isStored;
+  }
+
+  /** With a message owed and nothing under way, the record says first whether another harness ended it. */
+  private async responseOf(session: Session): Promise<HarnessResponse> {
+    const { runner } = session;
+    if (runner.owed.size > 0 && runner.isIdle()) {
+      await tellOwed(session).catch(() => undefined);
+    }
+    return runner.getAgentResponse();
   }
 
   /** The turn's response. `items` holds final items: standard ones and the graph's declared custom items. */
@@ -1029,7 +1751,7 @@ export class AgentHarness<
   ): Promise<HarnessResponse<Item | CustomItemOf<DeclaredItems<TItem>>>> {
     const threadId = scope?.threadId ?? DEFAULT_THREAD_ID;
     const session = this.#requireSession(scope);
-    const pending = session.runner.getAgentResponse();
+    const pending = this.responseOf(session);
     if (!this.cassetteManager) {
       return frameworkCast(pending);
     }
@@ -1156,7 +1878,17 @@ export class AgentHarness<
     return this.layers.streams.begin(ctx, stepId);
   }
 
+  /**
+   * Cancel the thread's turn, and settle once it has ended. Rejects when storage fails to end
+   * it. The messages queued behind it run next, which this does not wait for. With `drainMs`
+   * the turn drains first, and this resolves with the drain's report.
+   *
+   * Do not await it in the turn it stops (a tool, a step, a layer hook) or in `turnOptions`:
+   * it waits for that turn. Call it there without awaiting it.
+   * @public
+   */
   async abort(scope?: SessionScope & CancelOptions): Promise<DrainReport | undefined> {
+    const reason = reasonOfHost(scope?.reason);
     const threadId = scope?.threadId ?? DEFAULT_THREAD_ID;
     // A parked turn lives in storage, so a harness that never ran the thread can
     // still be the one asked to abort it.
@@ -1168,73 +1900,234 @@ export class AgentHarness<
     }
     const { runner } = session;
     const ctx = runner.context;
-    if (!ctx) {
-      const delivery = runner.delivery;
-      if (delivery) {
-        await runner.abort(scope?.reason);
-      }
-      // A startup abort may have raced a queued replacement. Only stop its own delivery.
-      const turn = delivery
-        ? await session.record?.redelivered(delivery.ids)
-        : await session.record?.turn();
-      if (delivery?.resumeId !== undefined && turn?.executionId !== delivery.resumeId) {
-        return undefined;
-      }
-      if (turn?.parked) {
-        await this.dropCancelledPark(threadId, turn.executionId);
-      } else if (turn) {
-        await this.abortStored(threadId, turn.executionId);
-      }
-      return undefined;
-    }
-    const draining = this.drains.stop(ctx);
+    const draining = ctx && this.drains.stop(ctx);
     if (draining) {
       return draining;
     }
-    if (!scope?.drainMs) {
-      await this.abortLive(session, ctx, scope?.reason);
-      return undefined;
+    if (ctx && scope?.drainMs) {
+      // The drained turn may end on its own; then the runner has moved on and
+      // there is nothing left to abort.
+      return this.drains.run(ctx, scope.drainMs, async () => {
+        if (runner.context === ctx) {
+          await this.abortTurn(session, reason);
+        }
+      });
     }
-    // The drained turn may end on its own; then the runner has moved on and
-    // there is nothing left to abort.
-    return this.drains.run(ctx, scope.drainMs, async () => {
-      if (runner.context === ctx) {
-        await this.abortLive(session, ctx, scope.reason);
+    await this.abortTurn(session, reason);
+    return undefined;
+  }
+
+  /** Stop the turn that runs or starts here, or end the one at rest. Messages queued behind it go on. */
+  private async abortTurn(session: Session, reason: string | undefined): Promise<void> {
+    const { runner, givenUp } = session;
+    const { signal, delivery, context, sent } = runner;
+    session.owedAtAbort = new Set(runner.owed.keys());
+    const mark = this.giveUp(session);
+    // Told below, unless the turn's start failed first.
+    mark.catch(() => undefined);
+    let isGone = false;
+    try {
+      if (!signal || !delivery) {
+        isGone = await this.endAborted(session, await mark, {
+          sent,
+        });
+        return;
       }
-    });
+      // An entry of its own for each call (`hasGivenUp`).
+      const turn: GivenUpTurn = {
+        ...(givenUp.get(signal) ?? {
+          ...delivery,
+          sent,
+          resumeId: context?.id ?? delivery.executionId ?? delivery.resumeId,
+        }),
+      };
+      givenUp.set(signal, turn);
+      void mark.then(
+        (given) => {
+          turn.isStored = given?.isMarked === true && given.executionId !== undefined;
+        },
+        () => undefined,
+      );
+      // The queue waits for `end`, so nothing in it may wait for the queue.
+      await runner.abort(reason, {
+        end: async (hasFailed) => {
+          turn.isOver = true;
+          givenUp.set(signal, turn);
+          takeCopies(
+            session,
+            {
+              executionId: turn.resumeId,
+              messageIds: [
+                ...turn.ids,
+              ],
+            },
+            turn.sent,
+          );
+          runAgainSinceInterrupt(session);
+          if (hasFailed) {
+            return;
+          }
+          const given = await mark;
+          isGone = await this.endAborted(
+            session,
+            given && {
+              ...given,
+              executionId: given.executionId ?? turn.resumeId,
+            },
+            turn,
+          );
+          givenUp.delete(signal);
+        },
+      });
+    } finally {
+      if (isGone) {
+        await this.goOnAfterAbort(session);
+      }
+    }
+  }
+
+  /** What was kept behind a dropped turn runs once nothing else does, which the caller does not wait for. */
+  private async goOnAfterAbort({ runner }: Session): Promise<void> {
+    const goOn = (): Promise<void> => this.goOnAfterPark(runner.threadId);
+    if (runner.isIdle()) {
+      await goOn();
+      return;
+    }
+    this.inBackground(runner.whenIdle().then(goOn));
+  }
+
+  /**
+   * End on record the turn that an abort stopped: `aborted`, or whichever is there when
+   * nothing ran or was starting. A wake time listener may wait for the queue, so none is
+   * told here. Resolves whether no turn is left on record, so that what the thread kept can run:
+   * a parked or stuck one is dropped here, by an abort that failed before this one, or by an `interrupt`
+   * that was stopped as it opened.
+   */
+  private async endAborted(
+    session: Session,
+    mark: GivenUpMark | undefined,
+    aborted: GivenUpTurn | Pick<GivenUpTurn, 'sent'>,
+  ): Promise<boolean> {
+    const { record, runner } = session;
+    // A startup abort may have raced a queued replacement, or its own message sent again. Only
+    // stop the turn that was given up.
+    const turn = await record?.turn();
+    if (!turn || turn.executionId !== mark?.executionId) {
+      const isGone = record !== undefined && !turn;
+      if (isGone) {
+        // It can have had a steer of an earlier run, of which only the record tells.
+        await tellEnded(session);
+      }
+      return isGone;
+    }
+    if ('ids' in aborted) {
+      if (!isTurnOf(aborted, turn)) {
+        return false;
+      }
+      aborted.resumeId = turn.executionId;
+    }
+    takeCopies(session, turn, aborted.sent);
+    // When another host was first to go on with it, it is stopped as any turn that runs there.
+    if (isResting(turn) && (await this.dropPark(runner.threadId, turn))) {
+      return true;
+    }
+    if (isSentAgain(turn)) {
+      return false;
+    }
+    await this.abortStored(runner.threadId, turn, mark.isMarked);
+    // One that was cut here has followers, who are told by the record.
+    await tellEnded(session);
+    return false;
   }
 
   /**
    * Cancel a turn an earlier host left cut off. The next wake or delivery ends it; the
    * agents it left running are stopped now, unless a host may still be running it.
    */
-  private async abortStored(threadId: string, executionId: string): Promise<void> {
+  private async abortStored(
+    threadId: string,
+    { executionId, invocationId }: StoredTurnRecord,
+    isMarked: boolean,
+  ): Promise<void> {
     const { storedSessions } = this;
-    await storedSessions.cancelSpawn(threadId, executionId);
-    if (await storedSessions.wasCancelled(threadId, executionId)) {
-      await this.stored.stopLeftAgents(executionId, () => storedSessions.isOurs(threadId));
+    const isInvocation = invocationId !== undefined;
+    const isGuarded = storedSessions.leaseOptions?.storage.swapGuarded !== undefined;
+    if (isGuarded) {
+      await storedSessions.cancelSpawn(threadId, executionId);
+    } else {
+      storedSessions.cuts?.forget(threadId);
     }
-  }
-
-  private async abortLive(session: Session, ctx: Context, reason?: string): Promise<void> {
-    await session.runner.abort(reason);
-    if (this.storedSessions.leaseOptions?.storage.swapGuarded) {
-      await this.finishCancelledPark(ctx);
+    const isOurs = () => storedSessions.isOurs(threadId);
+    const isCancelled = await storedSessions.wasCancelled(threadId, executionId);
+    if (isCancelled || !isGuarded) {
+      await this.#sessions
+        .get(threadId)
+        ?.record?.giveUpStored(executionId, isMarked)
+        .catch(async (error: unknown) => {
+          // Where the cancellation landed, that is what keeps a wake from running the turn. A host
+          // that still runs it goes by the record.
+          if (!isCancelled || !(await isOurs())) {
+            throw error;
+          }
+        });
+    }
+    if (isCancelled) {
+      await this.stored.stopLeftAgents(executionId, isOurs);
+    }
+    if (isInvocation) {
+      // The host that ran it withdraws it as it ends, but that write can fail.
+      await storedSessions.dropAborted(threadId, executionId);
     }
   }
 
   private async finishCancelledPark(ctx: Context): Promise<void> {
     const turn = await this.#sessions.get(ctx.threadId)?.record?.turn();
-    if (turn?.executionId === ctx.id && turn.parked) {
-      await this.dropCancelledPark(ctx.threadId, ctx.id);
+    const isDropped =
+      turn?.executionId === ctx.id && turn.parked && (await this.dropPark(ctx.threadId, turn));
+    if (isDropped) {
+      await this.goOnAfterPark(ctx.threadId);
     }
   }
 
-  private async dropCancelledPark(threadId: string, executionId: string): Promise<void> {
-    await this.storedSessions.dropParked(threadId, executionId);
+  /** Resolves false when another host has gone on with the turn, which nothing was done to then. */
+  private async dropPark(
+    threadId: string,
+    { executionId, messageIds, takenSteers = [], parked }: StoredTurnRecord,
+  ): Promise<boolean> {
+    const isDropped = await this.storedSessions
+      .dropParked(threadId, executionId)
+      .catch(async (error: unknown) => {
+        // Storage may have taken the change before its reply was lost.
+        const turn = await this.storedSessions.record(threadId)?.turn();
+        if (turn?.executionId === executionId) {
+          throw error;
+        }
+        return true;
+      });
+    if (!isDropped) {
+      return false;
+    }
+    if (!parked) {
+      // Whoever followed a stuck turn was told as it got stuck.
+      return true;
+    }
     this.storedSessions.parkWatchers?.stop(threadId, executionId);
     const session = this.#sessions.get(threadId);
-    if (session && this.storedSessions.leaseOptions?.storage.swapGuarded) {
+    if (session) {
+      // This host tells of them also when the turn parked on another.
+      session.runner.owe([
+        ...messageIds,
+        ...takenSteers,
+      ]);
+      await tellEnded(session);
+    }
+    return true;
+  }
+
+  /** Run what was kept behind a parked turn that was dropped, and say when to wake next. */
+  private async goOnAfterPark(threadId: string): Promise<void> {
+    const session = this.#sessions.get(threadId);
+    if (session) {
       await wakeKept(session);
     }
     await this.announceWakeTimeQuietly();
@@ -1364,9 +2257,23 @@ export class AgentHarness<
         announceWakeTimeQuietly: () => this.announceWakeTimeQuietly(),
         disposeNamespaces: (ctx) => this.layers.namespaces.dispose(ctx),
         wakeIfAnswered: (id, executionId) => this.wakeIfAnswered(id, executionId),
-        wake: (opts) => this.wake(opts),
+        wakeFor: (id, messages) =>
+          this.wakeFor(
+            {
+              threadId: id,
+            },
+            messages,
+          ),
+        storedTurnOptions: (id, turn) =>
+          this.#storedTurnOptions(
+            id,
+            turn,
+            turn.parked ? undefined : this.storedSessions.cuts?.markOf(id, turn),
+          ),
+        inBackground: (work) => this.inBackground(work),
         now: () => this.now(),
         isClosing: () => isHarnessClosing(this),
+        followElsewhere: (waiting) => this.followElsewhere(waiting),
         cassette: this.cassetteManager,
       },
       threadId,
@@ -1381,7 +2288,12 @@ export class AgentHarness<
     }
     this.#sessions.set(threadId, session);
     if (record) {
-      void record.usage().then((usage) => session.runner.seedUsage(usage));
+      record
+        .usage()
+        .then((usage) => session.runner.seedUsage(usage))
+        .catch((error: unknown) => {
+          console.warn(`[noetic] could not read what thread '${threadId}' has spent:`, error);
+        });
     }
     return session;
   }
@@ -1403,7 +2315,9 @@ export class AgentHarness<
    *
    * A resumed turn replays what it finished and goes on. `options` are the
    * `execute()` options it runs with; a stored turn keeps none of its own, so
-   * without them the harness asks `AgentHarnessOpts.turnOptions`.
+   * without them the harness asks `AgentHarnessOpts.turnOptions`. The options of a
+   * decision about it, taken by this harness, go before both until the turn next comes to rest
+   * (spec 23 § Which options a turn runs with).
    *
    * Resolves the ids of the threads it resumed. Durable sessions only.
    * @public
@@ -1414,12 +2328,65 @@ export class AgentHarness<
     options?: ExecuteOptions;
   }): Promise<string[]> {
     await this.#connections.triggers.recover();
-    return this.storedSessions.wake(scope, {
+    const woken = await this.storedSessions.wake(scope, this.#wakeThreads());
+    const ids = scope?.threadId
+      ? [
+          scope.threadId,
+        ]
+      : [
+          ...this.#sessions.keys(),
+        ];
+    for (const id of ids) {
+      const session = this.#sessions.get(id);
+      // Should storage fail here, the next wake looks again.
+      await (session && lookElsewhere(session).catch(() => undefined));
+    }
+    return woken;
+  }
+
+  /** With auto-wake on, look now and then what another harness did with what was sent to `session`. */
+  private followElsewhere(session: Session): void {
+    const { parkWatchers } = this.storedSessions;
+    const { threadId } = session.runner;
+    if (parkWatchers) {
+      followElsewhere(
+        session,
+        parkWatchers.taskPollMs,
+        () => !isHarnessClosing(this) && this.#sessions.get(threadId) === session,
+      );
+    }
+  }
+
+  /** Wake the thread's turn for `causes`, with the options that turn is to run with. */
+  private async wakeFor(
+    scope: {
+      threadId: string;
+      executionId?: string;
+    },
+    causes: ReadonlyArray<TurnCause>,
+  ): Promise<void> {
+    await this.#connections.triggers.recover();
+    await this.storedSessions.wake(scope, {
+      ...this.#wakeThreads(),
+      options: (threadId, turn, cut) =>
+        optionsToQueue({
+          session: this.#sessions.get(threadId),
+          turn,
+          causes,
+          ask: () => this.#storedTurnOptions(threadId, turn, cut),
+        }),
+    });
+  }
+
+  #wakeThreads(): Parameters<SessionStoreOps['wake']>[1] {
+    return {
       forgetting: (threadId) => this.forgetting.has(threadId),
       current: (threadId) => this.#sessions.get(threadId),
       open: (threadId) => this.#getOrCreateSession(threadId),
-      options: (threadId, turn, cut) => this.#storedTurnOptions(threadId, turn, cut),
-    });
+      options: async (threadId, turn, cut) => ({
+        options: await this.#storedTurnOptions(threadId, turn, cut),
+      }),
+    };
   }
 
   /**
@@ -1427,7 +2394,8 @@ export class AgentHarness<
    * history and the turn it has in flight, cut off or parked. Undefined when the
    * thread has no record, or the harness keeps none. A host that keeps its own
    * copy of the conversation seeds history only when none is stored. Of a turn that
-   * runs a graph with `onFailure: 'hold'`, also how each of its paths stands.
+   * runs a graph with `onFailure: 'hold'`, also how each of its paths stands. Of the
+   * messages it knows besides those of that turn, how each stands, with the answer it got.
    * @public
    */
   async getStoredThread(threadId: string): Promise<StoredThread | undefined> {
@@ -1441,7 +2409,9 @@ export class AgentHarness<
     }
     const turn = record.turn;
     const cut = turn && !turn.parked ? this.storedSessions.cuts?.markOf(threadId, turn) : undefined;
-    const paths = turn ? await heldCallsOf(this).describePaths(turn.executionId) : [];
+    const paths =
+      turn && !isAborted(turn) ? await heldCallsOf(this).describePaths(turn.executionId) : [];
+    const messages = storedMessagesOf(record);
     return {
       threadId,
       hasHistory: record.items.length > 0,
@@ -1453,6 +2423,11 @@ export class AgentHarness<
       ...(paths.length > 0
         ? {
             paths,
+          }
+        : {}),
+      ...(messages.length > 0
+        ? {
+            messages,
           }
         : {}),
     };
@@ -1467,7 +2442,8 @@ export class AgentHarness<
     if (!this.#turnOptionsFor) {
       return {};
     }
-    return await this.#turnOptionsFor(storedTurnOf(threadId, turn, cut));
+    const optionsFor = this.#turnOptionsFor;
+    return await optionsFor(storedTurnOf(threadId, turn, cut));
   }
 
   /**
@@ -1505,10 +2481,11 @@ export class AgentHarness<
     const row = await this.storedSessions.store?.load(threadId);
     const turn = row?.turn;
     if (!turn) {
-      if (queuedInvocation(row, this.version)) {
-        return this.wakeAfterLease(threadId, now);
-      }
-      return row?.steers?.length ? this.keptDueAt(threadId, now) : undefined;
+      return this.nextDueAt(threadId, row, now);
+    }
+    const runner = this.#sessions.get(threadId)?.runner;
+    if (isAbortedInvocation(turn) && runner?.isIdle() !== false) {
+      return this.wakeAfterLease(threadId, now);
     }
     if (!this.#flows.ownsTurn(turn)) {
       return (turn.invocationId !== undefined || turn.parked) &&
@@ -1519,17 +2496,14 @@ export class AgentHarness<
     if (turn.stuck) {
       return undefined;
     }
-    if (turn.stopped && !turn.parked) {
-      return row?.steers?.length
-        ? this.cancelledKeptDue(threadId, turn.executionId, now)
-        : undefined;
+    if (isTurnStopped(turn)) {
+      return this.behindStoppedDueAt(threadId, row, now);
     }
     if (turn.parked) {
       return this.parkDueAt(threadId, turn, now);
     }
     // A turn with no park on record is cut off, unless it is simply running here.
     // (One that is parked, or cut, may still be closing out in this process: it counts.)
-    const runner = this.#sessions.get(threadId)?.runner;
     const closingCut = runner?.context !== undefined && this.cutOfContext.has(runner.context);
     if (runner && runner.getStatus().kind !== 'idle' && !closingCut) {
       // Running here. Should this process die, the turn is cut off, and it can be
@@ -1545,12 +2519,24 @@ export class AgentHarness<
     return this.wakeAfterLease(threadId, due);
   }
 
+  /** When a thread with no turn has something to start. */
+  private nextDueAt(
+    threadId: string,
+    row: Parameters<typeof queuedInvocation>[0],
+    now: number,
+  ): Promise<number> | undefined {
+    if (queuedInvocation(row, this.version)) {
+      return this.wakeAfterLease(threadId, now);
+    }
+    return row?.steers?.length ? this.keptDueAt(threadId, now) : undefined;
+  }
+
   private async parkDueAt(
     threadId: string,
     turn: StoredTurnRecord,
     now: number,
   ): Promise<number | undefined> {
-    if (await this.storedSessions.wasCancelled(threadId, turn.executionId)) {
+    if (await this.storedSessions.isGivenUp(threadId, turn)) {
       return now;
     }
     if (await this.storedSessions.isAnswered(turn)) {
@@ -1561,9 +2547,23 @@ export class AgentHarness<
   }
 
   private keptDueAt(threadId: string, now: number): Promise<number> | undefined {
-    if (this.storedSessions.leaseOptions?.storage.swapGuarded) {
+    if (this.storedSessions.leaseOptions) {
       return this.wakeAfterLease(threadId, now);
     }
+  }
+
+  /** When what is kept behind the stopped turn on `row` is to be started, if a wake does that. */
+  private async behindStoppedDueAt(
+    threadId: string,
+    row: Parameters<typeof queuedInvocation>[0],
+    now: number,
+  ): Promise<number | undefined> {
+    if (!row?.turn || !row.steers?.length) {
+      return undefined;
+    }
+    return this.storedSessions.isInTheWay(row, row.turn)
+      ? this.keptDueAt(threadId, now)
+      : this.cancelledKeptDue(threadId, row.turn.executionId, now);
   }
 
   private async cancelledKeptDue(
@@ -1607,7 +2607,14 @@ export class AgentHarness<
     if (executionId === undefined) {
       return [];
     }
-    return heldCallsOf(this).unanswered(executionId);
+    if (scope && 'executionId' in scope) {
+      const calls = await heldCallsOf(this).unanswered(executionId);
+      const [first] = calls;
+      return first && (await this.isAbortedRunOf(executionId, first.callId)) ? [] : calls;
+    }
+    return (await this.isAbortedOnRecord(scope?.threadId ?? DEFAULT_THREAD_ID, executionId))
+      ? []
+      : heldCallsOf(this).unanswered(executionId);
   }
 
   /**
@@ -1632,50 +2639,193 @@ export class AgentHarness<
     scope: SessionScope | ExecutionScope | undefined,
     answer: HeldResolution & {
       readonly callId: string;
+      readonly questionId?: string;
       readonly argsHash?: string;
     },
     options?: ExecuteOptions,
   ): Promise<void> {
+    const turn = await this.recordAnswer(scope, answer, options);
+    await turn?.resume?.();
+  }
+
+  /**
+   * Store the answer to a held call. Resolves the thread's turn it was for. Its resume
+   * can wait for a turn, so it is not to be called while others wait for the caller.
+   */
+  private async recordAnswer(
+    asked: SessionScope | ExecutionScope | undefined,
+    answer: HeldResolution & {
+      readonly callId: string;
+      readonly questionId?: string;
+      readonly argsHash?: string;
+    },
+    options: ExecuteOptions | undefined,
+  ): Promise<DecidedTurn | undefined> {
+    const scope = await this.turnScopeOf(asked, answer.callId);
     const executionId = await this.heldExecutionId(scope);
     if (executionId === undefined) {
       throw new NoeticErrorImpl({
         kind: 'hold_refused',
         callId: answer.callId,
-        reason: 'the thread has no turn holding a call',
+        reason:
+          options && 'executionId' in options
+            ? 'an executionId belongs on the decision, not in the options'
+            : 'the thread has no turn holding a call',
       });
     }
-    const { callId, argsHash, ...resolution } = answer;
-    await heldCallsOf(this).resolve(executionId, {
-      callId,
-      argsHash,
-      resolution,
-    });
+    const { callId, questionId, argsHash, ...resolution } = answer;
+    const decide = (): Promise<AcceptedDecision | undefined> =>
+      heldCallsOf(this).resolve(executionId, {
+        callId,
+        questionId,
+        argsHash,
+        resolution,
+      });
     // A turn running here was told; a parked one has to be resumed. An execution
     // the host runs itself is the host's to resume.
     if (scope && 'executionId' in scope) {
-      return;
+      await decide();
+      return undefined;
     }
     const threadId = scope?.threadId ?? DEFAULT_THREAD_ID;
-    await this.markAnswered(threadId, executionId);
-    await this.wakeAnswered(threadId, executionId, options);
+    const { decision, isDue } = await this.accept(threadId, options, {
+      executionId,
+      decide,
+      refusal: () =>
+        new NoeticErrorImpl({
+          kind: 'hold_refused',
+          callId,
+          reason: TURN_GONE,
+        }),
+    });
+    // Sent again once the turn has come to rest after it, it is no reason to resume the turn.
+    const isOver = !isDue && decision && (await this.isSpent(threadId, executionId, decision));
+    // A message that came with it goes to the thread it was sent to, and that can be another.
+    const isOfCaller = threadId === (options?.threadId ?? DEFAULT_THREAD_ID);
+    return {
+      ...(isOfCaller && {
+        executionId,
+      }),
+      ...(!isOver && {
+        resume: () => this.resumeDecided(threadId, executionId, isDue),
+      }),
+    };
   }
 
   /**
-   * Store that a turn at rest has an answer to act on, and say when to wake it: now. The
-   * answer is accepted by then, so it must bring the turn back even if this process is gone
-   * before the wake. A turn that is running here hears of the answer instead.
+   * An execution that is a thread's turn is answered as that turn, whichever of the two names
+   * it. Any other is a run that the host started, and the host's to go on with.
    */
-  private async markAnswered(threadId: string, executionId: string): Promise<void> {
-    const session = this.#sessions.get(threadId);
-    const running = session?.runner.context;
-    if ((running && !running.aborted) || !(await heldCallsOf(this).hasAnswer(executionId))) {
-      return;
+  private async turnScopeOf(
+    scope: SessionScope | ExecutionScope | undefined,
+    callId: string,
+  ): Promise<SessionScope | ExecutionScope | undefined> {
+    if (!scope || !('executionId' in scope)) {
+      return scope;
     }
-    const record = session?.record ?? this.storedSessions.record(threadId);
-    if (record) {
-      await record.readyAfterAnswer(executionId);
+    const { executionId } = scope;
+    const threadId = await this.threadHolding(executionId, callId);
+    return threadId !== undefined && (await this.turnExecutionId(threadId)) === executionId
+      ? {
+          threadId,
+        }
+      : scope;
+  }
+
+  /**
+   * Store a decision about the thread's turn, and keep the options that came with it. `isDue`:
+   * see `markAnswered`. Rejects with `refusal` when the turn was replaced or dropped meanwhile:
+   * nothing is to act on the decision then.
+   */
+  private async accept(
+    threadId: string,
+    options: ExecuteOptions | undefined,
+    {
+      executionId,
+      decide,
+      refusal,
+    }: {
+      executionId: string;
+      decide(): Promise<AcceptedDecision | undefined>;
+      refusal(): Error;
+    },
+  ): Promise<{
+    /** Unset when there is nothing for the turn to do, or no telling what it was. */
+    decision: AcceptedDecision | undefined;
+    isDue: boolean;
+  }> {
+    const accepting = decide().then(async (decision) => {
+      const isDue = await this.markAnswered(threadId, executionId, decision);
+      if (isDue === undefined) {
+        throw refusal();
+      }
+      return {
+        decision,
+        isDue,
+      };
+    });
+    this.keepDecision(
+      threadId,
+      options,
+      accepting.then(({ decision }) => decision?.of),
+    );
+    return accepting;
+  }
+
+  /**
+   * Keep the options of a decision that is being stored. From before it is: a turn that opens
+   * meanwhile can go by what was decided, so it waits until `of` says what the decision's name is.
+   */
+  private keepDecision(
+    threadId: string,
+    options: ExecuteOptions | undefined,
+    of: Promise<string | undefined>,
+  ): void {
+    const named = of.catch(() => undefined);
+    if (options && saysAnything(options)) {
+      keepDecision(this.#getOrCreateSession(threadId), {
+        options,
+        of: named,
+      });
+    }
+  }
+
+  private async resumeDecided(
+    threadId: string,
+    executionId: string,
+    isDue: boolean,
+  ): Promise<void> {
+    if (isDue) {
       await this.announceWakeTimeQuietly();
     }
+    await this.wakeAnswered(threadId, executionId);
+  }
+
+  /**
+   * Store that a turn at rest has an answer to act on. The answer is accepted by then, so
+   * it must bring the turn back even if this process is gone before the wake. Resolves true
+   * when it did: the turn is due now, which the caller announces. A turn that is running
+   * here hears of the answer instead. `decision` goes on the turn's record either way. Resolves
+   * undefined when the turn is off the record, and no answer of it is there.
+   */
+  private async markAnswered(
+    threadId: string,
+    executionId: string,
+    decision?: AcceptedDecision,
+  ): Promise<boolean | undefined> {
+    const session = this.#sessions.get(threadId);
+    const running = session?.runner.context;
+    const isDue =
+      !(running && !running.aborted) && (await heldCallsOf(this).hasAnswer(executionId));
+    if (!isDue && !decision) {
+      return false;
+    }
+    const record = session?.record ?? this.storedSessions.record(threadId);
+    const isThere = await record?.readyAfterAnswer(executionId, {
+      decision,
+      isDue,
+    });
+    return isThere === false ? undefined : isDue && record !== undefined;
   }
 
   /**
@@ -1684,8 +2834,16 @@ export class AgentHarness<
    * @internal
    */
   async answerHeld(answer: HeldAnswerRequest): Promise<void> {
-    await heldCallsOf(this).resolve(answer.executionId, {
+    if (
+      answer.threadId !== undefined &&
+      !answer.durableWake &&
+      (await this.isAbortedOnRecord(answer.threadId, answer.executionId))
+    ) {
+      throw abortedHold(answer.callId);
+    }
+    const decision = await heldCallsOf(this).resolve(answer.executionId, {
       callId: answer.callId,
+      questionId: answer.questionId,
       argsHash: answer.argsHash,
       resolution: answer.resolution,
       private: answer.durableWake === true,
@@ -1706,9 +2864,11 @@ export class AgentHarness<
           reason: 'durable reply delivery needs a stored caller turn',
         });
       }
-      await record.readyAfterAnswer(answer.executionId);
-    } else {
-      await this.markAnswered(answer.threadId, answer.executionId);
+      await record.readyAfterAnswer(answer.executionId, {
+        decision,
+      });
+    } else if (await this.markAnswered(answer.threadId, answer.executionId, decision)) {
+      await this.announceWakeTimeQuietly();
     }
     await this.wakeAnswered(answer.threadId, answer.executionId);
   }
@@ -1717,36 +2877,38 @@ export class AgentHarness<
    * A thread's turn was answered: resume it if parked, now or once it comes to rest.
    * Only the run that was answered: the thread may have gone on to another meanwhile.
    */
-  private async wakeAnswered(
-    threadId: string,
-    executionId: string,
-    options?: ExecuteOptions,
-  ): Promise<void> {
+  private async wakeAnswered(threadId: string, executionId: string): Promise<void> {
     const runner = this.#sessions.get(threadId)?.runner;
-    if (!runner || runner.getStatus().kind === 'idle') {
-      await this.wake({
-        threadId,
-        executionId,
-        options,
-      });
+    const isStarting = runner?.context === undefined && runner?.getStatus().kind === 'generating';
+    const wake = (): Promise<void> =>
+      this.wakeFor(
+        {
+          threadId,
+          executionId,
+        },
+        [],
+      );
+    if (runner?.context === undefined && !isStarting) {
+      await wake();
       return;
     }
-    // The turn is running here and was told, or is about to run and reads it then. But it
-    // may have been parking as the answer landed, too late to hear it: once it has come to
-    // rest, look again. The caller does not wait for that, which may take as long as the turn.
-    void runner
-      .whenIdle()
-      .then(async () => {
-        const parked = (await this.storedSessions.store?.load(threadId))?.turn?.parked;
-        if (parked && (await heldCallsOf(this).hasAnswer(executionId))) {
-          await this.wake({
-            threadId,
-            executionId,
-            options,
-          });
+    // The turn is running here and was told, or is starting and reads the answer. But it
+    // may have been parking as the answer landed, too late to hear it: once it has come
+    // to rest, look again.
+    const before = abortsOf(this.#sessions.get(threadId));
+    this.inBackground(
+      runner.whenIdle().then(async () => {
+        const turn = (await this.storedSessions.store?.load(threadId))?.turn;
+        if (hasGivenUp(this.#sessions.get(threadId), turn, before)) {
+          return;
         }
-      })
-      .catch(() => undefined);
+        const isDue =
+          turn?.answerReady || (turn?.parked && (await heldCallsOf(this).hasAnswer(executionId)));
+        if (isDue) {
+          await wake();
+        }
+      }),
+    );
   }
 
   //#region Versions and the trail
@@ -1782,37 +2944,67 @@ export class AgentHarness<
   }
 
   /**
-   * Settle a stuck turn (spec 23 § Versions). Resolves false when the thread has none.
+   * Settle a stuck turn (spec 23 § Versions). Resolves what resumes the turn, if it goes on.
    *
    * - `continue`: accept the difference. The turn resumes on this harness's
    *   version, and the step that no longer matches runs again.
    * - `restart`: forget what the turn recorded and run it from the top on this
-   *   harness's version. Every step runs again, effects included.
+   *   harness's version. Every step runs again, effects included. The run that takes
+   *   the turn up forgets it, so a decision that comes second changes nothing.
    * - `abandon`: drop the turn. Its trail is kept.
    */
   private async settleStuckTurn(
     threadId: string,
-    action: 'continue' | 'restart' | 'abandon',
+    decision: Extract<
+      ReadDecision,
+      {
+        settle: unknown;
+      }
+    >['settle'],
     options?: ExecuteOptions,
-  ): Promise<boolean> {
+  ): Promise<DecidedTurn> {
     const record = this.storedSessions.record(threadId);
-    const turn = await record?.settle(action);
-    if (!turn) {
-      return false;
+    if (!record) {
+      throw new NoeticErrorImpl({
+        kind: 'decision_refused',
+        threadId,
+        action: decision.action,
+        reason: 'the thread has no stuck turn',
+      });
     }
-    const isOurs = () => this.storedSessions.isOurs(threadId);
-    if (action === 'abandon') {
-      await this.stored.drop(turn.executionId, isOurs);
-      return true;
+    const settling = record.settle(decision);
+    if (decision.action !== 'abandon') {
+      this.keepDecision(
+        threadId,
+        options,
+        settling.then(({ of }) => of),
+      );
     }
-    if (action === 'restart') {
-      await this.stored.restart(turn.executionId, isOurs);
+    const { dropped, executionId, isDue } = await settling;
+    if (dropped !== undefined) {
+      await this.stored.drop(dropped, () => this.storedSessions.isOurs(threadId));
+      await this.runKept(threadId, options);
     }
-    await this.wake({
-      threadId,
-      options,
-    });
-    return true;
+    return {
+      executionId,
+      ...(isDue &&
+        executionId !== undefined && {
+          resume: () => this.wakeAnswered(threadId, executionId),
+        }),
+    };
+  }
+
+  /** Queue what was kept behind a turn that is gone, ahead of any message sent from here on. */
+  private async runKept(threadId: string, options: ExecuteOptions | undefined): Promise<void> {
+    const session = this.#getOrCreateSession(threadId);
+    const run = (): Promise<boolean> =>
+      wakeKept(session, {
+        call: options,
+      });
+    if (!(await run())) {
+      // The runner may be setting a message aside for the turn that just went.
+      this.inBackground(session.runner.whenIdle().then(run));
+    }
   }
 
   /**
@@ -1905,20 +3097,18 @@ export class AgentHarness<
         reason: `thread "${threadId}" is already being forgotten`,
       });
     }
-    const forgetting = this.stored.forgetThread(threadId, options);
-    this.forgetting.set(
-      threadId,
-      forgetting.catch(() => undefined),
-    );
+    const done = Promise.withResolvers<void>();
+    this.forgetting.set(threadId, done.promise);
     try {
-      const report = await forgetting;
+      const report = await this.stored.forgetThread(threadId, options);
       await this.cassetteManager?.forget(threadId);
       this.layers.forgetThread(threadId);
       await closeThreadAgents(this, threadId);
       return report;
     } finally {
-      this.forgetting.delete(threadId);
       this.storedSessions.cuts?.forget(threadId);
+      this.forgetting.delete(threadId);
+      done.resolve();
       await this.announceWakeTimeQuietly();
     }
   }
@@ -1959,7 +3149,7 @@ export class AgentHarness<
           session.runner.context !== undefined ||
           session.runner.getStatus().kind !== 'idle' ||
           session.runner.queue.size > 0 ||
-          (session.arriving ?? 0) > 0
+          session.arriving.size > 0
         );
       },
       executionBusy: (executionId) => this.roots.live.has(executionId),
@@ -1971,6 +3161,13 @@ export class AgentHarness<
       },
       dropThread: (threadId) => {
         this.storedSessions.parkWatchers?.stop(threadId);
+        const runner = this.#sessions.get(threadId)?.runner;
+        runner?.letGo(
+          [
+            ...runner.owed.keys(),
+          ],
+          'The thread was forgotten.',
+        );
         this.#sessions.delete(threadId);
         this.layers.streams.drop(threadId);
       },
@@ -1979,6 +3176,7 @@ export class AgentHarness<
       subprocess: this.subprocess,
       subprocesses: this.adapters.subprocess,
       flows: this.#flows,
+      parseItems: (raw) => this.itemSchemas.parseMany(raw),
       harness: this,
     });
   }
@@ -2077,13 +3275,22 @@ export class AgentHarness<
     if (!(await heldCallsOf(this).hasAnswer(executionId))) {
       return;
     }
-    await this.markAnswered(threadId, executionId);
+    if (await this.markAnswered(threadId, executionId)) {
+      await this.announceWakeTimeQuietly();
+    }
     // The runner is still closing the parked turn out; let it go idle first.
     await this.#sessions.get(threadId)?.runner.whenIdle();
-    await this.wake({
-      threadId,
-      executionId,
-    });
+    const turn = (await this.storedSessions.store?.load(threadId))?.turn;
+    if (hasGivenUp(this.#sessions.get(threadId), turn)) {
+      return;
+    }
+    await this.wakeFor(
+      {
+        threadId,
+        executionId,
+      },
+      [],
+    );
   }
 
   /**
@@ -2111,26 +3318,39 @@ export class AgentHarness<
 
   /**
    * A message delivered again while this harness already has it in hand: its turn is
-   * running or about to resume, it is queued to run, or its turn finished a moment ago and the runner
-   * has not gone idle yet (spec 23a § Sessions). Queuing it would run the same
-   * message as a second turn once the first ends. It is dropped; the caller reads
+   * running or about to resume, it is queued to run, or its turn finished a moment ago
+   * and the runner has not gone idle yet (spec 23a § New or a copy). Queuing it would run the
+   * same message as a second turn once the first ends. It is dropped; the caller reads
    * the answer of the turn that has it. Resolves true when it was.
    */
   private async inHand(session: Session, message: QueuedMessage): Promise<boolean> {
-    if (message.deliveryMode === 'interrupt') {
-      return false;
-    }
     const { runner, record } = session;
     if (runner.getStatus().kind === 'idle' && runner.queue.size === 0) {
       return false;
     }
-    if (runner.queue.peekAll().some((queued) => queued.id === message.id)) {
+    const isNew = await isNewHere(session, message, await message.resent);
+    expectHeld(runner, message.id);
+    if (isNew) {
+      // Only another that was sent since can have it in hand. Should one that opens a turn be
+      // that, the turn takes this one off the queue (`SessionRunner.claim`).
+      return isQueued(runner, message.id);
+    }
+    if (hasTaken(runner, message.id)) {
       return true;
     }
-    // Known from the first instant of the turn, before its record is written and
-    // on a harness with no storage at all.
-    if (runner.isRunning(message.id)) {
-      return true;
+    if (hasMessage(runner, message.id)) {
+      if (!(await hasLostTurn(session, message.id))) {
+        return true;
+      }
+      // One whose turn is gone, or has failed, runs again in its place in the queue. A copy queued
+      // here goes: it would run too, once the record keeps this one. An `interrupt` can have come
+      // meanwhile.
+      runner.queue.take(
+        ({ id, stored, deliveryMode }) =>
+          id === message.id && stored !== undefined && deliveryMode !== 'interrupt',
+      );
+      expectHeld(runner, message.id);
+      return hasTaken(runner, message.id);
     }
     if (!record) {
       return false;
@@ -2138,19 +3358,22 @@ export class AgentHarness<
     const turn = await record.turn();
     // The turn on record may be one an earlier host left cut off, while this runner
     // starts another message that abandons it: then nothing here has this message.
-    if (turn?.messageIds.includes(message.id) && isTurnOf(runner, turn)) {
-      return true;
+    if (turn?.messageIds.includes(message.id) && isResuming(runner, turn)) {
+      return joinsOpening(session, message);
     }
     if ((await record.answerFor(message.id)) === undefined) {
-      return false;
+      // A turn that began meanwhile queues what the thread kept, which can be this message.
+      expectHeld(runner, message.id);
+      return hasMessage(runner, message.id) || hasTaken(runner, message.id);
     }
-    // Its turn finished earlier, and another is running now. It is not run again,
-    // and it is not left unanswered: once the thread rests it is delivered again,
-    // and answered from the record then (`turn_replayed` carries the answer).
-    void runner
-      .whenIdle()
-      .then(() => this.deliver(session, message))
-      .catch(() => undefined);
+    // Its turn finished earlier, and another is running now. It is not run again, and it is not left
+    // unanswered: it is owed its answer, which the record gives once the thread rests
+    // (`turn_replayed` carries it). Should storage fail then, the next look tells.
+    runner.expect(message.id);
+    runner.owe([
+      message.id,
+    ]);
+    this.inBackground(runner.whenIdle().then(() => tellEnded(session)));
     return true;
   }
 
@@ -2160,50 +3383,53 @@ export class AgentHarness<
    * abandon it. Resolves true when the message was taken care of here.
    *
    * - `next-turn` waits in storage for the parked turn to end.
-   * - A steer wakes the turn, which offers it to the context layers as it would mid-round.
+   * - A steer wakes the turn (its delivery does), which offers it to the context layers as it would mid-round.
    * - `interrupt` is not handled here: it replaces the turn, as it does a running one.
    */
   private async deliverToParked(session: Session, message: QueuedMessage): Promise<boolean> {
-    const record = session.record;
-    if (!record || message.deliveryMode === 'interrupt') {
+    const { record, runner } = session;
+    if (!record) {
       return false;
     }
-    if (session.runner.getStatus().kind !== 'idle' || session.runner.queue.size > 0) {
+    if (message.deliveryMode === 'interrupt') {
+      return false;
+    }
+    if (runner.getStatus().kind !== 'idle' || runner.queue.size > 0) {
       return false;
     }
     const turn = await record.turn();
     if (turn && !this.#flows.ownsTurn(turn)) {
       return false;
     }
-    if (!turn?.parked || turn.messageIds.includes(message.id)) {
+    // One that was aborted is still to be dropped: nothing waits behind it.
+    if (!turn?.parked || turn.stopped || turn.messageIds.includes(message.id)) {
       return false;
     }
-    if (
-      !(await keepForLater({
-        session,
-        record,
-        message,
-        parked: turn.executionId,
-      }))
-    ) {
-      return false;
+    const isKept = await keepForLater({
+      session,
+      record,
+      message,
+      behind: turn,
+    });
+    if (isKept) {
+      runner.expect(message.id);
+      runner.waitBehind(turn.executionId);
     }
-    if (isSteer(message)) {
-      await this.wake({
-        threadId: session.runner.threadId,
-        options: message.options,
-      });
-    }
-    return true;
+    return isKept;
   }
 
   /**
    * The thread whose turn `ctx` runs in, or `undefined` for a run the host started
-   * itself. Where an `onHeld` answer goes.
+   * itself. Where an `onHeld` answer goes. Bound, for a caller that has the harness behind a proxy.
    * @internal
    */
-  heldThreadOf(ctx: Context): string | undefined {
-    const executionId = rootIdOf(ctx);
+  readonly heldThreadOf = (ctx: Context): string | undefined => this.threadRunning(rootIdOf(ctx));
+
+  /** @internal See `CheckpointHarnessHandle`. */
+  readonly leasesTurns = (): boolean => this.storedSessions.leaseOptions !== undefined;
+
+  /** The thread whose turn runs here as `executionId`, if any does. */
+  private threadRunning(executionId: string): string | undefined {
     for (const [threadId, session] of this.#sessions) {
       const running = session.runner.context;
       if (running && rootIdOf(running) === executionId) {
@@ -2211,6 +3437,16 @@ export class AgentHarness<
       }
     }
     return undefined;
+  }
+
+  /**
+   * Another host's `abort()` shows on the record only, which is all this one can go by.
+   * @internal
+   */
+  async checkNotAborted(ctx: Context): Promise<void> {
+    const threadId = this.storedSessions.leaseOptions && this.heldThreadOf(ctx);
+    const record = threadId === undefined ? undefined : this.#sessions.get(threadId)?.record;
+    await record?.checkGoesOn(rootIdOf(ctx));
   }
 
   /** The execution whose held calls `scope` names. */
@@ -2229,7 +3465,9 @@ export class AgentHarness<
     if (running) {
       return rootIdOf(running);
     }
-    return (await this.storedSessions.store?.load(threadId))?.turn?.executionId;
+    const turn = (await this.storedSessions.store?.load(threadId))?.turn;
+    // One that is to run from the top holds none of its calls any more.
+    return turn?.restart ? undefined : turn?.executionId;
   }
 
   /** The harness clock. */
@@ -2267,7 +3505,26 @@ export class AgentHarness<
         reason: 'live_call_blocked',
       });
     }
-    return this.callModelLive(request);
+    const { ctx, model, instructions, items } = request;
+    // A step's own request has its rounds with it.
+    const isOwn = request._rounds === undefined && ctx instanceof ContextImpl && ctx.isOwnCode;
+    if (!isOwn) {
+      return this.callModelLive(request);
+    }
+    // A message is made with a new id each time the tool's code runs.
+    const asked = {
+      model,
+      instructions,
+      items: hashItems(items),
+    };
+    return ctx.handOut(
+      ctx.asModelCall(asked, (lane) =>
+        this.callModelLive({
+          ...request,
+          ctx: lane,
+        }),
+      ),
+    );
   }
 
   //#endregion
@@ -2290,16 +3547,37 @@ export class AgentHarness<
    * a decision answers it. Resolves the settled decision.
    * @public
    */
-  async approve(request: ApproveRequest): Promise<SteeringDecision> {
-    const approval = await awaitApproval({
-      harness: this,
-      toolName: request.toolName,
-      toolArgs: request.toolArgs,
-      callId: request.callId,
-      ctx: request.ctx,
-      park: request.park,
-    });
-    return approval.decision;
+  approve(request: ApproveRequest): Promise<SteeringDecision> {
+    const { ctx } = request;
+    const { toolName, toolArgs, callId } = request;
+    const ask = async (own?: ContextImpl): Promise<SteeringDecision> => {
+      const askedOn = own ?? ctx;
+      const { decision } = await awaitApproval({
+        harness: this,
+        toolName,
+        toolArgs,
+        callId,
+        recordId: holdIdOf(askedOn, callId),
+        ctx: askedOn,
+        park: request.park,
+        keepAnswer: own !== undefined,
+      });
+      return decision;
+    };
+    const decision =
+      ctx instanceof ContextImpl
+        ? ctx.asApproval(
+            {
+              toolName,
+              toolArgs,
+              callId,
+            },
+            ask,
+          )
+        : ask();
+    // Code that is done without its answer waits for nothing: its question fails with nobody to hear.
+    decision.catch(() => undefined);
+    return decision;
   }
 
   notifyDecision(layers: ContextLayer[], record: DecisionRecord, ctx: Context): Promise<void> {
@@ -2323,7 +3601,8 @@ export class AgentHarness<
     ctx: Context,
   ): Promise<StepsOutput<T>>;
   run<I, O>(s: Steps<ContextData, I, O>, input: I, ctx: Context): Promise<O> {
-    return this.roots.run(s, input, ctx);
+    const work = this.roots.run(s, input, ctx);
+    return ctx instanceof ContextImpl ? ctx.handOut(work) : work;
   }
 
   /**
@@ -2382,6 +3661,10 @@ export class AgentHarness<
      * settle is only observable via `await()`, and calling it internally would consume
      * the result the caller is holding. The handle manifest is the adapter's own
      * durability surface (`listLive`/`reattach`), so nothing is lost. */
+    if (parentCtx instanceof ContextImpl) {
+      parentCtx.assertNotLeft();
+      parentCtx.assertNotEnded();
+    }
     return dispatchStepThroughAdapter(
       this,
       toStep<ContextData, I, O>(s),
@@ -2475,7 +3758,7 @@ export class AgentHarness<
     const executionId = inheritedTurn
       ? inheritedTurn.idFactory(
           'ctx',
-          opts?.parent instanceof ContextImpl ? opts.parent.currentPath() : '',
+          opts?.parent instanceof ContextImpl ? opts.parent.cassettePath() : '',
         )
       : crypto.randomUUID();
     const ledger =
@@ -2789,18 +4072,19 @@ export class AgentHarness<
     if (!(await this.storedSessions.store?.load(threadId))) {
       return false;
     }
+    const session = this.#sessions.get(threadId);
     // The live session's own record, when there is one, so the two writes queue in order.
-    const record = this.#sessions.get(threadId)?.record ?? this.storedSessions.record(threadId);
+    const record = session?.record ?? this.storedSessions.record(threadId);
     if (!record) {
       return false;
     }
-    const usage = await record.addUsage({
+    const spent = {
       inputTokens: charge.inputTokens,
       outputTokens: charge.outputTokens,
       cost: charge.cost ?? 0,
       billedCost: charge.billedCost ?? charge.cost ?? 0,
-    });
-    this.#sessions.get(threadId)?.runner.seedUsage(usage);
+    };
+    await addSpent(record, spent, session);
     return true;
   }
 
@@ -2833,12 +4117,13 @@ export class AgentHarness<
    * `drain_finished`; a cancel with no drain resolves `undefined`.
    */
   async cancel(ctx: Context, options?: string | CancelOptions): Promise<DrainReport | undefined> {
-    const { reason, drainMs }: CancelOptions =
+    const { reason: given, drainMs }: CancelOptions =
       typeof options === 'string'
         ? {
             reason: options,
           }
         : (options ?? {});
+    const reason = reasonOfHost(given);
     const draining = this.drains.stop(ctx);
     if (draining) {
       return draining;
@@ -2873,14 +4158,23 @@ export class AgentHarness<
     ctx: Context,
     callId?: string,
   ): Promise<SteeringDecision> {
-    return this.layers.beforeToolCall(
-      layers,
+    return decideByLayers(
       {
+        harness: this,
+        ctx,
         toolName,
         toolArgs,
-        callId,
       },
-      ctx,
+      (on) =>
+        this.layers.beforeToolCall(
+          layers,
+          {
+            toolName,
+            toolArgs,
+            callId,
+          },
+          on,
+        ),
     );
   }
 

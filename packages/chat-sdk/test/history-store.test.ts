@@ -199,3 +199,25 @@ describe('noeticAgent with a history store', () => {
     expect(persisted).not.toContain('partial');
   });
 });
+
+describe('a message of only whitespace', () => {
+  test('is ignored, and not saved', async () => {
+    const harness = mockHarness({});
+    const history = createChatHistoryStore(memoryState());
+    await noeticAgent({
+      harness,
+      history,
+      seed: {
+        formatMessage: (message) => message.text,
+      },
+    })(
+      mockThread({}),
+      chatMessage({
+        id: 'blank',
+        text: ' \n',
+      }),
+    );
+    expect(harness.executed).toHaveLength(0);
+    expect(await history.readChatHistory('thread-1')).toEqual([]);
+  });
+});

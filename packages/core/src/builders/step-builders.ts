@@ -1,4 +1,3 @@
-import type { ContextData } from '@noetic-tools/context';
 import type {
   AcpAgent,
   AcpClientCapabilityConfig,
@@ -10,6 +9,7 @@ import type {
   ConnectionEvent,
   ConnectionHandle,
   Context,
+  ContextData,
   CustomItemMap,
   CustomItemsBrand,
   Lazy,

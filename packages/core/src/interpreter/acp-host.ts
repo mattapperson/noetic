@@ -8,13 +8,44 @@ import type {
   ContextLayer,
   StepAcpAgent,
 } from '@noetic-tools/types';
-import { SteeringAction } from '@noetic-tools/types';
-import { awaitApproval } from '../runtime/tool-approval';
+import { frameworkCast, SteeringAction } from '@noetic-tools/types';
+import { ContextImpl } from '../runtime/context-impl';
+import { callIdInSession, holdIdOf, keepFromParking } from '../runtime/held-calls';
+import { awaitApproval, decideByHandler } from '../runtime/tool-approval';
 import type { AcpEventBridge } from './acp-events';
 import type { QuestionAsker } from './acp-questions';
 import { AcpToolRunner } from './acp-tools';
 
 //#region Permissions
+
+/** The session that the step prompts, once it is known. */
+type OwnSession = () => string | undefined;
+
+/**
+ * `decide`, for a request that the agent waits for. It may work on meanwhile, so the turn stays live,
+ * whoever is asked and in whatever way.
+ */
+function whileAgentWaits<R, T>(
+  ctx: Context<ContextData>,
+  decide: (request: R) => Promise<T>,
+): (request: R) => Promise<T> {
+  return async (request) => {
+    const release = keepFromParking(ctx);
+    try {
+      return await decide(request);
+    } finally {
+      release();
+    }
+  };
+}
+
+type PermissionRequest = Parameters<AcpPermissionSteerer>[0];
+
+/** The call that `request` is about, told apart from one that another session gave the same id. */
+function callOf({ sessionId, toolCall }: PermissionRequest, ownSession: OwnSession): string {
+  const own = ownSession() ?? sessionId;
+  return sessionId === own ? toolCall.toolCallId : callIdInSession(sessionId, toolCall.toolCallId);
+}
 
 /**
  * Bridge the agent's permission requests into the steering pipeline.
@@ -28,16 +59,17 @@ import { AcpToolRunner } from './acp-tools';
 function buildSteerer(
   ctx: Context<ContextData>,
   layers: ContextLayer[] | undefined,
+  ownSession: OwnSession,
 ): AcpPermissionSteerer | undefined {
   if (!layers || layers.length === 0) {
     return undefined;
   }
-  return async (request): Promise<AcpPermissionOutcome | undefined> => {
+  return whileAgentWaits(ctx, async (request): Promise<AcpPermissionOutcome | undefined> => {
     const decision = await ctx.harness.beforeToolCall(
       layers,
       request.toolCall.title ?? request.toolCall.toolCallId,
       request.toolCall.rawInput,
-      ctx,
+      ctx instanceof ContextImpl ? ctx.enterCall(callOf(request, ownSession)) : ctx,
       request.toolCall.toolCallId,
     );
     if (decision.action === SteeringAction.Allow) {
@@ -47,7 +79,7 @@ function buildSteerer(
       decision: 'deny',
       reason: decision.guidance ?? `steering ${decision.action}`,
     };
-  };
+  });
 }
 
 /**
@@ -59,20 +91,24 @@ function buildSteerer(
 function buildApprover(
   ctx: Context<ContextData>,
   events: AcpEventBridge,
+  ownSession: OwnSession,
 ): AcpPermissionSteerer | undefined {
   // A harness with no approval seam has none to give.
   if (!ctx.harness.approve) {
     return undefined;
   }
-  return async (request): Promise<AcpPermissionOutcome | undefined> => {
+  return whileAgentWaits(ctx, async (request): Promise<AcpPermissionOutcome | undefined> => {
     // `harness.approve()` itself, plus who asks: a subagent's request is held
     // as the run's, named as its nested agent's.
+    const call = callOf(request, ownSession);
     const { decision } = await awaitApproval({
       harness: ctx.harness,
       toolName: request.toolCall.title ?? request.toolCall.toolCallId,
       toolArgs: request.toolCall.rawInput,
       callId: request.toolCall.toolCallId,
+      recordId: holdIdOf(ctx, call),
       ctx,
+      approverOn: ctx instanceof ContextImpl ? ctx.enterCall(call) : ctx,
       park: false,
       scope: events.scopeFor(request.sessionId),
     });
@@ -85,7 +121,7 @@ function buildApprover(
       decision: 'deny',
       reason: decision.guidance ?? `approval ${decision.action}`,
     };
-  };
+  });
 }
 
 //#endregion
@@ -108,6 +144,7 @@ export interface HostBindingOptions<TContext, I, O> {
   /** The step's tools, served to the agent; `undefined` when it gave none. */
   tools?: AcpToolRunner;
   events: AcpEventBridge;
+  ownSession: OwnSession;
   /** Fail the turn when the tool pipeline itself throws. */
   failTurn: (error: unknown) => void;
 }
@@ -127,17 +164,28 @@ export function bindHostToStep<TContext, I, O>(
   opts: HostBindingOptions<TContext, I, O>,
 ): void {
   host.permissions = opts.step.permissions;
-  host.steerPermission = buildSteerer(opts.ctx, opts.layers);
-  host.approvePermission = buildApprover(opts.ctx, opts.events);
+  host.steerPermission = buildSteerer(opts.ctx, opts.layers, opts.ownSession);
+  host.approvePermission = buildApprover(opts.ctx, opts.events, opts.ownSession);
   // Bind the executing context into the handler so the protocol client never
   // has to know about `Context` — it just asks a question and gets an answer.
   const handler = opts.step.onPermissionRequest;
   host.onPermissionRequest = handler
-    ? (request) =>
-        handler(request, opts.ctx, {
-          agentId: opts.agentId,
-          stepId: opts.step.id,
-        })
+    ? whileAgentWaits(opts.ctx, (request: PermissionRequest) =>
+        decideByHandler(
+          {
+            harness: opts.ctx.harness,
+            ctx: opts.ctx,
+            toolName: request.toolCall.title ?? request.toolCall.toolCallId,
+            toolArgs: request.toolCall.rawInput,
+            callId: callOf(request, opts.ownSession),
+          },
+          async (ctx) =>
+            handler(request, frameworkCast(ctx), {
+              agentId: opts.agentId,
+              stepId: opts.step.id,
+            }),
+        ),
+      )
     : undefined;
   // An agent's question is a question for a person: held like any other (spec 27
   // § Questions the agent asks), answered by whoever answers held calls.

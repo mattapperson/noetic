@@ -126,7 +126,7 @@ export interface OnSteerParams<TState = unknown> {
    * earlier slots.
    */
   action: SteerAction;
-  /** Tool calls from the current round that have not run yet. */
+  /** Tool calls from the current round that have not run yet, but for held ones a person decided. */
   pendingCalls: ReadonlyArray<FunctionCallItem>;
   ctx: ExecutionContext;
   state: TState;

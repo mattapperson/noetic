@@ -249,8 +249,8 @@ Observability:
 
 - `harness.getStatus()` — `{ kind: 'idle' | 'generating' | 'draining' | 'aborting' }`; `getStatus({ executionId })` for a `run()` execution
 - `harness.getQueueSize()` — number of pending messages
-- `harness.abort()` — cancel the in-flight turn; queued messages drive the next turn. `abort({ drainMs })` (or `cancel(ctx, { drainMs })`) stops gracefully: nothing new starts, in-flight model calls get `drainMs` to finish and be charged, then it cancels and resolves with a `DrainReport` (`finished` calls carry their `cost` and `usage`)
-- Framework events `{name}:turn_started`, `{name}:turn_completed`, `{name}:inbox_injected` expose queue delivery for UI integration
+- `harness.abort()` — cancel the in-flight turn; settles once that turn has ended (rejects if storage fails to end it: call it again), without waiting for the queued messages, which drive the next turn. Never await it in the turn it stops (tool, step, layer hook) or in `turnOptions`: call it there without awaiting. `abort({ drainMs })` (or `cancel(ctx, { drainMs })`) stops gracefully: nothing new starts, in-flight model calls get `drainMs` to finish and be charged, then it cancels and resolves with a `DrainReport` (`finished` calls carry their `cost` and `usage`)
+- Framework events `{name}:turn_started`, `{name}:turn_completed`, `{name}:turn_aborted`, `{name}:inbox_injected` expose queue delivery for UI integration. Work that ended on another harness over the same storage shows as `{name}:turn_replayed` (its answer) or `{name}:turn_aborted`
 
 ## Key Rules
 

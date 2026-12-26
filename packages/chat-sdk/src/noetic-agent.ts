@@ -1,4 +1,5 @@
 import type { DeliveryMode, Item, StreamEvent, StreamingItem } from '@noetic-tools/types';
+import { isEmptyMessage } from '@noetic-tools/types';
 import type { ChatMessageLike, ChatThreadLike } from './chat-types';
 import type { ChatHarness } from './harness-contract';
 import type { NoeticChatHistoryStore } from './history-store';
@@ -103,7 +104,7 @@ async function handleMessage(
     ],
     options.seed,
   );
-  if (input.length === 0) {
+  if (isEmptyMessage(input)) {
     return;
   }
 

@@ -16,6 +16,7 @@ import type {
   SubprocessAdapter,
 } from '@noetic-tools/types';
 import { AcpConnectError } from '@noetic-tools/types';
+import { z } from 'zod';
 import { createInMemorySubprocessAdapter } from '../../src/adapters/in-memory-subprocess-adapter';
 import { inParallel } from '../../src/builders/control-flow-builders';
 import { runCode, step } from '../../src/builders/step-builders';
@@ -34,6 +35,11 @@ const HANDLE = {
 const scope = {
   threadId: 't',
 };
+const BegunSchema = z.object({
+  turn: z.object({
+    messageIds: z.array(z.string()),
+  }),
+});
 
 /** What the hosts did to the agents, as the machine the agents run on sees it. */
 interface Machine {
@@ -267,6 +273,12 @@ async function crashedOnGo(swap = true, session?: AcpSessionPolicy): Promise<Sto
   await send(dying, 'go');
   await prompted.promise;
   return await copyOf(storage, swap);
+}
+
+/** The messages of the turn on a thread's `record`. */
+function messagesOfTurn(record: unknown): string[] {
+  const { turn } = BegunSchema.safeParse(record).data ?? {};
+  return turn?.messageIds ?? [];
 }
 
 /** Mark the disk's turn stuck, as a host with another flow version leaves it. */
@@ -607,7 +619,7 @@ describe('the agent a crashed turn left running', () => {
     expect(machine.stopped).toEqual([]);
   });
 
-  it('is left alone when another host took the thread as the turn was dropped', async () => {
+  it('is left alone when another host took the thread as the turn was replaced', async () => {
     const disk = await crashedOnGo();
     const { swap } = disk;
     assert(swap);
@@ -617,7 +629,7 @@ describe('the agent a crashed turn left running', () => {
         ...disk,
         async swap(key, prev, value) {
           const landed = await swap(key, prev, value);
-          if (landed && key === 'session:t' && !JSON.stringify(value).includes('"turn"')) {
+          if (landed && key === 'session:t' && messagesOfTurn(value).includes('z')) {
             const lease = await disk.get<{
               term: number;
             }>(leaseKey('t'));
@@ -637,7 +649,9 @@ describe('the agent a crashed turn left running', () => {
     await send(next, 'z');
     await next.getAgentResponse(scope).catch(() => undefined);
     await next.close();
-    expect((await disk.get<object>('session:t')) ?? {}).not.toHaveProperty('turn');
+    expect(messagesOfTurn(await disk.get('session:t'))).toEqual([
+      'z',
+    ]);
     expect(machine.stopped).toEqual([]);
   });
 

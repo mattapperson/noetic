@@ -1,7 +1,7 @@
-import type { StorageAdapter } from '@noetic-tools/context';
 import type {
   ProcessSubprocessRequest,
   StepSubprocessRequest,
+  StorageAdapter,
   SubprocessHandle,
   SubprocessHandleMetadata,
   SubprocessOpen,

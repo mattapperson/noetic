@@ -44,6 +44,7 @@
     "access": "public"
   },
   "devDependencies": {
+    "@noetic-tools/core": "workspace:*",
     "bun-types": "latest"
   },
   "peerDependencies": {

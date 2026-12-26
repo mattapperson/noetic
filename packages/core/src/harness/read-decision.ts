@@ -11,6 +11,7 @@ import type {
   SessionScope,
 } from '@noetic-tools/types';
 import { NoeticErrorImpl } from '@noetic-tools/types';
+import type { Settling } from '../runtime/durable/session-store';
 
 //#region Types
 
@@ -18,12 +19,13 @@ import { NoeticErrorImpl } from '@noetic-tools/types';
 export type ReadDecision =
   | {
       readonly threadId: string;
-      readonly settle: 'continue' | 'restart' | 'abandon';
+      readonly settle: Settling;
     }
   | {
       readonly scope: SessionScope | ExecutionScope;
       readonly answer: HeldResolution & {
         readonly callId: string;
+        readonly questionId?: string;
         readonly argsHash?: string;
       };
     };
@@ -32,6 +34,7 @@ export type ReadDecision =
 interface LooseDecision {
   readonly callId?: string;
   readonly executionId?: string;
+  readonly questionId?: string;
   readonly argsHash?: string;
   readonly action?: string;
   readonly guidance?: string;
@@ -87,7 +90,10 @@ export function readDecision(threadId: string, decision: DecisionItem): ReadDeci
     if (isSettling(action)) {
       return {
         threadId,
-        settle: action,
+        settle: {
+          action,
+          questionId: loose.questionId,
+        },
       };
     }
     return refuse('it answers a held call: give its callId');
@@ -102,6 +108,7 @@ export function readDecision(threadId: string, decision: DecisionItem): ReadDeci
         };
   const target = {
     callId,
+    questionId: loose.questionId,
     argsHash: loose.argsHash,
   };
   if (hasOutput) {

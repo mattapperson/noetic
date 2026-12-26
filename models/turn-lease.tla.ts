@@ -3,7 +3,9 @@
  *
  * Verifies monotonic lease terms, mutual exclusion of live unexpired leases across
  * two competing holders, cancellation durability across renewals and releases, and that a
- * holder counts its lease as handed back only when nobody else had taken it.
+ * holder counts its lease as handed back only when nobody else had taken it. A `forget()` takes
+ * the lease `onlyIfFree`: also one of its own holder that storage did not take back, but never
+ * that of a turn that still runs, here or elsewhere.
  */
 
 type Holder = 'none' | 'h1' | 'h2';
@@ -33,6 +35,12 @@ let h1Released = false;
 /** Another holder took the thread while h1 still counted on its lease. */
 let ghostH1Taken = false;
 
+/** A `forget()` in the process of h1 has the lease. */
+let h1Forgets = false;
+let h1ForgetTerm = 0;
+/** That took the lease from a turn that still counted on it. */
+let ghostForgetTookTurn = false;
+
 let ghostCancelledSet = false;
 let ghostMaxTerm = 0;
 
@@ -44,7 +52,8 @@ export const tick = () => {
 };
 
 export const h1Take = () => {
-  if (h1Active || stTerm >= 3) {
+  // A message that comes to the harness meanwhile waits until the forget is over.
+  if (h1Active || h1Forgets || stTerm >= 3) {
     return;
   }
   if (stHolder !== 'none' && stHolder !== 'h1' && stHeldUntil > now) {
@@ -151,6 +160,50 @@ export const h1Release = () => {
   h1Active = false;
 };
 
+/** Storage does not take the lease back: it stays there as this holder's, though no turn has it. */
+export const h1ReleaseFails = () => {
+  if (!h1Active || h1Lost || h1RenewPc !== 0) {
+    return;
+  }
+  h1Lost = true;
+  h1Active = false;
+};
+
+/** `TurnLease.take` with `onlyIfFree`. */
+export const h1ForgetTake = () => {
+  if (h1Forgets || stTerm >= 3) {
+    return;
+  }
+  const isLeftOver = stHolder === 'h1' && !(h1Active && stTerm === h1Term);
+  if (stHeldUntil > now && !isLeftOver) {
+    return;
+  }
+  const isTurnLive =
+    (h1Active && !h1Lost && h1HeldUntil > now) || (h2Active && !h2Lost && h2HeldUntil > now);
+  if (isTurnLive) {
+    ghostForgetTookTurn = true;
+  }
+  const nextTerm = stTerm + 1;
+  stTerm = nextTerm;
+  stHolder = 'h1';
+  stHeldUntil = now + 2;
+  h1Forgets = true;
+  h1ForgetTerm = nextTerm;
+  if (nextTerm > ghostMaxTerm) {
+    ghostMaxTerm = nextTerm;
+  }
+};
+
+export const h1ForgetEnd = () => {
+  if (!h1Forgets) {
+    return;
+  }
+  if (stTerm === h1ForgetTerm && stHolder === 'h1') {
+    stHeldUntil = 0;
+  }
+  h1Forgets = false;
+};
+
 export const h2Release = () => {
   if (!h2Active || h2Lost) {
     return;
@@ -180,3 +233,5 @@ export const invReleasedLeaseIsLost = () => {
 };
 
 export const invTakenLeaseIsNotReleased = () => !(h1Released && ghostH1Taken);
+
+export const invForgetSparesTurns = () => !ghostForgetTookTurn;

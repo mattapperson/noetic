@@ -6,6 +6,7 @@ import {
   ItemSchemaRegistry,
   mergeExtensions,
 } from '@noetic-tools/types';
+import { VERIFICATION_RUN_ITEM_TYPE } from '@noetic-tools/types/verify';
 import { collectCustomItems } from '../interpreter/emit-items';
 import { customItemGates } from '../runtime/item-gates';
 import type { ContextData, Step } from './deps/types';
@@ -70,6 +71,8 @@ export function harnessItemSchemas(
       // on an earlier run comes back from storage, so its turns must be able to
       // carry the event.
       CONNECTION_EVENT_ITEM_TYPE,
+      // So too what a verification leaves that code runs: the graph does not show the step.
+      VERIFICATION_RUN_ITEM_TYPE,
     ]),
   });
 }

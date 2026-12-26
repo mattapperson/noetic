@@ -143,7 +143,9 @@ const delivery = {
 };
 
 interface StoredSession {
+  executions?: string[];
   turn?: {
+    executionId: string;
     cut?: {
       reason: string;
       count: number;
@@ -451,9 +453,9 @@ describe('a turn cut by a failed durable write', () => {
 });
 
 describe('a turn whose checkpoint cannot be written either', () => {
-  it('still counts its cuts across resumes under new executions, and gives up', async () => {
-    // Every execution key is refused: no snapshot lands, so each resume starts a
-    // new execution of the same messages without dispatching a model call.
+  it('still counts its cuts across resumes, which keep its execution, and gives up', async () => {
+    // Every execution key is refused: no snapshot lands, so each resume runs from the
+    // input on record, without dispatching a model call.
     const storage = flakyStorage('execution:');
     const clock: Clock = {
       t: 0,
@@ -470,6 +472,8 @@ describe('a turn whose checkpoint cannot be written either', () => {
     storage.failing = true;
     await harness.execute('hello', delivery);
     expect((await harness.getAgentResponse(scope)).cut?.attempt).toBe(1);
+    const first = (await storage.get<StoredSession>('session:t'))?.turn?.executionId;
+    assert(first);
     clock.t += 1e4;
     expect(await harness.wake()).toEqual([
       't',
@@ -482,6 +486,10 @@ describe('a turn whose checkpoint cannot be written either', () => {
     expect(harness.getAgentResponse(scope)).rejects.toThrow();
     await harness.waitForIdle();
     const stored = await storage.get<StoredSession>('session:t');
+    expect(stored?.turn?.executionId).toBe(first);
+    expect(stored?.executions).toEqual([
+      first,
+    ]);
     expect(stored?.turn?.stopped).toBeDefined();
     clock.t += 1e5;
     expect(await harness.wake()).toEqual([]);

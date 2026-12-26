@@ -53,7 +53,7 @@ type CustomItemOf<C> = C extends CustomItem<infer T, unknown, infer O> ? { id: s
 type CustomItemEventOf<C> = C extends CustomItem<infer T, infer E, unknown> ? { id: string; type: T; event: E } : never;
 ```
 
-The runtime registers every declared item with the context's item schemas, so a final item appends to the log like any other item and `item_schema_mismatch` guards it the same way.
+The runtime registers every declared item with the context's item schemas, so a final item appends to the log like any other item and `item_schema_mismatch` guards it the same way. The context of a spawned child or of a parallel path takes the items that its parent does.
 
 ---
 

@@ -87,6 +87,11 @@ export interface ApproveToolCallParams {
   /** Correlation id of the pending call; see `BeforeToolCallParams.callId`. */
   callId?: string;
   /**
+   * The `questionId` of the call when the approver answers `hold`. One that asks a person itself
+   * passes it on, for the decision to name.
+   */
+  questionId?: string;
+  /**
    * The calling step's context. An approver that waits on a human passes it
    * to `ctx.harness.send` / `ctx.harness.recv` to park on a channel.
    */
@@ -273,12 +278,26 @@ export interface StoredTurn {
   readonly executionId: string;
   /** The ids of the messages the turn delivers, in order. */
   readonly messageIds: ReadonlyArray<string>;
+  /**
+   * The id of the message that started the turn, whose options it began with. Not always the
+   * first of `messageIds`: messages kept from before go ahead of it, and can be another person's.
+   */
+  readonly startedBy: string;
+  /** The `resourceId` the turn runs for, when it has one. */
+  readonly resourceId?: string;
   /** The flow version the turn last ran under, when the harness names one. */
   readonly version?: string;
   /** Set while the turn is parked. */
   readonly parked?: {
     readonly until?: number;
   };
+  /**
+   * Set when the turn ended without an answer and is still on record: it failed, or was
+   * aborted. It stays until its messages are delivered again, or different ones replace it. A
+   * wake that names a failed turn runs it again; an aborted one runs only when its message is
+   * sent again.
+   */
+  readonly stopped?: true;
   /** Set while the turn is cut (spec 23 § Cut turns). */
   readonly cut?: {
     readonly reason: string;
@@ -304,6 +323,48 @@ export interface StoredThread {
    * order they were listed (spec 03 § Open Graphs). Absent when none is open.
    */
   readonly paths?: ReadonlyArray<ParallelPath>;
+  /**
+   * How each message the record knows stands, once per message: the last 100 that got no
+   * answer, those of the last 20 finished turns, and those that wait. A message of `turn` is
+   * here only when it was dropped. Absent when there are none.
+   *
+   * The `text` of a message is what was said to its sender. Do not forward this list to a
+   * client as it is.
+   */
+  readonly messages?: ReadonlyArray<StoredMessage>;
+}
+
+/**
+ * @public How a message sent to a thread stands (`StoredThread.messages`):
+ *
+ * - `waiting`: kept until the turn in flight ends.
+ * - `answered`: its turn finished, or the turn that took it as a steer, and said `text`.
+ * - `dropped`: it gets no answer. That turn was interrupted, aborted or abandoned, or
+ *   `keptSteers` dropped it. Send it again with the same `messageId` and it runs.
+ * - `retry`: that turn failed or was cut, and another has replaced it. It runs once it is
+ *   delivered again. So does one that was sent again while its turn was being given up.
+ */
+export type StoredMessage =
+  | {
+      readonly id: string;
+      readonly status: 'waiting' | 'dropped' | 'retry';
+    }
+  | {
+      readonly id: string;
+      readonly status: 'answered';
+      readonly text: string;
+    };
+
+/** @public A call with a lasting effect that the code of a stuck turn made. */
+export interface StuckCall {
+  /** Where in the run it was made. */
+  readonly path: string;
+  /** The tool or operation. */
+  readonly name?: string;
+  /** Its arguments as JSON text, which may be cut. */
+  readonly args?: string;
+  /** It is known to have finished. Else it may have taken effect, or not. */
+  readonly finished: boolean;
 }
 
 /** @public A turn that stopped rather than redo a recorded effect (spec 23 § Versions). */
@@ -316,6 +377,18 @@ export interface StuckTurn {
   readonly from: string;
   /** The version the turn was resumed under. */
   readonly to: string;
+  /**
+   * Names this stop. Passed with the decision, it keeps one that is sent again, or comes late, from
+   * settling a later stop, of this turn or another. Absent in records of earlier releases.
+   */
+  readonly questionId?: string;
+  /** Why it stopped, when that is not the change of the flow's version. */
+  readonly reason?: string;
+  /**
+   * All that the code did which a `continue` goes past: it does each again if it comes to it with
+   * other arguments. Those that nobody knows the outcome of come first. `reason` names the first few.
+   */
+  readonly calls?: ReadonlyArray<StuckCall>;
   /**
    * Set when the turn stored the JSON workflow it began under and this harness
    * could not rebuild it, so the turn moved to the harness's own flow.

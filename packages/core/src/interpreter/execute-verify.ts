@@ -51,6 +51,7 @@ import {
   watchSideChannels,
 } from './step-cassette';
 import { isStepList, stepChildren } from './step-walk';
+import { turnEndingIn } from './turn-ending';
 import { participantOf, runAct, storeRun, verificationOf, verifyConnectionOf } from './verify-host';
 
 //#region Types
@@ -402,6 +403,8 @@ function assertActed(stepId: string, actError: Error | undefined, output: Verify
     return;
   }
   throw (
+    // One that ends the turn is not a failed act: the host settles the turn by what it says.
+    turnEndingIn(actError) ??
     verifyInvalidCause(actError) ??
     new NoeticErrorImpl({
       kind: 'verify_act_failed',

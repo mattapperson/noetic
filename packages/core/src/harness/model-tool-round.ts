@@ -24,16 +24,8 @@ import {
   toolIdentityData,
   validateSchema,
 } from '@noetic-tools/types';
-import { itemsToInput, toolModelOutputToProvider } from '../adapters/openrouter';
+import { itemsToInput, outputToInput, toolModelOutputToProvider } from '../adapters/openrouter';
 import { isFunctionCall } from '../interpreter/typeguards';
-import { drainsOf } from '../runtime/drain';
-import {
-  cassetteCollectorOf,
-  cassettePathOf,
-  cassetteTurnOf,
-  isCassetteTainted,
-  stepIdFromCassettePath,
-} from '../runtime/durable/cassette-helpers';
 import type { CassetteEntry } from '../runtime/durable/cassette-policy';
 import {
   canonicalizeValue,
@@ -41,11 +33,16 @@ import {
   fingerprintRequest,
 } from '../runtime/durable/cassette-policy';
 import {
+  closeHeld,
+  dropApprovalsOfCall,
   heldCallsOf,
   heldScopeOf,
+  holdIdOf,
   isOverdue,
   mayWriteHolds,
+  noteReached,
   noticeHeld,
+  openHeld,
   waitOnHeldCalls,
 } from '../runtime/held-calls';
 import type { SteerInbox } from '../runtime/steer-inbox';
@@ -54,6 +51,16 @@ import type { ApprovalOutcome, ToolCallResult } from '../runtime/tool-call-resul
 import { emitToolUi } from '../runtime/tool-ui';
 import { findTool } from '../util/tool-name';
 import type { CallSpanCollector } from './call-span-collector';
+import {
+  cassetteCollectorOf,
+  cassettePathOf,
+  cassetteTurnOf,
+  drainsOf,
+  isCassetteTainted,
+  stepIdFromCassettePath,
+  tidyUp,
+} from './deps/runtime';
+import { isCallOf } from './finished-items';
 import type { PreparedModelRequest } from './model-request';
 import type { CallLedger } from './model-rounds';
 
@@ -72,6 +79,9 @@ export interface ToolRoundScope {
 //#region Tool Round
 
 const SKIPPED_FOR_STEER_OUTPUT = 'Skipped: a new message arrived before this tool call ran.';
+/** As above, for a call whose tool had begun, or may have. */
+const SKIPPED_ONCE_BEGUN_OUTPUT =
+  'Skipped: a new message arrived while this tool call was open. It may have taken effect.';
 
 /**
  * What every event of a call names it by: its wire `name` and `callId`, and
@@ -122,14 +132,14 @@ export function replayOutput(
   input: ReturnType<typeof itemsToInput>,
   roundItems: ReadonlyArray<Item>,
 ): void {
-  input.push(...itemsToInput(roundItems.filter((item) => !isFunctionCall(item))));
+  input.push(...outputToInput(roundItems, isFunctionCall));
 }
 
 /** How one function call of a round ended. */
 interface FunctionCallOutcome {
   approval?: ApprovalOutcome;
-  /** The call is held for a person and has no result yet: what for. */
-  held?: HeldCall['reason'];
+  /** The call is held for a person and has no result yet. */
+  held?: HeldCall;
 }
 
 /** Whether a round asked for any tool calls. */
@@ -152,6 +162,12 @@ export async function runToolRound(
     steers: SteerInbox | undefined;
     /** Where the round's calls are recorded as they finish. */
     calls?: CallLedger;
+    /** The host that asked for the round died in it. */
+    isResumed: boolean;
+    /** The next request has all that the model said in the round, and not just its calls. */
+    isReplayedWhole: boolean;
+    /** Told of each call that a steer skipped. */
+    onSkipped(callId: string): void;
   },
 ): Promise<boolean> {
   const functionCalls = params.roundItems.filter(isFunctionCall);
@@ -160,6 +176,9 @@ export async function runToolRound(
   }
   await executeToolRound(scope, {
     functionCalls,
+    replayed: params.isReplayedWhole
+      ? outputToInput(params.roundItems)
+      : itemsToInput(functionCalls),
     request: params.request,
     allowedTools: params.prepared.allowedTools,
     allItems: params.allItems,
@@ -170,64 +189,42 @@ export async function runToolRound(
     modelSpan: params.modelSpan,
     steers: params.steers,
     calls: params.calls,
+    isResumed: params.isResumed,
+    onSkipped: params.onSkipped,
+    asked: new Map(),
   });
   return true;
 }
 
 async function executeToolRound(scope: ToolRoundScope, params: ToolRound): Promise<void> {
-  const {
-    functionCalls,
-    request,
-    allowedTools,
-    allItems,
-    conversationInput,
-    spans,
-    modelSpan,
-    steers,
-  } = params;
+  const { functionCalls, request, allowedTools, allItems, conversationInput, spans, modelSpan } =
+    params;
   params.emitIfAllowed('tool_round_started', {
     round: params.round,
     toolCount: functionCalls.length,
   });
-  for (const fc of functionCalls) {
-    conversationInput.push({
-      type: 'function_call',
-      callId: fc.callId,
-      // Derived, so a resumed round sends the id it sent before.
-      id: fc.id ?? `fc_${fc.callId}`,
-      name: fc.name,
-      arguments: fc.arguments,
-    });
-  }
+  conversationInput.push(...params.replayed);
   const heldCalls: HeldCallEntry[] = [];
-  /** What each held call was last announced as held for. */
-  const announcedAs = new Map<string, HeldCall['reason']>();
+  noteRound(params);
+  /** A steer was applied: only what was decided still runs. */
+  let isSteered = false;
   for (const [index, fc] of functionCalls.entries()) {
     await drainsOf(request.ctx)?.hold(request.ctx);
     if (request.signal?.aborted) {
       break;
     }
-    const remaining = functionCalls.slice(index);
-    const inCassette = request.ctx !== undefined && cassetteTurnOf(request.ctx) !== undefined;
-    // A call an earlier attempt finished is not up for skipping: it already ran.
-    const finished = !inCassette && params.calls?.take(fc) !== undefined;
-    if (
-      !finished &&
-      steers?.hasQueued() &&
-      (await steers.offer(SteerPoint.BeforeToolCall, remaining))
-    ) {
-      await dropHolds(scope, request, remaining);
-      for (const skipped of remaining) {
-        recordSkippedToolCall(scope, {
-          fc: skipped,
-          request,
-          allowedTools,
-          allItems,
-          conversationInput,
-          emitIfAllowed: params.emitIfAllowed,
-        });
+    if (!isFinished(params, fc)) {
+      isSteered ||= await applySteer(scope, params, {
+        point: SteerPoint.BeforeToolCall,
+        calls: functionCalls.slice(index).filter((call) => !isFinished(params, call)),
+      });
+      const skipped = {
+        fc,
+        isStarted: false,
+      };
+      if (isSteered && (await skipForSteer(scope, params, skipped))) {
+        continue;
       }
-      break;
     }
     const toolForCall = findTool(allowedTools, fc.name);
     const call = await executeFunctionCall(scope, {
@@ -246,7 +243,7 @@ async function executeToolRound(scope: ToolRoundScope, params: ToolRound): Promi
         fc,
         callIndex: index,
       });
-      announcedAs.set(fc.callId, call.held);
+      params.asked.set(fc.callId, call.held);
       continue;
     }
     spans.recordToolSpan(modelSpan, fc.name, toolForCall?.needsApproval ?? false, call.approval);
@@ -255,7 +252,7 @@ async function executeToolRound(scope: ToolRoundScope, params: ToolRound): Promi
     scope,
     params,
     heldCalls,
-    announcedAs,
+    isSteered,
   });
   params.emitIfAllowed('tool_round_completed', {
     round: params.round,
@@ -270,6 +267,8 @@ type ToolRound = {
       type: 'function_call';
     }
   >[];
+  /** What the next request has of the round, in the model's order. Each call is among it. */
+  replayed: ReturnType<typeof itemsToInput>;
   request: CallModelRequest;
   allowedTools: Tool[];
   allItems: Item[];
@@ -280,7 +279,16 @@ type ToolRound = {
   modelSpan: Span | null;
   steers: SteerInbox | undefined;
   calls?: CallLedger;
+  isResumed: boolean;
+  onSkipped(callId: string): void;
+  /** How each held call was last announced, by its id. */
+  readonly asked: Map<string, HeldCall>;
 };
+
+/** What a call is held under: that of an action on record, if the question is about that one. */
+function heldIdOf({ asked, request }: ToolRound, { callId }: FunctionCallItem): string {
+  return asked.get(callId)?.callId ?? holdIdOf(request.ctx, callId);
+}
 
 type HeldCallEntry = {
   fc: FunctionCallItem;
@@ -294,6 +302,8 @@ interface HeldOrderCassetteState {
   request: unknown;
   recordedEntry?: CassetteEntry;
   recordedOrder?: number[];
+  /** One call has no order. One that asked in its own body is not held when it is replayed. */
+  isOrdered: boolean;
 }
 
 function openHeldOrderCassette(
@@ -341,6 +351,7 @@ function openHeldOrderCassette(
     request,
     recordedEntry,
     recordedOrder,
+    isOrdered: heldCalls.length > 1,
   };
 }
 
@@ -384,6 +395,7 @@ async function partitionHeldCallsForReplay(params: {
   recordedOrder: ReadonlyArray<number> | undefined;
   harness: AgentHarnessContract;
   ctx: Context;
+  idOf: (call: FunctionCallItem) => string;
 }): Promise<{
   eligible: HeldCallEntry[];
   deferred: HeldCallEntry[];
@@ -403,7 +415,7 @@ async function partitionHeldCallsForReplay(params: {
   const eligible: HeldCallEntry[] = [];
   const deferred: HeldCallEntry[] = [];
   for (const entry of heldCalls) {
-    const record = await holds.load(scopeKey, entry.fc.callId);
+    const record = await holds.load(scopeKey, params.idOf(entry.fc));
     const shouldDefer =
       record !== undefined &&
       isOverdue(record, now) &&
@@ -432,6 +444,9 @@ function commitHeldOrderCassette(
     state.turn.acceptHit(state.recordedEntry);
     return;
   }
+  if (!state.isOrdered && !state.recordedEntry) {
+    return;
+  }
   state.turn.record({
     path: state.path,
     stepId: state.stepId,
@@ -448,38 +463,44 @@ async function finishHeldCalls({
   scope,
   params,
   heldCalls,
-  announcedAs,
+  isSteered,
 }: {
   scope: ToolRoundScope;
   params: ToolRound;
   heldCalls: Array<HeldCallEntry>;
-  announcedAs: Map<string, HeldCall['reason']>;
+  /** A steer was applied before the round got here. */
+  isSteered: boolean;
 }): Promise<void> {
   if (heldCalls.length === 0) {
     return;
   }
-  const { request, allowedTools, allItems, conversationInput, spans, modelSpan, steers } = params;
+  const { request, allowedTools, allItems, conversationInput, spans, modelSpan } = params;
   const cassetteState = openHeldOrderCassette(request.ctx, params.round, heldCalls);
   const actualSettleOrder: number[] = [];
+
+  let skips = isSteered;
 
   // Calls held for a person: the round goes no further until each has an answer.
   while (heldCalls.length > 0) {
     // A message that arrives while calls are held is a steer like any other: the
-    // context layers decide. Applied, the held calls are skipped and the round goes on.
-    const pendingFcs = heldCalls.map((h) => h.fc);
-    if (steers?.hasQueued() && (await steers.offer(SteerPoint.Held, pendingFcs))) {
-      await dropHolds(scope, request, pendingFcs);
-      for (const skipped of heldCalls.splice(0)) {
-        recordUnrunToolCall(scope, {
-          fc: skipped.fc,
-          output: SKIPPED_FOR_STEER_OUTPUT,
-          request,
-          allowedTools,
-          allItems,
-          conversationInput,
-          emitIfAllowed: params.emitIfAllowed,
-        });
+    // context layers decide. Applied, the calls that nobody has decided are skipped,
+    // and the round goes on once the others are settled as they were decided.
+    const seen = params.steers?.changes;
+    skips ||= await applySteer(scope, params, {
+      point: SteerPoint.Held,
+      calls: heldCalls.map((h) => h.fc),
+    });
+    for (const entry of skips ? heldCalls.splice(0) : []) {
+      if (
+        !(await skipForSteer(scope, params, {
+          fc: entry.fc,
+          isStarted: true,
+        }))
+      ) {
+        heldCalls.push(entry);
       }
+    }
+    if (heldCalls.length === 0) {
       break;
     }
     if (!request.ctx) {
@@ -491,13 +512,24 @@ async function finishHeldCalls({
       recordedOrder: cassetteState?.recordedOrder,
       harness: scope.harness,
       ctx: request.ctx,
+      idOf: (call) => heldIdOf(params, call),
     });
-    await waitOnHeldCalls({
-      harness: scope.harness,
-      ctx: request.ctx,
-      callIds: eligible.map((h) => h.fc.callId),
-      signal: request.signal,
-    });
+    try {
+      await waitOnHeldCalls({
+        harness: scope.harness,
+        ctx: request.ctx,
+        callIds: eligible.map(({ fc }) => heldIdOf(params, fc)),
+        signal: request.signal,
+        // One that came since the look above woke nobody.
+        hasNews: () => params.steers?.changes !== seen,
+      });
+    } catch (error) {
+      if (!request.signal?.aborted || !request.ctx.aborted) {
+        throw error;
+      }
+      // The step ends as cancelled. An `interrupt` keeps what it has so far.
+      return;
+    }
     const remaining: HeldCallEntry[] = [];
     for (const entry of eligible) {
       const { fc, callIndex } = entry;
@@ -512,11 +544,11 @@ async function finishHeldCalls({
         calls: params.calls,
         round: params.round,
         callIndex,
-        announced: announcedAs.get(fc.callId),
+        announced: params.asked.get(fc.callId)?.reason,
       });
       if (call.held) {
         remaining.push(entry);
-        announcedAs.set(fc.callId, call.held);
+        params.asked.set(fc.callId, call.held);
         continue;
       }
       actualSettleOrder.push(callIndex);
@@ -526,6 +558,17 @@ async function finishHeldCalls({
   }
 
   commitHeldOrderCassette(cassetteState, actualSettleOrder);
+}
+
+/** The run has come to all the calls of its round, whichever of them is asked about first. */
+function noteRound({ functionCalls, request }: ToolRound): void {
+  const { ctx } = request;
+  if (ctx) {
+    noteReached(
+      ctx,
+      functionCalls.map(({ callId }) => holdIdOf(ctx, callId)),
+    );
+  }
 }
 
 interface FunctionCallParams {
@@ -553,22 +596,76 @@ interface FunctionCallParams {
 
 /** Whether a call's result is kept in the round's ledger, and taken from it on a resume. */
 function keepsResult(request: CallModelRequest, tool: Tool | undefined): boolean {
-  const inCassette = request.ctx !== undefined && cassetteTurnOf(request.ctx) !== undefined;
   // A tool that opts out of recording (`durable: false`) always runs again.
-  return !inCassette && tool?.durable !== false;
+  return !isInCassette(request) && tool?.durable !== false;
+}
+
+function isInCassette({ ctx }: CallModelRequest): boolean {
+  return ctx !== undefined && cassetteTurnOf(ctx) !== undefined;
+}
+
+/** Whether an earlier attempt of the round finished the call: it is not up for skipping. */
+function isFinished({ request, calls }: ToolRound, fc: FunctionCallItem): boolean {
+  return (
+    !isInCassette(request) && (calls?.take(fc) !== undefined || calls?.answerTo(fc) !== undefined)
+  );
+}
+
+/**
+ * Put the answer that a call was given before its host died back where the call looks for it.
+ * The tool opts out of recording, so it runs again, and its call must not be asked about again.
+ */
+async function restoreAnswer(scope: ToolRoundScope, params: FunctionCallParams): Promise<void> {
+  const { fc, request, announced, calls } = params;
+  // Looked at again by this host, the call has another question open.
+  const answered = announced === undefined ? calls?.answerTo(fc) : undefined;
+  if (answered && request.ctx) {
+    await openHeld(
+      {
+        harness: scope.harness,
+        ctx: request.ctx,
+      },
+      answered,
+    );
+  }
+}
+
+/** Keep the answer to a call that just settled, whose result no record will hold. */
+async function keepAnswer(
+  scope: ToolRoundScope,
+  executionId: string,
+  { fc, calls, request }: FunctionCallParams,
+): Promise<void> {
+  const held = await heldCallsOf(scope.harness).load(executionId, holdIdOf(request.ctx, fc.callId));
+  if (held) {
+    await calls?.keepAnswer(fc, {
+      ...held,
+      // Put back, it is no news that would wake the turn.
+      taken: true,
+    });
+  }
 }
 
 /** Tell the host a call is held, unless it was already told for this reason. */
 function announceHold(
   scope: ToolRoundScope,
-  { request, announced, emitIfAllowed }: FunctionCallParams,
+  { fc, request, announced, emitIfAllowed }: FunctionCallParams,
   held: NonNullable<ToolCallResult['held']>,
 ): void {
   if (announced === held.reason) {
     return;
   }
+  // Under the id that the call's other events carry.
+  const ids =
+    held.callId === fc.callId
+      ? {}
+      : {
+          callId: fc.callId,
+          heldAs: held.callId,
+        };
   emitIfAllowed('tool_call_held', {
     ...held,
+    ...ids,
   });
   if (!request.ctx) {
     return;
@@ -580,6 +677,7 @@ function announceHold(
     emit: (settled) =>
       emitIfAllowed('tool_call_settled', {
         ...settled,
+        ...ids,
       }),
   });
 }
@@ -588,21 +686,29 @@ function announceHold(
 async function clearHoldRecords(
   scope: ToolRoundScope,
   params: {
-    executionId: string;
-    callId: string;
+    ctx: Context;
+    holdId: string;
     toolResult: ToolCallResult;
     /** False when the call's result could not be recorded. */
     stored: boolean | undefined;
   },
 ): Promise<void> {
-  const { executionId, callId, toolResult, stored } = params;
+  const { ctx, holdId, toolResult, stored } = params;
+  const executionId = heldScopeOf(ctx);
   // The intent of a durable call is dropped once its result is on record. A result
   // that could not be recorded keeps it, so a resume asks rather than runs again.
-  if (toolResult.armed && stored !== false) {
-    await heldCallsOf(scope.harness).disarm(executionId, callId);
+  // A call that was settled may have one from the host that died as it ran.
+  if (stored !== false) {
+    await heldCallsOf(scope.harness).disarm(executionId, holdId, () => mayWriteHolds(ctx));
   }
   if (toolResult.settled) {
-    await heldCallsOf(scope.harness).close(executionId, callId);
+    await closeHeld(
+      {
+        harness: scope.harness,
+        ctx,
+      },
+      holdId,
+    );
   }
 }
 
@@ -666,6 +772,62 @@ async function appendCallResult(
   });
 }
 
+/** Whether nothing gives a later host the call's result: no record of it, and no cassette. */
+function isUnrecorded(request: CallModelRequest, keeps: boolean): boolean {
+  return !keeps && !isInCassette(request);
+}
+
+/** Record what a call came to, or the answer to it, and only then drop its hold. */
+async function storeResult(
+  scope: ToolRoundScope,
+  params: FunctionCallParams,
+  {
+    toolResult,
+    itemId,
+    keeps,
+  }: {
+    toolResult: ToolCallResult;
+    itemId: string;
+    keeps: boolean;
+  },
+): Promise<void> {
+  const { fc, request } = params;
+  const stored = keeps
+    ? await params.calls?.record(fc, {
+        ...toolResult,
+        itemId,
+      })
+    : undefined;
+  if (!request.ctx || !mayWriteHolds(request.ctx)) {
+    return;
+  }
+  const place = {
+    harness: scope.harness,
+    ctx: request.ctx,
+  };
+  await tidyUp(() =>
+    dropApprovalsOfCall(place, {
+      callId: fc.callId,
+      round: params.round,
+      isStored: stored === true,
+    }),
+  );
+  const { ctx } = request;
+  await tidyUp(async () => {
+    if (toolResult.settled && isUnrecorded(request, keeps)) {
+      await keepAnswer(scope, heldScopeOf(ctx), params);
+    }
+    if (toolResult.armed || toolResult.settled) {
+      await clearHoldRecords(scope, {
+        ctx,
+        holdId: holdIdOf(ctx, fc.callId),
+        toolResult,
+        stored,
+      });
+    }
+  });
+}
+
 async function executeFunctionCall(
   scope: ToolRoundScope,
   params: FunctionCallParams,
@@ -705,6 +867,9 @@ async function executeFunctionCall(
   // it produced instead of running the tool again.
   const keeps = keepsResult(request, toolForCall);
   const recorded = keeps ? params.calls?.take(fc) : undefined;
+  if (isUnrecorded(request, keeps)) {
+    await restoreAnswer(scope, params);
+  }
   const toolResult =
     recorded ??
     (await executeToolCall({
@@ -715,6 +880,7 @@ async function executeFunctionCall(
       harness: scope.harness,
       layers: request.layers,
       callId: fc.callId,
+      holdId: holdIdOf(request.ctx, fc.callId),
       keyScope: params.calls?.scope,
       cassetteRound: params.round,
       cassetteOrdinal: params.callIndex,
@@ -728,32 +894,24 @@ async function executeFunctionCall(
   if (toolResult.held) {
     announceHold(scope, params, toolResult.held);
     return {
-      held: toolResult.held.reason,
+      held: toolResult.held,
     };
   }
   // A replayed call appends the item it appended before, under the same id.
   const itemId = recorded?.itemId ?? crypto.randomUUID();
-  const stored =
-    recorded || !keeps
-      ? undefined
-      : await params.calls?.record(fc, {
-          ...toolResult,
-          itemId,
-        });
-  const writes = request.ctx !== undefined && mayWriteHolds(request.ctx);
-  if (writes && (toolResult.armed || toolResult.settled)) {
-    await clearHoldRecords(scope, {
-      executionId: heldScopeOf(request.ctx),
-      callId: fc.callId,
+  if (!recorded) {
+    await storeResult(scope, params, {
       toolResult,
-      stored,
+      itemId,
+      keeps,
     });
   }
   if (recorded && request.ctx) {
     // A host that died between recording the result and the two steps above left
     // the call's intent or its answered hold behind. The record says it is done.
-    if (writes) {
-      await tidyFinishedCall(scope, request.ctx, fc.callId);
+    if (mayWriteHolds(request.ctx)) {
+      const { ctx } = request;
+      await tidyUp(() => tidyFinishedCall(scope, ctx, holdIdOf(ctx, fc.callId)));
     }
     replayToolUi({
       ctx: request.ctx,
@@ -821,17 +979,41 @@ function asRecorded(result: unknown): unknown {
   return json === undefined ? result : JSON.parse(json);
 }
 
+/**
+ * Drop the intents of calls that a steer skipped. Only once the round is on record, which says
+ * that they were: until then a host that takes the turn up must not run a tool again that had begun.
+ */
+export async function disarmSkipped(
+  harness: ToolRoundScope['harness'],
+  ctx: Context,
+  callIds: ReadonlyArray<string>,
+): Promise<void> {
+  for (const callId of callIds) {
+    await tidyUp(() =>
+      heldCallsOf(harness).disarm(heldScopeOf(ctx), holdIdOf(ctx, callId), () =>
+        mayWriteHolds(ctx),
+      ),
+    );
+  }
+}
+
 /** Drop what a finished call may have left in storage: its intent, its answered hold. */
 async function tidyFinishedCall(
   scope: ToolRoundScope,
   ctx: Context,
-  callId: string,
+  holdId: string,
 ): Promise<void> {
   const holds = heldCallsOf(scope.harness);
   const executionId = heldScopeOf(ctx);
-  await holds.disarm(executionId, callId);
-  if (await holds.load(executionId, callId)) {
-    await holds.close(executionId, callId);
+  await holds.disarm(executionId, holdId, () => mayWriteHolds(ctx));
+  if (await holds.load(executionId, holdId)) {
+    await closeHeld(
+      {
+        harness: scope.harness,
+        ctx,
+      },
+      holdId,
+    );
   }
 }
 
@@ -875,43 +1057,122 @@ function replayToolUi(params: {
   });
 }
 
-/** Drop the records of calls that are being skipped, so none stays listed as held. */
-async function dropHolds(
+/**
+ * Offer the queued steers with those of `calls` that nobody has decided, when there are any and
+ * the next call is one. Resolves whether one was applied.
+ */
+async function applySteer(
   scope: ToolRoundScope,
-  request: CallModelRequest,
-  calls: ReadonlyArray<FunctionCallItem>,
-): Promise<void> {
-  if (!request.ctx || !mayWriteHolds(request.ctx)) {
-    return;
+  round: ToolRound,
+  {
+    point,
+    calls,
+  }: {
+    point: typeof SteerPoint.BeforeToolCall | typeof SteerPoint.Held;
+    calls: ReadonlyArray<FunctionCallItem>;
+  },
+): Promise<boolean> {
+  const { steers } = round;
+  const isHeld = point === SteerPoint.Held;
+  if (!steers?.hasQueued() && !(isHeld && steers?.hasStaged())) {
+    return false;
   }
-  const holds = heldCallsOf(scope.harness);
-  const executionId = heldScopeOf(request.ctx);
-  for (const call of calls) {
-    if (await holds.load(executionId, call.callId)) {
-      await holds.close(executionId, call.callId, 'skipped');
-    }
+  const open = await undecided(scope, round, calls);
+  if (isHeld ? open.length === 0 : open[0] !== calls[0]) {
+    return false;
   }
+  return (isHeld && (await steers.skipsHeld(open))) || (await steers.offer(point, open));
 }
 
-function recordSkippedToolCall(
+/** The calls that a steer may skip: a call that was answered is settled as its answer says. */
+async function undecided(
   scope: ToolRoundScope,
-  params: {
+  round: ToolRound,
+  calls: ReadonlyArray<FunctionCallItem>,
+): Promise<FunctionCallItem[]> {
+  const { ctx } = round.request;
+  const open: FunctionCallItem[] = [];
+  for (const call of calls) {
+    const record =
+      ctx && (await heldCallsOf(scope.harness).load(heldScopeOf(ctx), heldIdOf(round, call)));
+    if (!record?.resolution) {
+      open.push(call);
+    }
+  }
+  return open;
+}
+
+/**
+ * Drop the record of a call that a steer skips, so that it does not stay listed as held.
+ * Resolves what the model is told of the call: nothing when it has an answer, also one that
+ * came as the steer was applied.
+ */
+async function skipHold(
+  scope: ToolRoundScope,
+  round: ToolRound,
+  call: FunctionCallItem,
+): Promise<string | undefined> {
+  const {
+    request: { ctx },
+    isResumed,
+  } = round;
+  if (!ctx) {
+    return SKIPPED_FOR_STEER_OUTPUT;
+  }
+  const holds = heldCallsOf(scope.harness);
+  const executionId = heldScopeOf(ctx);
+  const holdId = heldIdOf(round, call);
+  const record = await holds.load(executionId, holdId);
+  if (record?.resolution) {
+    return undefined;
+  }
+  // A host that died can have skipped it as well.
+  const closed = record || !isResumed ? undefined : await holds.closed(executionId, holdId);
+  const known = record ?? (closed && isCallOf(closed, call) ? closed : undefined);
+  // Nothing tells whether that host had begun a call that was not held.
+  const hasBegun = known ? await holds.hasBegun(executionId, known) : isResumed;
+  const place = {
+    harness: scope.harness,
+    ctx,
+  };
+  if (record && !(await closeHeld(place, holdId, 'skipped'))) {
+    return undefined;
+  }
+  return hasBegun ? SKIPPED_ONCE_BEGUN_OUTPUT : SKIPPED_FOR_STEER_OUTPUT;
+}
+
+/**
+ * Answer a call as skipped for a steer, unless a person decided it. `isStarted` when the
+ * host was already told that the call started. Resolves whether it was skipped.
+ */
+async function skipForSteer(
+  scope: ToolRoundScope,
+  params: ToolRound,
+  {
+    fc,
+    isStarted,
+  }: {
     fc: FunctionCallItem;
-    request: CallModelRequest;
-    allowedTools: Tool[];
-    allItems: Item[];
-    conversationInput: ReturnType<typeof itemsToInput>;
-    emitIfAllowed: (eventType: string, data: Record<string, unknown>) => void;
+    isStarted: boolean;
   },
-): void {
-  params.emitIfAllowed(
-    'tool_call_started',
-    callStartedData(params.fc, findTool(params.allowedTools, params.fc.name)),
-  );
+): Promise<boolean> {
+  const output = await skipHold(scope, params, fc);
+  if (output === undefined) {
+    return false;
+  }
+  if (!isStarted) {
+    params.emitIfAllowed(
+      'tool_call_started',
+      callStartedData(fc, findTool(params.allowedTools, fc.name)),
+    );
+  }
   recordUnrunToolCall(scope, {
     ...params,
-    output: SKIPPED_FOR_STEER_OUTPUT,
+    fc,
+    output,
   });
+  params.onSkipped(fc.callId);
+  return true;
 }
 
 /** Answer a call that never ran, so every call in the history has an output. */

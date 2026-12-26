@@ -285,7 +285,7 @@ describe('a turn’s Workflow instance', () => {
     await harness.close();
   });
 
-  it('ends as gone when the turn is no longer there to wake', async () => {
+  it('ends with the answer another Worker woke the turn to', async () => {
     const w = world(storages.D1?.() ?? expect.unreachable());
     const instance = fakeInstance();
     const harness = worker(w);
@@ -306,13 +306,33 @@ describe('a turn’s Workflow instance', () => {
     expect((await other.getAgentResponse(thread)).text).toBe('a-2');
     await other.close();
 
-    // The instance's deadline comes and it finds no turn to wake.
+    // The instance's deadline comes: the turn is over, and its answer is on record.
+    instance.expire();
+    expect(await running).toEqual({
+      text: 'a-2',
+    });
+    expect(w.m.calls).toBe(2);
+    await harness.close();
+  });
+
+  it('ends as gone when the turn is no longer there to wake', async () => {
+    const w = world(storages.D1?.() ?? expect.unreachable());
+    const instance = fakeInstance();
+    const harness = worker(w);
+    const running = runTurn({
+      harness,
+      step: instance.step(),
+      turn,
+      now: () => w.clock.t,
+    });
+    await asleep(instance);
+    await harness.abort(thread);
     instance.expire();
     expect(await running).toEqual({
       text: '',
       gone: true,
     });
-    expect(w.m.calls).toBe(2);
+    expect(w.m.calls).toBe(1);
     await harness.close();
   });
 });
@@ -332,6 +352,7 @@ describe('waiting with no deadline', () => {
     execute: async () => {},
     wake: async () => [],
     getAgentResponse: () => expect.unreachable(),
+    getStoredThread: async () => undefined,
     getStatus: () => ({
       kind: 'idle' as const,
     }),
@@ -528,7 +549,7 @@ describe('a cron() trigger on the alarm preset', () => {
 });
 
 describe('a turn another Worker still holds', () => {
-  it('is not reported gone by the Workflows preset: the step fails, to be retried', async () => {
+  it('is not reported gone by the Workflows preset: the instance looks again, and wakes it then', async () => {
     const make = storages.D1?.() ?? expect.unreachable();
     const w = world(make);
     const instance = fakeInstance();
@@ -551,17 +572,15 @@ describe('a turn another Worker still holds', () => {
     w.mailbox.push('approved');
     instance.events += 1;
     const second = worker(w);
-    const outcome = await runTurn({
+    const outcome = runTurn({
       harness: second,
       step: instance.step(),
       turn,
       now: () => w.clock.t,
-    }).then(
-      (done) => done,
-      () => 'step failed',
-    );
-    // Not "gone": the turn is there. Workflows retries a step that threw.
-    expect(outcome).toBe('step failed');
+    });
+    // Not "gone": the turn is there. It looks again in a minute, when the lease has run out.
+    await asleep(instance, 3);
+    expect(instance.waits.at(-1)?.timeout).toBe(6e4);
     expect(
       await make().get<{
         turn?: object;
@@ -569,6 +588,10 @@ describe('a turn another Worker still holds', () => {
     ).toMatchObject({
       turn: {},
     });
+    w.clock.t += 6e4;
+    instance.send();
+    expect((await outcome).gone).toBeUndefined();
+    expect((await second.getStoredThread(turn.threadId))?.turn).toBeUndefined();
     await second.close();
   });
 

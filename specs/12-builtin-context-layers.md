@@ -323,7 +323,7 @@ function history(config?: { maxItems?: number }): ContextLayer<null>
 1. Slice `items.slice(-maxItems)`.
 2. If the slice lacks a user `message` or an assistant `message`, expand backward until both are present (minimum-exchange guarantee). This expansion is **bounded**: it may exceed `maxItems` only up to a hard cap of `maxItems × 4`, so a tool-only burst (many `function_call`/`function_call_output` items with no role messages) cannot grow the window back to the start of history. Excess beyond the cap drops the oldest items.
 3. **Re-attach a head system/anchor message.** If a `system` message in the leading items fell outside the window, it is prepended so core instructions survive windowing (only the first few leading items are scanned).
-4. Run `stripUnresolvedToolCalls(window)` to drop any orphan `function_call` / `function_call_output` left at the slice boundary.
+4. Apply the rule of `stripUnresolvedToolCalls` to the window: drop any orphan `function_call` / `function_call_output` left at the slice boundary, and reasoning that led to nothing that is left, and give a result to a call that has to stay with the rest of its reasoning group (`08-runtime` § Valid history). The hard cap of `maxItems × 4` counts that result, so the oldest items make room for it.
 
 **Storage isolation**: this layer never mutates `itemLog`, `accumulatedItems`, or session JSON. Session save/restore, `getAgentResponse`, and TUI transcript views remain whole. The cap is purely a read-side projection over the value handed to `assembleView`.
 

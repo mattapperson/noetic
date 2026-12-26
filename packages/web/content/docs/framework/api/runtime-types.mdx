@@ -137,11 +137,11 @@ declare interface RerenderRequest {
 | `getTextStream(scope?)` | Yields text deltas across every turn. |
 | `getReasoningStream(scope?)` | Yields reasoning-token deltas. |
 | `getFullStream(scope?)` | Yields all raw SDK + framework events. |
-| `abort(scope?)` | Cancel the in-flight turn. Queued messages are preserved. With `drainMs`, in-flight model calls get that long to finish first ([graceful stop](/docs/framework/runtime#graceful-stop)), and it resolves with the [`DrainReport`](#drainreport). |
+| `abort(scope?)` | Cancel the in-flight turn, and settle once it has ended. Rejects if storage fails to end it. Do not await it in the turn it stops or in `turnOptions`: it waits for that turn. Queued messages are preserved and run next, which it does not wait for. With `drainMs`, in-flight model calls get that long to finish first ([graceful stop](/docs/framework/runtime#graceful-stop)), and it resolves with the [`DrainReport`](#drainreport). |
 | `getStatus(scope?)` | Session status snapshot ([`HarnessStatus`](#harnessstatus)). Pass `{ executionId }` for a `run()` execution's [`ExecutionStatus`](#executionstatus). |
 | `getQueueSize(scope?)` | Messages currently queued on the session. |
 | `seedSessionHistory(threadId, items)` | Pre-populate a session's accumulated history with prior items. Used by resume flows. |
-| `getStoredThread(threadId)` | What the thread's stored record holds: `undefined` when none, else `{ threadId, hasHistory, turn?, paths? }`. Decide whether to seed history from this. |
+| `getStoredThread(threadId)` | What the thread's stored record holds: `undefined` when none, else `{ threadId, hasHistory, turn?, paths?, messages? }`. Decide whether to seed history from this. |
 | `setRootCwd(nextCwd)` | Update the harness root cwd (e.g., from a TUI `! cd`). |
 | `run(step, input, ctx)` | Run a step with the given input and context. |
 | `detachedSpawn(step, input, parentCtx, overrides?)` | Launch a step concurrently, returning a `DetachedHandle`. Optional `overrides.threadId` / `overrides.resourceId` / `overrides.cwdInit` decouple the child's session-scoped state from the parent's. |
@@ -185,7 +185,7 @@ type DeliveryMode = 'next-turn' | 'between-rounds' | 'next-item' | 'interrupt';
 | `next-turn` (default) | Queue and run after the current turn completes. |
 | `between-rounds` | Steer: add the message before the next model call within the active turn. |
 | `next-item` | Steer: apply once the model finishes its current output item, stopping the stream there. |
-| `interrupt` | Abort the in-flight turn, keep the items it finished, place at head of queue, restart. |
+| `interrupt` | Abort the in-flight turn, keep the items it finished, place at head of queue, restart. The messages of a turn that was still starting are kept too, ahead of this one. |
 
 ## ExecuteOptions
 
@@ -196,6 +196,7 @@ interface ExecuteOptions {
   state?: unknown;
   contextLayers?: ContextLayer[];
   deliveryMode?: DeliveryMode;
+  /** Unique within the thread: an id it already has names a message delivered again. */
   messageId?: string;
   /** What the turn does with steers its stored record kept: 'apply' (default) or 'drop'. */
   keptSteers?: 'apply' | 'drop';
@@ -207,6 +208,31 @@ interface StoredThread {
   readonly turn?: StoredTurn;
   /** The paths of its open graphs: see inParallel, Open Graphs. */
   readonly paths?: ReadonlyArray<ParallelPath>;
+  /** How each message the record knows stands, once per message. Do not forward to a client as is. */
+  readonly messages?: ReadonlyArray<StoredMessage>;
+}
+
+/**
+ * waiting: kept until the turn in flight ends. dropped: gets no answer, since its turn was
+ * interrupted, aborted or abandoned. retry: runs once delivered again, since another turn
+ * replaced its failed or cut one.
+ */
+type StoredMessage =
+  | { readonly id: string; readonly status: 'waiting' | 'dropped' | 'retry' }
+  | { readonly id: string; readonly status: 'answered'; readonly text: string };
+
+interface StoredTurn {
+  readonly threadId: string;
+  readonly executionId: string;
+  readonly messageIds: ReadonlyArray<string>;
+  /** The message that started the turn. Not always the first of `messageIds`. */
+  readonly startedBy: string;
+  readonly resourceId?: string;
+  readonly version?: string;
+  readonly parked?: { readonly until?: number };
+  /** The turn failed, or was aborted and is still on record. */
+  readonly stopped?: true;
+  readonly cut?: { readonly reason: string; readonly count: number; readonly at: number };
 }
 
 interface SessionScope {

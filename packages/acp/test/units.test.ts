@@ -419,6 +419,27 @@ describe('resolvePermission', () => {
     expect(outcome.decision).toBe('allow');
   });
 
+  test('asks nobody about what a rule allows, however often it comes', async () => {
+    let asked = 0;
+    for (let nth = 0; nth < 20; nth += 1) {
+      const { decision } = await resolvePermission(request('execute', `build ${nth}`), {
+        policy: {
+          allow: [
+            {
+              kind: 'execute',
+            },
+          ],
+        },
+        approve: async () => {
+          asked += 1;
+          return undefined;
+        },
+      });
+      expect(decision).toBe('allow');
+    }
+    expect(asked).toBe(0);
+  });
+
   test('policy short-circuits steering and the handler', async () => {
     let steered = false;
     let handled = false;

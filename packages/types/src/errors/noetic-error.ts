@@ -34,6 +34,17 @@ function causeOf(error: NoeticError): Error | undefined {
   return undefined;
 }
 
+const MAX_ARGUMENTS_LENGTH = 300;
+
+/** What a person needs to find out which of two calls took place. */
+function changedArguments({ sent, now }: { sent: unknown; now: unknown }): string {
+  const [first, second] = [
+    sent,
+    now,
+  ].map((args) => String(JSON.stringify(args)).slice(0, MAX_ARGUMENTS_LENGTH));
+  return ` Its code sent it with ${first}, ran again, and now calls it with ${second}, which was not sent: it can be the same call. Check with the service whether the first one went through, and make values that change, such as times and ids, in a step of their own, whose result is recorded.`;
+}
+
 const MAX_CAUSE_DEPTH = 32;
 
 /**
@@ -129,7 +140,9 @@ function formatMessage(error: NoeticError): string {
     case 'connection_resume_refused':
       return `Connection '${error.connection}' cannot be resumed: ${error.reason}`;
     case 'connection_outcome_unknown':
-      return `Connection '${error.connection}' has an unknown outcome for '${error.op}' (key '${error.key}').`;
+      return `Connection '${error.connection}' has an unknown outcome for '${error.op}' (key '${error.key}').${
+        error.changed ? changedArguments(error.changed) : ''
+      }${error.howToSettle ? ` ${error.howToSettle}` : ''}`;
     case 'subprocess_outcome_unknown':
       return `Subprocess step '${error.stepId}' has an unknown outcome${error.cause ? `: ${error.cause.message}` : '.'}`;
     case 'acp_outcome_unknown':
@@ -141,6 +154,9 @@ function formatMessage(error: NoeticError): string {
     case 'ledger_write_failed':
       return `Execution '${error.executionId}' could not record '${error.path}': ${error.cause.message}`;
     case 'turn_stuck':
+      if (error.reason !== undefined) {
+        return `Execution '${error.executionId}' is stuck: ${error.reason}.`;
+      }
       return `Execution '${error.executionId}' is stuck: step '${error.path}' had a lasting effect under version '${error.from}' and no longer matches under '${error.to}'`;
     case 'decision_refused':
       return `Thread '${error.threadId}' refused the decision '${error.action}': ${error.reason}`;

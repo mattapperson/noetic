@@ -49,7 +49,7 @@ export const InboxEntrySchema = z.object({
     id: z.string(),
     type: z.string(),
     time: z.string(),
-    payload: z.unknown(),
+    payload: z.unknown().default(undefined),
     cursor: z.string().nullable(),
     connection: z.string(),
     actionId: z.string().optional(),

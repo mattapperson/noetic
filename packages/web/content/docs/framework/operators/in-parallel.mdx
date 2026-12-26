@@ -212,10 +212,12 @@ const harness = new AgentHarness({
 await harness.execute('v2', { threadId: 'release-2' });
 
 // Later, from any process over the same storage:
-const stored = await harness.getStoredThread('release-2');
-const held = stored?.paths?.filter((path) => path.status === 'held') ?? [];
-for (const { callId } of held) {
-  await harness.execute({ type: 'noetic:decision', callId, action: 'allow' }, { threadId: 'release-2' }); // run it again
+const pending = await harness.pending({ threadId: 'release-2' });
+for (const { callId, questionId } of pending.filter(({ reason }) => reason === 'path')) {
+  await harness.execute(
+    { type: 'noetic:decision', callId, questionId, action: 'allow' }, // run it again
+    { threadId: 'release-2' },
+  );
 }
 ```
 
@@ -232,7 +234,7 @@ You settle a path with the same [decision item](/docs/framework/steps/invoke-too
 
 - **Twice, or at once.** Decisions may arrive together, twice, from several processes, and while the turn runs, parks or is parked. The same one again changes nothing, a different one is refused with [`hold_refused`](/docs/framework/errors), and no dependent starts twice.
 - **Running again** goes on from the path's last recorded step. A `wait` in it that ran out gets its time anew, and a call that was refused asks for approval again. When the path failed because nobody knows whether a call, an agent or a command had its effect (`error.kind` ends in `_outcome_unknown`), check first: `allow` does it again, `output` completes the path if it did land. If several effects in the path are in doubt, it is held once for each. As with any step that is cut off, one that was running when its process died runs again, so make side effects idempotent.
-- **`argsHash`.** Pass the `argsHash` from `harness.pending()` to answer exactly the failure you saw: if the path has run since, the decision is refused.
+- **`argsHash`.** Pass the `argsHash` from `harness.pending()` to answer exactly the failure you saw: if the path has run since, the decision is refused. A path's `questionId` is the same value. Without either, a decision that repeats one you made about an earlier failure of the path is refused, since it may be a late copy.
 - **Results stay.** A finished path's output is kept for as long as the graph is open, whatever its size. If storage refuses it twice, or what a step in the path gave, the path is held instead: complete it with an `output` that fits, or `allow` it to run that step again (for a call with effects or an agent, `allow` it once more to confirm). A `durable: false` path has no result to keep, so it runs again when the turn resumes, as does one with a `durable: false` step that uses a named `context`. So does a finished path that gains its first `dependsOn` or loses its last, since its input changes, and one that finished after the first use of a [connection](/docs/framework/connections#durability) that was replaced and cannot replay.
 - **Other releases.** Give each path an [`id`](#path-ids), so that a renamed step does not make it a new path. A path that the running flow does not have is not run, and its record is left alone, so a host on an older release does no harm to paths a newer one added. You can still see it and decide on it; a host whose flow has the path acts on the decision. While the path has something to do, the turn is due again every minute, so your routine `wake()` picks it up once such a host runs. Before a release drops a path for good, let the path finish, or `deny` it if it has not started: one that was running or ready to start keeps the turn waking every minute until the graph completes. The graph does not wait for it to complete.
 - **Final.** `deny` cannot be undone. Once every path has ended, the graph is over and takes no more decisions.
@@ -339,11 +341,12 @@ await harness.execute({ type: 'noetic:paths', parallel: 'tasks', close: true }, 
 - **Path ids** become part of storage keys. File storage takes names of up to 255 bytes, so keep ids under about 100 plain characters there; a longer one is refused as `invalid`.
 - **What a node can use.** The tools, connections, agents, named workflows and params of the document, as if it had been written there. It cannot declare `customItems` or be an `open` graph itself. If a later release drops something a node needs, the path is held when it comes to run; one that has completed keeps its result. That is also so for a path of the document that added paths depend on and a later release no longer has.
 - **`dependsOn`** names paths of the graph or of the same item. One that has completed counts as satisfied, and its output is in `outputs`. You cannot change the `dependsOn` of a path that is there: add new paths instead.
-- **`key`.** The same key with the same nodes is a `duplicate` and changes nothing, also after a restart, from another process and after the paths were dropped, until the graph is over. (A graph that a loop runs again starts with no paths added and no keys used.) With other nodes it is refused as `key_reused`. If you do not know whether an addition landed, send it again.
+- **`key`.** The same key with the same nodes is a `duplicate` and changes nothing, also after a restart, from another process and after the paths were dropped, until the graph is over. (A graph that a loop runs again starts with no paths added and no keys used, and so does the graph of a turn that a `restart` runs from the top.) With other nodes it is refused as `key_reused`. If you do not know whether an addition landed, send it again.
 - **Closing.** After `close` the graph takes no more paths. It ends, and `merge` runs, once every path has ended. A held path still waits for its decision.
 - **Dropping.** In a graph that is open for weeks, `drop` the paths that have ended, to keep what is stored small. A path can go once every path that depends on it goes with it or is gone. Its record and output are deleted and it is not in `merge`'s results, but its id and key stay used. A later path that depends on a completed one still starts, without its output. The output of a dropped path is deleted when the turn next runs.
 - **Right after the start.** Until the turn has reached the graph, a change is refused as `not_open`: try again. When the graph has nothing to run, `await harness.getAgentResponse(thread)` resolves as it parks, and the graph is then ready.
-- **In a list,** items are taken in order, with decisions and messages. Only an item passed on its own is answered with a receipt.
+- **Options.** A parked turn that an addition or a close wakes runs with the `tools`, `state` and other options you pass with it, until the turn next comes to rest, [as with a decision](/docs/framework/durability#parked-turns). An added path that is still waiting then, behind one that is held, later runs with the turn's own options. A turn that is running keeps its own.
+- **In a list,** items are taken in order, with decisions and messages. The graph's turn is resumed first; a message in the list then follows as its `deliveryMode` says. Only an item passed on its own is answered with a receipt.
 
 | `code` | Why the change was refused |
 | --- | --- |

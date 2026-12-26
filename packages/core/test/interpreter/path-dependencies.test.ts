@@ -522,10 +522,12 @@ describe('resume', () => {
     await eventually(() => log.includes('c'));
 
     let failures = 0;
+    let isLoaded = false;
     const next = durableHarness({
       ...storage,
       list: async (prefix) => {
-        if (failures === 0 && prefix.includes(':pending:')) {
+        // The one before, as the ledger is loaded, says what had begun: no run goes on without that.
+        if (isLoaded && failures === 0 && prefix.includes(':pending:')) {
           failures += 1;
           throw new Error('storage failed');
         }
@@ -534,6 +536,7 @@ describe('resume', () => {
     });
     const restored = await next.restore(ctx.id);
     assert(restored);
+    isLoaded = true;
     expect(await next.run(flow(), 'go', restored)).toBe('a:fulfilled b:fulfilled c:fulfilled');
     expect(failures).toBe(1);
     never.open();

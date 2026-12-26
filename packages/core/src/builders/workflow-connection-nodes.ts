@@ -3,10 +3,10 @@
  * 35), resolving the connection a node runs on against the document's manifest.
  */
 
-import type { ContextData } from '@noetic-tools/context';
 import type {
   ConnectionHandle,
   Context,
+  ContextData,
   Step,
   StepCall,
   StepConnectionTarget,

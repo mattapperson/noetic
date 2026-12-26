@@ -27,7 +27,7 @@ const EnvSchema = z.object({
 });
 
 const ChatRequestSchema = z.object({
-  text: z.string().min(1),
+  text: z.string().regex(/\S/, 'Expected some text.'),
   messageId: z.string().optional(),
   deliveryMode: z
     .enum([

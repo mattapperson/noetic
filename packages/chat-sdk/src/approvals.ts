@@ -36,6 +36,8 @@ export const APPROVAL_SCOPE = 'chat-sdk:approvals';
 export const ApprovalRequestSchema = z.object({
   requestId: z.string(),
   toolName: z.string(),
+  /** The tool call's own id. A call that is asked about again keeps it, under a new `requestId`. */
+  callId: z.string().optional(),
   args: z.unknown(),
   /** Harness thread the gated call belongs to — routes the card to the right conversation. */
   threadId: z.string(),
@@ -111,8 +113,9 @@ export function resolveApproval(params: {
  *
  * It sends an `ApprovalRequest` on `approvalRequests`, as a gated tool always
  * has, so the code that posts approval cards does not change. The request's id is
- * the tool call's own id. Then it answers `hold`: the call's record lives in the
- * harness's storage, the turn may park, and `answerApproval` settles it.
+ * the question's own, so a click on an old card answers no question asked since. Then
+ * it answers `hold`: the call's record lives in the harness's storage, the turn may
+ * park, and `answerApproval` settles it.
  *
  * Use it with tools built with `approval: 'harness'`:
  *
@@ -125,8 +128,8 @@ export function resolveApproval(params: {
  */
 export function chatApprover(options: { timeout?: number } = {}): ToolApprover {
   const { timeout } = options;
-  return async ({ toolName, toolArgs, callId, ctx }) => {
-    if (callId === undefined) {
+  return async ({ toolName, toolArgs, callId, questionId = callId, ctx }) => {
+    if (callId === undefined || questionId === undefined) {
       return {
         action: 'deny',
         guidance: `'${toolName}' has no call id to ask about`,
@@ -135,7 +138,8 @@ export function chatApprover(options: { timeout?: number } = {}): ToolApprover {
     await ctx.harness.send(
       approvalRequests,
       {
-        requestId: callId,
+        requestId: questionId,
+        callId,
         toolName,
         args: toolArgs,
         threadId: ctx.threadId,
@@ -174,6 +178,7 @@ export interface HeldApprovalHarness extends ApprovalHarness {
   pending?(scope?: { threadId?: string }): Promise<
     ReadonlyArray<{
       readonly callId: string;
+      readonly questionId?: string;
     }>
   >;
 }
@@ -223,15 +228,22 @@ async function answerHeld(params: {
   const scope = {
     threadId: params.threadId,
   };
-  const held = await harness.pending(scope);
-  if (!held.some((call) => call.callId === decision.requestId)) {
+  const pending = await harness.pending(scope);
+  // A card that an earlier release posted has the call's id. It is for a question of that release,
+  // which has no id: a later one can be about another call with the same id.
+  const { requestId } = decision;
+  const call =
+    pending.find(({ questionId }) => questionId === requestId) ??
+    pending.find((held) => held.questionId === undefined && held.callId === requestId);
+  if (!call) {
     return false;
   }
   try {
     await harness.execute(
       {
         type: 'noetic:decision',
-        callId: decision.requestId,
+        callId: call.callId,
+        questionId: call.questionId,
         action: decision.approved ? 'allow' : 'deny',
         ...(decision.reason === undefined
           ? {}

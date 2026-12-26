@@ -4,9 +4,10 @@
  * `withContext`, and `subflow` (a named or inline sub-document).
  */
 
-import type { ContextData, ContextLayer } from '@noetic-tools/context';
 import type {
   Context,
+  ContextData,
+  ContextLayer,
   DependentPath,
   DependentPathInput,
   SettleResult,

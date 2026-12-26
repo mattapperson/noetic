@@ -11,6 +11,7 @@ export {
 export {
   clearPendingEntries,
   graphConnectionNeeds,
+  pendingEntryKeys,
   reconcileResumedConnections,
   runRootOf,
 } from '../../interpreter/connection-steps';

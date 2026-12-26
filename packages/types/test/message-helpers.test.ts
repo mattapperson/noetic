@@ -6,6 +6,7 @@ import {
   estimateItemTokens,
   estimateTokens,
   isAssistantMessage,
+  isEmptyMessage,
   isUserMessage,
 } from '../src/util/message-helpers';
 
@@ -165,5 +166,53 @@ describe('estimateItemTokens', () => {
     const overCap = estimateItemTokens(audioOf(4 * 4097));
     expect(overCap).toBe(capped + 1);
     expect(estimateItemTokens(audioOf(4e6))).toBe(overCap);
+  });
+});
+
+describe('isEmptyMessage', () => {
+  it('is true for blank text, in a string or in user messages', () => {
+    for (const input of [
+      '',
+      ' \n\t',
+      [],
+      userMessage(''),
+      [
+        userMessage(' '),
+        userMessage('\n'),
+      ],
+    ]) {
+      expect(isEmptyMessage(input)).toBe(true);
+    }
+  });
+
+  it('is false once anything has content of its own', () => {
+    const image: InputMessageItem = {
+      ...userMessage(''),
+      content: [
+        {
+          type: 'input_image',
+          detail: 'auto',
+          imageUrl: 'data:image/png;base64,AA==',
+        },
+      ],
+    };
+    const result: Item = {
+      id: 'out-1',
+      type: 'function_call_output',
+      status: 'completed',
+      callId: 'call-1',
+      output: '',
+    };
+    for (const input of [
+      ' . ',
+      image,
+      result,
+      [
+        userMessage(''),
+        userMessage('hi'),
+      ],
+    ]) {
+      expect(isEmptyMessage(input)).toBe(false);
+    }
   });
 });

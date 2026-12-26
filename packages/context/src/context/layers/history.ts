@@ -12,12 +12,13 @@
  *   3. Re-attach a system/anchor message from the head if it fell outside the
  *      window, so core instructions survive windowing.
  *   4. Drop any orphan `function_call` / `function_call_output` left at the
- *      slice boundary via `stripUnresolvedToolCalls`.
+ *      slice boundary, as `stripUnresolvedToolCalls` does. A result that this
+ *      adds counts toward the hard bound: older items make room for it.
  */
 
 import type { ContextLayer, Item } from '@noetic-tools/types';
 import { isAssistantMessage, isUserMessage, NoeticConfigError, Slot } from '@noetic-tools/types';
-import { stripUnresolvedToolCalls } from '../strip-unresolved';
+import { stripToFit } from '../strip-unresolved';
 
 //#region Constants
 
@@ -158,16 +159,14 @@ export function history(config?: HistoryConfig): ContextLayer<null> {
         // Preserve a system/anchor message at the head even when it falls
         // outside the trailing window.
         const anchor = findHeadAnchor(items, expandedStart);
-        const cleaned = stripUnresolvedToolCalls(
-          anchor
+        const cleaned = stripToFit(window, (kept) => kept.length <= maxWindow);
+        return {
+          items: anchor
             ? [
                 anchor,
-                ...window,
+                ...cleaned,
               ]
-            : window,
-        );
-        return {
-          items: cleaned,
+            : cleaned,
         };
       },
     },

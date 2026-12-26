@@ -2,6 +2,7 @@ import { layerStateId, snapshotLayerRead } from '@noetic-tools/context';
 import type {
   AgentHarnessContract,
   Context,
+  Tool,
   ToolContext,
   ToolExecutionContext,
 } from '@noetic-tools/types';
@@ -58,9 +59,30 @@ export function keyScopeOf(toolCtx: ToolExecutionContext): string | undefined {
 /** What each tool context's call was held as, for those built by a tool pipeline. */
 const callHolds = new WeakMap<ToolExecutionContext, ToolCallHold>();
 
+/** The code of the tools that ask themselves whether a call of theirs may run. */
+const askingBodies = new WeakSet<Tool['execute']>();
+
+/** @internal Has a pipeline tell the body of `tool` how its call is held, since it asks about it. */
+export function noteAsksInBody({ execute }: Pick<Tool, 'execute'>): void {
+  askingBodies.add(execute);
+}
+
+/** @internal Whether the body of `tool` asks. Any other may call one that does with its own context. */
+export function asksInBody({ execute }: Pick<Tool, 'execute'>): boolean {
+  return askingBodies.has(execute);
+}
+
 /** @internal How the call `toolCtx` belongs to is held, when a pipeline can hold it. */
 export function callHoldOf(toolCtx: ToolExecutionContext): ToolCallHold | undefined {
   return callHolds.get(toolCtx);
+}
+
+/** The contexts of calls made of a tool that asks in its body, and not by the code of another tool. */
+const directCalls = new WeakSet<ToolExecutionContext>();
+
+/** @internal Whether `toolCtx` is of a call that a pipeline or a step makes of the tool itself, whose layers it asked. */
+export function isDirectCall(toolCtx: ToolExecutionContext): boolean {
+  return directCalls.has(toolCtx);
 }
 
 export function buildToolExecutionContext(
@@ -76,6 +98,8 @@ export function buildToolExecutionContext(
         keyScope?: string;
         /** What a body that asks for approval itself is to go by. */
         hold?: ToolCallHold;
+        /** The tool called, when it is one that asks in its body. */
+        tool?: Tool;
       },
 ): ToolExecutionContext {
   const callId = typeof call === 'string' ? call : call?.callId;
@@ -106,8 +130,11 @@ export function buildToolExecutionContext(
   if (keyScope !== undefined) {
     keyScopes.set(built, keyScope);
   }
-  if (typeof call === 'object' && call.hold) {
-    callHolds.set(built, call.hold);
+  if (typeof call === 'object' && call.tool && asksInBody(call.tool)) {
+    directCalls.add(built);
+    if (call.hold) {
+      callHolds.set(built, call.hold);
+    }
   }
   return built;
 }

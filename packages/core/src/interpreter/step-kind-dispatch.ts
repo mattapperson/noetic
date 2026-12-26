@@ -5,7 +5,14 @@
  */
 
 import type { ContextLayer, LayerStateStore } from '@noetic-tools/context';
-import type { Context, ExecuteStepFn, Step, StorageAdapter } from '@noetic-tools/types';
+import type {
+  Context,
+  ExecuteStepFn,
+  Step,
+  StepCall,
+  StepInvokeTool,
+  StorageAdapter,
+} from '@noetic-tools/types';
 import { frameworkCast, NoeticErrorImpl } from '@noetic-tools/types';
 import {
   cassettePathOf,
@@ -13,7 +20,7 @@ import {
   wrapLayerStoreForCassette,
 } from '../runtime/durable/cassette-helpers';
 import { executeAcpAgent } from './execute-acp-agent';
-import { executeCall } from './execute-call';
+import { executeCall, operationHashOf } from './execute-call';
 import {
   executeConditional,
   executeInParallel,
@@ -21,7 +28,7 @@ import {
   executeSchedule,
   executeSequence,
 } from './execute-control';
-import { executeInvokeTool } from './execute-invoke-tool';
+import { callHashOf, executeInvokeTool } from './execute-invoke-tool';
 import { executeRunCode } from './execute-run-code';
 import { executeSpawn } from './execute-spawn';
 import { executeVerify } from './execute-verify';
@@ -70,6 +77,15 @@ function buildSpawnOpts<TContext>(ctx: Context<TContext>): {
 //#endregion
 
 //#region Public API
+
+/** What tells the call that `step` makes from others of its tool or connection, before it runs. */
+export async function callOf<TContext, I, O>(
+  step: StepInvokeTool<TContext, I, O> | StepCall<TContext, I, O>,
+  input: I,
+  ledger: Parameters<typeof operationHashOf>[1],
+): Promise<string | undefined> {
+  return step.kind === 'call' ? operationHashOf(step, ledger) : callHashOf(step, input);
+}
 
 /**
  * Run a `runCode`/`spawn` step's handler in-process, without adapter routing;

@@ -3,10 +3,10 @@
  * `decide`, `routeSwitch`, `loop` (with its until predicates), and `schedule`.
  */
 
-import type { ContextData } from '@noetic-tools/context';
 import type {
   Channel,
   Context,
+  ContextData,
   DecideQuestions,
   DecideStep,
   Lazy,

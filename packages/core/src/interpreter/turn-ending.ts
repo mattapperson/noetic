@@ -6,9 +6,10 @@
  */
 
 import type { Context, NoeticError, TurnCutReason } from '@noetic-tools/types';
-import { isAcpConnectError, isNoeticError, NoeticErrorImpl } from '@noetic-tools/types';
-import { TURN_CUT_ABORT } from '../runtime/durable/parking';
+import { isNoeticError, NoeticErrorImpl } from '@noetic-tools/types';
+import { RACE_LOST_ABORT, TURN_CUT_ABORT, TURN_ENDED_ABORT } from '../runtime/durable/parking';
 import { RefusedEntry } from '../runtime/durable/step-ledger';
+import { isLostConnection } from '../runtime/past-tool';
 import { isHarnessClosing } from '../util/harness-internals';
 import { rootOf } from '../util/root-context';
 import { isContextImpl } from './typeguards';
@@ -25,27 +26,14 @@ export const TURN_ENDING_KINDS: ReadonlySet<string> = new Set([
   'replay_diverged',
 ]);
 
-/** Why paths are aborted when a sibling's error ends the turn, or closing the harness cut it off. */
-const TURN_ENDED_ABORT: string = 'parallel path failed';
-
 /** Why paths are aborted when a sibling's error holds the open graph's path that they are in. */
 const PATH_HELD_ABORT = 'enclosing path held';
 
-/** Why the other paths of a race are aborted once one has won. */
-export const RACE_LOST_ABORT = 'race lost';
+export { RACE_LOST_ABORT };
 
 type ErrorTest = (error: NoeticError) => boolean;
 
 const endsTurn: ErrorTest = (error) => TURN_ENDING_KINDS.has(error.kind);
-
-/**
- * The connection was gone, or went away while the provider served the request, or an
- * agent's connection ended before it was sent the step's prompt.
- */
-const lostConnection: ErrorTest = (error) =>
-  error.kind === 'connection_unavailable' ||
-  (error.kind === 'connection_failed' && error.error.code === 'unavailable') ||
-  (error.kind === 'step_failed' && isAcpConnectError(error.cause) && error.cause.unsent);
 
 /** `error`, or the first error it wraps, that passes `test`. */
 function findWrapped(error: NoeticError, test: ErrorTest): NoeticError | undefined {
@@ -89,7 +77,7 @@ export function turnEndingIn(error: unknown): NoeticErrorImpl | undefined {
 
 /** The lost connection inside `error`, when `harness.close()` is what took it away. */
 function closeCutIn(error: unknown, ctx: Context): NoeticErrorImpl | undefined {
-  return isHarnessClosing(ctx.harness) ? findError(error, lostConnection) : undefined;
+  return isHarnessClosing(ctx.harness) ? findError(error, isLostConnection) : undefined;
 }
 
 /**

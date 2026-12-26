@@ -140,7 +140,7 @@ const connections = {
 
 The credential (and any `headers`) goes to the server's origin only — never across a redirect to another origin, and configured headers never to the authorization server. Passing both `auth` and an `Authorization` header is `CONNECTION_INVALID`. The `Authorization` header and its bearer token, and every OAuth token the provider hands out or saves, is scrubbed from outputs, events, traces and connection status like a resolved secret.
 
-Providers connect when the harness starts: on the first `execute()` or `run()`, or on an explicit `await harness.start()` for a harness that only reacts to triggers. Construction stays synchronous. A connection that drops is marked unavailable: its tools and steps report it, and every other connection keeps working while it reconnects. `harness.getConnectionStatus(name?)` reports each one's state, identity, and pool usage, and `harness.close()` stops triggers and releases every connection and lease, closing everything even when one part throws and then rethrowing the first failure.
+Providers connect when the harness starts: on the first `execute()` or `run()`, or on an explicit `await harness.start()` for a harness that only reacts to triggers. A start that fails, because storage did for a moment, fails the turns waiting for it, and the next turn or `start()` tries again. Construction stays synchronous. A connection that drops is marked unavailable: its tools and steps report it, and every other connection keeps working while it reconnects. `harness.getConnectionStatus(name?)` reports each one's state, identity, and pool usage, and `harness.close()` stops triggers and releases every connection and lease, closing everything even when one part throws and then rethrowing the first failure.
 
 ### Attaching at the harness, a turn, or a step
 
@@ -201,7 +201,7 @@ await harness.execute('Triage ENG-1', { connections: [linear] });
 - **Pools** stay at the harness: a turn or step entry with `pool` is `CONNECTION_INVALID`.
 - **`toolChoice: { tool }`** naming a connection tool is checked when the turn's tool set is built, and fails there with `UNKNOWN_TOOL_CHOICE`.
 - **Spawned children** see their root turn's connections.
-- **ACP agents** get a step entry's tools through noetic's tool bridge, by the same names and through the same gates as a model; see [Giving the agent your tools](/docs/framework/acp-agents#mcp-servers). A connection tool's idempotency key is `<execution>:tool:<callId>` on both paths.
+- **ACP agents** get a step entry's tools through noetic's tool bridge, by the same names and through the same gates as a model; see [Giving the agent your tools](/docs/framework/acp-agents#mcp-servers). A connection tool that the model or agent calls itself has the idempotency key `<execution>:tool:<callId>` on both paths.
 - **Handles and triggers.** `step.call`, `step.wait`, `step.verify` and `connection()` handles reach harness and turn connections by name; a step entry is reached only through its model tools. Triggers reach harness connections only.
 
 ### Harness environment
@@ -380,7 +380,7 @@ await harness.start();
 
 Each matching event starts a turn on its thread — `thread(event)`, defaulting to the profile's natural thread for that event (a chat thread) or the trigger's id — with `input(event)` as the message. The event itself is attached to the turn as a `noetic:connection_event` item, so steps can read it.
 
-A trigger delivers each event once, even across crashes: a matching event is written to a durable inbox before the cursor moves past it, delivered as a turn with message id `<connection>:<trigger>:<event id>`, and recorded as done when their turn completes.
+A trigger delivers each event once, even across crashes: a matching event is written to a durable inbox before the cursor moves past it, delivered as a turn with message id `<connection>:<trigger>:<event id>`, and recorded as done when their turn completes. A thread that waits, for an approval say, keeps the message for after that, which counts as done too.
 
 **Triggers as data.** `filter`, `input` and `thread` each take a function or an [expression](/docs/framework/expressions) over `{ event }`:
 
@@ -402,7 +402,7 @@ with backoff. It retains the failed entry for inspection and replay.
 
 `harness.getTriggerOutcomes(id)` lists a trigger's pending, delivered and
 failed events, without their payloads. A delivered event's turn finished or
-parked; an event the filter turned away leaves no record.
+parked, or the thread keeps its message for after the turn it waits for; an event the filter turned away leaves no record.
 `harness.replayTriggerEvent(id, eventId)` runs again an event whose turn
 failed, under the same event and message ids. It resolves `false` when the
 trigger holds no such event: it was delivered, or it never became a turn.
@@ -640,7 +640,57 @@ Every connection call — from the model, a step, or a document — passes the s
 5. `beforeToolCall` layers and the harness approver, as for any tool.
 6. Secrets are filled in, and the call is sent.
 
-A refusal fails a step with `steering_denied` and returns a tool error to the model. Author-written steps are gated like everything else. On a harness with no approver, a step's call that needs approval is held for a person, whether a `step.call` or a JSON `call` node makes it. A held call keeps its answer if you relax the `policy` while it waits: a call a person denied is refused, and one nobody answered yet keeps waiting.
+A refusal fails a step with `steering_denied` and returns a tool error to the model. Author-written steps are gated like everything else. On a harness with no approver, a step's call that needs approval is held for a person, whether a `step.call` or a JSON `call` node makes it. Their answer is kept until the step's result is recorded, so nobody is asked again when the turn is cut off in between. A held call keeps its answer if you relax the `policy` while it waits: a call a person denied is refused, and one nobody answered yet keeps waiting. A connection's tool that a step or code runs itself, such as `invokeTool({ tool })` or `tool.execute()`, also in the body of another tool, is asked about as `harness.approve()` in that code is: it waits there, and each call is a question of its own, with an idempotency key of its own. Your `beforeToolCall` layers are asked about it too, under the connection tool's name (`bank_pay`), also when the tool around it was allowed. An equal step after one that was refused or failed counts as its retry, and gets the kept no.
+
+In a step's code, use the `ctx` that the step is given. Several steps that pay through the `ctx` of the code around them, with equal arguments, cannot be told apart after a resume, and one can be given another's result. Do not keep that `ctx` for a callback after the turn: `harness.run()` refuses it with `cancelled` once the run is over.
+
+**Arguments that change.** Code that runs again after a park, a crash or a failed try can call an operation with other arguments than before (a new time, a random id). The harness cannot tell whether that is the call it already sent. What it does depends on what the operation is declared to be:
+
+- `once: true`, `effects: true`, or a `destructiveHint: true` that the MCP server sent: nothing is sent, and the turn stops with [`turn_stuck`](/docs/framework/errors), whose `reason` has the arguments of both calls. A run that you keep yourself with `harness.run()`, or one without storage, fails with `connection_outcome_unknown` instead: `changed` has the arguments, and `key` is that of the first call.
+- Anything else, also when nothing is declared: it is sent, with a key of its own.
+
+Your code cannot catch that stop. A tool or a step that catches it and returns something still ends with it, starts nothing more through the harness, and the turn waits for a decision. Calls that were already running beside it may have gone through. A `continue` goes past those too, so check them first: `calls` in `harness.listStuckRuns()` has them all.
+
+**Declare `once` on every operation that must not happen twice**, such as a payment. A payment through a tool that declares nothing can be made twice when its arguments change.
+
+**Payments that a model or an agent makes.** `once` and `effects` do not protect an operation that you give to a model or an ACP agent as a tool. If your code tries the step around it again, or the agent starts over after a crash, it makes a new call with a new key, and the payment can be made twice. Give it a tool of your own that runs the operation as a `step.call` instead:
+
+```ts
+import { step, tool } from '@noetic-tools/core';
+import { z } from 'zod';
+
+const pay = tool({
+  name: 'pay',
+  description: 'Pay someone',
+  input: z.object({ to: z.string() }),
+  output: z.string(),
+  execute: async (args, { ctx }) => {
+    const send = step.call({ id: 'send', connection: 'bank', op: 'pay', args });
+    return JSON.stringify(await ctx.harness.run(send, undefined, ctx));
+  },
+});
+```
+
+A payment declared `once` then goes on under its first key. One that only declares `effects` is not sent again: the model or agent gets an error that its outcome is unknown. Leave `durable: true` off this tool: the `step.call` already keeps the payment from being made twice. With it, a person is asked about an earlier call also when a `once` payment could go on by itself, and for a payment that only declares `effects` an `allow` does not help: the step still refuses to send it again.
+
+**Make what changes in a [recorded step](/docs/framework/durability#the-side-effect-boundary)**: times, ids, and also a list that your code goes through. Take `for (const invoice of await unpaid())`. When the code runs again, the invoice it paid is gone from the list, and the next one looks like the call that was sent. The turn stops there. With the list from a recorded step, each payment is made once:
+
+```ts validate=none
+// Inside a runCode step or a tool; `readUnpaid` is a runCode step, so its list is on record.
+const invoices = await ctx.harness.run(readUnpaid, 'today', ctx);
+for (const invoice of invoices) {
+  await pay.execute({ invoice }, { ctx, harness: ctx.harness });
+}
+```
+
+When a turn has stopped like this, check with the service whether the first call went through, and decide. The messages after it wait until then:
+
+```ts validate=none
+// These are other calls: go on. One decision counts for every such call of the run that follows.
+await harness.execute({ type: 'noetic:decision', action: 'continue' }, { threadId });
+```
+
+If Ann was paid and is gone from the list, `continue` pays Bob and Carl once each, and Ann not again. `restart` runs the turn from the top, with every payment, and `abandon` drops it. [Stuck turns](/docs/framework/durability#flow-versions) has more about the three.
 
 ## Errors
 
@@ -680,7 +730,11 @@ Connections emit framework events on `getFullStream()`:
 
 ## Durability
 
-**Idempotency keys.** Every call carries a key derived from the run and the step's ledger key (or the turn and tool call id), as `_meta["tools.noetic/idempotency-key"]`. Operations a profile marks `once` — lasting effects such as posting a message or installing an app — return their original outcome for a repeated key instead of acting again.
+**Idempotency keys.** Every call carries a key derived from the run and the step's ledger key (or the turn and tool call id), as `_meta["tools.noetic/idempotency-key"]`. Operations a profile marks `once` — lasting effects such as posting a message or installing an app — return their original outcome for a repeated key instead of acting again. An operation that the code of a step or a tool runs has a key made from where that code runs, the operation and its arguments. It is the same when the code runs again after a park or a crash, even if its calls then come in another order.
+
+If you upgrade while a turn is in flight, an operation that its code runs may have been sent by the earlier release under a key that can no longer be told. Each is then held for approval first, with a warning in the log. In the body of a tool that a model called, the first operation keeps its old key and is not held; the others are, since the earlier release gave them all that one key and the service may have dropped them. Check with the service before you allow one.
+
+The earlier release sent an operation that code runs again under the same key when its arguments had changed. A server that honors keys then dropped it, also when it was another call: a payment to the next person on a changed list was not made. The key now follows from the arguments. If a server of yours honors keys but declares nothing, declare `once` before you upgrade, or make times and ids in a recorded step.
 
 **Pending entries.** A `call` saves its intent after the gates pass and before dispatch, then keeps it until the [ledger](/docs/framework/durability) records the result. A resumed step replays a recorded result, waits on a recorded task, or retries a read. A write marked `once` can use the same key when the connection instance, operation and arguments still match. The provider must return the original outcome. A write with an unresolved outcome and no safe retry reports `connection_outcome_unknown`. A leased turn can wake and try again when a task id or the provider's same-key guarantee makes that safe.
 

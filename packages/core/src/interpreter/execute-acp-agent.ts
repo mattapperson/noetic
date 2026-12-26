@@ -18,7 +18,6 @@ import type {
 import {
   frameworkCast,
   isAcpConnectError,
-  isNoeticError,
   letsGoOfAgent,
   NoeticErrorImpl,
 } from '@noetic-tools/types';
@@ -34,7 +33,7 @@ import { renderLayerContext } from './acp-layers';
 import type { PromptAttempt, PromptProgress } from './acp-prompt';
 import { promptAgent } from './acp-prompt';
 import type { QuestionAsker } from './acp-questions';
-import { questionAsker } from './acp-questions';
+import { questionAsker, releaseOnceOver } from './acp-questions';
 import type { ResolvedAcpRequest } from './acp-request';
 import {
   promptTextOf,
@@ -136,20 +135,6 @@ async function releaseSession(
   }
 }
 
-/** Whether the keeper can still ask the next attachment the questions this attempt was asked. */
-function mayAskAgain(error: unknown, ctx: Context<ContextData>): boolean {
-  if (wasCut(ctx)) {
-    return true;
-  }
-  return (
-    isNoeticError(error) &&
-    [
-      'acp_link_lost',
-      'lease_lost',
-    ].includes(error.noeticError.kind)
-  );
-}
-
 export async function executeAcpAgent<TContext, I, O>(
   step: StepAcpAgent<TContext, I, O>,
   input: I,
@@ -185,9 +170,7 @@ export async function executeAcpAgent<TContext, I, O>(
     agentId: agent.agentId,
     stepId: step.id,
   });
-  // A question's answer is kept until the step ends, so a host that died after
-  // taking it and before the agent got it is not asked again (spec 27
-  // § Questions the agent asks). A step cut off with its host never gets here.
+  releaseOnceOver(questions, baseCtx, scope.onRecorded);
   try {
     const output = await holdingSteers(baseCtx, (takesSteers) =>
       runAcpStep({
@@ -205,14 +188,8 @@ export async function executeAcpAgent<TContext, I, O>(
       }),
     );
     recording?.settle();
-    await questions.release().catch(() => undefined);
     recording?.save(output);
     return output;
-  } catch (error) {
-    if (!mayAskAgain(error, baseCtx)) {
-      await questions.release().catch(() => undefined);
-    }
-    throw error;
   } finally {
     recording?.settle();
   }
@@ -454,6 +431,8 @@ async function runOnSession<TContext, I, O>(
     layers,
     tools,
   });
+  // A keeper sends the requests that wait again as soon as its session is attached.
+  turnHost.sessionId = resumeId;
   const bridge = turnHost.openBridge();
   const opening = openingSignal(baseCtx);
   // Only a connection kept for the run follows its opener past the step.
@@ -510,6 +489,7 @@ async function runOnSession<TContext, I, O>(
     });
   runOwned = resolution.keepAlive === 'run';
   progress.session = resolution;
+  turnHost.sessionId = resolution.live.session.sessionId;
   if (resolution.fresh) {
     progress.opened += 1;
   }

@@ -109,6 +109,8 @@ export interface NoeticAcpClientOptions {
     | undefined;
   /** Recognizes this agent's permission requests for bridged tools. */
   permitsBridged?: BridgedPermissionCheck;
+  /** Whether the turn running in this session was cancelled and has not ended. */
+  isCancelled?: (sessionId: string) => boolean;
 }
 
 /**
@@ -127,9 +129,11 @@ export class NoeticAcpClient implements acp.Client {
   private readonly permitsBridged?: BridgedPermissionCheck;
   /** The permission requests not answered yet: whose they are, and how to end the wait. */
   private readonly asking = new Map<() => void, string>();
+  private readonly isCancelled: NoeticAcpClientOptions['isCancelled'];
 
   constructor(opts: NoeticAcpClientOptions) {
     this.permitsBridged = opts.permitsBridged;
+    this.isCancelled = opts.isCancelled;
     this.host = opts.host;
     this.onNotify = opts.onNotify;
     this.terminalLineage = opts.terminalLineage;
@@ -161,6 +165,14 @@ export class NoeticAcpClient implements acp.Client {
   async requestPermission(
     params: acp.RequestPermissionRequest,
   ): Promise<acp.RequestPermissionResponse> {
+    // Sent before the agent read the cancel: nobody is asked for a turn that is over.
+    if (this.isCancelled?.(params.sessionId)) {
+      return {
+        outcome: {
+          outcome: 'cancelled',
+        },
+      };
+    }
     const bridged = this.bridgedAllow(params);
     if (bridged) {
       return {

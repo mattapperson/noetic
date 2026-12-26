@@ -24,13 +24,14 @@ import type {
 } from '@noetic-tools/types';
 import { frameworkCast, SteerAction, SteerPoint } from '@noetic-tools/types';
 import { z } from 'zod';
+import { callModel, runCode } from '../../src/builders/step-builders';
 import { tool } from '../../src/builders/tool-builder';
 import { AgentHarness } from '../../src/harness/agent-harness';
 import { createInMemoryStorage } from '../../src/runtime/in-memory-storage';
 import type { QueuedMessage, SessionCtxExtension } from '../../src/runtime/message-queue';
 import { MessageQueue } from '../../src/runtime/message-queue';
 import { bindSessionQueue, openSteerInbox, SteerInbox } from '../../src/runtime/steer-inbox';
-import { makeMessage } from '../_helpers';
+import { inMode, makeMessage, startFakeOpenRouter } from '../_helpers';
 
 //#region Fakes
 
@@ -122,7 +123,7 @@ function queued(input: ExecuteInput, deliveryMode: DeliveryMode, id = 'steer-1')
   return {
     id,
     input,
-    deliveryMode,
+    ...inMode(deliveryMode),
     options: {},
     enqueuedAt: Date.now(),
   };
@@ -468,11 +469,46 @@ describe('next-item steers', () => {
       expect.any(String),
       'msg-follow-up',
     ]);
+    // The steer cut nothing off, so the answer counts as finished.
+    expect(eventsOf(rig.events, 'model_call_steered')).toHaveLength(0);
+    expect(eventsOf(rig.events, 'model_call_completed')).toHaveLength(2);
     expect(wireTypes(rig.client.inputs[1])).toEqual([
       'message:user',
       'message:assistant',
       'message:user',
     ]);
+  });
+
+  it('leaves out what a complete response holds after the steer, and counts its bill', async () => {
+    const rig = makeRig([
+      {
+        output: [
+          assistant('first-thought'),
+          assistant('never-sent'),
+        ],
+        responseFirst: true,
+        beforeDone: (index) => {
+          if (index === 0) {
+            rig.queue.enqueue(queued('change course', 'next-item'));
+          }
+        },
+      },
+      {
+        output: [
+          assistant('changed'),
+        ],
+      },
+    ]);
+
+    const response = await callWith(rig);
+
+    expect(ids(response.items)).toEqual([
+      'msg-first-thought',
+      expect.any(String),
+      'msg-changed',
+    ]);
+    expect(eventsOf(rig.events, 'model_call_steered')).toHaveLength(1);
+    expect(response.rounds).toHaveLength(2);
   });
 
   it('runs finished tool calls from a cut round before the steer', async () => {
@@ -888,6 +924,71 @@ describe('a harness without onSteer', () => {
   });
 });
 
+describe('a steer that the record keeps for the next turn', () => {
+  /** An inbox with a steer that is changed to `next-turn` once `store()` is called. */
+  function late() {
+    const queue = new MessageQueue();
+    const { promise, resolve } = Promise.withResolvers<boolean>();
+    queue.enqueue({
+      ...queued('too late', 'next-item'),
+      stored: promise,
+    });
+    const harness = new AgentHarness({
+      name: 'steer',
+      params: {},
+    });
+    const inbox = new SteerInbox({
+      queue,
+      ctx: harness.createContext(),
+      layers: [],
+      harness,
+      emit: () => {},
+      inConversation: () => false,
+    });
+    return {
+      inbox,
+      queue,
+      store: () => {
+        queue.change(
+          () => true,
+          (message) => ({
+            ...message,
+            deliveryMode: 'next-turn',
+          }),
+        );
+        resolve(false);
+      },
+    };
+  }
+
+  it.each(Object.values(SteerPoint))('is not offered at %s', async (point) => {
+    const { inbox, queue, store } = late();
+    const offered = inbox.offer(point);
+    store();
+    expect(await offered).toBe(false);
+    expect(inbox.hasStaged()).toBe(false);
+    expect(queue.peekAll().map(({ deliveryMode }) => deliveryMode)).toEqual([
+      'next-turn',
+    ]);
+  });
+
+  it('is not forwarded to an agent', async () => {
+    const { inbox, queue, store } = late();
+    const delivered: string[] = [];
+    const forwarded = inbox.forward({
+      deliver: async (messageId) => {
+        delivered.push(messageId);
+        return true;
+      },
+      record: () => true,
+    });
+    store();
+    expect(await forwarded).toBe(true);
+    expect(delivered).toEqual([]);
+    expect(queue.size).toBe(1);
+  });
+});
+
 describe('openSteerInbox', () => {
   function sessionCtx(): {
     harness: AgentHarness<Record<string, never>>;
@@ -1179,5 +1280,154 @@ describe('MessageQueue.take', () => {
     expect(notified).toBe(1);
     expect(queue.take(() => false)).toEqual([]);
     expect(notified).toBe(1);
+  });
+});
+
+describe('a steer that a turn heard, without storage', () => {
+  const thread = {
+    threadId: 't',
+  };
+  const IdsSchema = z.array(z.string());
+
+  /** Leaves a turn of `one` that heard the steer `two` and asks the model again, or then fails. */
+  async function heard(isFailing: boolean) {
+    const inTool = Promise.withResolvers<void>();
+    const goOn = Promise.withResolvers<void>();
+    const isAsked = Promise.withResolvers<void>();
+    const server = startFakeOpenRouter(async (input) => {
+      const text = JSON.stringify(input);
+      if (!text.includes('function_call_output')) {
+        return [
+          {
+            type: 'function_call',
+            id: 'fc_1',
+            call_id: 'c1',
+            name: 'work',
+            arguments: '{}',
+            status: 'completed',
+          },
+        ];
+      }
+      if (!text.includes('now')) {
+        expect(text).toContain('two');
+        isAsked.resolve();
+        await Bun.sleep(isFailing ? 0 : 200);
+      }
+      return [
+        {
+          type: 'message',
+          id: 'msg_1',
+          role: 'assistant',
+          status: 'completed',
+          content: [
+            {
+              type: 'output_text',
+              text: 'hi',
+              annotations: [],
+            },
+          ],
+        },
+      ];
+    });
+    const agent = callModel<ContextData, string, string>({
+      id: 'agent',
+      model: 'test/model',
+      tools: [
+        tool({
+          name: 'work',
+          description: 'Works',
+          input: z.object({}),
+          output: z.string(),
+          execute: async () => {
+            inTool.resolve();
+            await goOn.promise;
+            return 'done';
+          },
+        }),
+      ],
+    });
+    const harness = new AgentHarness({
+      name: 'told',
+      params: {},
+      agentGraph: runCode<ContextData, string, string>({
+        id: 'flow',
+        execute: async (input, ctx) => {
+          const answer = await ctx.harness.run(agent, input, ctx);
+          if (isFailing) {
+            throw new Error('bad');
+          }
+          return String(answer);
+        },
+      }),
+      callModelDefaults: {
+        provider: 'openrouter',
+        apiKey: 'sk-test',
+        baseUrl: server.baseUrl,
+      },
+    });
+    const ended: string[][] = [];
+    const follow = async (): Promise<void> => {
+      let running: string[] = [];
+      for await (const { type, data } of harness.getFullStream(thread)) {
+        if (type.endsWith(':turn_started')) {
+          running = IdsSchema.parse(data.messageIds);
+        }
+        if (type.endsWith(':turn_aborted')) {
+          ended.push(running);
+        }
+      }
+    };
+    void follow();
+    await harness.execute('one', {
+      ...thread,
+      messageId: 'one',
+    });
+    await inTool.promise;
+    await harness.execute('two', {
+      ...thread,
+      messageId: 'two',
+      deliveryMode: 'between-rounds',
+    });
+    goOn.resolve();
+    await isAsked.promise;
+    return {
+      harness,
+      ended,
+      stop: () => server.stop(),
+    };
+  }
+
+  it.each([
+    {
+      how: 'fails',
+      end: undefined,
+    },
+    {
+      how: 'is aborted',
+      end: (harness: AgentHarness) => harness.abort(thread),
+    },
+    {
+      how: 'is interrupted',
+      end: (harness: AgentHarness) =>
+        harness.execute('now', {
+          ...thread,
+          messageId: 'now',
+          deliveryMode: 'interrupt',
+        }),
+    },
+  ])('is told of once when the turn $how', async ({ end }) => {
+    const { harness, ended, stop } = await heard(end === undefined);
+    await end?.(harness);
+    await harness.waitForIdle();
+    await Bun.sleep(20);
+    expect(ended).toEqual([
+      [
+        'one',
+      ],
+      [
+        'two',
+      ],
+    ]);
+    stop();
   });
 });

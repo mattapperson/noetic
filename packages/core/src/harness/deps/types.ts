@@ -78,6 +78,7 @@ export type {
   StepsInput,
   StepsOutput,
   StoredExecution,
+  StoredMessage,
   StoredThread,
   StoredTurn,
   StreamEvent,

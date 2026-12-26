@@ -375,7 +375,7 @@ describe('harness gate wiring', () => {
     await harness.close();
   });
 
-  test('without approveToolCall a guarded operation is refused', async () => {
+  test("without approveToolCall a step's guarded operation is held for a person", async () => {
     const harness = new AgentHarness({
       name: 'agent',
       params: {},
@@ -400,7 +400,7 @@ describe('harness gate wiring', () => {
         signal: new AbortController().signal,
       },
     });
-    const e = await rejected(
+    const call = rejected(
       resolved?.call(
         'wipe',
         {},
@@ -412,6 +412,23 @@ describe('harness gate wiring', () => {
         },
       ) ?? Promise.resolve(),
     );
+    const scope = {
+      executionId: ctx.id,
+    };
+    let [held] = await harness.pending(scope);
+    while (!held) {
+      await sleep(1);
+      [held] = await harness.pending(scope);
+    }
+    expect(held.name).toBe('phone_wipe');
+    await harness.execute({
+      type: 'noetic:decision',
+      ...scope,
+      callId: held.callId,
+      questionId: held.questionId,
+      action: 'deny',
+    });
+    const e = await call;
     expect(isNoeticError(e) && e.noeticError.kind).toBe('steering_denied');
     expect(isNoeticConfigError(e)).toBe(false);
   });

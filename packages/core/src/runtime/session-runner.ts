@@ -1,5 +1,6 @@
 import type {
   Context,
+  ExecuteOptions,
   HarnessResponse,
   HarnessStatus,
   HeldCall,
@@ -7,13 +8,14 @@ import type {
   SessionUsage,
   TurnCut,
 } from '@noetic-tools/types';
-import { isNoeticError, NoeticErrorImpl } from '@noetic-tools/types';
+import { isEmptyMessage, isNoeticError, NoeticErrorImpl } from '@noetic-tools/types';
 import { emitFrameworkEvent } from './broadcaster-utils';
-import { ContextImpl } from './context-impl';
+import { ContextImpl, takenSteersOf } from './context-impl';
 import { replayDivergedError } from './durable/cassette-policy';
 import { EventBroadcaster } from './event-broadcaster';
 import type { QueuedMessage } from './message-queue';
-import { isSteer, MessageQueue } from './message-queue';
+import { isBlank, isInterrupt, isSteer, MessageQueue } from './message-queue';
+import { appliedSteersOf } from './steer-inbox';
 
 //#region Types
 
@@ -28,20 +30,22 @@ export interface TurnContext {
   readonly session: SessionRunner;
 }
 
+/** No turn began here for the messages, and the thread is still to answer one of them. */
+export const WAITING = 'waiting';
+
+interface Opened {
+  readonly ctx: Context;
+  readonly messages: ReadonlyArray<QueuedMessage>;
+  readonly items: ReadonlyArray<Item>;
+}
+
 /** Build the context and return the inputs that passed the durable delivery checks. */
 type CreateContextFn = (
   messages: ReadonlyArray<QueuedMessage>,
   opts?: {
     cassetteTaint?: boolean;
   },
-) => Promise<
-  | {
-      ctx: Context;
-      messages: ReadonlyArray<QueuedMessage>;
-      items: ReadonlyArray<Item>;
-    }
-  | undefined
->;
+) => Promise<Opened | typeof WAITING | undefined>;
 
 /** @internal What one turn spent: its context's usage at the end, less at the start. */
 export interface TurnUsage {
@@ -53,20 +57,13 @@ export interface TurnUsage {
   billedCost: number;
 }
 
-export type ParkResult =
+/** What has become of a message: its answer, or why it got none. */
+export type Outcome =
+  | typeof WAITING
   | {
-      kind: 'waiting';
+      readonly text: string;
     }
-  | {
-      kind: 'cancelled';
-    }
-  | {
-      kind: 'failed';
-    }
-  | {
-      kind: 'completed';
-      text: string;
-    };
+  | Error;
 
 interface CassetteHooks {
   readonly strict: boolean;
@@ -79,8 +76,12 @@ export interface SessionRunnerOpts {
   readonly agentName: string;
   readonly runTurn: RunTurnFn;
   readonly createContext: CreateContextFn;
+  /** Whether turns are on record, which then says whether an aborted one was answered. */
+  readonly isRecorded?: boolean;
+  /** Another harness may be the one to answer what was sent here, from now on. */
+  readonly onWaiting?: () => void;
   readonly saveAbort?: () => Promise<void> | undefined;
-  readonly parkEnd?: (ctx: Context) => Promise<ParkResult>;
+  readonly parkEnd?: (ctx: Context) => Promise<Outcome>;
   /**
    * Called once per turn, success or not, with what the turn spent. A durable host
    * writes it to storage and hands the stored totals back through `seedUsage`.
@@ -97,6 +98,12 @@ export interface SessionRunnerOpts {
 interface TurnAbort {
   controller: AbortController;
   requested?: true;
+  /** Ends the aborted turn on record, unless its start failed for another reason. */
+  end?: (hasFailed: boolean) => Promise<void>;
+  /** Settles once the turn is over here and `end` has run, whatever is queued behind it. */
+  readonly over: PromiseWithResolvers<void>;
+  /** The `interrupt` message that ended the turn. It starts the next one, unless it was refused since. */
+  interrupted?: string;
   saved?: Promise<void>;
   failed?: {
     error: unknown;
@@ -107,6 +114,58 @@ interface TurnAbort {
 
 //#region SessionRunner
 
+/** `outcomes` with the messages that came to the same together: those of one turn did. */
+function alike(outcomes: ReadonlyMap<string, HarnessResponse | Error>): Iterable<
+  [
+    string[],
+    HarnessResponse | Error,
+  ]
+> {
+  const groups = new Map<
+    string,
+    [
+      string[],
+      HarnessResponse | Error,
+    ]
+  >();
+  for (const [id, outcome] of outcomes) {
+    const key = outcome instanceof Error ? `error ${outcome.message}` : `answer ${outcome.text}`;
+    const [ids] = groups.get(key) ?? [
+      [],
+    ];
+    // Set anew, so that the last one comes last.
+    groups.delete(key);
+    groups.set(key, [
+      [
+        ...ids,
+        id,
+      ],
+      outcome,
+    ]);
+  }
+  return groups.values();
+}
+
+/** The messages that a turn has: its own and the steers it took, and which were sent again since. */
+interface TurnMessages {
+  readonly messageIds: ReadonlyArray<string>;
+  readonly takenSteers?: ReadonlyArray<string>;
+  readonly sentAgain?: ReadonlyArray<string>;
+}
+
+/**
+ * Whether the message `id` belongs to a turn, as one that it began with or a steer that it took: a
+ * copy that comes goes with it, however it is sent. One that was sent again after the turn was given
+ * up is new (spec 23a § New or a copy).
+ */
+export function isOfTurn(
+  { messageIds, takenSteers, sentAgain }: TurnMessages,
+  id: string,
+): boolean {
+  const isIn = messageIds.includes(id) || takenSteers?.includes(id) === true;
+  return isIn && !sentAgain?.includes(id);
+}
+
 /**
  * @internal
  *
@@ -116,10 +175,10 @@ interface TurnAbort {
  * messages with the turn that delivered them.
  *
  * Abort semantics: when `abort()` is called, the current AbortController is
- * fired (cancelling the in-flight LLM call) and a flag is set so the runner
- * does NOT auto-restart from the queue until the caller re-kicks. For the
- * ESC-restart UX, callers typically enqueue the new message first, then
- * abort — the new message is the head of the queue when the runner wakes.
+ * fired (cancelling the in-flight LLM call). It settles once that turn is over
+ * and ended on record; the runner goes on with the queue behind it. An
+ * interrupt that finds the turn still opening puts the turn's messages back
+ * ahead of itself.
  */
 export class SessionRunner {
   readonly threadId: string;
@@ -150,19 +209,50 @@ export class SessionRunner {
   private readonly onTurnUsage?: (usage: TurnUsage) => Promise<void>;
   private readonly heldCalls?: (ctx: Context) => Promise<ReadonlyArray<HeldCall>>;
   private readonly cutOf?: (ctx: Context) => TurnCut | undefined;
+  private readonly isRecorded: boolean;
+  private readonly onWaiting?: () => void;
   private readonly cassette?: CassetteHooks;
   private messageWaitWake?: (reason: 'enqueue' | 'shortfall') => void;
   private shortfallWaiters = 0;
   private turnAbort?: TurnAbort;
   private currentCtx?: Context;
+  /** How many messages were sent to this harness. */
+  sent = 0;
+  /** What `sent` was when the turn was told to stop, until it is over here and ended on record. */
+  private endingAt?: number;
   private starting = false;
+  /** The thread is still to answer a message that was set aside here, and no turn has begun since. */
+  private isWaiting = false;
   private loopPromise?: Promise<void>;
   /** The message ids of the turn being started or run, set before anything is awaited. */
-  private currentDelivery: {
+  private currentDelivery: Pick<QueuedMessage, 'resumeId' | 'kept'> & {
     ids: readonly string[];
-    resumeId?: string;
+    /** Those of its messages that the thread's record was to keep, until its turn is on record. */
+    stored?: readonly QueuedMessage[];
+    /** Its turn, once that is on record. */
+    executionId?: string;
+    /** The turn that a decision sent with one of its messages was about. */
+    decidedFor?: string;
+    /** One of them is an interrupt, which others that waited can have joined. */
+    isInterrupted?: boolean;
   } = {
     ids: [],
+  };
+  /**
+   * The messages sent here that no turn here has, and that are not answered yet: those of a turn that
+   * came to rest here, and those set aside, with their options, which storage cannot hold.
+   */
+  readonly owed = new Map<string, ExecuteOptions | undefined>();
+  /** Every message sent here whose sender was not told yet what became of it. */
+  private readonly awaited = new Set<string>();
+  /** The messages that whoever sent them here was told to have no answer, and that did not come since. */
+  private readonly told = new Set<string>();
+  /** Those of `owed` whose sender was `told` before, and hears of them again only if they are answered. */
+  private readonly oweAnswer = new Set<string>();
+  /** The turn that parked or was cut here last, until the record says that it is over. */
+  private restingTurn?: {
+    readonly executionId: string;
+    readonly messageIds: readonly string[];
   };
   private lastResponse?: HarnessResponse;
   private lastError?: Error;
@@ -181,6 +271,8 @@ export class SessionRunner {
     this.onTurnUsage = opts.onTurnUsage;
     this.heldCalls = opts.heldCalls;
     this.cutOf = opts.cutOf;
+    this.isRecorded = opts.isRecorded === true;
+    this.onWaiting = opts.onWaiting;
     this.cassette = opts.cassette;
 
     this.queue.subscribe(() => {
@@ -204,8 +296,8 @@ export class SessionRunner {
     return this.status.kind === 'idle' ? undefined : this.currentDelivery;
   }
 
-  /** Queue a message. A steer that arrives mid-turn is announced first, so
-   *  `steer_accepted` always precedes the `inbox_injected` that applies it. */
+  /** Queue a message. A steer that arrives mid-turn is announced first, so `steer_accepted`
+   *  always precedes the `inbox_injected` that applies it. */
   enqueue(message: QueuedMessage): void {
     if (this.status.kind === 'generating' && isSteer(message)) {
       emitFrameworkEvent({
@@ -219,7 +311,127 @@ export class SessionRunner {
         },
       });
     }
+    this.expect(message.id);
     this.queue.enqueue(message);
+  }
+
+  /**
+   * Whether `message`, which waits here, is a copy of what `turn` has and goes with it (spec 23a
+   * § New or a copy). One that was sent after the turn was given up is not: the record says so
+   * (`sentAgain`), or it was sent since the turn here began to end, or after an `interrupt` that
+   * waits here to replace the turn. Nor is an `interrupt`: the turn it cancels does not answer it.
+   */
+  isCopy(message: QueuedMessage, turn: TurnMessages): boolean {
+    return (
+      message.deliveryMode !== 'interrupt' &&
+      isOfTurn(turn, message.id) &&
+      !this.isAfterEnding(message) &&
+      this.interruptBefore(message, turn.messageIds) === undefined
+    );
+  }
+
+  /**
+   * The turn being started is on record, and from here on its messages are this runner's: copies of
+   * them leave the queue. A queued wake of another turn leaves too: that turn is gone, and the wake
+   * is not the messages whose ids it has.
+   */
+  claim(
+    executionId: string,
+    messageIds: ReadonlyArray<string>,
+    sentAgain?: ReadonlyArray<string>,
+  ): void {
+    this.currentDelivery = {
+      ...this.currentDelivery,
+      ids: messageIds,
+      stored: undefined,
+      executionId,
+    };
+    this.queue.take(
+      (message) =>
+        (message.resumeId !== undefined && message.resumeId !== executionId) ||
+        this.isCopy(message, {
+          messageIds,
+          sentAgain,
+        }),
+    );
+    // One of them that is new does not steer the turn that has it already: it runs after that.
+    this.queue.change(
+      (message) => isSteer(message) && messageIds.includes(message.id),
+      (message) => ({
+        ...message,
+        deliveryMode: 'next-turn',
+      }),
+    );
+  }
+
+  /**
+   * The place of the last `interrupt` that was sent before `message` and still waits here, but for
+   * those of `ownIds`. What was sent since it is not for the turn that it is to replace.
+   */
+  interruptBefore(
+    { id: ownId, sentAs = 0 }: Pick<QueuedMessage, 'id' | 'sentAs'>,
+    ownIds: ReadonlyArray<string> = [],
+  ): number | undefined {
+    return this.queue
+      .peekAll()
+      .filter(
+        ({ id, deliveryMode }) =>
+          deliveryMode === 'interrupt' && id !== ownId && !ownIds.includes(id),
+      )
+      .map((interrupt) => interrupt.sentAs ?? sentAs)
+      .filter((at) => at < sentAs)
+      .toSorted((a, b) => a - b)
+      .at(-1);
+  }
+
+  /**
+   * What stays queued here as the turn of `ownIds` comes to rest, and is not kept in storage for
+   * after it: an `interrupt`, which starts the turn that replaces it, and what was sent after one. A
+   * turn woken on another host would take that, or the record would take it for a copy.
+   */
+  staysQueued(ownIds: ReadonlyArray<string>): ReadonlySet<QueuedMessage> {
+    const turn = {
+      messageIds: ownIds,
+    };
+    return new Set(
+      this.queue
+        .peekAll()
+        .filter(
+          (message) =>
+            message.deliveryMode === 'interrupt' ||
+            this.interruptBefore(message, ownIds) !== undefined ||
+            (ownIds.includes(message.id) && !this.isCopy(message, turn)),
+        ),
+    );
+  }
+
+  /**
+   * Up to which place among those sent here the thread had given up what it had of `message` as this
+   * was sent: all of it, as the record says (`resent`), or what came before an `interrupt` that
+   * waits here. Without a record, what came before the turn here began to end. Undefined when it is
+   * a copy of whatever the thread has.
+   */
+  givenUpTo(
+    message: Pick<QueuedMessage, 'id' | 'sentAs'>,
+    resent: Awaited<QueuedMessage['resent']>,
+  ): number | undefined {
+    if (resent === 'first') {
+      return Number.POSITIVE_INFINITY;
+    }
+    return (
+      this.interruptBefore(message) ??
+      (!this.isRecorded && this.isAfterEnding(message) ? this.endingAt : undefined)
+    );
+  }
+
+  /** Whether an `abort()` gave up what runs or starts here now. */
+  isAbortAsked(): boolean {
+    return this.turnAbort?.requested === true;
+  }
+
+  /** Whether the message was sent after the turn that is ending here was given up. */
+  isAfterEnding({ sentAs = 0 }: Pick<QueuedMessage, 'sentAs'>): boolean {
+    return this.endingAt !== undefined && sentAs > this.endingAt;
   }
 
   /** True while the turn being started or run took the message with this id. */
@@ -279,6 +491,11 @@ export class SessionRunner {
     };
   }
 
+  /** What the last turn here came to: what whoever asks for a response now gets. */
+  get lastOutcome(): HarnessResponse | Error | undefined {
+    return this.lastError ?? this.lastResponse;
+  }
+
   /** Replace the totals with ones a durable host read back from storage. */
   seedUsage(usage: SessionUsage): void {
     this.totalInputTokens = usage.inputTokens;
@@ -297,7 +514,7 @@ export class SessionRunner {
    *  queued, the caller is asking about the NEXT response — we must wait
    *  for that turn rather than reject with the stale error. */
   getAgentResponse(): Promise<HarnessResponse> {
-    if (this.status.kind === 'idle' && this.queue.size === 0) {
+    if (!this.turnAbort && this.queue.size === 0) {
       if (this.lastError) {
         return Promise.reject(this.lastError);
       }
@@ -315,25 +532,20 @@ export class SessionRunner {
   }
 
   /**
-   * Answer whoever is waiting with a response no turn of this runner produced: the
-   * recorded answer to a message that was delivered again.
+   * Messages delivered here had `answers` on record, by id. What an earlier turn came to is no answer
+   * to whoever waits for them.
    */
-  answerWith(response: HarnessResponse, messageId: string): void {
-    this.lastResponse = response;
+  answerWith(answers: ReadonlyMap<string, HarnessResponse>): void {
+    this.lastResponse = undefined;
     this.lastError = undefined;
-    emitFrameworkEvent({
-      broadcaster: this.broadcaster,
-      agentName: this.agentName,
-      eventType: 'turn_replayed',
-      data: {
-        messageIds: [
-          messageId,
-        ],
-        // Nothing streams for a replayed turn: its answer is here for those who post it.
-        text: response.text,
-      },
-    });
-    this.resolveWaiters(response);
+    this.tell(answers);
+    // What runs next can be what others sent, which the thread kept: nobody here waits for that.
+    const isLast =
+      this.currentDelivery.ids.length === 0 &&
+      this.queue.peekAll().every(({ kept, resumeId }) => kept || resumeId !== undefined);
+    if (isLast && this.lastResponse) {
+      this.resolveWaiters(this.lastResponse);
+    }
   }
 
   /** The abort signal of the turn in flight, from before its context is built. */
@@ -341,12 +553,15 @@ export class SessionRunner {
     return this.turnAbort?.controller.signal;
   }
 
-  /** Cancel the in-flight turn. Does NOT re-kick — callers that want restart
-   *  behaviour should enqueue a message before/after calling abort. */
+  /** Cancel the in-flight turn, and no other: messages queued behind it still run, and are not
+   *  waited for. `end` runs once the turn has stopped, before the next queued message can find
+   *  it on record. */
   async abort(
     reason?: string,
     opts?: {
-      interrupt: true;
+      /** The id of the `interrupt` message it is for. */
+      interrupt?: string;
+      end?: TurnAbort['end'];
     },
   ): Promise<void> {
     if (this.status.kind !== 'generating' && this.status.kind !== 'aborting') {
@@ -355,20 +570,27 @@ export class SessionRunner {
     const abort = this.turnAbort;
     if (abort && !opts?.interrupt) {
       abort.requested = true;
+      abort.end ??= opts?.end;
       this.savePendingAbort();
     }
     if (this.status.kind === 'generating') {
+      if (abort && opts?.interrupt) {
+        abort.interrupted = opts.interrupt;
+      }
       this.status = {
         kind: 'aborting',
         turnId: this.status.turnId,
       };
+      this.endingAt = this.sent;
       this.currentCtx?.abort(reason);
       abort?.controller.abort(reason);
     }
-    await this.loopPromise?.catch(() => {
-      // The abort surfaces as a rejection; we swallow it here because callers
-      // observe it via the broadcaster / lastError, not the abort() return.
-    });
+    // How the turn ended is told by the broadcaster and `lastError`, not here.
+    await abort?.over.promise;
+    if (!this.turnAbort && this.queue.size === 0) {
+      // The loop is on its way out: the runner is idle when this settles.
+      await this.loopPromise?.catch(() => undefined);
+    }
     if (opts?.interrupt) {
       return;
     }
@@ -443,8 +665,179 @@ export class SessionRunner {
       }
 
       const messages = this.queue.drainAll(deliveryLimit(queued, first, drainCount));
-      await this.runOneTurn(messages, cassetteTaint);
+      const abort: TurnAbort = {
+        controller: new AbortController(),
+        over: Promise.withResolvers(),
+      };
+      await this.runOneTurn(messages, abort, cassetteTaint);
+      await abort.end?.(abort.failed !== undefined).catch((error: unknown) => {
+        abort.failed ??= {
+          error,
+        };
+      });
+      this.endingAt = undefined;
+      abort.over.resolve();
     }
+    this.oweGone(() => false);
+    this.settleWaiters();
+  }
+
+  /**
+   * Nothing is queued: whoever still waits gets what the last turn came to. When none did, they
+   * are told that their message was let go of: nothing else is sure to settle them. But while the
+   * thread is still to answer one, they wait for the turn that does, as whoever asks later.
+   */
+  private settleWaiters(): void {
+    if (this.isWaiting) {
+      this.lastError = undefined;
+    }
+    if (this.lastError) {
+      this.rejectWaiters(this.lastError);
+      return;
+    }
+    if (this.lastResponse) {
+      this.resolveWaiters(this.lastResponse);
+      return;
+    }
+    if (this.isWaiting) {
+      return;
+    }
+    this.lastError = new NoeticErrorImpl({
+      kind: 'cancelled',
+      reason: 'No turn began here for the message.',
+    });
+    this.rejectWaiters(this.lastError);
+  }
+
+  /** This harness gives up the messages: a turn being started leaves them out. Sent again, they are new. */
+  letGo(messageIds: readonly string[], reason: string): void {
+    const error = new NoeticErrorImpl({
+      kind: 'cancelled',
+      reason,
+    });
+    this.tell(
+      new Map(
+        messageIds.map((id) => [
+          id,
+          error,
+        ]),
+      ),
+    );
+  }
+
+  /**
+   * What became of messages that no turn here answers. Whoever waits hears the last answer among them,
+   * or else the last error, but not while others are still to be answered (`isWaiting`). The answer or
+   * error of a turn that ended here since stands.
+   */
+  tell(outcomes: ReadonlyMap<string, HarnessResponse | Error>, isWaiting = false): void {
+    if (outcomes.size === 0) {
+      return;
+    }
+    if (this.restingTurn?.messageIds.some((id) => outcomes.has(id))) {
+      this.restingTurn = undefined;
+      if (isAtRest(this.lastResponse)) {
+        this.lastResponse = undefined;
+      }
+    }
+    let answer: HarnessResponse | undefined;
+    let error: Error | undefined;
+    for (const [ids, outcome] of alike(outcomes)) {
+      if (outcome instanceof Error) {
+        error = outcome;
+        this.tellEnded(ids, outcome);
+      } else {
+        answer = outcome;
+        this.tellReplayed(ids, outcome.text);
+      }
+    }
+    this.isWaiting = isWaiting;
+    if (!isWaiting && !this.lastResponse && !this.lastError) {
+      this.lastResponse = answer;
+      this.lastError = answer ? undefined : error;
+    }
+    // While anything runs or is queued here, that is what they wait for.
+    if (this.isIdle()) {
+      this.settleWaiters();
+    }
+  }
+
+  /**
+   * A message sent here was set aside behind the turn `executionId`, if storage can say which. What
+   * an earlier turn came to is no answer to it. That the turn it waits for parked or was cut here is.
+   */
+  waitBehind(executionId: string | undefined): void {
+    this.isWaiting = true;
+    const isBehindOwn =
+      isAtRest(this.lastResponse) &&
+      (executionId === undefined || executionId === this.restingTurn?.executionId);
+    if (!isBehindOwn) {
+      this.lastResponse = undefined;
+      this.lastError = undefined;
+    }
+    this.onWaiting?.();
+  }
+
+  /** Whoever sent the messages is told here what becomes of them, by the record. */
+  owe(messageIds: ReadonlyArray<string>): void {
+    for (const id of messageIds) {
+      this.owed.set(id, this.owed.get(id));
+      this.oweAnswer.delete(id);
+    }
+    this.onWaiting?.();
+  }
+
+  /**
+   * The same, for messages whose sender can have been told already that one got no answer: they are
+   * told only of an answer then.
+   */
+  oweOutcome(messageIds: ReadonlyArray<string>): void {
+    const told = messageIds.filter(
+      (id) => this.told.has(id) && (this.oweAnswer.has(id) || !this.owed.has(id)),
+    );
+    this.owe(messageIds);
+    for (const id of told) {
+      this.oweAnswer.add(id);
+    }
+  }
+
+  /**
+   * The record tells of every message sent here that nothing here has any more (`isHere`): the
+   * thread kept it, or another harness took, answered or gave it up.
+   */
+  oweGone(isHere: (messageId: string) => boolean): void {
+    const gone = [
+      ...this.awaited,
+    ].filter((id) => !isHere(id));
+    if (gone.length > 0) {
+      this.oweOutcome(gone);
+    }
+  }
+
+  /** The turn being started is not to tell of the messages: the record does. */
+  leaveToRecord(messageIds: ReadonlyArray<string>): void {
+    this.leave(messageIds);
+    this.oweOutcome(messageIds);
+  }
+
+  /** The message was sent here, or sent again: whoever sent it is to be told, once more then. */
+  expect(messageId: string): void {
+    this.renew(messageId);
+    // Without a record, only the turns here can say what becomes of it.
+    if (this.isRecorded) {
+      this.awaited.add(messageId);
+    }
+  }
+
+  /** What was told of the message before is no longer what became of it. */
+  private renew(messageId: string): void {
+    this.told.delete(messageId);
+    this.oweAnswer.delete(messageId);
+  }
+
+  /** Whether anyone reads the thread's events here, or awaits a response. */
+  isFollowed(): boolean {
+    return this.responseWaiters.length > 0 || this.broadcaster.hasConsumers;
   }
 
   /** Resolves when a message is queued, or when no more should be waited for. */
@@ -476,47 +869,168 @@ export class SessionRunner {
 
   /**
    * The host set the messages aside (the thread's turn is parked or stuck, or
-   * another host has them): no turn starts, and once none is queued behind them,
-   * whoever is waiting gets what the last one came to.
+   * another host has them): no turn starts.
    */
   private setAside(): void {
     this.turnAbort = undefined;
     this.status = {
       kind: 'idle',
     };
-    if (this.queue.size > 0) {
-      return;
-    }
-    if (this.lastError) {
-      this.rejectWaiters(this.lastError);
-      return;
-    }
-    if (this.lastResponse) {
-      this.resolveWaiters(this.lastResponse);
-    }
   }
 
-  private async runOneTurn(messages: QueuedMessage[], cassetteTaint = false): Promise<void> {
+  /**
+   * An interrupt ended the wait for the thread's lease before the turn had begun. Messages
+   * lead the turn the interrupt starts, which runs with the interrupt's options. The
+   * record still holds kept ones, and that turn takes them from there: the interrupt says which.
+   */
+  private rejoinQueue(
+    messages: ReadonlyArray<QueuedMessage>,
+    interrupt: QueuedMessage | undefined,
+  ): void {
+    this.queue.change(
+      (queued) => isInterrupt(queued) && queued.id === interrupt?.id,
+      (queued) => ({
+        ...queued,
+        ended: [
+          ...(queued.ended ?? []),
+          ...messages.map(({ id }) => id),
+        ],
+      }),
+    );
+    this.turnAbort = undefined;
+    this.status = {
+      kind: 'idle',
+    };
+    if (messages[0]?.kept) {
+      this.queue.requeue(messages);
+      return;
+    }
+    this.queue.putBack(
+      messages.map((message) => ({
+        ...message,
+        joins: interrupt?.id,
+      })),
+    );
+  }
+
+  /**
+   * `keptSteers` is about the steers on record, not about the turn that did not open. The
+   * interrupt starts the next one, so it takes the policy over unless it has its own.
+   */
+  private passOnKeptSteers(messages: ReadonlyArray<QueuedMessage>, interrupt: QueuedMessage): void {
+    const keptSteers = messages.find(({ options }) => options.keptSteers)?.options.keptSteers;
+    if (!keptSteers || interrupt.options.keptSteers) {
+      return;
+    }
+    this.queue.change(
+      (message) => message === interrupt,
+      (message) => ({
+        ...message,
+        options: {
+          ...message.options,
+          keptSteers,
+        },
+      }),
+    );
+  }
+
+  /**
+   * The `interrupt` ended a wake. The messages of the turn that it is to replace can go along with it
+   * and be answered, or be dropped: they are told of by the record, once its turn begins.
+   */
+  private leaveToInterrupt(interrupt: QueuedMessage | undefined): boolean {
+    const { ids, resumeId } = this.currentDelivery;
+    if (!interrupt || resumeId === undefined) {
+      return false;
+    }
+    this.oweOutcome(ids);
+    return true;
+  }
+
+  /** Those of `messages` that went back to the queue still run: a turn that failed to open tells nothing of them. */
+  private exceptQueued(messages: ReadonlyArray<QueuedMessage>): void {
+    const queued = this.queue.peekAll();
+    const isBack = (id: string): boolean =>
+      messages.some(
+        (message) =>
+          message.id === id &&
+          message.sentAs !== undefined &&
+          queued.some((other) => other.id === id && other.sentAs === message.sentAs),
+      );
+    this.currentDelivery = {
+      ...this.currentDelivery,
+      ids: this.currentDelivery.ids.filter((id) => !isBack(id)),
+    };
+  }
+
+  /** The turn did not open: an interrupt has what it was to run, or it failed. */
+  private endOpening(
+    turnId: string,
+    messages: ReadonlyArray<QueuedMessage>,
+    abort: TurnAbort,
+    err: unknown,
+  ): void {
+    const leaseWaitEnded = isNoeticError(err) && err.noeticError.kind === 'cancelled';
+    if (leaseWaitEnded && abort.interrupted !== undefined && !abort.requested) {
+      // One that was refused since is gone, and another's message can be first in its place.
+      const interrupt = this.queue
+        .peekAll()
+        .find((message) => isInterrupt(message) && message.id === abort.interrupted);
+      if (interrupt) {
+        this.passOnKeptSteers(messages, interrupt);
+      }
+      const { ids } = this.currentDelivery;
+      // A message with nothing in it stands for a turn on record, which the interrupt replaces.
+      const waiting = messages.filter(
+        ({ id, input }) => ids.includes(id) && (!interrupt || !isEmptyMessage(input)),
+      );
+      if (waiting.length > 0) {
+        this.rejoinQueue(waiting, interrupt);
+        return;
+      }
+      if (this.leaveToInterrupt(interrupt)) {
+        return;
+      }
+    }
+    if (abort.requested && !abort.saved && this.saveAbort && !leaseWaitEnded) {
+      abort.failed = {
+        error: err,
+      };
+    }
+    this.exceptQueued(messages);
+    this.failBeforeStart(turnId, err);
+  }
+
+  private async runOneTurn(
+    messages: QueuedMessage[],
+    abort: TurnAbort,
+    cassetteTaint: boolean,
+  ): Promise<void> {
     const turnId = crypto.randomUUID();
     const startedAt = Date.now();
     this.currentDelivery = {
       ids: messages.map((message) => message.id),
+      isInterrupted: messages.some(isInterrupt),
       resumeId: messages[0]?.resumeId,
+      kept: messages[0]?.kept,
+      stored: messages.filter((message) => message.stored),
+      decidedFor: messages.find((message) => message.decidedFor)?.decidedFor,
     };
+    for (const { id, resumeId } of messages) {
+      if (resumeId === undefined) {
+        this.renew(id);
+      }
+    }
     this.status = {
       kind: 'generating',
       startedAt,
       turnId,
     };
 
-    const controller = new AbortController();
-    const abort: TurnAbort = {
-      controller,
-    };
     this.turnAbort = abort;
-    let prepared: Awaited<ReturnType<CreateContextFn>>;
+    let prepared: Opened;
     try {
-      prepared = await this.createContext(
+      const opened = await this.createContext(
         messages,
         cassetteTaint
           ? {
@@ -524,32 +1038,41 @@ export class SessionRunner {
             }
           : undefined,
       );
-      if (prepared === undefined) {
-        this.setAside();
-        return;
+      if (opened === undefined || opened === WAITING) {
+        if (!abort.requested) {
+          this.isWaiting = opened === WAITING;
+          if (this.isWaiting) {
+            this.onWaiting?.();
+          }
+          this.setAside();
+          return;
+        }
+        throw cancelledBy(abort.controller.signal);
       }
+      prepared = opened;
     } catch (err: unknown) {
-      const leaseWaitEnded = isNoeticError(err) && err.noeticError.kind === 'cancelled';
-      if (abort.requested && !abort.saved && this.saveAbort && !leaseWaitEnded) {
-        abort.failed = {
-          error: err,
-        };
-      }
-      this.failBeforeStart(turnId, err);
+      this.endOpening(turnId, messages, abort, err);
       return;
     }
     const { ctx, items } = prepared;
+    this.isWaiting = false;
     this.currentCtx = ctx;
     this.savePendingAbort();
+    this.restingTurn = undefined;
     // A resumed turn's context already carries what the cut-off attempt spent; only
     // the increase belongs to this turn.
     const start = usageOf(ctx);
 
-    this.startTurn(
-      turnId,
-      prepared.messages.map((message) => message.id),
-      items,
-    );
+    // One message can resume a turn that has others: whoever sent those here again hears of them too.
+    // It is named first, as consumers have the sender of the first one show the reply.
+    const { executionId, ids } = this.currentDelivery;
+    const messageIds = [
+      ...new Set([
+        ...prepared.messages.map((message) => message.id),
+        ...(executionId ? ids : []),
+      ]),
+    ];
+    this.startTurn(turnId, messageIds, items);
 
     const turn: TurnContext = {
       turnId,
@@ -557,44 +1080,37 @@ export class SessionRunner {
     };
 
     try {
-      const text = await this.runTurn(ctx, turn, controller.signal).finally(() =>
+      const text = await this.runTurn(ctx, turn, abort.controller.signal).finally(() =>
         this.settleUsage(start, ctx),
       );
       const cut = this.cutOf?.(ctx);
       if (cut) {
+        this.rest(ctx, messageIds);
         this.answerCut(turnId, startedAt, ctx, cut);
         return;
       }
-      const response = await this.responseFor(ctx, text, abort);
-      if (response.parked && this.parkEnd && abort.requested) {
-        throw cancelledPark(controller.signal);
-      }
+      const response = await this.responseFor(ctx, text);
+      this.refuseAborted(abort, response);
+      // The turn answers the steers it took. Had it failed, they could still run.
+      this.settled(takenSteersOf(ctx));
       this.answerTurn({
         ctx,
+        messageIds,
         response,
         turnId,
         startedAt,
       });
     } catch (err: unknown) {
-      const error = err instanceof Error ? err : new Error(String(err));
+      const error = turnErrorOf(err, ctx, abort);
       this.lastError = error;
-      // A turn that parked and then failed once woken did not end parked: stop
-      // answering with the parked response.
-      if (this.lastResponse?.parked) {
+      // A turn that came to rest and then failed once woken did not end at rest: stop
+      // answering with the response from then.
+      if (isAtRest(this.lastResponse)) {
         this.lastResponse = undefined;
       }
-      emitFrameworkEvent({
-        broadcaster: this.broadcaster,
-        agentName: this.agentName,
-        eventType: 'turn_aborted',
-        data: {
-          turnId,
-          reason: error.message,
-          // The typed kind ('cancelled', 'model_refused', …) so consumers can
-          // classify the abort without parsing the human-readable message.
-          errorKind: isNoeticError(error) ? error.noeticError.kind : undefined,
-        },
-      });
+      this.haveTold(messageIds);
+      this.tellAborted(turnId, error);
+      this.tellSteersEnded(ctx, error);
       this.rejectWaiters(error);
     } finally {
       this.currentCtx = undefined;
@@ -605,14 +1121,22 @@ export class SessionRunner {
     }
   }
 
-  private startTurn(turnId: string, messageIds: string[], items: readonly Item[]): void {
+  /** On record, a turn that was given up ends with no answer. Nothing else says that it was. */
+  private refuseAborted({ requested, controller }: TurnAbort, { parked }: HarnessResponse): void {
+    if (requested && (parked || !this.isRecorded)) {
+      throw cancelledBy(controller.signal);
+    }
+  }
+
+  private startTurn(turnId: string, messageIds: readonly string[], items: readonly Item[]): void {
+    this.settled(messageIds);
     emitFrameworkEvent({
       broadcaster: this.broadcaster,
       agentName: this.agentName,
       eventType: 'turn_started',
       data: {
         turnId,
-        messageIds: messageIds,
+        messageIds,
       },
     });
     // Input items never appear in the SDK stream — item_appended is what
@@ -629,13 +1153,104 @@ export class SessionRunner {
     }
   }
 
+  /** Whoever sent the messages here is told what becomes of them, or is about to be. */
+  private settled(messageIds: ReadonlyArray<string>): void {
+    for (const id of messageIds) {
+      this.awaited.delete(id);
+      this.owed.delete(id);
+      this.oweAnswer.delete(id);
+    }
+  }
+
+  /** The messages are told of on their own: the turn being started is not to tell of them again. */
+  private leave(messageIds: ReadonlyArray<string>): void {
+    this.settled(messageIds);
+    this.currentDelivery = {
+      ...this.currentDelivery,
+      ids: this.currentDelivery.ids.filter((id) => !messageIds.includes(id)),
+    };
+  }
+
+  private haveTold(messageIds: ReadonlyArray<string>): void {
+    for (const id of messageIds) {
+      this.awaited.delete(id);
+      this.told.add(id);
+    }
+  }
+
+  /** Without a record, nothing else says what became of the steers that a turn heard and did not answer. */
+  private tellSteersEnded(ctx: Context, error: Error): void {
+    if (this.isRecorded) {
+      return;
+    }
+    const heard = appliedSteersOf(ctx).map(({ id }) => id);
+    const gone = heard.filter((id) => !this.queue.peekAll().some((message) => message.id === id));
+    this.tellEnded(gone, error);
+  }
+
+  /** Messages of no turn that ends here got no answer. */
+  private tellEnded(messageIds: readonly string[], error: Error): void {
+    const untold = messageIds.filter((id) => !this.oweAnswer.has(id));
+    this.leave(messageIds);
+    if (untold.length === 0) {
+      return;
+    }
+    this.haveTold(untold);
+    const turnId = crypto.randomUUID();
+    this.startTurn(turnId, untold, []);
+    this.tellAborted(turnId, error);
+  }
+
+  private tellReplayed(messageIds: readonly string[], text: string): void {
+    this.leave(messageIds);
+    emitFrameworkEvent({
+      broadcaster: this.broadcaster,
+      agentName: this.agentName,
+      eventType: 'turn_replayed',
+      data: {
+        messageIds,
+        // Nothing streams for a replayed turn: its answer is here for those who post it.
+        text,
+      },
+    });
+  }
+
+  private tellAborted(turnId: string, error: Error): void {
+    emitFrameworkEvent({
+      broadcaster: this.broadcaster,
+      agentName: this.agentName,
+      eventType: 'turn_aborted',
+      data: {
+        turnId,
+        reason: error.message,
+        // The typed kind ('cancelled', 'model_refused', …) so consumers can
+        // classify the abort without parsing the human-readable message.
+        errorKind: isNoeticError(error) ? error.noeticError.kind : undefined,
+      },
+    });
+  }
+
+  /** The turn on `ctx` parked or was cut: from here on, another harness can be the one to end it. */
+  private rest(ctx: Context, messageIds: readonly string[]): void {
+    this.restingTurn = {
+      executionId: ctx.id,
+      messageIds: [
+        ...messageIds,
+        ...takenSteersOf(ctx),
+      ],
+    };
+    this.oweOutcome(this.restingTurn.messageIds);
+  }
+
   private answerTurn({
     ctx,
+    messageIds,
     response,
     turnId,
     startedAt,
   }: {
     ctx: Context;
+    messageIds: readonly string[];
     response: HarnessResponse;
     turnId: string;
     startedAt: number;
@@ -643,6 +1258,9 @@ export class SessionRunner {
     const wakeAt = response.parked
       ? (response.parked.wakeAt ?? Number.POSITIVE_INFINITY)
       : undefined;
+    if (response.parked) {
+      this.rest(ctx, messageIds);
+    }
     this.lastResponse = response;
     this.lastError = undefined;
     emitFrameworkEvent({
@@ -675,31 +1293,24 @@ export class SessionRunner {
     }
   }
 
-  private async responseFor(
-    ctx: Context,
-    text: string,
-    abort: TurnAbort,
-  ): Promise<HarnessResponse> {
+  private async responseFor(ctx: Context, text: string): Promise<HarnessResponse> {
     const response = buildResponse(text, ctx);
     const wakeAt = parkedUntilOf(ctx);
     if (wakeAt === undefined) {
       return response;
     }
-    const held = (await this.heldCalls?.(ctx)) ?? [];
-    const saved = await this.parkEnd?.(ctx);
-    if (saved?.kind === 'completed') {
+    const held = (await afterOutcome('read what it waits for', () => this.heldCalls?.(ctx))) ?? [];
+    const saved = await afterOutcome('see whether it went on', () => this.parkEnd?.(ctx));
+    if (saved instanceof Error) {
+      throw saved;
+    }
+    if (saved !== undefined && saved !== WAITING) {
       // The receipt keeps the answer. The session history may now contain later turns.
       return {
         ...response,
         text: saved.text,
         replayed: true,
       };
-    }
-    if (saved?.kind === 'cancelled') {
-      throw cancelledPark(abort.controller.signal);
-    }
-    if (saved?.kind === 'failed') {
-      throw new Error('The resumed turn failed.');
     }
     return {
       ...response,
@@ -735,7 +1346,7 @@ export class SessionRunner {
     }
     this.totalCost += spent.cost;
     this.totalBilledCost += spent.billedCost;
-    await this.onTurnUsage?.(spent);
+    await afterOutcome('say what it spent', () => this.onTurnUsage?.(spent));
   }
 
   /**
@@ -766,20 +1377,27 @@ export class SessionRunner {
     }
   }
 
-  /** A turn whose context could not be built: report it like any other failed turn. */
+  /**
+   * Whom it concerns that no turn began here. A wake stands for a turn on record: who is `owed` an
+   * answer by that, or for a message that was set aside, is told what the record says of it instead,
+   * and who was told is not told again.
+   */
+  private untold(): readonly string[] {
+    const { ids, resumeId } = this.currentDelivery;
+    return resumeId === undefined
+      ? ids
+      : ids.filter((id) => !this.owed.has(id) && !this.told.has(id));
+  }
+
+  /**
+   * A turn whose context could not be built: report it like any other failed turn. It is said to
+   * start first: that is what tells who follows the events whose messages it had.
+   */
   private failBeforeStart(turnId: string, err: unknown): void {
     const error = err instanceof Error ? err : new Error(String(err));
     this.lastError = error;
-    emitFrameworkEvent({
-      broadcaster: this.broadcaster,
-      agentName: this.agentName,
-      eventType: 'turn_aborted',
-      data: {
-        turnId,
-        reason: error.message,
-        errorKind: isNoeticError(error) ? error.noeticError.kind : undefined,
-      },
-    });
+    this.startTurn(turnId, this.untold(), []);
+    this.tellAborted(turnId, error);
     this.rejectWaiters(error);
     this.turnAbort = undefined;
     this.status = {
@@ -809,7 +1427,8 @@ export class SessionRunner {
 /**
  * How many messages from the head of the queue the next turn takes: no more than a
  * replayed turn recorded, and only those for the stored execution `first` names, since
- * a wake delivers to one. Undefined takes all.
+ * a wake delivers to one. A message with nothing in it is taken alone: it only
+ * brings back its turn. Undefined takes all.
  */
 function deliveryLimit(
   queued: ReadonlyArray<QueuedMessage>,
@@ -817,7 +1436,10 @@ function deliveryLimit(
   recorded: number | undefined,
 ): number | undefined {
   const next = queued.findIndex(
-    (message) => message.resumeId !== first?.resumeId || message.kept !== first?.kept,
+    (message, at) =>
+      message.resumeId !== first?.resumeId ||
+      message.kept !== first?.kept ||
+      (at > 0 && (isBlank(message) || isBlank(first))),
   );
   if (next === -1) {
     return recorded;
@@ -852,16 +1474,50 @@ function usageSince(start: TurnUsage, ctx: Context): TurnUsage {
   };
 }
 
+/** Whether the turn that `response` is about has not ended: it parked, or was cut. */
+function isAtRest(response: HarnessResponse | undefined): boolean {
+  return response?.parked !== undefined || response?.cut !== undefined;
+}
+
 /** When the turn on `ctx` parked until, or undefined when it ran to its end. */
 function parkedUntilOf(ctx: Context): number | undefined {
   return ctx instanceof ContextImpl ? ctx.ledger?.parking.parkedUntil : undefined;
 }
 
-function cancelledPark(signal: AbortSignal): NoeticErrorImpl {
+/**
+ * @internal
+ * The one rule for what follows a turn that has come to rest (spec 23a § Sessions). Do `work` once the record says what became of the turn, or that could not be written and the turn
+ * failed for it. Whatever `work` throws is logged and changes nothing that whoever waits for the
+ * turn, or follows its events, is told. Resolves undefined then.
+ */
+export async function afterOutcome<T>(
+  what: string,
+  work: () => Promise<T> | undefined,
+): Promise<T | undefined> {
+  try {
+    return await work();
+  } catch (error) {
+    console.warn(`[noetic] a turn is over, but could not ${what}:`, error);
+    return undefined;
+  }
+}
+
+function cancelledBy(signal: AbortSignal): NoeticErrorImpl {
   return new NoeticErrorImpl({
     kind: 'cancelled',
     reason: typeof signal.reason === 'string' ? signal.reason : 'The turn was cancelled.',
   });
+}
+
+/**
+ * What a turn that threw `err` ended with. Whatever its flow threw once `abort()` had stopped it,
+ * the turn was cancelled; what it threw before that is why it failed.
+ */
+function turnErrorOf(err: unknown, ctx: Context, abort: TurnAbort): Error {
+  if (abort.requested && ctx instanceof ContextImpl && ctx.thrownOnceAborted === err) {
+    return cancelledBy(abort.controller.signal);
+  }
+  return err instanceof Error ? err : new Error(String(err));
 }
 
 function buildResponse(text: string, ctx: Context): HarnessResponse {

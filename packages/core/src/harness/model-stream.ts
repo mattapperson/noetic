@@ -17,7 +17,7 @@ import type { drainsOf } from '../runtime/drain';
 import type { SteerInbox } from '../runtime/steer-inbox';
 import type { CallSpanCollector } from './call-span-collector';
 import type { CallSpend } from './call-spend';
-import type { buildTextFormat, prepareModelRequest } from './model-request';
+import type { buildTextFormat, PreparedModelRequest, prepareModelRequest } from './model-request';
 import type { openRoundJournal } from './model-rounds';
 import type { Dispatch, Spend } from './spend';
 
@@ -28,6 +28,7 @@ interface DispatchRound {
   client: OpenRouter;
   round: number;
   prepared: ReturnType<typeof prepareModelRequest>;
+  toolChoice: PreparedModelRequest['toolChoice']['first'];
   modelInput: OpenRouterAgent.Item[];
   origins: ReadonlyArray<ContextInputOrigin>;
   textFormat: ReturnType<typeof buildTextFormat> | undefined;
@@ -58,6 +59,7 @@ export async function dispatchRound({
   client,
   round,
   prepared,
+  toolChoice,
   modelInput,
   origins,
   textFormat,
@@ -145,7 +147,7 @@ export async function dispatchRound({
       input: modelInput,
       instructions: prepared.instructions,
       tools: prepared.sdkTools,
-      toolChoice: round === 0 ? prepared.toolChoice.first : prepared.toolChoice.rest,
+      toolChoice,
       temperature: request.params?.temperature,
       maxOutputTokens: request.params?.maxTokens,
       topP: request.params?.topP,
@@ -169,6 +171,8 @@ export async function dispatchRound({
         : {}),
     },
   );
+
+  observeExecution(callResult);
 
   // Output items the stream has finished, kept so a steer can stop the
   // round early without losing them.
@@ -263,11 +267,31 @@ export async function dispatchRound({
     }
   }
 
-  return {
+  const dispatched = {
     sdkResponse,
     finishedItems,
     modelSpan,
   };
+  return steered ? steeredRound(dispatched) : dispatched;
+}
+
+/**
+ * What a round goes on with that a steer stopped the stream of. The response can have come in whole
+ * all the same. What the stream had not reached is in no record, so the round goes on as if the
+ * response had been cut there too.
+ */
+function steeredRound(dispatched: DispatchedRound): DispatchedRound {
+  const { sdkResponse, finishedItems, modelSpan } = dispatched;
+  if (!sdkResponse) {
+    modelSpan.end();
+    return dispatched;
+  }
+  return finishedItems.length < sdkResponse.output.length
+    ? {
+        finishedItems,
+        modelSpan,
+      }
+    : dispatched;
 }
 
 //#endregion
@@ -411,6 +435,8 @@ export function awaitWithAbort<T>(p: Promise<T>, signal: AbortSignal | undefined
     return p;
   }
   if (signal.aborted) {
+    // Nobody hears how `p` ends now, and unobserved its failure would reach the process.
+    p.catch(() => {});
     return Promise.reject(signal.reason instanceof Error ? signal.reason : new Error('aborted'));
   }
   return new Promise<T>((resolve, reject) => {
@@ -431,6 +457,32 @@ export function awaitWithAbort<T>(p: Promise<T>, signal: AbortSignal | undefined
       },
     );
   });
+}
+
+/** What a result of the SDK keeps private: the start of the run behind its event stream. */
+interface StreamExecution {
+  startTurnBroadcasterExecution?: (...args: unknown[]) => {
+    executionPromise?: Promise<unknown>;
+  };
+}
+
+/**
+ * A result with tools streams its events beside a promise of its own, which it awaits once the
+ * events have ended well (`@openrouter/agent` 0.11.0, `getFullResponsesStream()`). When they do
+ * not, as on an abort or a dropped connection, that promise rejects with nobody to hear it, and
+ * Node ends the process. `getResponse()` rejects with the same error, so it is only observed here.
+ */
+function observeExecution(callResult: object): void {
+  const result = frameworkCast<StreamExecution>(callResult);
+  const start = result.startTurnBroadcasterExecution;
+  if (typeof start !== 'function') {
+    return;
+  }
+  result.startTurnBroadcasterExecution = (...args) => {
+    const started = start.apply(callResult, args);
+    started.executionPromise?.catch(() => {});
+    return started;
+  };
 }
 
 interface PipeStreamOpts {

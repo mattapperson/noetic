@@ -1,8 +1,16 @@
 export type { ChannelWarning } from '../../runtime/channel-store';
 export { ChannelStore, warnToConsole } from '../../runtime/channel-store';
-export { ContextImpl, collectContextTree, laneBase, rootIdOf } from '../../runtime/context-impl';
+export {
+  ContextImpl,
+  collectContextTree,
+  flowPathOf,
+  laneBase,
+  liveRootOf,
+  rootIdOf,
+  takenSteersOf,
+} from '../../runtime/context-impl';
 export { snapshotCwdState } from '../../runtime/cwd-helpers';
-export { Drains } from '../../runtime/drain';
+export { Drains, drainsOf } from '../../runtime/drain';
 export {
   ANY_CASSETTE_SESSION,
   cassetteBlockedByOf,
@@ -63,8 +71,12 @@ export type {
 } from '../../runtime/durable/step-ledger';
 export {
   createStepLedgerStore,
+  isStorageFailure,
+  ledgerWriteFailed,
+  notingFailures,
   resolveStepLedgerRetention,
   StepLedger,
+  tidyUp,
 } from '../../runtime/durable/step-ledger';
 export type { TurnLeaseOptions } from '../../runtime/durable/turn-lease';
 export {
@@ -74,13 +86,30 @@ export {
   heldElsewhere,
   heldElsewhereUntil,
   holdsLease,
+  isBeforeBegin,
   storedCancellation,
   TurnLease,
 } from '../../runtime/durable/turn-lease';
 export type { EventBroadcaster } from '../../runtime/event-broadcaster';
 export { createInMemoryStorage } from '../../runtime/in-memory-storage';
-export type { QueuedMessage } from '../../runtime/message-queue';
-export { INTERRUPT_REASON, inputToItems, isSteer } from '../../runtime/message-queue';
+export type {
+  InterruptAim,
+  QueuedMessage,
+  QueuedPlain,
+  SentAim,
+} from '../../runtime/message-queue';
+export {
+  asMissed,
+  INTERRUPT_REASON,
+  isBlank,
+  isInterrupt,
+  isSteer,
+  itemsOf,
+  NO_AIM,
+  orderDelivery,
+  reasonOfHost,
+  UNKNOWN_AIM,
+} from '../../runtime/message-queue';
 export {
   buildItemStream,
   filterReasoningStream,

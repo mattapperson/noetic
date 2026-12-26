@@ -191,7 +191,12 @@ export function handleCassetteMiss<TContext = ContextData>(params: {
 
 /** Current step execution path on `ctx` (or `''` if outside a step). */
 export function cassettePathOf<TContext = ContextData>(ctx: Context<TContext, unknown>): string {
-  return ctx instanceof ContextImpl ? ctx.currentPath() : '';
+  return ctx instanceof ContextImpl ? ctx.cassettePath() : '';
+}
+
+/** See `ContextImpl.olderCassettePath`. */
+export function olderCassettePathOf(ctx: Context): string | undefined {
+  return ctx instanceof ContextImpl ? ctx.olderCassettePath() : undefined;
 }
 
 /** Derive the enclosing step id from a cassette path, falling back to `fallback`. */
@@ -430,6 +435,7 @@ const FACADE_SAFE_READS = new Set<string | symbol>([
   'storeLayers',
   'initLayers',
   'heldThreadOf',
+  'checkNotAborted',
   '_observeContext',
   'callModel',
   'decide',

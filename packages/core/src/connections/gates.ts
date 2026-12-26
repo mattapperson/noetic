@@ -30,9 +30,10 @@ import type {
   SteeringDecision,
 } from '@noetic-tools/types';
 import { SteeringAction } from '@noetic-tools/types';
-import { PARK_REASON, TURN_CUT_ABORT } from '../runtime/durable/parking';
-import type { EarlierApproval, ToolCallHold } from '../runtime/tool-call-result';
+import { willRunAgain } from '../runtime/durable/parking';
+import type { EarlierApproval, PlaceOfAsk, ToolCallHold } from '../runtime/tool-call-result';
 import { isForModel } from '../util/model-visibility';
+import { toolNameOf } from '../util/tool-name';
 import { attachBlobs, checkBlobs } from './blobs';
 import { deniedError, failedError, inputRequiredError } from './errors';
 import { validateJsonSchema } from './json-schema';
@@ -57,6 +58,12 @@ export interface GateRequest {
   readonly callId?: string;
   /** For a model's call: how its tool pipeline holds it. */
   readonly hold?: ToolCallHold;
+  /** For a call that the code of a tool or a step makes: its place, where it is asked about. */
+  readonly place?: PlaceOfAsk;
+  /** The layers were asked about this very call. */
+  readonly isSteered?: boolean;
+  /** It is code's, and declared to have a lasting effect: see `GateHooks.repeated`. */
+  readonly isLasting?: boolean;
   readonly ctx?: Context;
   /** Why approval is being asked: a policy or profile flag, or a server's `guarded` refusal. */
   readonly reason?: 'policy' | 'guarded';
@@ -64,15 +71,22 @@ export interface GateRequest {
 
 /** The harness hooks gate 5 runs, and who answers long operations' questions. */
 export interface GateHooks {
-  /** `beforeToolCall` layers. Skipped for model calls, whose tool pipeline already ran them. */
+  /** `beforeToolCall` layers. Skipped for a call whose tool pipeline or step already ran them. */
   beforeCall?(request: GateRequest): Promise<SteeringDecision>;
+  /** Refuses a call that may be one which its code sent before with other arguments. */
+  repeated?(request: GateRequest): Promise<void>;
+  /** Notes that a call is about to be sent under `key`. What it resolves is told what came of it. */
+  sending?(
+    request: GateRequest,
+    key: string,
+  ): Promise<((cameOf: 'done' | 'refused') => Promise<void>) | undefined>;
   /** The harness approver. Without one, calls that need approval are refused. */
   approve?(request: GateRequest): Promise<SteeringDecision>;
   /**
-   * What an earlier run of this call was told, read when the policy asks for no
-   * approval: an answer still applies when the policy stopped asking for one.
+   * What an earlier run of this call was told. An answer still applies when the policy
+   * stopped asking for approval, and a no when it asks (`needsApproval`).
    */
-  earlier?(request: GateRequest): Promise<EarlierApproval | undefined>;
+  earlier?(request: GateRequest, needsApproval: boolean): Promise<EarlierApproval | undefined>;
   /** Answers an `input_required` question; `undefined` when nobody can. */
   answerInput?(
     request: GateRequest & {
@@ -110,10 +124,6 @@ export interface GateContext {
 
 function refuse(decision: SteeringDecision, fallback: string): never {
   throw deniedError(decision.guidance ?? fallback);
-}
-
-function toolNameOf(connection: string, op: string): string {
-  return `${connection}_${op.replace(/[^A-Za-z0-9_-]/g, '_')}`;
 }
 
 function operationInfo(
@@ -161,19 +171,27 @@ async function approve(gc: GateContext, request: GateRequest): Promise<void> {
   }
 }
 
+/**
+ * Whether the operation is declared to have a lasting effect, so that code is never to do it again
+ * unasked. The one rule for that: whoever declares nothing is not protected from arguments that change.
+ */
+function isDeclaredLasting({ once, effects, annotations }: ConnectionOperationInfo): boolean {
+  return once === true || effects === true || annotations?.destructiveHint === true;
+}
+
 /** Resolves true when the call was approved, false when it needed no approval. */
 async function runHarnessGates(
   gc: GateContext,
   request: GateRequest,
   needsApproval: boolean,
 ): Promise<boolean> {
-  if (request.caller !== 'model' && gc.hooks.beforeCall) {
+  if (!request.isSteered && gc.hooks.beforeCall) {
     const decision = await gc.hooks.beforeCall(request);
     if (decision.action !== SteeringAction.Allow) {
       refuse(decision, `operation '${request.op}' was refused by a steering layer`);
     }
   }
-  const earlier = needsApproval ? undefined : await gc.hooks.earlier?.(request);
+  const earlier = await gc.hooks.earlier?.(request, needsApproval);
   if (!needsApproval && !earlier) {
     return false;
   }
@@ -190,12 +208,7 @@ async function runHarnessGates(
  * comes back for its task (spec 23 § Parked turns), and so does one that was cut off.
  */
 export function leavesTaskRunning(ctx: Context | undefined): boolean {
-  const reason = ctx?.abortReason;
-  return (
-    reason === PARK_REASON ||
-    reason === TURN_CUT_ABORT ||
-    reason?.startsWith('lease_lost: ') === true
-  );
+  return willRunAgain(ctx?.abortReason);
 }
 
 /** Waits for a long operation, answering questions through the hooks when someone can. */
@@ -217,6 +230,7 @@ async function awaitTask(
     onParentAbort();
   }
   let unanswered: ConnectionTaskStatus | undefined;
+  let unasked: unknown;
   const answering = new Set<string>();
   const answer = async (status: ConnectionTaskStatus): Promise<void> => {
     const question = status.request;
@@ -224,10 +238,16 @@ async function awaitTask(
       return;
     }
     answering.add(question.id);
-    const reply = await gc.hooks.answerInput?.({
-      ...request,
-      status,
-    });
+    const reply = await gc.hooks
+      .answerInput?.({
+        ...request,
+        status,
+      })
+      .catch((error: unknown) => {
+        unasked = error;
+        controller.abort();
+        throw error;
+      });
     if (!reply) {
       unanswered = status;
       controller.abort();
@@ -254,6 +274,10 @@ async function awaitTask(
       await gc.connection.tasks.cancel(request.taskId).catch(() => undefined);
       throw inputRequiredError(gc.name, unanswered.request);
     }
+    if (unasked !== undefined && !request.signal.aborted) {
+      // Nobody knows of the question, so no answer comes. The operation goes on, and is asked about again.
+      throw unasked;
+    }
     if (request.signal.aborted && !leavesTaskRunning(request.ctx)) {
       await gc.connection.tasks.cancel(request.taskId).catch(() => undefined);
     }
@@ -275,6 +299,9 @@ async function send(
   },
 ): Promise<CallOutcome> {
   await request.opts.beforeSend?.();
+  const noteEnd = request.isLasting
+    ? await gc.hooks.sending?.(request, request.opts.idempotencyKey)
+    : undefined;
   request.opts.signal.throwIfAborted();
   const result = await gc.connection.call(request.op, request.filled, {
     signal: request.opts.signal,
@@ -292,6 +319,7 @@ async function send(
   });
   if (result.status === 'error' && result.error.code !== 'unavailable') {
     await request.opts.onRefused?.();
+    await noteEnd?.('refused');
   }
   if (result.status === 'error' && result.error.code === 'guarded' && !request.confirmed) {
     if (!request.policyAllows) {
@@ -305,17 +333,23 @@ async function send(
       confirmed: true,
     });
   }
-  if (result.status !== 'task') {
-    return result;
+  if (result.status === 'task') {
+    await request.opts.onTaskStarted?.(result.taskId);
   }
-  await request.opts.onTaskStarted?.(result.taskId);
-  return awaitTask(gc, {
-    ...request,
-    taskId: result.taskId,
-    signal: request.opts.signal,
-    stepId: request.opts.stepId,
-    onTask: request.opts.onTask,
-  });
+  const outcome =
+    result.status === 'task'
+      ? await awaitTask(gc, {
+          ...request,
+          taskId: result.taskId,
+          signal: request.opts.signal,
+          stepId: request.opts.stepId,
+          onTask: request.opts.onTask,
+        })
+      : result;
+  if (outcome.status === 'ok') {
+    await noteEnd?.('done');
+  }
+  return outcome;
 }
 
 /** Scrubs secrets, seals refs and links blobs in a value coming in from a connection. */
@@ -442,10 +476,20 @@ export async function gatedCall(
     toolName: toolNameOf(gc.name, op),
     callId: opts.toolCallId ?? opts.stepId,
     hold: opts.hold,
+    place: opts.place,
+    isSteered: opts.isSteered,
     ctx: opts.ctx,
     reason: verdict.needsApproval ? 'policy' : undefined,
+    isLasting: opts.place !== undefined && isDeclaredLasting(info),
   };
-  const confirmed = await runHarnessGates(gc, request, verdict.needsApproval);
+  if (request.isLasting) {
+    await gc.hooks.repeated?.(request);
+  }
+  const confirmed = await runHarnessGates(
+    gc,
+    request,
+    verdict.needsApproval || opts.mustAsk === true,
+  );
   const filled = await fillSecrets(args, {
     resolver: gc.secrets,
     scrubber: gc.scrubber,

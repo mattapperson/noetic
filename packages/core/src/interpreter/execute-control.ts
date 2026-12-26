@@ -2,10 +2,10 @@
  * Control-flow step handlers: conditional, inParallel, loop, schedule.
  */
 
-import type { ContextData } from '@noetic-tools/context';
 import type {
   Channel,
   Context,
+  ContextData,
   ExecuteStepFn,
   Step,
   StepConditional,
@@ -18,6 +18,7 @@ import type {
 import { createMessage, frameworkCast, isNoeticError, NoeticErrorImpl } from '@noetic-tools/types';
 import { recordLoopRuns } from '../expression/step-outputs';
 import type { ChannelStore } from '../runtime/channel-store';
+import { markAppliedSteers } from '../runtime/steer-inbox';
 import { toUntil } from '../until/decider';
 import { releasePathLeases } from './connection-steps';
 import { executeAll, executeSettle } from './execute-all';
@@ -215,6 +216,7 @@ export async function executeLoop<TContext, I, O>(
     }
 
     // Execute body steps sequentially
+    const requeueSteers = markAppliedSteers(baseCtx);
     let output: O;
     try {
       let stepOutput: unknown = currentInput;
@@ -226,6 +228,7 @@ export async function executeLoop<TContext, I, O>(
       recordLoopRuns(baseCtx, step, stepCount);
     } catch (e) {
       const action = recoverIteration(step, e, ctx);
+      requeueSteers();
       // Skip does not increment stepCount — it is not a successful execution.
       if (action === 'retry' || lastOutput === undefined) {
         continue;
@@ -438,6 +441,7 @@ export async function executeSchedule<TContext, I, O>(
       throwCancelled(ctx.abortReason);
     }
 
+    const requeueSteers = markAppliedSteers(frameworkCast<Context>(ctx));
     try {
       await executeStep(step.step, input, ctx);
     } catch (e) {
@@ -454,6 +458,7 @@ export async function executeSchedule<TContext, I, O>(
         throw e;
       }
       recordIterationError(ctx, e);
+      requeueSteers();
     }
 
     if (ctx.aborted) {

@@ -151,8 +151,10 @@ export interface TurnLeaseConfig {
   ttlMs?: number;
   /**
    * How long a turn waits for a lease another harness holds, in ms, before it fails
-   * with `lease_lost`. A holder that died stops renewing, so waiting one `ttlMs`
-   * is enough to take over from it. Default: `ttlMs`.
+   * with `lease_lost`. A message that the thread has on record by then, such as a copy of the
+   * one that runs, waits on for its answer instead, so this is no time limit for
+   * `getAgentResponse()`. A holder that died stops renewing, so waiting one `ttlMs` is enough
+   * to take over from it. Default: `ttlMs` and a second more.
    */
   waitMs?: number;
   /** The clock leases are timed by. Default `Date.now`. */
@@ -335,16 +337,19 @@ export interface AgentHarnessOpts<
   onHeldFailed?: HeldFailureHandler;
   /**
    * What a steer does at the `held` steer point before any layer has a say: `apply`
-   * (the default) skips the held calls for it; `defer` keeps it queued behind them,
+   * (the default) skips the held calls nobody has decided for it; `defer` keeps it queued behind them,
    * so a question a person was shown stays open.
    */
   steerWhileHeld?: HeldSteerPolicy;
   /**
-   * The `execute()` options a stored turn runs with when `wake()` is given none
-   * (spec 23 § Parked turns). A stored turn keeps no options of its own, since they
-   * hold live objects: tools, layers, connections and their credentials. A host that
-   * passes per-turn options to `execute()` rebuilds them here, so a turn woken by an
-   * alarm in a fresh process runs as it began.
+   * The `execute()` options a stored turn runs with when `wake()` is given none, and
+   * when a message or decision that brings none for it resumes it in a process it did
+   * not run in (spec 23 § Which options a turn runs with). A stored turn keeps no
+   * options of its own, since they hold live objects: tools, layers, connections and
+   * their credentials. A host that passes per-turn options to `execute()` rebuilds them
+   * here, so a turn that resumes in a fresh process runs as it began. A steer that wakes
+   * it does not bring its tools. Go by `turn.startedBy` and `turn.resourceId` for whom the
+   * turn is, not by the first of `turn.messageIds`.
    */
   turnOptions?: (turn: StoredTurn) => ExecuteOptions | Promise<ExecuteOptions>;
   /**

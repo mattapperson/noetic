@@ -171,7 +171,7 @@ A message sent with `deliveryMode: 'between-rounds'` or `'next-item'` is a steer
 - `before_tool_call`: a tool call is about to run. Applying here skips this call and the rest of the round.
 - `before_round`: the next model call is about to start.
 
-The hook receives `{ steer, point, action, pendingCalls, ctx, state }`. `action` starts at the delivery mode's default for that point and carries any change from layers in earlier slots. Return `{ action?, items?, state? }`; omitted fields keep their current value. This layer holds steers while a deploy runs, and stops a call early when the user says "stop":
+The hook receives `{ steer, point, action, pendingCalls, ctx, state }`. `action` starts at the delivery mode's default for that point and carries any change from layers in earlier slots. Return `{ action?, items?, state? }`; omitted fields keep their current value. `pendingCalls` has the calls that applying the steer would skip: a held call that a person already answered is not one of them. This layer holds steers while a deploy runs, and stops a call early when the user says "stop":
 
 ```ts validate=none
 import { SteerAction, SteerPoint } from '@noetic-tools/core';
@@ -190,7 +190,7 @@ hooks: {
 },
 ```
 
-Return `recall: true` when a steer changes what your layer should show: say the user names a different database, and your schema layer needs to render that one. The call ends before its next model request, recall runs again with the steer's text as the query, and the call continues on the new view. Any layer asking is enough.
+Return `recall: true` when a steer changes what your layer should show: say the user names a different database, and your schema layer needs to render that one. The call ends before its next model request, recall runs again with the steer's text as the query, and the call continues on the new view. Any layer asking is enough. With durability on, a turn that resumes on another host runs recall once for each recall it had, before the model is asked again; tools that finished do not run again.
 
 A deferred steer is offered again at the next point. `SteerAction.Drop` discards it and emits `steer_dropped`. Applied items still pass through `onItemAppend`. A hook that throws or times out (5s by default) leaves the steer unchanged.
 

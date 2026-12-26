@@ -9,6 +9,7 @@
  */
 
 import type {
+  ApproveRequest,
   ArtifactStore,
   ConnectionEntries,
   ConnectionTrigger,
@@ -18,7 +19,6 @@ import type {
   ExecuteOptions,
   Item,
   SecretResolver,
-  SessionScope,
   SteeringDecision,
   StorageAdapter,
   SubprocessChoice,
@@ -34,9 +34,23 @@ import {
 import { emitFrameworkEvent, getBroadcaster } from '../runtime/broadcaster-utils';
 import { ContextImpl } from '../runtime/context-impl';
 import type { EventBroadcaster } from '../runtime/event-broadcaster';
-import { heldArgsHash, heldCallsOf, heldScopeOf, holdAndWait } from '../runtime/held-calls';
-import { askApproval, awaitApproval, earlierStepApproval } from '../runtime/tool-approval';
-import type { EarlierApproval } from '../runtime/tool-call-result';
+import {
+  heldArgsHash,
+  heldCallsOf,
+  heldScopeOf,
+  holdIdAt,
+  mayWriteHolds,
+  noteSent,
+  questionIdOf,
+  refuseRepeat,
+} from '../runtime/held-calls';
+import {
+  askApproval,
+  awaitApproval,
+  earlierStepApproval,
+  waitForAnswer,
+} from '../runtime/tool-approval';
+import type { EarlierApproval, PlaceOfAsk } from '../runtime/tool-call-result';
 import type { GateHooks, GateRequest } from './gates';
 import { buildConnectionTools } from './model-tools';
 import type { ConnectionFrameworkEventRecord, ConnectionRuntime } from './registry';
@@ -61,13 +75,18 @@ export interface WiredHarness {
     ctx: Context,
     callId?: string,
   ): Promise<SteeringDecision>;
+  approve(request: ApproveRequest): Promise<SteeringDecision>;
   execute(input: ExecuteInput, options?: ExecuteOptions): Promise<void>;
-  getAgentResponse(scope?: SessionScope): Promise<unknown>;
 }
 
 /** `createHarnessConnections` options. */
 export interface HarnessConnectionsOptions {
   readonly harness: WiredHarness;
+  /**
+   * Resolves once a message that `execute()` took is answered, or on record for whichever host
+   * goes on with its thread. Rejects when neither is to come.
+   */
+  readonly accepted: (threadId: string, messageId: string) => Promise<void>;
   readonly connections?: ConnectionEntries;
   readonly triggerTurnOn?: ReadonlyArray<ConnectionTrigger>;
   /** A scheduled trigger moved on (`TriggerRunnerOptions.onSchedule`). */
@@ -108,30 +127,64 @@ function deny(guidance: string): SteeringDecision {
   };
 }
 
+/** What the call of each step is asked about under, by the step's context: gates come to it again. */
+const stepQuestions = new WeakMap<Context, Promise<string>>();
+
+/** What a step's call is asked about under: where an earlier run asked, though the step has moved. */
+function stepQuestionOf(
+  ctx: Context,
+  { op, callId = op, toolName, args }: Pick<GateRequest, 'op' | 'callId' | 'toolName' | 'args'>,
+): Promise<string> {
+  const question =
+    stepQuestions.get(ctx) ??
+    questionIdOf(ctx, {
+      callId: holdIdOf(ctx, callId),
+      argsHash: heldArgsHash(toolName, args),
+    });
+  stepQuestions.set(ctx, question);
+  return question;
+}
+
 /** What an earlier run of this call was told when the gate asked for a person's approval. */
 async function earlierAtGate(
   harness: WiredHarness,
-  { ctx, caller, callId, hold, toolName, args }: GateRequest,
+  request: GateRequest,
+  needsApproval: boolean,
 ): Promise<EarlierApproval | undefined> {
+  const { ctx, caller, callId, hold, place, toolName, args } = request;
+  const holds = heldCallsOf(harness);
+  if (place) {
+    const asked = await holds.load(heldScopeOf(place.ctx), questionAt(place, toolName));
+    return (
+      asked && {
+        kind: 'ask',
+        matched: true,
+      }
+    );
+  }
   // A model's record is under the tool it called: its pipeline matched it already.
   if (caller === 'model') {
-    return hold?.earlier;
+    return needsApproval ? undefined : hold?.earlier;
   }
   if (!ctx || callId === undefined) {
     return undefined;
   }
-  const holds = heldCallsOf(harness);
-  const holdId = holdIdOf(ctx, callId);
+  const holdId = await stepQuestionOf(ctx, request);
   return earlierStepApproval(
-    await holds.prior(heldScopeOf(ctx), holdId),
+    await holds.prior(heldScopeOf(ctx), holdId, () => mayWriteHolds(ctx)),
     {
       ctx,
       holdId,
       toolName,
       argsHash: heldArgsHash(toolName, args),
+      needsApproval,
     },
-    holds.now(),
   );
+}
+
+/** What the question about the call at `place` is held under. */
+function questionAt({ path }: PlaceOfAsk, toolName: string): string {
+  return holdIdAt(path, toolName);
 }
 
 function gateHooks(harness: WiredHarness): GateHooks {
@@ -143,13 +196,9 @@ function gateHooks(harness: WiredHarness): GateHooks {
           action: SteeringAction.Allow,
         };
       }
-      return harness.beforeToolCall(
-        layers,
-        request.toolName,
-        request.args,
-        request.ctx,
-        request.callId,
-      );
+      const decide = (ctx: Context): Promise<SteeringDecision> =>
+        harness.beforeToolCall(layers, request.toolName, request.args, ctx, request.callId);
+      return request.place ? request.place.ask(decide) : decide(request.ctx);
     },
     // A long operation asked a question (MCP Tasks `input_required`). It is held for
     // a person as a question: the answer goes back to the operation; declined, the
@@ -163,10 +212,14 @@ function gateHooks(harness: WiredHarness): GateHooks {
         taskId: request.status.taskId,
         question: question.message,
       };
-      const answer = await holdAndWait({
-        harness,
-        ctx: request.ctx,
-        record: {
+      // Kept until the step is on record: the operation may not have got it yet when the turn
+      // is cut off, and asks again then.
+      const answer = await waitForAnswer(
+        {
+          harness,
+          ctx: request.ctx,
+        },
+        {
           callId: `${holdIdOf(request.ctx, request.callId ?? request.op)}:input:${question.id}`,
           name: request.toolName,
           args,
@@ -182,61 +235,87 @@ function gateHooks(harness: WiredHarness): GateHooks {
               : {}),
           },
         },
-      });
+      );
       return answer.resolution?.hasOutput
         ? {
             answer: answer.resolution.output,
           }
         : undefined;
     },
-    earlier: (request) => earlierAtGate(harness, request),
+    earlier: (request, needsApproval) => earlierAtGate(harness, request, needsApproval),
+    repeated: async ({ place, toolName: name, args, connection, op }) =>
+      place &&
+      refuseRepeat(harness, {
+        ...place,
+        name,
+        args,
+        connection,
+        op,
+      }),
+    sending: async ({ place, toolName: name, args }, key) =>
+      place &&
+      noteSent(harness, {
+        ...place,
+        name,
+        args,
+        key,
+      }),
     async approve(request: GateRequest): Promise<SteeringDecision> {
-      // A model's tool call can be held for a person: its tool pipeline writes the
-      // record when this throws, and answers from it when the call is made again.
-      if (request.ctx && request.caller === 'model' && request.callId !== undefined) {
-        const approval = await askApproval({
-          harness,
-          toolName: request.toolName,
-          toolArgs: request.args,
-          callId: request.callId,
-          recordId: request.hold?.recordId,
-          ctx: request.ctx,
-          matched: request.hold?.matched,
-        });
-        return approval.decision;
+      const { ctx, toolName, args: toolArgs, callId } = request;
+      if (!ctx) {
+        return deny(`'${request.op}' needs approval, but the call has no context to ask from`);
       }
       // A step's call, written in TypeScript or in a document, has no round to come
       // back to, so it waits where it is until a person answers, and the turn may
       // park meanwhile.
-      if (request.ctx && request.caller !== 'model' && request.callId !== undefined) {
+      if (request.caller !== 'model') {
         const approval = await awaitApproval({
           harness,
-          toolName: request.toolName,
-          toolArgs: request.args,
-          callId: holdIdOf(request.ctx, request.callId),
-          ctx: request.ctx,
+          toolName,
+          toolArgs,
+          callId: holdIdOf(ctx, callId ?? request.op),
+          recordId: await stepQuestionOf(ctx, request),
+          ctx,
         });
         return approval.decision;
       }
-      const approver = harness.config.approveToolCall;
-      if (!approver) {
-        return deny(
-          `'${request.op}' on connection '${request.connection}' needs approval, but the harness has no approveToolCall`,
+      const { place } = request;
+      if (place) {
+        // No model called the tool but a step or code, which asks for itself and waits, as
+        // `harness.approve()` does.
+        const { decision } = await place.ask((at) =>
+          awaitApproval({
+            harness,
+            toolName,
+            toolArgs,
+            callId: toolName,
+            recordId: questionAt(place, toolName),
+            ctx: at,
+            keepAnswer: true,
+          }),
         );
+        return decision;
       }
-      if (!request.ctx) {
-        return deny(`'${request.op}' needs approval, but the call has no context to ask from`);
-      }
-      try {
-        return await approver({
-          toolName: request.toolName,
-          toolArgs: request.args,
-          callId: request.callId,
-          ctx: request.ctx,
+      if (!request.hold) {
+        return harness.approve({
+          toolName,
+          toolArgs,
+          callId: toolName,
+          ctx,
         });
-      } catch (e) {
-        return deny(`approval failed: ${e instanceof Error ? e.message : String(e)}`);
       }
+      // A model's tool call can be held for a person: its tool pipeline writes the
+      // record when this throws, and answers from it when the call is made again.
+      const approval = await askApproval({
+        harness,
+        toolName,
+        toolArgs,
+        callId,
+        recordId: request.hold.recordId,
+        ctx,
+        matched: request.hold.matched,
+      });
+      return approval.decision;
     },
   };
 }
@@ -272,7 +351,10 @@ function broadcast(
   }
 }
 
-async function deliverTurn(harness: WiredHarness, delivery: TriggerDelivery): Promise<void> {
+async function deliverTurn(
+  { harness, accepted }: HarnessConnectionsOptions,
+  delivery: TriggerDelivery,
+): Promise<void> {
   const eventItem = frameworkCast<Item>({
     type: CONNECTION_EVENT_ITEM_TYPE,
     id: `connection-event-${delivery.messageId}`,
@@ -289,9 +371,7 @@ async function deliverTurn(harness: WiredHarness, delivery: TriggerDelivery): Pr
       messageId: delivery.messageId,
     },
   );
-  await harness.getAgentResponse({
-    threadId: delivery.threadId,
-  });
+  await accepted(delivery.threadId, delivery.messageId);
 }
 
 //#endregion
@@ -333,7 +413,7 @@ export function createHarnessConnections(options: HarnessConnectionsOptions): Ha
     storage: options.storage,
     onSchedule: options.onSchedule,
     observation: options.observation,
-    deliver: (delivery) => deliverTurn(options.harness, delivery),
+    deliver: (delivery) => deliverTurn(options, delivery),
   });
   changed = () => runner.connectionChanged();
   const views = connectionViewLayers(registry);
@@ -345,7 +425,12 @@ export function createHarnessConnections(options: HarnessConnectionsOptions): Ha
       starting ??= (async (): Promise<void> => {
         await registry.start();
         await runner.start();
-      })();
+      })().catch((error: unknown) => {
+        // Every turn waits for the start. One that failed, as storage did for a
+        // moment, is tried again by the next turn, not kept to fail them all.
+        starting = undefined;
+        throw error;
+      });
       return starting;
     },
     async close(): Promise<void> {

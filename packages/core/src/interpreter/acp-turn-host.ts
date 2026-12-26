@@ -45,6 +45,9 @@ export class AcpTurnHost<TContext, I, O> {
    */
   reloading = false;
 
+  /** The step's own session. Any other that asks is a subagent's. */
+  sessionId: string | undefined;
+
   constructor(private readonly opts: AcpTurnHostOptions<TContext, I, O>) {}
 
   /** A bridge for one turn's events. */
@@ -105,6 +108,7 @@ export class AcpTurnHost<TContext, I, O> {
       },
       tools,
       events,
+      ownSession: () => this.sessionId,
       failTurn: (error: unknown) => this.fail(error),
     };
   }

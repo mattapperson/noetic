@@ -2,17 +2,19 @@
 
 import type { Context, StorageAdapter } from '@noetic-tools/types';
 import { NoeticErrorImpl } from '@noetic-tools/types';
+import { forgetSent } from '../runtime/held-calls';
 import { clearPendingEntries } from './deps/interpreter';
 import { ContextImpl, captureCheckpoint } from './deps/runtime';
 
 //#region Types
 
 export interface DurableRunsHost {
-  readonly harness: Parameters<typeof captureCheckpoint>[0] & {
-    readonly config: {
-      readonly storage?: StorageAdapter;
+  readonly harness: Parameters<typeof captureCheckpoint>[0] &
+    Parameters<typeof forgetSent>[0] & {
+      readonly config: {
+        readonly storage?: StorageAdapter;
+      };
     };
-  };
   /** Whether `execute()` turns run under a lease. */
   leasesTurns(): boolean;
 }
@@ -93,8 +95,11 @@ export class DurableRuns {
       return;
     }
     ctx.endRun();
+    // What an earlier release sent was part of this run or of one before it.
+    ctx.keysByPlace = true;
     if (await this.save(ctx)) {
       await ctx.ledger?.dropPaths();
+      await forgetSent(this.#host.harness, ctx);
     }
     if (config.storage) {
       await clearPendingEntries(config.storage, ctx.id);

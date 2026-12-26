@@ -7,6 +7,7 @@
 import type { AgentHarnessContract, Context, Tool } from '@noetic-tools/types';
 import { frameworkCast, validateSchema } from '@noetic-tools/types';
 import { ContextImpl } from '../context-impl';
+import { checkNotAborted } from '../held-calls';
 import {
   artifactsOf,
   cassetteCollectorOf,
@@ -616,6 +617,12 @@ export async function recordOrReplayResumedResultHold(params: {
   });
 }
 
+/**
+ * @internal
+ * The one place where the body of a tool is run, whoever calls it: a model's round, an `invokeTool`
+ * step, an agent over the bridge. The check that the turn was not aborted, or lost, comes right
+ * before the body, behind whatever was written about the start. A replayed body needs none.
+ */
 export async function runToolWithCassette<T = unknown>(params: {
   ctx: Context;
   harness: AgentHarnessContract;
@@ -637,6 +644,8 @@ export async function runToolWithCassette<T = unknown>(params: {
       resolution: unknown;
     };
   }>;
+  /** Takes back what says that the call has started: the turn was aborted, and the body is not run. */
+  onRefused?: () => Promise<void>;
   /** Optional hook to re-raise a recorded `reason: 'result'` hold on replay without re-running `tool.execute`. */
   reRaiseResultHold?: (
     request: unknown,
@@ -654,10 +663,16 @@ export async function runToolWithCassette<T = unknown>(params: {
     parsedArgs,
     cassettePath,
     stepId,
-    runLive,
     reRaiseResultHold,
     awaitResultHoldReplay,
   } = params;
+  const runLive: typeof params.runLive = async (viewCtx, facadeHarness) => {
+    await checkNotAborted(harness, ctx).catch(async (error: unknown) => {
+      await params.onRefused?.().catch(() => undefined);
+      throw error;
+    });
+    return params.runLive(viewCtx, facadeHarness);
+  };
   const turn = cassetteTurnOf(ctx);
   if (!turn || cassetteCollectorOf(ctx)) {
     const live = await runLive(ctx, harness);

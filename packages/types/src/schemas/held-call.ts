@@ -61,8 +61,10 @@ const ParallelPathSchema = z.object({
 /** @public The data of a `{name}:tool_call_held` event. */
 export const HeldCallSchema = z.object({
   callId: z.string(),
+  /** Tells this question from any other one under the same `callId`. */
+  questionId: z.string().optional(),
   name: z.string(),
-  args: z.unknown(),
+  args: z.unknown().default(undefined),
   argsHash: z.string(),
   reason: HeldReasonSchema,
   dueAt: z.number().optional(),
@@ -79,7 +81,10 @@ export const HeldCallSchema = z.object({
   path: ParallelPathSchema.optional(),
   /** The nested agent that asked, when not the step's own. */
   scope: AgentScopeSchema.optional(),
-  /** A coding agent's call: `callId` is the agent's id, and this the id a decision names. */
+  /**
+   * Of a coding agent's call, and of one made in a step that a tool runs: `callId` is the id the
+   * call's other events carry, and this the id a decision names.
+   */
   heldAs: z.string().optional(),
 });
 

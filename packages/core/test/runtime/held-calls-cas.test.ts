@@ -125,3 +125,57 @@ describe('HeldCalls.open cross-process CAS safety', () => {
     expect(error.message).toContain('kept changing');
   });
 });
+
+describe('HeldCalls.close cross-process CAS safety', () => {
+  for (const action of [
+    'allow',
+    'deny',
+  ] as const) {
+    it(`announces a call that another process answers with ${action} as it closes as answered`, async () => {
+      const shared = createInMemoryStorage({
+        swap: true,
+      });
+      const { swap } = shared;
+      assert(swap);
+      const args = {
+        amount: 5,
+      };
+      const record = {
+        callId: 'call_1',
+        name: 'refund',
+        args,
+        argsHash: heldArgsHash('refund', args),
+        reason: 'approval' as const,
+      };
+      const deciding = new HeldCalls(shared, () => 1_000);
+      let isClosing = false;
+      const closing = new HeldCalls(
+        {
+          ...shared,
+          swap: async (key, prev, next) => {
+            if (isClosing) {
+              isClosing = false;
+              await deciding.resolve('exec-1', {
+                callId: 'call_1',
+                resolution: {
+                  action,
+                },
+              });
+            }
+            return swap(key, prev, next);
+          },
+        },
+        () => 1_000,
+      );
+      await closing.open('exec-1', record);
+      const announced: string[] = [];
+      closing.watch('exec-1', record, ({ by }) => announced.push(by));
+      isClosing = true;
+      await closing.close('exec-1', 'call_1');
+      expect(isClosing).toBe(false);
+      expect(announced).toEqual([
+        'answer',
+      ]);
+    });
+  }
+});

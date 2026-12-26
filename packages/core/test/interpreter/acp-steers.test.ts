@@ -18,7 +18,7 @@ import type {
   ContextLayer,
   Tool,
 } from '@noetic-tools/types';
-import { AcpConnectError, SteerAction } from '@noetic-tools/types';
+import { AcpConnectError, isNoeticConfigError, SteerAction } from '@noetic-tools/types';
 import { z } from 'zod';
 import { acpAgentTool } from '../../src/builders/acp-agent-tool';
 import { callModel, runCode, step } from '../../src/builders/step-builders';
@@ -948,8 +948,28 @@ describe('a durable turn', () => {
       // Whoever asks while the dropped message is looked at is answered too.
       expect(outcomes).toHaveLength(2);
       expect(agent.prompts).toHaveLength(1);
-      const session = JSON.stringify(await storage.get('session:t'));
-      expect(session.includes('"m1"')).toBe(holder === 'dies in');
+      const { done, ...session } = z
+        .looseObject({
+          done: z
+            .array(
+              z.object({
+                steers: z.array(z.string()).optional(),
+              }),
+            )
+            .optional(),
+        })
+        .parse(await storage.get('session:t'));
+      // Still waiting only when its turn is. A finished turn names it among those it took.
+      expect(JSON.stringify(session).includes('"m1"')).toBe(holder === 'dies in');
+      expect(done?.map(({ steers }) => steers)).toEqual(
+        holder === 'dies in'
+          ? undefined
+          : [
+              [
+                'm1',
+              ],
+            ],
+      );
     });
   }
 
@@ -1134,11 +1154,14 @@ describe('a durable turn', () => {
       gate.resolve();
       await aborted;
       await Bun.sleep(50);
-      expect(
-        events.filter(
-          ({ name, data }) => name === 'turn_started' && JSON.stringify(data).includes('m1'),
-        ),
-      ).toEqual([]);
+      // Whoever sent it is told so, and once.
+      const told = events.findIndex(
+        ({ name, data }) => name === 'turn_started' && JSON.stringify(data).includes('m1'),
+      );
+      expect(events.slice(told).map(({ name }) => name)).toEqual([
+        'turn_started',
+        'turn_aborted',
+      ]);
 
       isGated = false;
       const before = agent.prompts.length;
@@ -1317,4 +1340,165 @@ describe('a durable turn', () => {
     expect(after).toBe(2);
     await second.close();
   });
+});
+
+describe('the order of messages sent while an ACP step runs', () => {
+  /** Sent in one tick; Items take longer to check than a string. */
+  function sendMixed(harness: AgentHarness): Promise<unknown> {
+    return Promise.all(
+      [
+        'm1',
+        'm2',
+        'm3',
+        'm4',
+        'm5',
+      ].map((id, index) =>
+        harness.execute(
+          index % 2 === 0
+            ? [
+                makeMessage('user', `text ${id}`, id),
+              ]
+            : `text ${id}`,
+          {
+            threadId: 't',
+            messageId: id,
+            deliveryMode: index < 2 ? 'next-item' : 'between-rounds',
+          },
+        ),
+      ),
+    );
+  }
+
+  const ORDER = [
+    'text m1',
+    'text m2',
+    'text m3',
+    'text m4',
+    'text m5',
+  ];
+
+  /** The messages `text` holds, in order. */
+  function sentIn(text: string): string[] {
+    return [
+      ...text.matchAll(/text m\d/g),
+    ].map(([found]) => found);
+  }
+
+  for (const isDurable of [
+    false,
+    true,
+  ]) {
+    const kind = isDurable ? 'a durable thread' : 'a thread in memory';
+    const storageOf = (): StorageAdapter | undefined =>
+      isDurable
+        ? createInMemoryStorage({
+            swap: true,
+          })
+        : undefined;
+
+    it(`is the order the agent takes them in, on ${kind}`, async () => {
+      const agent = fakeAgent();
+      const harness = harnessOf(agent, {
+        storage: storageOf(),
+      });
+      await start(harness, agent);
+      await sendMixed(harness);
+      await until(() => agent.steers.length === ORDER.length);
+      agent.finish();
+      const { items } = await harness.getAgentResponse({
+        threadId: 't',
+      });
+      expect(agent.steers.map(({ content }) => textOf(content))).toEqual(ORDER);
+      expect(sentIn(JSON.stringify(items))).toEqual(ORDER);
+      expect(agent.prompts).toHaveLength(1);
+      await harness.close();
+    });
+
+    it(`is the order they run in when the agent takes none, on ${kind}`, async () => {
+      const agent = fakeAgent({
+        steerable: false,
+      });
+      const harness = harnessOf(agent, {
+        storage: storageOf(),
+      });
+      await start(harness, agent);
+      await sendMixed(harness);
+      const sent = () => sentIn(agent.prompts.slice(1).join(' '));
+      for (let turn = 1; sent().length < ORDER.length; turn += 1) {
+        agent.finish();
+        await agent.running(turn + 1);
+      }
+      agent.finish();
+      expect(sent()).toEqual(ORDER);
+      expect(agent.steers).toEqual([]);
+      await harness.close();
+    });
+  }
+});
+
+describe('an empty message sent while an ACP step runs', () => {
+  for (const deliveryMode of [
+    'between-rounds',
+    'next-item',
+  ] as const) {
+    for (const [kind, input] of [
+      [
+        'blank text',
+        ' \n',
+      ],
+      [
+        'no Items',
+        [],
+      ],
+      [
+        'a blank user item',
+        [
+          makeMessage('user', ' '),
+        ],
+      ],
+    ] as const) {
+      it(`is refused and never offered to the agent: ${kind} as ${deliveryMode}`, async () => {
+        const storage = createInMemoryStorage({
+          swap: true,
+        });
+        const agent = fakeAgent();
+        const harness = harnessOf(agent, {
+          storage,
+        });
+        await start(harness, agent);
+        const refused = harness.execute(
+          typeof input === 'string'
+            ? input
+            : [
+                ...input,
+              ],
+          {
+            threadId: 't',
+            messageId: 'empty',
+            deliveryMode,
+          },
+        );
+        const taken = send(harness, 'one', 'm1');
+        const error = await refused.then(
+          () => undefined,
+          (cause: unknown) => cause,
+        );
+        assert(isNoeticConfigError(error));
+        expect(error.code).toBe('EMPTY_MESSAGE');
+        await taken;
+        await until(() => agent.steers.length > 0);
+        expect(JSON.stringify(await storage.get('session:t'))).not.toContain('"empty"');
+        agent.finish();
+        await harness.getAgentResponse({
+          threadId: 't',
+        });
+        await Bun.sleep(20);
+        expect(agent.steers.map(({ steerId }) => steerId)).toEqual([
+          'm1',
+        ]);
+        expect(agent.prompts).toHaveLength(1);
+        await harness.close();
+      });
+    }
+  }
 });
