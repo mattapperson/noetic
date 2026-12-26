@@ -1,3 +1,19 @@
+## @noetic-tools/acp-v2.0.0-next.22 (2026-12-26)
+
+* feat(core)!: keep messages in order and make each action once (#220) ([9b3c901](https://github.com/mattapperson/noetic/commit/9b3c901)), closes [#220](https://github.com/mattapperson/noetic/issues/220)
+
+### BREAKING CHANGE
+
+* `interrupt` stops only the turn that was there when it was sent. An action that may
+have taken place before a crash asks a person (`outcome` question, or `turn_stuck`) instead of being
+sent again. Hold ids and step names in storage changed: let open turns finish before you upgrade,
+update all hosts together, and send `questionId` with each decision. `execute('')` rejects. chat-sdk's
+`ApprovalRequest.requestId` names the question. `runTurn` on Cloudflare needs a harness with durable
+storage.
+
+Signed-off-by: Matt Apperson <mattapperson@Matts-iMac.local>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
 ## @noetic-tools/acp-v2.0.0-next.21 (2026-12-23)
 
 * feat(core): add paths to an open graph while it runs (#219) ([fe414c4](https://github.com/mattapperson/noetic/commit/fe414c4)), closes [#219](https://github.com/mattapperson/noetic/issues/219)
