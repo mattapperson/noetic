@@ -26,11 +26,13 @@ await serveAcp(harness).closed;
 }
 ```
 
-The returned handle is `{ closed, close() }`: `closed` resolves when the client disconnects, and `close()` cancels every live session first. One harness definition serves chat platforms through [chat-sdk](/docs/framework/chat-sdk), generative UI through [OpenUI](/docs/framework/generative-ui), and ACP editors through this page — without changing the agent itself.
+The returned handle is `{ closed, close() }`: `closed` resolves when the client disconnects, and `close()` cancels every live session first: the turn that runs and the prompts queued behind it are stopped, and it settles once nothing runs. A tool that ignores its abort signal holds it up for a second at most: the prompt is answered `cancelled`, a warning is logged, and the tool's result is dropped when it comes. One harness definition serves chat platforms through [chat-sdk](/docs/framework/chat-sdk), generative UI through [OpenUI](/docs/framework/generative-ui), and ACP editors through this page — without changing the agent itself.
 
 ## Sessions
 
 Each `session/new` from the client becomes a harness thread: the minted session id is used verbatim as the `threadId`, so per-session conversation state is ordinary harness session state. A single harness is shared across sessions by default.
+
+A prompt whose turn [parks](/docs/framework/durability#parked-turns) is answered when the woken turn ends, or `cancelled` when the client cancels it. A prompt that is dropped before a turn takes it, by a context layer for example, is answered `cancelled` too.
 
 A prompt becomes one user message: its images and audio as `input_image` and `input_audio` parts, its text and embedded resources as text parts.
 

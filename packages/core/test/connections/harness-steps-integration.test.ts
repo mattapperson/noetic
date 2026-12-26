@@ -6,7 +6,14 @@
 
 import { describe, expect, test } from 'bun:test';
 import assert from 'node:assert';
-import type { ConnectionHandle, ContextData, Step, StepWaitOutput } from '@noetic-tools/types';
+import type {
+  ConnectionHandle,
+  Context,
+  ContextData,
+  Step,
+  StepWaitOutput,
+  StorageAdapter,
+} from '@noetic-tools/types';
 import {
   frameworkCast,
   isNoeticConfigError,
@@ -16,11 +23,16 @@ import {
 import { inParallel } from '../../src/builders/control-flow-builders';
 import { parseAndRunWorkflow } from '../../src/builders/dynamic-workflow';
 import { loop } from '../../src/builders/loop-builder';
+import { spawn } from '../../src/builders/spawn-builder';
 import { runCode, step } from '../../src/builders/step-builders';
 import { connection } from '../../src/connections/handle';
-import { createInMemoryConnection } from '../../src/connections/in-memory-connection';
+import {
+  createInMemoryConnection,
+  inMemoryRefusal,
+} from '../../src/connections/in-memory-connection';
 import { AgentHarness } from '../../src/harness/agent-harness';
 import { acpSessionsOf } from '../../src/runtime/acp-session-store';
+import { hashStepInput } from '../../src/runtime/durable/step-ledger';
 import { createInMemoryStorage } from '../../src/runtime/in-memory-storage';
 import { until } from '../../src/until/predicates';
 import { harnessInternal } from '../../src/util/harness-internals';
@@ -597,6 +609,647 @@ describe('harness ↔ connection steps', () => {
         second.close(),
       ]);
     }
+  });
+
+  test.each([
+    {
+      later: [
+        'two',
+      ],
+      isRefused: true,
+    },
+    {
+      later: [
+        'two',
+        'one',
+      ],
+      isRefused: false,
+    },
+  ])('a call that was cut off is not made anew with another input: $later', async ({
+    later,
+    isRefused,
+  }) => {
+    const backing = createInMemoryStorage({
+      swap: true,
+    });
+    let isCut = false;
+    const storage = {
+      ...backing,
+      async swap<T>(key: string, prev: T | null, next: T) {
+        const isResult =
+          next && typeof next === 'object' && Reflect.get(next, 'stepId') === 'send-one';
+        if (!isCut && isResult && key.includes(':ledger:')) {
+          isCut = true;
+          throw new Error('lost result');
+        }
+        return backing.swap!(key, prev, next);
+      },
+    };
+    const sent: unknown[] = [];
+    const mail = createInMemoryConnection({
+      instance: 'same',
+      operations: {
+        'mail.send': {
+          effects: true,
+          once: true,
+          run: (args) => {
+            sent.push(args);
+            return 'sent';
+          },
+        },
+      },
+    });
+    let inputs = [
+      'one',
+    ];
+    const host = () =>
+      new AgentHarness({
+        name: 'mailer',
+        params: {},
+        connections: {
+          mail: {
+            provider: mail,
+          },
+        },
+        agentGraph: runCode<ContextData, string, string>({
+          id: 'flow',
+          execute: async (_input, ctx) => {
+            const all = await Promise.all(
+              inputs.map((to) =>
+                ctx.harness.run(
+                  runCode<ContextData, string, unknown>({
+                    id: 'to',
+                    execute: (input, at) =>
+                      at.harness.run(
+                        step.call({
+                          id: `send-${input}`,
+                          connection: 'mail',
+                          op: 'mail.send',
+                          args: {
+                            to: input,
+                          },
+                        }),
+                        input,
+                        at,
+                      ),
+                  }),
+                  to,
+                  ctx,
+                ),
+              ),
+            );
+            return all.join();
+          },
+        }),
+        environment: {
+          storage: {
+            adapter: storage,
+            lease: {
+              cut: {
+                delayMs: 0,
+              },
+            },
+            park: {
+              autoWake: false,
+            },
+          },
+        },
+      });
+    const delivery = {
+      threadId: 't',
+      messageId: 'm',
+    };
+    const first = host();
+    const second = host();
+    try {
+      await first.execute('go', delivery);
+      expect((await first.getAgentResponse(delivery)).cut?.reason).toBe('ledger_write_failed');
+      expect(isCut).toBe(true);
+      inputs = [
+        ...later,
+      ];
+      await second.wake();
+      if (isRefused) {
+        await expect(second.getAgentResponse(delivery)).rejects.toMatchObject({
+          noeticError: {
+            kind: 'turn_stuck',
+          },
+        });
+        expect(sent).toHaveLength(1);
+        return;
+      }
+      expect((await second.getAgentResponse(delivery)).text).toBe('sent,sent');
+      expect(sent).toContainEqual({
+        to: 'two',
+      });
+    } finally {
+      await Promise.all([
+        first.close(),
+        second.close(),
+      ]);
+    }
+  });
+
+  type IsCut = (key: string, next: unknown) => boolean;
+  /** As the result of the step at `place` is recorded. */
+  const atResultOf =
+    (place: string): IsCut =>
+    (key, next) =>
+      key.includes(':ledger:') && String(Reflect.get(Object(next), 'path')).includes(place);
+  /** Before the first call is sent. */
+  const beforeCall: IsCut = (key, next) =>
+    key.includes(':pending:') && Reflect.get(Object(next), 'op') !== undefined;
+
+  /**
+   * What `code` sent in the runs of a turn, each at a host of its own and all but the last cut off
+   * where `cuts` say. The hosts run the flow as `versions`, if any.
+   */
+  async function sentInRuns(
+    cuts: ReadonlyArray<IsCut>,
+    code: (ctx: Context<ContextData>, run: number) => Promise<unknown>,
+    versions: ReadonlyArray<string> = [],
+  ): Promise<{
+    sent: unknown[];
+    end: string;
+  }> {
+    const backing = createInMemoryStorage({
+      swap: true,
+    });
+    const left = [
+      ...cuts,
+    ];
+    let runs = 0;
+    const isToBeCut = (): boolean => cuts.length - left.length < runs;
+    const storage: StorageAdapter = {
+      ...backing,
+      async set(key, value) {
+        // What its calls came to is lost as well.
+        if (isToBeCut() && key.includes('/done:')) {
+          throw new Error('lost result');
+        }
+        return backing.set(key, value);
+      },
+      async swap<T>(key: string, prev: T | null, next: T) {
+        if (isToBeCut() && left[0]?.(key, next)) {
+          left.shift();
+          throw new Error('lost result');
+        }
+        return backing.swap!(key, prev, next);
+      },
+    };
+    const sent: unknown[] = [];
+    const mail = createInMemoryConnection({
+      instance: 'same',
+      operations: {
+        'mail.send': {
+          effects: true,
+          once: true,
+          run: (args) => {
+            const to = Reflect.get(Object(args), 'to');
+            if (to === 'nobody') {
+              throw inMemoryRefusal('not_found', 'there is nobody');
+            }
+            sent.push(to);
+            return 'sent';
+          },
+        },
+      },
+    });
+    const host = (nth: number) =>
+      new AgentHarness({
+        name: 'mailer',
+        params: {},
+        ...(versions[nth] && {
+          version: versions[nth],
+        }),
+        connections: {
+          mail: {
+            provider: mail,
+          },
+        },
+        agentGraph: runCode<ContextData, string, string>({
+          id: 'flow',
+          execute: async (_input, ctx) => {
+            runs += 1;
+            return String(await code(ctx, runs));
+          },
+        }),
+        environment: {
+          storage: {
+            adapter: storage,
+            lease: {
+              cut: {
+                delayMs: 0,
+              },
+            },
+            park: {
+              autoWake: false,
+            },
+          },
+        },
+      });
+    const delivery = {
+      threadId: 't',
+      messageId: 'm',
+    };
+    const hosts: AgentHarness[] = [];
+    try {
+      for (const [nth] of cuts.entries()) {
+        const cut = host(nth);
+        hosts.push(cut);
+        await (nth === 0 ? cut.execute('go', delivery) : cut.wake());
+        expect((await cut.getAgentResponse(delivery)).cut?.reason).toBe('ledger_write_failed');
+      }
+      const last = host(cuts.length);
+      hosts.push(last);
+      await last.wake();
+      const end = await last.getAgentResponse(delivery).then(
+        ({ text }) => text,
+        (error: unknown) => (isNoeticError(error) ? error.noeticError.kind : String(error)),
+      );
+      return {
+        sent,
+        end,
+      };
+    } finally {
+      await Promise.all(hosts.map((each) => each.close()));
+    }
+  }
+  const sends = (to: string, ctx: Context<ContextData>): Promise<unknown> =>
+    ctx.harness.run(
+      step.call({
+        id: 'send',
+        connection: 'mail',
+        op: 'mail.send',
+        args: {
+          to,
+        },
+      }),
+      to,
+      ctx,
+    );
+  /** Sends to nobody, which is refused, and gives why. */
+  const refused = (ctx: Context<ContextData>): Promise<unknown> =>
+    sends('nobody', ctx).catch((error: unknown) =>
+      isNoeticError(error) ? error.noeticError.kind : error,
+    );
+  const sendsWithin = (to: string) =>
+    runCode<ContextData, string, unknown>({
+      id: 'outer',
+      execute: (_input, ctx) => sends(to, ctx),
+    });
+  const place = (id: string, input: string): string => `/${id}:${hashStepInput(input)}#`;
+
+  test.each([
+    {
+      where: 'code',
+      wrap: sendsWithin,
+    },
+    {
+      where: 'a child',
+      wrap: (to: string) =>
+        spawn<ContextData, string, unknown>({
+          id: 'child',
+          child: sendsWithin(to),
+        }),
+    },
+  ])('a call that was cut off is not made anew with another input within $where of the same', async ({
+    wrap,
+  }) => {
+    expect(
+      await sentInRuns(
+        [
+          atResultOf(place('send', 'one')),
+        ],
+        (ctx, run) => ctx.harness.run(wrap(run === 1 ? 'one' : 'two'), 'same', ctx),
+      ),
+    ).toEqual({
+      sent: [
+        'one',
+      ],
+      end: 'turn_stuck',
+    });
+  });
+
+  const BESIDE = {
+    'one after the other': async (ctx: Context<ContextData>) => [
+      await refused(ctx),
+      await sends('one', ctx),
+    ],
+    'side by side, one later': (ctx: Context<ContextData>) =>
+      Promise.all([
+        refused(ctx),
+        ctx.harness
+          .run(
+            runCode<ContextData, string, string>({
+              id: 'warm',
+              execute: async () => 'warm',
+            }),
+            'w',
+            ctx,
+          )
+          .then(() => sends('one', ctx)),
+      ]),
+  };
+  test.each([
+    'one after the other',
+    'side by side, one later',
+  ] as const)('a call that was refused is made again beside one that was cut off, %s', async (how) => {
+    // The one that was cut off is sent again with its key, which acts once.
+    expect(
+      await sentInRuns(
+        [
+          atResultOf(place('send', 'one')),
+        ],
+        BESIDE[how],
+      ),
+    ).toEqual({
+      sent: [
+        'one',
+        'one',
+      ],
+      end: 'connection_failed,sent',
+    });
+  });
+
+  test('a step that failed before its call runs again beside one that was cut off', async () => {
+    const { sent, end } = await sentInRuns(
+      [
+        atResultOf(place('send', 'two')),
+      ],
+      async (ctx, run) => {
+        const ends: unknown[] = [];
+        for (const order of [
+          'one',
+          'two',
+        ]) {
+          const send = runCode<ContextData, string, unknown>({
+            id: 'order',
+            execute: (_input, at) => {
+              assert(order === 'two' || run === 2, 'nothing is known of the order');
+              return sends(order, at);
+            },
+          });
+          ends.push(
+            await ctx.harness.run(send, order, ctx).catch((error: unknown) => {
+              if (isNoeticError(error) && error.noeticError.kind === 'step_failed') {
+                return 'failed';
+              }
+              throw error;
+            }),
+          );
+        }
+        return ends;
+      },
+    );
+    expect(sent).toEqual([
+      'two',
+      'one',
+      'two',
+    ]);
+    expect(end).toBe('sent,sent');
+  });
+
+  test('a call is not made when a later run was cut off in one with another input', async () => {
+    expect(
+      await sentInRuns(
+        [
+          beforeCall,
+          atResultOf(place('send', 'two')),
+        ],
+        (ctx, run) => sends(run === 2 ? 'two' : 'one', ctx),
+      ),
+    ).toEqual({
+      sent: [
+        'two',
+      ],
+      end: 'turn_stuck',
+    });
+  });
+
+  test('a call that was refused does not stop a newer version that has the one made after it', async () => {
+    expect(
+      await sentInRuns(
+        [
+          atResultOf(place('end', 'x')),
+        ],
+        async (ctx) => [
+          await refused(ctx),
+          await sends('one', ctx),
+          await ctx.harness.run(
+            runCode<ContextData, string, string>({
+              id: 'end',
+              execute: async () => 'end',
+            }),
+            'x',
+            ctx,
+          ),
+        ],
+        [
+          'v1',
+          'v2',
+        ],
+      ),
+    ).toEqual({
+      sent: [
+        'one',
+      ],
+      end: 'connection_failed,sent,end',
+    });
+  });
+
+  test('a held path goes on once a person allows it, when its call has another input by then', async () => {
+    const sent: unknown[] = [];
+    let runs = 0;
+    const storage = createInMemoryStorage({
+      swap: true,
+    });
+    const flow = inParallel<ContextData, string, string>({
+      id: 'tasks',
+      mode: 'settle',
+      onFailure: 'hold',
+      paths: [
+        runCode<ContextData, string, string>({
+          id: 'work',
+          execute: async (_input, ctx) => {
+            runs += 1;
+            return String(await sends(runs === 1 ? 'one' : 'two', ctx));
+          },
+        }),
+      ],
+      merge: (results) => results.map(({ status }) => status).join(),
+    });
+    const host = () =>
+      new AgentHarness({
+        name: 'mailer',
+        params: {},
+        connections: {
+          mail: {
+            provider: createInMemoryConnection({
+              instance: 'same',
+              operations: {
+                'mail.send': {
+                  effects: true,
+                  once: true,
+                  run: (args) => {
+                    sent.push(Reflect.get(Object(args), 'to'));
+                    assert(sent.length > 1, 'socket hang up');
+                    return 'sent';
+                  },
+                },
+              },
+            }),
+          },
+        },
+        agentGraph: frameworkCast<Step<ContextData, string, string>>(flow),
+        environment: {
+          storage: {
+            adapter: storage,
+            lease: {
+              cut: {
+                delayMs: 0,
+              },
+            },
+            park: {
+              graceMs: 0,
+              autoWake: false,
+            },
+          },
+        },
+      });
+    const thread = {
+      threadId: 't',
+    };
+    const first = host();
+    const second = host();
+    try {
+      await first.execute('go', thread);
+      expect((await first.getAgentResponse(thread)).cut).toBeDefined();
+      await second.wake();
+      await second.getAgentResponse(thread);
+      expect((await second.getStoredThread('t'))?.paths).toMatchObject([
+        {
+          status: 'held',
+          error: {
+            kind: 'connection_outcome_unknown',
+          },
+        },
+      ]);
+      expect(sent).toEqual([
+        'one',
+      ]);
+      await second.execute(
+        {
+          type: 'noetic:decision',
+          callId: 'work',
+          action: 'allow',
+        },
+        thread,
+      );
+      expect((await second.getAgentResponse(thread)).text).toBe('fulfilled');
+      expect(sent).toEqual([
+        'one',
+        'two',
+      ]);
+    } finally {
+      await Promise.all([
+        first.close(),
+        second.close(),
+      ]);
+    }
+  });
+
+  test('a call is made beside one that was cut off, in steps that keep no record', async () => {
+    const wrapped = (to: string, ctx: Context<ContextData>): Promise<unknown> =>
+      ctx.harness.run(
+        spawn<ContextData, string, unknown>({
+          id: 'wrap',
+          execution: {
+            durable: false,
+          },
+          child: frameworkCast<Step<ContextData, string, unknown>>(
+            step.call({
+              id: 'send',
+              connection: 'mail',
+              op: 'mail.send',
+              args: {
+                to,
+              },
+            }),
+          ),
+        }),
+        to,
+        ctx,
+      );
+    const { sent, end } = await sentInRuns(
+      [
+        atResultOf(place('wrap', 'one')),
+      ],
+      async (ctx, run) =>
+        run === 1
+          ? wrapped('one', ctx)
+          : Promise.all([
+              wrapped('one', ctx),
+              wrapped('two', ctx),
+            ]),
+    );
+    expect(sent).toHaveLength(3);
+    expect(end).toBe('sent,sent');
+  });
+
+  test('a call that failed is not made anew with another input, when its run is retried in place', async () => {
+    const sent: unknown[] = [];
+    const harness = new AgentHarness({
+      name: 'mailer',
+      params: {},
+      connections: {
+        mail: {
+          provider: createInMemoryConnection({
+            instance: 'same',
+            operations: {
+              'mail.send': {
+                effects: true,
+                once: true,
+                run: (args) => {
+                  sent.push(Reflect.get(Object(args), 'to'));
+                  throw new Error('socket hang up');
+                },
+              },
+            },
+          }),
+        },
+      },
+      environment: {
+        storage: {
+          adapter: createInMemoryStorage({
+            swap: true,
+          }),
+        },
+      },
+    });
+    let to = 'one';
+    const flow = runCode<ContextData, string, unknown>({
+      id: 'flow',
+      execute: (_input, ctx) => sends(to, ctx),
+    });
+    const ctx = harness.createContext();
+    for (const next of [
+      'one',
+      'one',
+      'two',
+    ]) {
+      to = next;
+      await expect(harness.run(flow, '', ctx)).rejects.toMatchObject({
+        noeticError: {
+          kind: 'connection_outcome_unknown',
+        },
+      });
+    }
+    expect(sent).toEqual([
+      'one',
+      'one',
+    ]);
+    await harness.close();
   });
 
   test('step.call runs gate 5: the approver is asked for approve-policy ops, and steering layers refuse', async () => {

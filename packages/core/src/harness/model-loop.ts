@@ -16,12 +16,13 @@ import type {
 import { frameworkCast, SteerPoint } from '@noetic-tools/types';
 import type * as OpenRouterAgent from '@openrouter/agent';
 import type { OpenRouter } from '@openrouter/agent';
-import { extractOutputItems, itemsToInput } from '../adapters/openrouter';
+import { extractOutputItems, historyToInput, itemsToInput } from '../adapters/openrouter';
 import { drainsOf } from '../runtime/drain';
 import type { SteerInbox } from '../runtime/steer-inbox';
-import { holdSteers, openSteerInbox } from '../runtime/steer-inbox';
+import { dropReplayedSteers, holdSteers, openSteerInbox } from '../runtime/steer-inbox';
 import type { CallSpanCollector } from './call-span-collector';
-import type { CallSpend } from './call-spend';
+import type { Bill, CallSpend } from './call-spend';
+import { itemsOfResumedRound, itemsToKeep } from './finished-items';
 import type { ModelItemEvents } from './model-item-events';
 import type { Recovery } from './model-recovery';
 import { recoverFromEmptyOutput, recoverFromProviderError } from './model-recovery';
@@ -30,7 +31,7 @@ import { buildTextFormat, prepareModelRequest } from './model-request';
 import type { ReplayedRound, RoundLedger } from './model-rounds';
 import { openRoundJournal } from './model-rounds';
 import { dispatchRound } from './model-stream';
-import { hasFunctionCalls, replayOutput, runToolRound } from './model-tool-round';
+import { disarmSkipped, hasFunctionCalls, replayOutput, runToolRound } from './model-tool-round';
 import { RoundCassette } from './round-cassette';
 import type { Spend } from './spend';
 
@@ -120,7 +121,7 @@ function buildConversation(
       });
     }
   }
-  const conversationInput = itemsToInput(remaining, (item, index) => {
+  const conversationInput = historyToInput(remaining, (item, index) => {
     const origin = request._contextOrigins?.get(item);
     if (origin) {
       origins.push({
@@ -151,16 +152,23 @@ export class ModelLoop {
   private readonly cassette: RoundCassette | undefined;
   /** In a named context, the ids of replayed items already shown on the item stream. */
   private readonly restaged: Set<string> | undefined;
-  private round = 0;
+  /** The first round of this call. The step may have had others, on the view before a recall. */
+  private readonly firstRound: number;
+  private round: number;
   /** How many answers in a row the loop has rejected. */
   private rejected = 0;
   /** The next request asks the model to go on from the answer just rejected. */
   private recovering = false;
   private servedTier: string | undefined;
-  private stoppedForRecall = false;
+  /** A layer asked for recall to run again with a steer that has joined the conversation. */
+  private recallDue = false;
+  /** The calls that a steer skipped in a round that is not on record yet. */
+  private skipped: string[] = [];
 
   constructor(private readonly opts: ModelLoopOpts) {
     const { request, roundLedger } = opts;
+    this.firstRound = request._rounds?.taken ?? 0;
+    this.round = this.firstRound;
     this.prepared = prepareModelRequest(request, opts.agentName);
     const { conversationInput, origins } = buildConversation(request, this.prepared.remaining);
     this.conversationInput = conversationInput;
@@ -180,6 +188,7 @@ export class ModelLoop {
       layers: request.layers ?? [],
       harness: opts.harness,
       emit: this.prepared.emitIfAllowed,
+      onTaken: (messageId) => this.journal.noteSteer(messageId),
       inConversation: (itemId) =>
         hasItem(this.allItems, itemId) || hasItem(request.ctx?.itemLog.items ?? [], itemId),
     });
@@ -199,13 +208,18 @@ export class ModelLoop {
     try {
       return await this.runRounds();
     } finally {
+      if (this.opts.request.ctx?.aborted) {
+        this.steers?.returnStaged();
+      }
       hold?.release();
     }
   }
 
   private async runRounds(): Promise<LLMResponse> {
     const { request, roundLedger, itemSchemas, spend } = this.opts;
-    while (!request.signal?.aborted) {
+    // A resume finds the rounds after a recall by their numbers, and must not take them into
+    // the conversation from before it. So recall ends the call whether or not it is replayed.
+    while (!request.signal?.aborted && !this.recallDue) {
       const replayed = roundLedger?.take(this.round, itemSchemas);
       if (!replayed) {
         if (await this.askRound()) {
@@ -221,19 +235,46 @@ export class ModelLoop {
       if (replayed.cut) {
         // Go on from the function calls the stream finished: run them, then ask
         // the model again with their results in the conversation.
-        await this.runTools(replayed.items, null);
-        await this.journal.record(spend.keep());
+        const before = this.allItems.length - replayed.items.length;
+        await this.runTools(replayed.items, null, {
+          isResumed: true,
+        });
+        await this.record(spend.keep());
+        if (request.signal?.aborted) {
+          await this.keepCutRound(this.allItems.length - before);
+        }
       }
       this.round += 1;
     }
     return this.response();
   }
 
+  /** The run was cut off in a round that an earlier one had begun, whose items are the last `count`. */
+  private async keepCutRound(count: number): Promise<void> {
+    const { request, harness, roundLedger } = this.opts;
+    const items = this.allItems.splice(this.allItems.length - count);
+    this.allItems.push(
+      ...(await itemsOfResumedRound(items, {
+        ctx: request.ctx,
+        harness,
+        calls: roundLedger?.calls(this.round),
+      })),
+    );
+  }
+
   private response(): LLMResponse {
+    const { request, roundLedger } = this.opts;
+    if (this.recallDue) {
+      if (request._rounds) {
+        request._rounds.taken = this.round;
+      }
+      // The step goes on, and may still fail. Its context is charged with these rounds now.
+      roundLedger?.chargedAll(this.firstRound, this.round);
+    }
     return {
-      items: this.allItems,
+      items: itemsToKeep(this.allItems),
       ...this.opts.spend.totals(),
-      ...(this.stoppedForRecall
+      ...(this.recallDue
         ? {
             recall: true,
           }
@@ -250,6 +291,13 @@ export class ModelLoop {
   private replayRound(replayed: ReplayedRound): void {
     const { ctx } = this.opts.request;
     this.journal.mark(this.round);
+    for (const messageId of replayed.steers ?? []) {
+      this.journal.noteSteer(messageId);
+    }
+    if (ctx) {
+      dropReplayedSteers(ctx, replayed.steers ?? []);
+    }
+    this.recallDue = replayed.recall === true;
     this.allItems.push(...replayed.items);
     this.conversationInput.push(...frameworkCast<ConversationInput>(replayed.input));
     for (const item of replayed.appended) {
@@ -288,11 +336,14 @@ export class ModelLoop {
     const isRecovery = this.recovering;
     this.recovering = false;
     if (this.steers && (await this.applySteers(this.steers))) {
-      this.stoppedForRecall = true;
-      return false;
+      // The recall comes before this round is asked, so the steer has a record of its own.
+      await this.record(this.opts.spend.keep());
+      this.round += 1;
+      return true;
     }
     const cassette = this.cassette?.boundary({
       round: this.round,
+      toolChoice: this.toolChoice(),
       conversationInput: this.conversationInput,
       isRecovery,
     });
@@ -319,6 +370,11 @@ export class ModelLoop {
     });
   }
 
+  private toolChoice(): PreparedModelRequest['toolChoice']['first'] {
+    const { first, rest } = this.prepared.toolChoice;
+    return this.round === this.firstRound ? first : rest;
+  }
+
   private dispatch(client: OpenRouter, isRecovery: boolean): Promise<DispatchedRound> {
     const { request, agentName, streamIdleTimeoutMs, billing, spans, spend, itemSchemas } =
       this.opts;
@@ -327,6 +383,7 @@ export class ModelLoop {
       client,
       round: this.round,
       prepared: this.prepared,
+      toolChoice: this.toolChoice(),
       modelInput: isRecovery
         ? withEphemeralContinueInput(this.conversationInput)
         : frameworkCast<OpenRouterAgent.Item[]>(this.conversationInput),
@@ -362,7 +419,7 @@ export class ModelLoop {
     this.prepared.emitIfAllowed('model_round_replayed', {
       round: this.round,
     });
-    this.allItems.push(...roundItems);
+    this.takeRound(roundItems);
     const ranTools = await this.runTools(roundItems, null);
     if (this.isFinal(ranTools)) {
       return false;
@@ -375,24 +432,27 @@ export class ModelLoop {
   }
 
   /**
-   * A steer stopped the stream before the response finished. The provider never
-   * reports usage for a cut response, so this round adds none.
+   * A steer stopped the stream before its last item. The provider reports no usage for a
+   * response that it did not finish; one that it did finish is billed whole.
    */
   private async goOnFromSteeredRound({ finishedItems, modelSpan }: DispatchedRound): Promise<true> {
-    modelSpan.end();
     const bill = this.opts.spend.keep();
     const roundItems = this.opts.itemSchemas.parseMany(frameworkCast<Item[]>(finishedItems));
     this.prepared.emitIfAllowed('model_call_steered', {
       round: this.round,
       itemCount: roundItems.length,
     });
-    this.allItems.push(...roundItems);
-    replayOutput(this.conversationInput, roundItems);
+    this.takeRound(roundItems);
     // Let the round's cut records land first: each one prunes what is beneath the
     // round's key, which is where the calls about to run are recorded.
     await this.journal.wait();
-    await this.runTools(roundItems, modelSpan);
-    await this.journal.record(bill);
+    const ranTools = await this.runTools(roundItems, modelSpan, {
+      isReplayedWhole: true,
+    });
+    if (!ranTools) {
+      replayOutput(this.conversationInput, roundItems);
+    }
+    await this.record(bill);
     this.round += 1;
     return true;
   }
@@ -432,7 +492,7 @@ export class ModelLoop {
       usage: bill.usage,
       cost: bill.cost,
     });
-    this.allItems.push(...roundItems);
+    this.takeRound(roundItems);
 
     // No cut record may land after a call of this round is recorded.
     await this.journal.wait();
@@ -446,9 +506,17 @@ export class ModelLoop {
     if (!ranTools) {
       replayOutput(this.conversationInput, roundItems);
     }
-    await this.journal.record(bill);
+    await this.record(bill);
     this.round += 1;
     return true;
+  }
+
+  /**
+   * Take what the model said in a round. Reasoning that it ends in led to nothing. It goes here,
+   * where the rounds are still apart: later it would pass for the next round's.
+   */
+  private takeRound(roundItems: ReadonlyArray<Item>): void {
+    this.allItems.push(...itemsToKeep(roundItems));
   }
 
   private attempt(): Parameters<typeof recoverFromProviderError>[1] {
@@ -479,9 +547,21 @@ export class ModelLoop {
     return !ranTools && !this.steers?.hasStaged();
   }
 
-  private runTools(roundItems: Item[], modelSpan: Span | null): Promise<boolean> {
+  /** Run the tools the round asks for. Resolves whether it asked for any. */
+  private async runTools(
+    roundItems: Item[],
+    modelSpan: Span | null,
+    {
+      isResumed = false,
+      isReplayedWhole = false,
+    }: {
+      isResumed?: boolean;
+      /** The next request has all that the model said in the round, and not just its calls. */
+      isReplayedWhole?: boolean;
+    } = {},
+  ): Promise<boolean> {
     const { harness, baseSchemas, events, request, spans, roundLedger } = this.opts;
-    return runToolRound(
+    const ranTools = await runToolRound(
       {
         harness,
         itemSchemas: baseSchemas,
@@ -498,33 +578,67 @@ export class ModelLoop {
         modelSpan,
         steers: this.steers,
         calls: roundLedger?.calls(this.round),
+        isResumed,
+        isReplayedWhole,
+        onSkipped: (callId) => this.skipped.push(callId),
       },
     );
+    // The round's record says which calls were skipped, so it holds the steer they
+    // were skipped for: the steer's own place in storage may not outlive the host.
+    if (ranTools && this.steers && !request.signal?.aborted) {
+      this.joinSteers(this.steers, this.round + 1);
+    }
+    return ranTools;
+  }
+
+  private async record(bill: Bill): Promise<void> {
+    const isStored = await this.journal.record({
+      ...bill,
+      ...(this.recallDue && {
+        recall: true,
+      }),
+    });
+    const { harness, request, roundLedger } = this.opts;
+    if ((isStored || !roundLedger) && request.ctx) {
+      await disarmSkipped(harness, request.ctx, this.skipped.splice(0));
+    }
   }
 
   /**
    * Offer queued steers before a model call and add the applied ones to the
-   * conversation. They join `allItems` rather than the log so the log keeps
-   * them in the order the model saw them. Returns whether a layer asked for
-   * recall to run again before the call goes on.
+   * conversation. Returns whether a layer asked for recall to run again before
+   * the call goes on.
    */
   private async applySteers(steers: SteerInbox): Promise<boolean> {
     await steers.offer(SteerPoint.BeforeRound);
-    const { messageIds, items, recall } = steers.takeStaged();
+    this.joinSteers(steers, this.round);
+    return this.recallDue;
+  }
+
+  /**
+   * Add the applied steers to the conversation that `round` asks the model with. They
+   * join `allItems` rather than the log so the log keeps them in the order the model
+   * saw them.
+   */
+  private joinSteers(steers: SteerInbox, round: number): void {
+    const { messageIds, items, recall } = steers.takeStaged([
+      ...(this.opts.request.ctx?.itemLog.items ?? []),
+      ...this.allItems,
+    ]);
     if (messageIds.length === 0) {
-      return false;
+      return;
     }
+    this.recallDue ||= recall;
     this.conversationInput.push(...itemsToInput(items));
     for (const item of items) {
       this.allItems.push(item);
       this.opts.events.appended(this.opts.request.ctx, item);
     }
     this.prepared.emitIfAllowed('inbox_injected', {
-      round: this.round,
+      round,
       count: messageIds.length,
       messageIds,
     });
-    return recall;
   }
 }
 

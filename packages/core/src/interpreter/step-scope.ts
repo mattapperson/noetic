@@ -2,9 +2,9 @@ import type { Context, ExecuteStepFn } from '@noetic-tools/types';
 
 /**
  * Runs once a step's result has been recorded, or has not. `failed` tells an attempt
- * that threw from one that succeeded without being stored.
+ * that threw from one that succeeded without being stored. `error` is what it threw.
  */
-export type RecordedCleanup = (stored: boolean, failed: boolean) => Promise<void>;
+export type RecordedCleanup = (stored: boolean, failed: boolean, error?: unknown) => Promise<void>;
 
 /** What a kind handler needs beyond the step and its input. */
 export interface StepKindScope<TContext> {

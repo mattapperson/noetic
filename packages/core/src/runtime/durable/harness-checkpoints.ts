@@ -10,7 +10,7 @@ import type { CheckpointSnapshot, FrontierFrame } from '../../types/checkpoint';
 import { CheckpointSchemaVersion } from '../../types/checkpoint';
 import { jsonCopy } from '../../util/json';
 import type { ChannelStore } from '../channel-store';
-import { ContextImpl, rootIdOf } from '../context-impl';
+import { ContextImpl, keysByPlaceIn, rootIdOf } from '../context-impl';
 import type { EventBroadcaster } from '../event-broadcaster';
 import { customItemGates } from '../item-gates';
 import type { CheckpointStore } from './checkpoint-store';
@@ -65,6 +65,8 @@ export type TurnRestoreOptions = RestoreCheckpointOptions & {
  * @internal
  */
 export interface CheckpointHarnessHandle {
+  /** Whether a turn holds its thread's lease, and so sends nothing before its snapshot is stored. */
+  leasesTurns?(): boolean;
   readonly checkpointStore?: CheckpointStore;
   readonly stepLedgerStore?: StepLedgerStore;
   readonly stepLedgerRetention?: StepLedgerRetention;
@@ -184,6 +186,7 @@ export async function captureCheckpoint(
     // Channel state belongs to the root execution, so a child checkpoint
     // carries the channels its root used.
     channels: h.channelStore.snapshot(rootIdOf(ctx)),
+    keysByPlace: keysByPlaceIn(ctx),
     capturedAt: new Date().toISOString(),
   };
   try {
@@ -267,6 +270,9 @@ export async function restoreFromCheckpoint(
     ? contextFromSnapshot(h, snapshot, context)
     : contextFromBaseline(h, context, _baseline);
   if (ctx instanceof ContextImpl) {
+    ctx.keysByPlace = snapshot
+      ? snapshot.keysByPlace === true
+      : h.leasesTurns?.() === true && !recovered?.entries.size;
     adoptExecution({
       h,
       ctx,

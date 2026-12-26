@@ -277,6 +277,8 @@ Give the LLM both a sync and async delegation tool. The LLM decides at runtime w
 
 Forward `toolCtx.ctx` rather than calling `harness.createContext()`, so the child keeps its depth, thread, layers, and trace parent. `harness.run()` runs a step on the context you pass it and opens no boundary of its own, so the sync tool wraps the sub-agent in `spawn(...)` to give it a child context; `detachedSpawn()` creates one itself.
 
+A sub-agent may wait for an approval, and the turn parks. When it goes on, the sync tool's code runs again and the sub-agent goes on where it was: see [Tools That Run a Sub-Agent](/docs/framework/durability#tools-that-run-a-sub-agent) for where to put the tool's own effects.
+
 ```ts
 import { callModel, channel, spawn, tool, until } from '@noetic-tools/core';
 import type { ContextData } from '@noetic-tools/core';

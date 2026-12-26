@@ -8,6 +8,7 @@ import { frameworkCast } from '@noetic-tools/types';
 import type { EventSink } from '../runtime/broadcaster-utils';
 import { emitFrameworkEvent } from '../runtime/broadcaster-utils';
 import type { ContextImpl } from '../runtime/context-impl';
+import { flowPathOf } from '../runtime/context-impl';
 import {
   markNamespaceState,
   publishNamespaceState,
@@ -16,6 +17,8 @@ import {
 } from '../runtime/durable/namespace-checkpoints';
 import type { StepLedger, StepLedgerEntry } from '../runtime/durable/step-ledger';
 import { REPLAY_KEY_PREFIX } from '../runtime/durable/step-ledger';
+import { tidyUp } from '../runtime/durable/turn-storage';
+import { dropApprovalsOf } from '../runtime/held-calls';
 import { dropReplayedSteers } from '../runtime/steer-inbox';
 import { appendReplayed } from './emit-items';
 import { verifyUnrecordedWriter } from './named-context';
@@ -42,6 +45,9 @@ interface CompletedStep<TContext, I, O> {
   /** Body runs of a JSON workflow loop, for `$runs` on replay. */
   runs: number | undefined;
 }
+
+/** Whether a step of this `kind` is one call of a tool or a connection. */
+export const isActionKind = (kind: string): boolean => kind === 'invokeTool' || kind === 'call';
 
 /** A replayed step: its output, and the work still putting back what else it recorded. */
 export interface ReplayedStep<O> {
@@ -127,7 +133,13 @@ export function replayFromLedger<TContext, I, O>(opts: {
 }): ReplayedStep<O> | undefined {
   const { step, stepCtx, broadcaster, agentName } = opts;
   const { ledger, ledgerKey, inputHash, positionalPath, lane } = opts.record;
-  if (!ledger || ledgerKey === undefined || ledger.isEmpty) {
+  if (!ledger || ledgerKey === undefined) {
+    // It has no record to lose, and what it is made of is come to again all the same.
+    lane?.noteReached(true);
+    return undefined;
+  }
+  if (ledger.isEmpty) {
+    lane?.noteReached(false);
     return undefined;
   }
   const replayed = ledger.take(
@@ -141,13 +153,16 @@ export function replayFromLedger<TContext, I, O>(opts: {
     },
     positionalPath,
   );
+  lane?.noteReached(replayed !== undefined);
   if (!replayed) {
     return undefined;
   }
   const items = parseRecordedItems(stepCtx, replayed.items ?? []);
   if (!items) {
+    ledger.leaveUnread(positionalPath ?? ledgerKey);
     return undefined;
   }
+  lane?.noteReplayed();
   if (replayed.steers) {
     dropReplayedSteers(frameworkCast<Context>(stepCtx), replayed.steers);
   }
@@ -202,11 +217,13 @@ function entryOf<TContext, I, O>(
   const displayItems = lane?.displayItems();
   return {
     path: ledgerKey,
+    ...(lane && flowPathOf(lane)),
     stepId: step.id,
     kind: step.kind,
     output,
     inputHash,
     contextNamespace: lane?.contextNamespace,
+    namespaceOwner: lane?.namespacePath(),
     ...(namespaceState && {
       namespaceState,
     }),
@@ -263,7 +280,11 @@ export async function recordToLedger<TContext, I, O>(
   record: StepRecord,
   completed: CompletedStep<TContext, I, O>,
 ): Promise<boolean> {
-  const { ledger, ledgerKey, lane, positionalPath } = record;
+  const { ledger, lane, positionalPath } = record;
+  const ledgerKey =
+    record.ledgerKey === undefined
+      ? undefined
+      : ledger?.resultPlace(record.ledgerKey, isActionKind(completed.step.kind));
   lane?.sealNamedState();
   const namespaceState = touchesNamespace(lane) ? await recordNamespaceState(lane) : undefined;
   if (!ledger || ledgerKey === undefined || lane?.namespaceStateMissing()) {
@@ -275,13 +296,15 @@ export async function recordToLedger<TContext, I, O>(
       await verifyUnrecordedWriter(lane);
     }
     lane?.acceptNamedItems();
+    await dropApprovalsIn(lane, ledger !== undefined);
     return false;
   }
   const entry = entryOf(ledgerKey, record, {
     ...completed,
     namespaceState,
   });
-  const stored = await ledger.record(entry, positionalPath, guardFor(entry, lane));
+  const carrying = lane?.isPlacedByFlow() ? ledger.withCarriedCalls(entry, positionalPath) : entry;
+  const stored = await ledger.record(carrying, positionalPath, guardFor(entry, lane));
   const seq = ledger.sequenceOf(ledgerKey);
   if (stored) {
     ledger.parking.recorded();
@@ -299,11 +322,35 @@ export async function recordToLedger<TContext, I, O>(
       lane.acceptNamedItems();
     }
   }
-  const covered = stored ? coveredPosition(record) : undefined;
-  if (covered) {
-    await ledger.dropWithin(covered, ledgerKey);
+  if (stored) {
+    await dropCovered(record, ledger);
   }
   return stored;
+}
+
+/** Drop what the step whose `record` is stored leaves: what is beneath it, and what its code asked. */
+async function dropCovered(record: StepRecord, ledger: StepLedger): Promise<void> {
+  const covered = coveredPosition(record);
+  if (covered) {
+    await ledger.dropWithin(covered, record.ledgerKey);
+  }
+  // The step is done, whatever becomes of these.
+  await tidyUp(() => dropApprovalsIn(record.lane));
+}
+
+/** Drop what the code of the step on `lane` asked a person. */
+async function dropApprovalsIn(lane: ContextImpl | null, mayRunAgain = false): Promise<void> {
+  if (!lane) {
+    return;
+  }
+  await dropApprovalsOf(
+    {
+      harness: lane.harness,
+      ctx: lane,
+    },
+    lane.currentPath(),
+    mayRunAgain ? () => true : undefined,
+  );
 }
 
 //#endregion
@@ -317,20 +364,20 @@ export class RecordedCleanups {
   readonly add = (cleanup: RecordedCleanup): void => {
     const prior = this.chain;
     this.chain = prior
-      ? async (stored, failed) => {
-          await prior(stored, failed);
-          await cleanup(stored, failed);
+      ? async (stored, failed, error) => {
+          await prior(stored, failed, error);
+          await cleanup(stored, failed, error);
         }
       : cleanup;
   };
 
-  run(stored: boolean, failed: boolean): Promise<void> | undefined {
-    return this.chain?.(stored, failed);
+  run(stored: boolean, failed: boolean, error?: unknown): Promise<void> | undefined {
+    return this.chain?.(stored, failed, error);
   }
 
   /** Lets go of what a failed attempt held, so the next one starts with nothing. */
-  readonly releaseFailed = async (): Promise<void> => {
-    await this.run(false, true);
+  readonly releaseFailed = async (error: unknown): Promise<void> => {
+    await this.run(false, true, error);
     this.chain = undefined;
   };
 }

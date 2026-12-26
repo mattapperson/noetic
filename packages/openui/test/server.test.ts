@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import type { AgentHarnessContract, Item, StreamEvent } from '@noetic-tools/types';
+import type { AgentHarnessContract, ExecuteOptions, Item, StreamEvent } from '@noetic-tools/types';
 import { frameworkCast } from '@noetic-tools/types';
 import { openUiSurface } from '../src';
 import type { OpenUiRequest } from '../src/server';
@@ -71,6 +71,21 @@ describe('translateStreamEvent', () => {
     expect(translateStreamEvent(framework('turn_completed'), AGENT)).toEqual({
       type: 'done',
     });
+    expect(
+      translateStreamEvent(
+        framework('turn_aborted', {
+          turnId: 't',
+          reason: 'boom',
+        }),
+        AGENT,
+      ),
+    ).toEqual({
+      type: 'error',
+      message: 'boom',
+    });
+    // Neither a parked turn nor a cut one has ended.
+    expect(translateStreamEvent(framework('turn_parked'), AGENT)).toBeNull();
+    expect(translateStreamEvent(framework('turn_cut'), AGENT)).toBeNull();
     // A tool-using turn ends the tool round with its own response.completed
     // *before* the render is emitted; that must NOT terminate the stream.
     expect(translateStreamEvent(sdk('response.completed'), AGENT)).toBeNull();
@@ -189,18 +204,23 @@ function makeFakeHarness(events: StreamEvent[] = []): AgentHarnessContract & Fak
   const executed: Array<{
     input: unknown;
   }> = [];
+  const sent: Array<string | undefined> = [];
   const partial = {
     executed,
     events,
     config: {
       name: AGENT,
     },
-    async execute(input: Item | string) {
+    async execute(input: Item | string, options?: ExecuteOptions) {
       executed.push({
         input,
       });
+      sent.push(options?.messageId);
     },
     async *getFullStream() {
+      yield framework('turn_started', {
+        messageIds: sent,
+      });
       for (const event of events) {
         yield event;
       }
@@ -241,6 +261,43 @@ async function drain(response: Response): Promise<string> {
 }
 
 describe('serveOpenUi', () => {
+  test('a prompt that is dropped ends its stream with an error, another one that is does not', async () => {
+    const sent: Array<string | undefined> = [];
+    const partial = {
+      config: {
+        name: AGENT,
+      },
+      execute: async (_input: string, options?: ExecuteOptions) => {
+        sent.push(options?.messageId);
+      },
+      async *getFullStream(): AsyncIterable<StreamEvent> {
+        yield framework('steer_dropped', {
+          messageId: 'another',
+          reason: 'given_up',
+        });
+        yield framework('steer_dropped', {
+          messageId: sent[0],
+          reason: 'given_up',
+        });
+        await new Promise(() => {});
+      },
+    };
+    const handler = serveOpenUi(frameworkCast<AgentHarnessContract>(partial), {
+      surface: await initSurface(),
+    });
+    const text = await drain(
+      await handler(
+        req('POST', {
+          prompt: 'hi',
+        }),
+      ),
+    );
+    expect(text.match(/"type":"(done|error)"/g)).toEqual([
+      '"type":"error"',
+    ]);
+    expect(text).toContain('dropped');
+  });
+
   test('GET returns a snapshot even before any render', async () => {
     const surface = await initSurface();
     const handler = serveOpenUi(makeFakeHarness(), {
@@ -335,6 +392,25 @@ describe('serveOpenUi', () => {
     });
     expect((await handler(req('POST', {}))).status).toBe(400);
     expect((await handler(req('DELETE'))).status).toBe(405);
+  });
+
+  test('POST with a blank prompt → 400, and no turn', async () => {
+    const harness = makeFakeHarness();
+    const handler = serveOpenUi(harness, {
+      surface: await initSurface(),
+    });
+    for (const prompt of [
+      '',
+      ' \n',
+    ]) {
+      const response = await handler(
+        req('POST', {
+          prompt,
+        }),
+      );
+      expect(response.status).toBe(400);
+    }
+    expect(harness.executed).toHaveLength(0);
   });
 });
 

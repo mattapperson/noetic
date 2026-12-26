@@ -179,6 +179,11 @@ class SourceHub<E extends SourceEventSchemas> {
    * type has nowhere durable to go.
    */
   private readonly storers = new Map<string, number>();
+  /**
+   * The events that `emit` had taken before anyone listened, and that the listener which got them
+   * could not store, by the signal it listens with: as it listens again, it gets them again.
+   */
+  private readonly unstored = new WeakMap<AbortSignal, ConnectionEventInit[]>();
 
   constructor(private readonly definition: SourceDefinition<E>) {}
 
@@ -274,15 +279,34 @@ class SourceHub<E extends SourceEventSchemas> {
     // A listener with a cursor gets everything after it; one without gets only
     // what nobody was there to hear.
     const replay = asked === null ? held : this.since(asked, request.event);
-    for (const event of replay) {
-      listener.push({
-        type: 'event',
-        event,
-      });
+    const again = this.unstored.get(request.signal)?.filter((event) => !replay.includes(event));
+    this.unstored.delete(request.signal);
+    for (const event of [
+      ...(again ?? []),
+      ...replay,
+    ]) {
+      this.give(listener, event, request.signal);
     }
     // A position this hub made up is not a cursor the source knows.
     this.startOnce(asked === SOURCE_ORIGIN || isLocalPosition(asked) ? null : asked);
     return stream;
+  }
+
+  /** Give `event`, which nobody waits to hear is stored. What is not stored is given again. */
+  private give(listener: Listener, event: ConnectionEventInit, signal: AbortSignal): void {
+    if (!listener.stores) {
+      listener.push({
+        type: 'event',
+        event,
+      });
+      return;
+    }
+    handToStore(listener, event).catch(() => {
+      this.unstored.set(signal, [
+        ...(this.unstored.get(signal) ?? []),
+        event,
+      ]);
+    });
   }
 
   /**

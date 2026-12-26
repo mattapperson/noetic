@@ -83,8 +83,8 @@ The dependency picture does not change: the server lives in
 `@noetic-tools/acp`, which depends only on `@noetic-tools/types`. It drives any
 harness through **`AcpServeHarness`**, a structural subset of
 `AgentHarnessContract` (`execute`, `getFullStream`, `getItemStream`,
-`seedSessionHistory`, `abort` — exactly what the server calls, nothing
-speculative) — the same pattern `ChatHarness` established in `29`. Core never
+`seedSessionHistory`, `abort`, and optionally `getStatus` and `getQueueSize` —
+exactly what the server calls, nothing speculative) — the same pattern `ChatHarness` established in `29`. Core never
 imports this package (enforced by `.sentrux/rules.toml`; the end-to-end test
 suite drives a real `AgentHarness` through the served surface via a
 devDependency, which the boundary deliberately does not cover).
@@ -114,10 +114,23 @@ withdrawn capability is refused rather than quietly served.
 The server keeps a `Map<sessionId, SessionEntry>`; `session/cancel` targets
 `harness.abort({ threadId: sessionId, reason: 'cancelled' })`, and the entries
 are dropped when the connection goes away: the served agent's `dispose()`
-cancels every live session and stops its pumps, called by `serveAcp`'s stdin
+cancels every live session and stops its pumps. An `abort()` ends one turn and lets
+the next start, so `dispose()` repeats it until the harness has no turn and no
+prompt of the session in hand: it settles once nothing runs, and a prompt queued
+behind the turn, or still on its way to the harness, resolves `cancelled`. It asks
+`getStatus()` and `getQueueSize()`, which a structural stand-in may leave out. A
+session in which nothing changes for a second is given up on: a tool that does not
+heed its abort signal can keep its turn from ending. Every prompt of it then
+resolves `cancelled` and a warning is logged. The turn stays aborted, so what the
+tool returns in the end is dropped, and what is queued behind it is stopped when it
+ends. A tool with something to lose has to heed the signal. No session opens after
+`dispose()`. It is called by `serveAcp`'s stdin
 handlers on the stdio path and by `loopbackTransport`'s `close()` (duck-typed
-on `dispose`) on the in-process path. A prompt whose resolved input is empty
-short-circuits to `end_turn` without executing a turn.
+on `dispose`) on the in-process path. A prompt whose resolved input has
+nothing in it (no blocks, only blank text, or a slash command whose `run` returns
+neither) short-circuits to `end_turn`: no turn executes and nothing is saved to
+`history`. What counts as nothing is the rule `execute()` refuses by (`08-runtime`
+§ Sessions and the Message Queue).
 
 A harness is constructed once and shared by default. Because `cwd` and platform
 adapters are constructor-level on `AgentHarness`, per-session isolation is the
@@ -213,16 +226,20 @@ Notifications the harness has no source for are simply never sent — ACP treats
 absence as unsupported.
 
 **Stop reasons** are the inverse of spec 27's table, classified by the typed
-`errorKind` the `turn_aborted` event carries (with the session's cancel flag
+`errorKind` the `turn_aborted` event carries (with a `session/cancel`
 as fallback for aborts that carry none):
 
 | Turn outcome | `stopReason` |
 |---|---|
 | `turn_completed` | its `stopReason` when that is a cap (`max_tokens`, `max_turn_requests`), else `end_turn` — read from the turn's outcome, never from events a step's `emit` filter may drop |
-| `turn_aborted` with `errorKind: 'cancelled'` (or after `session/cancel`) | `cancelled` |
+| `turn_aborted` with `errorKind: 'cancelled'` (or a `session/cancel` since the prompt was sent) | `cancelled` |
 | `turn_aborted` with `errorKind: 'model_refused'` | `refusal` |
 | `turn_aborted` with `errorKind: 'budget_exceeded'` | `max_tokens` |
+| `steer_dropped` for the prompt's message, which no turn will answer | `cancelled` |
 | any other turn error | JSON-RPC error on the `session/prompt` request |
+
+A turn that parks, or is cut to run again later, has not ended (`08-runtime` § Framework
+events): the prompt waits for the turn that goes on with it, or for `session/cancel`. When another harness ends that turn, the prompt gets its answer as one message chunk and `end_turn`, or `cancelled`, as soon as this harness learns of it (`23a-step-level-resume` § New or a copy).
 
 **A turn always closes its bracket**, same rule as the client direction: every
 accepted prompt eventually resolves or rejects, including when the harness

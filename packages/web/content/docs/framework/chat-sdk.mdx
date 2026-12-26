@@ -87,7 +87,7 @@ await answerApproval({
 });
 ```
 
-- **The request.** `chatApprover()` sends an `ApprovalRequest` on `approvalRequests`, with the tool call's own id as `requestId`. Subscribe **once per harness** under the never-closed `APPROVAL_SCOPE`: queue delivery is competing-consumer, so a second subscriber would steal requests. Route each card by the request's `threadId`.
+- **The request.** `chatApprover()` sends an `ApprovalRequest` on `approvalRequests`, with an id for this one question as `requestId`, and the tool call's own id as `callId`. A call that is asked about again gets a new `requestId`, so a click on the old card approves nothing. Subscribe **once per harness** under the never-closed `APPROVAL_SCOPE`: queue delivery is competing-consumer, so a second subscriber would steal requests. Route each card by the request's `threadId`.
 - **The wait.** The call is held in the harness's storage, not in the tool. It survives a restart, and on storage with [`park`](/docs/framework/durability#parked-turns) on, its turn stops holding a process while the person decides.
 - **The deadline.** A held call waits until it is answered. `chatApprover({ timeout })` sets a deadline, in milliseconds, after which it is denied. `chatTools({ approvalTimeout })` is for the older in-tool flow below and throws without `approval: 'channel'`.
 - **The answer.** `answerApproval` resolves `true` when a waiting call took the decision and `false` for a stale click. It throws if the harness could not be reached, so you can tell the person the click did not land.
@@ -100,7 +100,7 @@ To run a tool without approval, say so: `chatTools({ chat, requireApproval: { po
 
 ### Gating inside the tool
 
-`chatTools({ chat, approval: 'channel' })` is the older flow: each gated tool sends its request and waits for the decision inside its own `execute`, on the approval channels. The wait lives in memory and ends with the process. It has no deadline unless you set `approvalTimeout`. Deliver decisions with `resolveApproval({ harness, decision })`, or with `answerApproval`, which handles both flows. These tools do not declare `needsApproval`, so a harness approver is never asked about them.
+`chatTools({ chat, approval: 'channel' })` is the older flow: each gated tool sends its request and waits for the decision inside its own `execute`, on the approval channels. The wait lives in memory and ends with the process: a turn that resumes after a restart asks again with a new `requestId`, and a click on the old card resolves `false`. It has no deadline unless you set `approvalTimeout`. Deliver decisions with `resolveApproval({ harness, decision })`, or with `answerApproval`, which handles both flows. These tools do not declare `needsApproval`, so a harness approver is never asked about them.
 
 ## Persistence
 

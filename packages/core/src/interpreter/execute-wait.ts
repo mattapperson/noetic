@@ -627,8 +627,9 @@ function checkPendingWait<TContext, I>(
   entry: PendingEntry | undefined,
 ): void | Promise<void> {
   const { connection, step } = listen;
-  if (connection.pending?.unreadable) {
-    throw unknownWait(connection, step.event, connection.idempotencyKey);
+  const { unreadable, replaced } = connection.pending ?? {};
+  if (unreadable || replaced) {
+    throw unknownWait(connection, step.event, replaced?.entry.key ?? connection.idempotencyKey);
   }
   if (!entry) {
     return;

@@ -24,6 +24,7 @@ import { isParkDue } from '../../src/runtime/durable/invocations';
 import type { HoldHost } from '../../src/runtime/held-calls';
 import { heldCallsOf, holdAndWait } from '../../src/runtime/held-calls';
 import { makeLLMResponse } from '../_helpers';
+import { storageOf } from './_worker';
 
 const revision = 'r1';
 const address = {
@@ -273,8 +274,7 @@ test.each([
         await save.promise;
       }
       const stopped = row.includes('"stopped"');
-      const cleared = source === 'thread with interrupt reason' && !row.includes('"turn":');
-      if (aborting && !lostStop && key === `session:${caller}` && (stopped || cleared)) {
+      if (aborting && !lostStop && key === `session:${caller}` && stopped) {
         lostStop = true;
         throw new Error('host died before it saved the stopped turn');
       }
@@ -917,18 +917,17 @@ test.each([
   await second.harness.waitForIdle();
   await other.harness.wake(caller);
   await other.harness.waitForIdle();
-  expect((await other.peer.destinations()).unwrap()).toEqual(
-    when === 'redelivery'
-      ? [
-          threadId,
-        ]
-      : [],
-  );
+  // An abort counts from the moment it is asked for, also when what it stops fails as it opens.
+  expect((await other.peer.destinations()).unwrap()).toEqual([]);
   await second.harness.close();
   await other.harness.close();
 });
 
-test('plain input cannot interrupt an accepted recipient invocation', async () => {
+test.each([
+  'swap',
+  'guarded',
+] as const)('plain input cannot interrupt an accepted recipient invocation, and gives nothing up, %s', async (kind) => {
+  const storage = storageOf(kind);
   const entered = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
   const harness = new AgentHarness({
@@ -945,9 +944,7 @@ test('plain input cannot interrupt an accepted recipient invocation', async () =
     }),
     environment: {
       storage: {
-        adapter: createInMemoryStorage({
-          swap: true,
-        }),
+        adapter: storage,
       },
     },
   });
@@ -967,11 +964,13 @@ test('plain input cannot interrupt an accepted recipient invocation', async () =
     await expect(
       harness.execute('interrupt', {
         ...scope,
+        messageId: 'interrupt',
         deliveryMode: 'interrupt',
       }),
     ).rejects.toMatchObject({
       code: 'CONTEXT_INVOCATION_REQUIRED',
     });
+    expect(JSON.stringify(await storage.get(`session:${threadId}`))).not.toContain('sentAgain');
     release.resolve();
     expect((await harness.getAgentResponse(scope)).text).toBe('received');
     expect((await intake.receipt(ticket)).unwrap().status).toBe('completed');

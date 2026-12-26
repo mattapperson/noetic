@@ -14,7 +14,7 @@ import type {
   SubprocessAdapter,
   SubprocessHandle,
 } from '@noetic-tools/types';
-import { frameworkCast, isNoeticError } from '@noetic-tools/types';
+import { frameworkCast, isNoeticConfigError, isNoeticError } from '@noetic-tools/types';
 import { spawn } from '../../src/builders/spawn-builder';
 import { callModel, runCode, step } from '../../src/builders/step-builders';
 import { connection } from '../../src/connections/handle';
@@ -838,6 +838,33 @@ describe('forget against turns that start meanwhile', () => {
     for (const executionId of old) {
       expect((await memory.list('')).filter((key) => key.includes(executionId))).toEqual([]);
     }
+  });
+
+  it('a message is checked against the fresh thread, not the one being forgotten', async () => {
+    const memory = createInMemoryStorage({
+      swap: true,
+    });
+    const harness = harnessOver(slowDeletes(memory, 5));
+    const sent = {
+      threadId: 't',
+      messageId: 'known',
+    };
+    await harness.execute('hello', sent);
+    await harness.waitForIdle();
+    const forgetting = harness.forget(
+      {
+        threadId: 't',
+      },
+      {
+        patienceMs: 0,
+      },
+    );
+    // The id names a message the thread still has now, and will not once it is forgotten.
+    const error = await harness.execute('', sent).catch((cause: unknown) => cause);
+    assert(isNoeticConfigError(error));
+    expect(error.code).toBe('EMPTY_MESSAGE');
+    await forgetting;
+    expect(await memory.list('')).toEqual([]);
   });
 
   it('holds the lease for as long as the forget runs, so another harness cannot start a turn', async () => {

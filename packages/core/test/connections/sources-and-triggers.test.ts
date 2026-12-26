@@ -16,6 +16,7 @@ import type { TriggerDelivery } from '../../src/connections/triggers';
 import { TriggerRunner, validateTriggers } from '../../src/connections/triggers';
 import { createInMemoryArtifactStore } from '../../src/runtime/in-memory-artifact-store';
 import { makeStorage, sleep } from '../_helpers';
+import { faulty } from '../harness/_worker';
 
 //#region Fixtures
 
@@ -1294,6 +1295,142 @@ describe('triggers', () => {
     ]);
     await runner.close();
     await rig.runtime.close();
+  });
+
+  test('a start that storage failed can be called again, whichever operation it was', async () => {
+    const triggers = [
+      'first',
+      'second',
+    ].map((id) => ({
+      id,
+      connection: 'deploys',
+      event: 'deploy.failed',
+      input: `"${id} " & event.id`,
+    }));
+    let rejections = 0;
+    let at = 1;
+    for (; at < 100; at += 1) {
+      const rig = setup();
+      // One that no longer fits is reported, also when the read after it fails.
+      for (const [id, event] of [
+        [
+          'stale',
+          'deploy.renamed-away',
+        ],
+        [
+          'kept',
+          'deploy.failed',
+        ],
+      ]) {
+        await rig.storage.set(`noetic/connections/triggers-added/${id}`, {
+          id,
+          connection: 'deploys',
+          event,
+          input: `"${id} " & event.id`,
+        });
+      }
+      await rig.runtime.start();
+      const delivered: string[] = [];
+      const broken = faulty(rig.storage, 'fails');
+      const runner = runnerFor(
+        {
+          ...rig,
+          storage: broken.storage,
+        },
+        {
+          triggers,
+          deliver: async (d) => {
+            delivered.push(d.input);
+          },
+          errors: [],
+        },
+      );
+      broken.arm(at);
+      const isRejected = await runner.start().then(
+        () => false,
+        () => true,
+      );
+      broken.disarm();
+      rejections += isRejected ? 1 : 0;
+      await runner.start();
+      await sleep(5);
+      await rig.source.emit(failed('e1'));
+      await until(() => delivered.length >= 3);
+      await sleep(5);
+      expect(delivered.sort()).toEqual([
+        'first e1',
+        'kept e1',
+        'second e1',
+      ]);
+      expect(
+        runner
+          .list()
+          .map((trigger) => trigger.id)
+          .sort(),
+      ).toEqual([
+        'first',
+        'kept',
+        'second',
+      ]);
+      await runner.close();
+      await rig.runtime.close();
+      if (!broken.isHit()) {
+        break;
+      }
+    }
+    expect(rejections).toBeGreaterThan(5);
+    expect(at).toBeLessThan(100);
+  });
+
+  test('an event taken before the start runs once, whichever operation fails for it', async () => {
+    let at = 1;
+    let isHit = true;
+    for (; isHit && at < 100; at += 1) {
+      const rig = setup();
+      await rig.runtime.start();
+      const delivered: string[] = [];
+      for (const id of [
+        'e1',
+        'e2',
+      ]) {
+        // Nobody listens yet, and its sender hears that it was taken.
+        await rig.source.emit(failed(id));
+      }
+      const broken = faulty(rig.storage, 'lands and fails');
+      const runner = runnerFor(
+        {
+          ...rig,
+          storage: broken.storage,
+        },
+        {
+          triggers: [
+            {
+              id: 'failures',
+              connection: 'deploys',
+              event: 'deploy.failed',
+              input: (e) => e.id,
+            },
+          ],
+          deliver: async (d) => {
+            delivered.push(d.input);
+          },
+          errors: [],
+        },
+      );
+      broken.arm(at);
+      await runner.start().catch(() => runner.start());
+      await until(() => delivered.length >= 2);
+      await sleep(5);
+      isHit = broken.isHit();
+      expect(delivered).toEqual([
+        'e1',
+        'e2',
+      ]);
+      await runner.close();
+      await rig.runtime.close();
+    }
+    expect(at).toBeGreaterThan(5);
+    expect(at).toBeLessThan(100);
   });
 
   test('emit resolves at once when no trigger listens: the event waits in memory', async () => {

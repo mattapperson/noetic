@@ -201,7 +201,7 @@ function recordOrder(
   for (const [i, child] of childContexts.entries()) {
     const lostRace = winner !== undefined && i !== winner;
     if (lostRace || outcomes[i] === 'cancelled') {
-      turn.dropSubtree(child.currentPath());
+      turn.dropSubtree(child.cassettePath());
       outcomes[i] = 'cancelled';
     }
   }

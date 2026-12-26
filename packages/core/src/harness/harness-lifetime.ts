@@ -12,7 +12,7 @@ export { isHarnessClosing };
  */
 export async function closeHarness(
   harness: Parameters<typeof heldCallsOf>[0],
-  cleanup: ReadonlyArray<() => Promise<void>>,
+  cleanup: ReadonlyArray<() => Promise<unknown>>,
 ): Promise<void> {
   setHarnessInternals(harness, {
     closing: true,
@@ -31,6 +31,15 @@ export function closeRunAgents(
   executionId: string,
 ): Promise<void> {
   return acpSessionsOf(harness).closeOwnedBy(executionId);
+}
+
+/** What the steps of a run that failed asked a person: nothing goes on from its answers. */
+export function dropRunQuestions(
+  harness: Parameters<typeof heldCallsOf>[0],
+  executionId: string,
+  callIds: ReadonlyArray<string>,
+): Promise<void> {
+  return heldCallsOf(harness).dropAsked(executionId, callIds);
 }
 
 /** Named ACP sessions belong to the thread even when they outlive a run. */

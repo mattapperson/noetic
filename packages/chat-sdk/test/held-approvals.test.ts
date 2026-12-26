@@ -25,6 +25,7 @@ function approverParams(now: number, callId: string | undefined) {
       id: 'm1',
     },
     callId,
+    questionId: callId && 'question-7',
     ctx: {
       threadId: 'thread-9',
       harness: {
@@ -47,7 +48,7 @@ function approverParams(now: number, callId: string | undefined) {
 }
 
 describe('chatApprover', () => {
-  test('sends the request under the call id and holds the call until its deadline', async () => {
+  test('sends the request under the id of the question and holds the call until its deadline', async () => {
     const { params, sent } = approverParams(1e6, 'call-7');
     const decision = await chatApprover({
       timeout: 5e3,
@@ -61,7 +62,8 @@ describe('chatApprover', () => {
       {
         channel: approvalRequests.name,
         value: {
-          requestId: 'call-7',
+          requestId: 'question-7',
+          callId: 'call-7',
           toolName: 'deleteMessage',
           args: {
             id: 'm1',

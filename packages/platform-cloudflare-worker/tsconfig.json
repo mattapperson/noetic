@@ -15,7 +15,8 @@
     "declarationMap": true,
     "sourceMap": true,
     "outDir": "dist",
-    "rootDir": ".",
+    // The packages folder: a test drives the model through core's fake server.
+    "rootDir": "..",
     "skipLibCheck": true,
     "types": ["bun-types"]
   },

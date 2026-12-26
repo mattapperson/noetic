@@ -10,12 +10,12 @@
  *   resumed agent that makes the same call again gets the recorded result.
  */
 
-import type { StorageAdapter } from '@noetic-tools/context';
 import type {
   AcpContentBlock,
   Context,
   ContextData,
   SteeringDecision,
+  StorageAdapter,
   Tool,
 } from '@noetic-tools/types';
 import { frameworkCast, NoeticConfigError, NoeticErrorImpl } from '@noetic-tools/types';
@@ -23,10 +23,12 @@ import { z } from 'zod';
 
 import { stepPathOf } from '../connections/durability';
 import { ContextImpl } from '../runtime/context-impl';
+import type { Action } from '../runtime/durable/left-actions';
 import { TURN_CUT_ABORT } from '../runtime/durable/parking';
 import { StepIntent } from '../runtime/durable/step-intent';
 import type { StepLedger, StepLedgerEntry } from '../runtime/durable/step-ledger';
 import { hashStepInput } from '../runtime/durable/step-ledger';
+import type { NumberCall } from '../runtime/tool-call';
 import type { ToolCallResult } from '../runtime/tool-call-result';
 import { keepPosition, pendingEntryKey, positionOfKeyed, runRootOf } from './connection-steps';
 
@@ -102,12 +104,20 @@ const SteeringRecord = z.object({
     .optional(),
 });
 
+const ActionSchema = z.object({
+  place: z.string(),
+  call: z.string(),
+  nth: z.number().int().nonnegative(),
+});
+
 const BridgedOutputSchema = z.object({
   agentCallId: z.string().optional(),
   prompt: z.number().int().nonnegative().optional(),
   output: z.string(),
   result: z.unknown().optional(),
   error: z.boolean().optional(),
+  /** Of a `durable` tool: which action it was, and which of the equal ones. */
+  action: ActionSchema.optional(),
 });
 
 /** One bridged call's place in the step's records. */
@@ -125,6 +135,8 @@ export interface BridgedCallRecord {
   store(result: ToolCallResult): Promise<boolean>;
   /** Record whether the tool's body is running, so a host this call is handed to knows. */
   running?(running: boolean): Promise<void>;
+  /** Numbers it among the equal calls that the agent makes in the step. */
+  readonly numbered?: NumberCall;
   /** An earlier host was given the call, and no record rules out that the tool ran there. */
   readonly mayHaveRun?: boolean;
 }
@@ -303,7 +315,7 @@ export function acpSessionRecords(
         );
         if (
           (await local.read()) !== null ||
-          (ledger.mayHavePending && (await hasOtherSession(storage, executionId, positional)))
+          (ledger.mayHavePending && (await hasOtherSession(storage, executionId, stepId)))
         ) {
           throw new NoeticErrorImpl({
             kind: 'acp_outcome_unknown',
@@ -391,12 +403,84 @@ export class BridgedCallRecords {
   private mode: BridgeMode = 'fresh';
   private path?: string;
   private prompt?: number;
+  /** The agent goes on with a session of an earlier host: it has the results that are on record. */
+  private goesOn = false;
+  /** Whether those results are known to be its own. */
+  private isSettled = false;
+  /** How many calls the agent made in this run of the step, by what tells equal ones. */
+  private readonly made = new Map<string, number>();
+  /** The calls that have their number, by path. */
+  private readonly actions = new Map<string, Required<Action>>();
 
   bind(path: string | undefined, mode: BridgeMode, prompt?: number): void {
     this.mode = mode;
     this.path = path;
     this.prompt = prompt;
+    this.goesOn ||= mode !== 'fresh';
+    this.isSettled = false;
     this.seen.clear();
+  }
+
+  /**
+   * Which one the call at `path` is of the equal calls of its step. An agent that is asked again makes
+   * them anew, so they are told apart by their order. One that goes on makes the ones after those that
+   * it has the results of.
+   */
+  private numberCall(
+    {
+      ledger,
+      step,
+      path,
+    }: {
+      ledger: StepLedger;
+      step: string;
+      path: string;
+    },
+    own: Pick<Required<Action>, 'place' | 'call'>,
+    known: number | undefined,
+  ): Required<Action> {
+    const before = this.actions.get(path);
+    if (before?.call === own.call) {
+      return before;
+    }
+    const next = this.made.get(own.call) ?? this.countAnswered(ledger, step, own.call);
+    const action = {
+      ...own,
+      nth: known ?? next,
+    };
+    this.made.set(own.call, Math.max(next, action.nth + 1));
+    this.actions.set(path, action);
+    return action;
+  }
+
+  /** The records of the calls that the agent has the results of, if it goes on. */
+  private answered(ledger: StepLedger, step: string): Iterable<StepLedgerEntry> {
+    const prefixes = this.prefixes(step, `${step}/prompt:${this.prompt}/bridged:`, true);
+    return callsWithin(ledger.savedEntries(), prefixes);
+  }
+
+  /** Before the agent makes its first call here: what it was told as done is not found for that. */
+  private settleAnswered(ledger: StepLedger | undefined, step: string): void {
+    if (ledger && this.goesOn && !this.isSettled) {
+      this.isSettled = true;
+      ledger.settleBridged(step, this.answered(ledger, step));
+    }
+  }
+
+  /** How many equal calls the agent has the results of. No later one is taken for one of them. */
+  private countAnswered(ledger: StepLedger, step: string, call: string): number {
+    if (!this.goesOn) {
+      return 0;
+    }
+    let count = 0;
+    for (const { output } of this.answered(ledger, step)) {
+      const action = BridgedOutputSchema.safeParse(output).data?.action;
+      if (action?.call === call) {
+        ledger.actions.stand(action);
+        count = Math.max(count, action.nth + 1);
+      }
+    }
+    return count;
   }
 
   async recordFor(opts: BridgedCallRequest): Promise<BridgedCallRecord> {
@@ -423,6 +507,7 @@ export class BridgedCallRecords {
     }
     const impl = ctx instanceof ContextImpl ? ctx : undefined;
     const ledger = impl?.ledger;
+    this.settleAnswered(ledger, step);
     // `durable: false` records nothing, and may run again.
     if (tool?.durable === false) {
       return unrecordedCall(path);
@@ -459,7 +544,18 @@ export class BridgedCallRecords {
         prompt,
         agentCallId,
         hasEffect,
+        actionAt: () => this.actions.get(path),
       }),
+      numbered: (own, known) =>
+        this.numberCall(
+          {
+            ledger,
+            step,
+            path,
+          },
+          own,
+          known,
+        ),
       // A `durable: true` tool's intent record says whether it was running.
       ...(hasEffect
         ? {}
@@ -769,6 +865,7 @@ function recordedCall({
   prompt,
   agentCallId,
   hasEffect,
+  actionAt,
 }: {
   ctx: ContextImpl;
   ledger: StepLedger;
@@ -778,6 +875,7 @@ function recordedCall({
   prompt: number | undefined;
   agentCallId: string | undefined;
   hasEffect: boolean;
+  actionAt: () => Required<Action> | undefined;
 }): BridgedCallRecord {
   return {
     id: `acp:${path}`,
@@ -818,6 +916,7 @@ function recordedCall({
               : {
                   agentCallId,
                 }),
+            action: actionAt(),
             output: result.output,
             ...(result.result === undefined
               ? {}
@@ -861,20 +960,29 @@ function movedAgent(stepId: string, started: string, now: string): NoeticConfigE
   });
 }
 
+/** Older records do not say whose they are. */
+const OfStepSchema = z.object({
+  stepId: z.string(),
+});
+
 /** A keyed step cannot prove whether a positional intent from another lane is its own. */
 async function hasOtherSession(
   storage: StorageAdapter,
   executionId: string,
-  position: string,
+  stepId: string,
 ): Promise<boolean> {
-  const leaf = (path: string) => path.slice(path.lastIndexOf('/') + 1).replace(/#\d+$/, '');
   const prefix = pendingEntryKey(executionId, '/');
   const suffix = '/acp-session';
   for (const key of await storage.list(prefix)) {
-    if (key.endsWith(suffix) && leaf(key.slice(0, -suffix.length)) === leaf(position)) {
-      if ((await new StepIntent(storage, key).read()) !== null) {
-        return true;
-      }
+    if (!key.endsWith(suffix)) {
+      continue;
+    }
+    const record = await new StepIntent(storage, key).read();
+    const { data } = OfStepSchema.safeParse(record);
+    const path = key.slice(0, -suffix.length);
+    const id = data?.stepId ?? path.slice(path.lastIndexOf('/') + 1).replace(/#\d+$/, '');
+    if (record !== null && id === stepId) {
+      return true;
     }
   }
   return false;

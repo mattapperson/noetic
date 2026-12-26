@@ -21,6 +21,8 @@ export interface ActiveCassette {
 /** What tells one recorded answer from another. */
 interface BoundaryKey {
   path: string;
+  /** Where an older cassette can have the answer, when it has none at `path`. */
+  olderPath?: string;
   stepId: string;
   kind: 'callModel' | 'model_round' | 'layer-call';
   /** The canonical request, which a recorded answer must have been given to. */
@@ -64,10 +66,19 @@ export class CassetteBoundary {
   replay(): Pick<BoundaryAnswer, 'output'> | undefined {
     const { ctx, turn } = this.cassette;
     const { path, stepId, request } = this.key;
-    const lookup = turn.lookup({
-      ...this.key,
-      tainted: isCassetteTainted(ctx),
-    });
+    const { olderPath } = this.key;
+    const lookupAt = (at: string) =>
+      turn.lookup({
+        ...this.key,
+        path: at,
+        tainted: isCassetteTainted(ctx),
+      });
+    const own = lookupAt(path);
+    const older =
+      !own.hit && own.reason === 'missing' && olderPath !== undefined
+        ? lookupAt(olderPath)
+        : undefined;
+    const lookup = older?.hit ? older : own;
     if (lookup.hit) {
       return {
         output: lookup.entry.output,

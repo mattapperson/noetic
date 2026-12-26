@@ -60,7 +60,7 @@ async function openQuestion(): Promise<HeldCalls> {
   return holds;
 }
 
-async function refusal(promise: Promise<void>): Promise<string> {
+async function refusal(promise: Promise<unknown>): Promise<string> {
   const error = await promise.catch((e: unknown) => e);
   assert(isNoeticError(error));
   expect(error.noeticError.kind).toBe('hold_refused');
@@ -602,7 +602,7 @@ describe('naming who asks on storage without compare-and-set', () => {
               key,
               swaps === 1
                 ? {
-                    ...question('q7'),
+                    ...(await holds.load('exec', 'q7')),
                     scope: {
                       id: 'other-host',
                     },

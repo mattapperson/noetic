@@ -20,6 +20,7 @@ import type {
 import { NoeticErrorImpl, recordUsage, SpendKind } from '@noetic-tools/types';
 import type { OpenRouter } from '@openrouter/sdk';
 import { emitFrameworkEvent, getBroadcaster } from '../runtime/broadcaster-utils';
+import { roundPath } from '../runtime/durable/carried-calls';
 import type {
   DispatchRecord,
   SpendLog,
@@ -33,7 +34,6 @@ import type { EventBroadcaster } from './deps/runtime';
 import { ContextImpl, laneBase } from './deps/runtime';
 import type { ModelPrice } from './model-price';
 import { ceilingOf, createPriceBook, LOOKUP_TIMEOUT_MS, measureRequest } from './model-price';
-import { roundPath } from './model-rounds';
 
 //#region Types
 

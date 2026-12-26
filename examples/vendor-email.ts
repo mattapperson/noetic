@@ -426,6 +426,7 @@ const roles: Record<string, Role> = {
         {
           type: 'noetic:decision',
           callId: held.callId,
+          questionId: held.questionId,
           argsHash: 'the-hash-of-some-other-payment',
           action: 'allow',
         },
@@ -441,6 +442,7 @@ const roles: Record<string, Role> = {
       {
         type: 'noetic:decision',
         callId: held.callId,
+        questionId: held.questionId,
         argsHash: held.argsHash,
         action: 'allow',
       },
@@ -475,6 +477,7 @@ const roles: Record<string, Role> = {
       {
         type: 'noetic:decision',
         callId: held.callId,
+        questionId: held.questionId,
         argsHash: held.argsHash,
         action: 'allow',
       },

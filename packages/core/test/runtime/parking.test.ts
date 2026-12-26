@@ -70,6 +70,53 @@ async function collectUntil(
 }
 
 describe('Parking', () => {
+  it('does not park without a grace, but for a person once its harness closes', async () => {
+    const parking = new Parking();
+    const parkedAt: number[] = [];
+    parking.arm({
+      graceMs: undefined,
+      now: Date.now,
+      onPark: (wakeAt) => parkedAt.push(wakeAt),
+    });
+    const until = Date.now() + HOUR;
+    parking.enter('/a');
+    const leave = parking.enter('/b');
+    const stopWaiting = parking.wait('/a', until);
+    await tick();
+    expect(parkedAt).toEqual([]);
+    parking.hurry();
+    await tick();
+    // The other step is at work still.
+    expect(parkedAt).toEqual([]);
+    leave();
+    await tick();
+    // Nor does it for an event: that wait is cut off.
+    expect(parkedAt).toEqual([]);
+    stopWaiting();
+    parking.wait('/a', until, {
+      isForPerson: true,
+    });
+    await tick();
+    expect(parkedAt).toEqual([
+      until,
+    ]);
+  });
+
+  it('has a step that came to the place of one that is still on its way out', async () => {
+    const parking = new Parking();
+    const seen = armed(parking);
+    parking.enter('/flow#0');
+    const leaveFirst = parking.enter('/flow#0/ask');
+    parking.enter('/flow#0/ask');
+    leaveFirst();
+    leaveFirst();
+    parking.wait('/flow#0/ask', 500);
+    await tick();
+    expect(seen.parkedAt).toEqual([
+      500,
+    ]);
+  });
+
   it('parks when the only step in flight is waiting, at its deadline', async () => {
     const parking = new Parking();
     const seen = armed(parking);
@@ -535,16 +582,30 @@ describe('a parked turn', () => {
       const fixture = fixtureOn(SWAP);
       const m = model('a');
       const harness = await parkWithMessage(fixture, m);
+      const wake = async (): Promise<void> => {
+        await harness.wake({
+          ...scope,
+          options: {
+            keptSteers: 'drop',
+          },
+        });
+        await harness.getAgentResponse(scope);
+        await harness.waitForIdle();
+      };
 
+      // No reply has come: the turn parks again, and the message goes on waiting for its end.
+      await wake();
+      expect(m.calls).toBe(1);
+      const waiting = await harness.getStoredThread('t');
+      expect(waiting?.turn?.messageIds).toEqual([
+        'm-1',
+      ]);
+
+      // With no grace a woken turn may park before the source, which polls, gives it the reply.
       fixture.mailbox.push('approved');
-      await harness.wake({
-        ...scope,
-        options: {
-          keptSteers: 'drop',
-        },
-      });
-      await harness.getAgentResponse(scope);
-      await harness.waitForIdle();
+      for (let i = 0; i < 100 && m.calls === 1; i += 1) {
+        await wake();
+      }
 
       // The plan, the answer, and the kept message's own turn.
       expect(m.calls).toBe(3);
@@ -958,6 +1019,44 @@ describe('a parked turn', () => {
         assert(isNoeticError(error));
         expect(error.noeticError.kind).toBe('step_failed');
       }
+      await harness.close();
+    });
+
+    it('wakes at the deadline though an interrupt could not start meanwhile', async () => {
+      const storage = createInMemoryStorage(SWAP);
+      let isBroken = false;
+      const harness = watchfulHarness({
+        storage: {
+          ...storage,
+          swapGuarded: undefined,
+          swap: async (key, prev, next) => {
+            if (isBroken && key === 'session:t') {
+              throw new Error('storage is down');
+            }
+            return (await storage.swap?.(key, prev, next)) ?? false;
+          },
+        },
+        m: model('a'),
+        mailbox: [],
+        graph: countingFlow({
+          timeoutMs: 150,
+        }).graph,
+      });
+      await harness.execute('hello', delivery);
+      assert((await harness.getAgentResponse(scope)).parked);
+      isBroken = true;
+      await harness.execute('stop', {
+        ...scope,
+        messageId: 'stop',
+        deliveryMode: 'interrupt',
+      });
+      await expect(harness.getAgentResponse(scope)).rejects.toThrow('storage is down');
+      isBroken = false;
+      expect((await storedTurn(storage))?.parked).toBeDefined();
+      for (let i = 0; i < 100 && (await storedTurn(storage))?.parked; i += 1) {
+        await tick(5);
+      }
+      expect((await storedTurn(storage))?.parked).toBeUndefined();
       await harness.close();
     });
 

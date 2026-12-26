@@ -7,7 +7,7 @@ import { runCode } from '../../src/builders/step-builders';
 import { AgentHarness } from '../../src/harness/agent-harness';
 import { ContextImpl } from '../../src/runtime/context-impl';
 import { createCheckpointStore } from '../../src/runtime/durable/checkpoint-store';
-import { createStepLedgerStore } from '../../src/runtime/durable/step-ledger';
+import { createStepLedgerStore, hashStepInput } from '../../src/runtime/durable/step-ledger';
 import { createInMemoryStorage } from '../../src/runtime/in-memory-storage';
 import { crashAfter } from '../_helpers';
 
@@ -109,11 +109,12 @@ async function runPair({
   );
 }
 
+/** What code starts has its input in its name, so that it is found again in any order. */
 const EXPECTED_PATHS = [
-  '/left#0/l1#0',
-  '/left#0/l2#0',
-  '/right#0/r1#0',
-  '/right#0/r2#0',
+  `/left#0/l1:${hashStepInput('L')}#0`,
+  `/left#0/l2:${hashStepInput('L>l1')}#0`,
+  `/right#0/r1:${hashStepInput('R')}#0`,
+  `/right#0/r2:${hashStepInput('R>r1')}#0`,
 ];
 
 describe('step lanes', () => {

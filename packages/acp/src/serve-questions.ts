@@ -35,6 +35,7 @@ function decline(call: HeldCall): DecisionItem {
   return {
     type: DECISION_ITEM_TYPE,
     callId: call.callId,
+    questionId: call.questionId,
     argsHash: call.argsHash,
     action: 'deny',
   };
@@ -49,6 +50,7 @@ function decisionOf(
     return {
       type: DECISION_ITEM_TYPE,
       callId: call.callId,
+      questionId: call.questionId,
       argsHash: call.argsHash,
       output: answer.content ?? {},
     };

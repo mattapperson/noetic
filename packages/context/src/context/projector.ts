@@ -1,6 +1,6 @@
 import type { Item, ProjectionPolicy } from '@noetic-tools/types';
 import { estimateItemTokens } from '@noetic-tools/types';
-import { stripUnresolvedToolCalls } from './strip-unresolved';
+import { stripToFit } from './strip-unresolved';
 
 //#region Types
 
@@ -55,7 +55,8 @@ function keepFrontWithinBudget(items: ReadonlyArray<Item>, budget: number): Item
 /**
  * Keep the MOST RECENT history items within `budget`, then strip any orphan
  * tool calls/outputs left dangling at the slice boundary. An optional
- * `windowSize` caps item count first (sliding-window overflow mode).
+ * `windowSize` caps item count first (sliding-window overflow mode). A result
+ * that the strip adds counts too: older items make room for it.
  */
 function keepRecentWithinBudget(
   items: ReadonlyArray<Item>,
@@ -74,7 +75,10 @@ function keepRecentWithinBudget(
     kept.unshift(item);
     used += cost;
   }
-  return stripUnresolvedToolCalls(kept);
+  return stripToFit(
+    kept,
+    (view) => (!windowSize || view.length <= windowSize) && totalTokens(view) <= budget,
+  );
 }
 
 //#endregion

@@ -122,14 +122,18 @@ function runOf(harness: AgentHarness, ctx: Context): Run {
         callId: 'call_0',
         ...params,
       }),
-    answer: (callId, action) =>
-      heldCallsOf(harness).resolve(ctx.id, {
+    answer: async (callId, action) => {
+      await heldCallsOf(harness).resolve(ctx.id, {
         callId,
+        questionId: (await heldCallsOf(harness).load(ctx.id, callId))?.nonce,
         resolution: {
           action,
         },
-      }),
-    settle: (callId) => heldCallsOf(harness).close(ctx.id, callId),
+      });
+    },
+    settle: async (callId) => {
+      await heldCallsOf(harness).close(ctx.id, callId);
+    },
   };
 }
 
@@ -413,8 +417,11 @@ describe('a denial that was already given to the call', () => {
           dueAt: 1e3,
         });
         clock = at;
+        await holds.prior(run.ctx.id, 'call_0', () => true);
         await run.settle('call_0');
-        expect((await holds.prior(run.ctx.id, 'call_0')).denied !== undefined).toBe(denied);
+        expect((await holds.prior(run.ctx.id, 'call_0', () => true)).denied !== undefined).toBe(
+          denied,
+        );
       });
     });
   }

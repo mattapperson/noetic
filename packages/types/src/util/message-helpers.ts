@@ -1,6 +1,6 @@
 import type { LLMResponse, TokenUsage } from '../types/common';
 import type { Context } from '../types/context';
-import type { InputMessageItem, Item, MessageItem } from '../types/items';
+import type { ExecuteInput, InputMessageItem, Item, MessageItem } from '../types/items';
 
 interface UsageMutableContext extends Context {
   tokens: TokenUsage;
@@ -37,6 +37,29 @@ export function isUserMessage(item: unknown): item is UserMessageItem {
     item.type === 'message' &&
     'role' in item &&
     item.role === 'user'
+  );
+}
+
+/**
+ * @internal Whether a message says nothing: its text is blank and it holds no other
+ * content. Only user messages can be empty; a tool result or a custom item says
+ * something by being there. Whitespace is blank, since Anthropic refuses a request
+ * whose text is only that, and the thread's history would carry it into every later one.
+ * The one rule `execute()` refuses by, for a host to check with before it saves a message.
+ */
+export function isEmptyMessage(input: ExecuteInput): boolean {
+  if (typeof input === 'string') {
+    return input.trim() === '';
+  }
+  const items = Array.isArray(input)
+    ? input
+    : [
+        input,
+      ];
+  return items.every(
+    (item) =>
+      isUserMessage(item) &&
+      item.content.every((part) => part.type === 'input_text' && part.text.trim() === ''),
   );
 }
 

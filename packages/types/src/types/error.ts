@@ -146,6 +146,16 @@ export type NoeticError =
       key: string;
       /** The operation promises to return the same outcome for this key. */
       retry?: 'same-key' | 'task';
+      /**
+       * Code that ran again came to the operation with other arguments, and not to the call that it had
+       * sent under `key`: the two can be the same one. The later one was not sent.
+       */
+      changed?: {
+        sent: unknown;
+        now: unknown;
+      };
+      /** How a person can settle it, when the question is on record though nobody was there to ask. */
+      howToSettle?: string;
     }
   | {
       /** A subprocess launch may have run, with no recorded result. */
@@ -195,6 +205,8 @@ export type NoeticError =
       from: string;
       /** The version the turn was resumed under. */
       to: string;
+      /** Why it stopped, when that is not the change of the flow's version. */
+      reason?: string;
     }
   | {
       /** An answer to a held tool call could not be taken (spec 08 § Held tool calls). */

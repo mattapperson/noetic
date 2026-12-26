@@ -35,7 +35,7 @@ On every callModel step, the layer:
 1. Slices the trailing `maxItems` from the input.
 2. Walks backward to ensure the projected window contains at least one user `message` AND one assistant `message`. If the slice lacks either role, the cap is temporarily exceeded — the **minimum-exchange guarantee**. The expansion is bounded by a hard cap of **`maxItems × 4`**, so a tool-only burst (many `function_call` / `function_call_output` items with no role messages) cannot grow the window back to the start of history.
 3. **Re-attaches a head system/anchor message.** If a `system` message in the leading items fell outside the window, it is prepended to the projection so core instructions survive windowing (only the first few leading items are scanned).
-4. Drops any orphan `function_call` / `function_call_output` whose pair fell outside the slice. (OpenRouter rejects unpaired tool items, so this is required.)
+4. Drops any orphan `function_call` / `function_call_output` whose pair fell outside the slice. (OpenRouter rejects unpaired tool items, so this is required.) A call without a result stays when the rest of what the same reasoning led to stays, and gets [a result that says none is on record](/docs/framework/runtime#delivery-modes). That result counts toward the hard limit of four times `maxItems`.
 
 ## Storage isolation
 

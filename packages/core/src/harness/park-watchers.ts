@@ -58,9 +58,11 @@ export interface ParkWatcherHost {
   tasks(executionId: string): Promise<ParkedTask[]>;
   /** The state of one of them now, or undefined when it cannot be read. */
   taskState(task: ParkedTask, signal: AbortSignal): Promise<string | undefined>;
-  /** Resume the thread's turn. Resolves false when it could not be resumed just now. */
-  /** `options` undefined: the harness finds them (`turnOptions`). */
-  wake(threadId: string, options: ExecuteOptions | undefined): Promise<boolean>;
+  /**
+   * Resume `turn`, and no other the thread may have by then. Resolves false when it could not
+   * be resumed just now. With no `options` the harness finds them (`turnOptions`).
+   */
+  wake(threadId: string, turn: Pick<ParkedTurn, 'executionId' | 'options'>): Promise<boolean>;
   /** The execution of the turn the thread has parked now, or undefined when it has none. */
   parked(threadId: string): Promise<string | undefined>;
   now(): number;
@@ -171,11 +173,13 @@ export class ParkWatchers {
 
   // It listens around the gates, so nothing holding `ctx.harness` may read it (spec 35 § Gates).
   readonly #host: ParkWatcherHost;
+  /** Private as well: a turn's options hold its connections. */
+  readonly #turns = new WeakMap<Watcher, ParkedTurn>();
 
   constructor(
     host: ParkWatcherHost,
     private readonly debounceMs: number,
-    private readonly taskPollMs: number,
+    readonly taskPollMs: number,
   ) {
     this.#host = host;
   }
@@ -200,6 +204,7 @@ export class ParkWatchers {
       news: new Map(),
     };
     this.watchers.set(threadId, watcher);
+    this.#turns.set(watcher, turn);
     if (delayMs === undefined) {
       this.begin(threadId, watcher, turn);
       return;
@@ -224,6 +229,21 @@ export class ParkWatchers {
     watcher.controller.abort();
     clearTimeout(watcher.timer);
     clearTimeout(watcher.debounce);
+  }
+
+  /**
+   * Stop while a turn opens. Calling what this returns watches the parked turn again, for
+   * when none began: that one is still there, and nothing else would wake it.
+   */
+  pause(threadId: string): () => void {
+    const watcher = this.watchers.get(threadId);
+    const turn = watcher && this.#turns.get(watcher);
+    this.stop(threadId);
+    return () => {
+      if (turn && !this.closed && !this.watchers.has(threadId)) {
+        this.watch(threadId, turn);
+      }
+    };
   }
 
   /** The turn ended: drop what was remembered about its waits. */
@@ -389,14 +409,15 @@ export class ParkWatchers {
   /**
    * Tries once to wake the turn. Resolves `true` when there is nothing left to try: it was
    * woken, or the turn this watcher stood in for is gone. Another harness woke it, and what
-   * the thread holds now, if anything, is a different turn or the same one stopped. Waking
-   * by thread id would resume that one.
+   * the thread holds now, if anything, is a different turn or the same one stopped. The wake
+   * names the turn as well: it waits for a runner that is busy, and another turn may have
+   * parked by the time it is done.
    */
   private async tryWake(threadId: string, turn: ParkedTurn): Promise<boolean> {
     try {
       return (
         (await this.#host.parked(threadId)) !== turn.executionId ||
-        (await this.#host.wake(threadId, turn.options))
+        (await this.#host.wake(threadId, turn))
       );
     } catch {
       return false;

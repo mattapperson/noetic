@@ -11,6 +11,7 @@ import { drainsOf } from '../runtime/drain';
 import {
   cassettePathOf,
   fingerprintToolList,
+  olderCassettePathOf,
   safeSchemaFingerprint,
 } from '../runtime/durable/cassette-helpers';
 import { canonicalizeItems, canonicalizeValue } from '../runtime/durable/cassette-policy';
@@ -79,8 +80,12 @@ function callBoundary(request: CallModelRequest): CassetteBoundary | undefined {
     return undefined;
   }
   const stepPath = cassettePathOf(cassette.ctx);
+  const older = olderCassettePathOf(cassette.ctx);
   return new CassetteBoundary(cassette, {
     path: stepPath ? `${stepPath}/call` : 'call',
+    ...(older !== undefined && {
+      olderPath: `${older}/call`,
+    }),
     stepId: request.nodeId ?? 'callModel',
     kind: 'callModel',
     request: canonicalizeValue({

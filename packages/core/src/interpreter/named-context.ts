@@ -11,7 +11,6 @@ import {
   rewindNamespaceState,
   snapshotNamespace,
 } from '../runtime/durable/namespace-checkpoints';
-import { markAppliedSteers } from '../runtime/steer-inbox';
 import { harnessInternal } from '../util/harness-internals';
 import { parseRecordedItems } from './recorded-items';
 
@@ -49,10 +48,8 @@ export async function verifyUnrecordedWriter(ctx: ContextImpl): Promise<void> {
 export async function markNamedAttempt(ctx: ContextImpl): Promise<() => Promise<void>> {
   const state = await snapshotNamespace(ctx);
   const items = ctx.markNamedItems();
-  const requeueSteers = markAppliedSteers(ctx);
   return async () => {
     items();
-    requeueSteers();
     await rewindNamespaceState(ctx, state);
   };
 }

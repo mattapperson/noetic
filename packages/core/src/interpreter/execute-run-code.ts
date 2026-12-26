@@ -5,10 +5,24 @@ import {
   NoeticErrorImpl,
 } from '@noetic-tools/types';
 import { ContextImpl } from '../runtime/context-impl';
+import { markAppliedSteers } from '../runtime/steer-inbox';
 import { commandLaunchers } from '../util/workflow-command';
 import type { Context, RetryPolicy, StepRunCode } from './action-types';
 import { emitStepEvent, runToReturn } from './emit-items';
 import { runStopIn } from './turn-ending';
+
+/** What the code of the step on `ctx` is given for one of several attempts. */
+function attemptOn<TContext>(ctx: Context<TContext>): Context<TContext> {
+  if (!(ctx instanceof ContextImpl)) {
+    return ctx;
+  }
+  const next = ctx.forAttempt();
+  const launcher = commandLaunchers.get(ctx);
+  if (launcher) {
+    commandLaunchers.set(next, launcher);
+  }
+  return frameworkCast<Context<TContext>>(next);
+}
 
 export async function executeRunCode<TContext, I, O>(
   step: StepRunCode<TContext, I, O>,
@@ -16,26 +30,44 @@ export async function executeRunCode<TContext, I, O>(
   ctx: Context<TContext>,
   attempts?: number,
 ): Promise<O> {
-  const retry = step.execution?.retry ?? step.retry;
+  const policy = step.execution?.retry ?? step.retry;
+  const retry =
+    policy && attempts !== undefined
+      ? {
+          ...policy,
+          maxAttempts: attempts,
+        }
+      : policy;
+  const isRetried = (retry?.maxAttempts ?? 1) > 1;
+  const requeueSteers = markAppliedSteers(frameworkCast<Context>(ctx));
   return retryStep({
     stepId: step.id,
     ctx,
-    retry:
-      retry && attempts !== undefined
-        ? {
-            ...retry,
-            maxAttempts: attempts,
-          }
-        : retry,
+    retry,
     canRetry: () => commandLaunchers.get(frameworkCast<Context>(ctx))?.canRetry() ?? true,
     run: async (attempt) => {
+      if (attempt > 0) {
+        requeueSteers();
+        if (ctx instanceof ContextImpl) {
+          ctx.restartApprovals();
+        }
+      }
+      const codeCtx = isRetried ? attemptOn(ctx) : ctx;
       if (attempt > 0 && ctx instanceof ContextImpl && ctx.cassetteTurn && !ctx.cassetteCollector) {
         ctx.resetBoundaryOrdinals();
-        ctx.cassetteTurn.dropSubtree(ctx.currentPath());
+        ctx.cassetteTurn.dropSubtree(ctx.cassettePath());
       }
-      return frameworkCast<O>(
-        await runToReturn(step.execute(input, ctx), (event) => emitStepEvent(step.id, event, ctx)),
-      );
+      try {
+        const work = runToReturn(step.execute(input, codeCtx), (event) =>
+          emitStepEvent(step.id, event, ctx),
+        );
+        return frameworkCast<O>(await (ctx instanceof ContextImpl ? ctx.unlessEnded(work) : work));
+      } catch (error) {
+        if (codeCtx instanceof ContextImpl) {
+          codeCtx.endAttempt();
+        }
+        throw error;
+      }
     },
   });
 }

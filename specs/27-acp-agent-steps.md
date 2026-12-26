@@ -588,7 +588,9 @@ delivery ends it after an `abort()`, a decision settles it with `abandon` or `re
 (which starts new agents), or the thread is forgotten. A turn that finishes stops the
 agents still on its record too, such as that of a path that lost a race before the host
 had reached it. An `abort()` of a turn no host
-holds stops the agent at once. The host reaches it with the stored handle, through the
+holds stops the agent at once on storage with `swapGuarded`. On any other the turn stays on
+record, and so does its agent, until a message replaces the turn. The host reaches it with the
+stored handle, through the
 stored subprocess adapter's `open` and `attach`, and closes that stream.
 
 - It happens in the background. An agent that is gone, unreachable or silent for ten
@@ -1056,9 +1058,10 @@ harness holds it (`08-runtime` § Held tool calls) as a **held question**.
   in the request's own `_meta` to the handler, so it cannot drift onto another
   request; where it is unknown, the request's ordinal among identical ones
   stands in. An agent that asks again under an id this host already asked
-  under is asking a new question. The answer is kept until the step ends, not
-  dropped once taken, so a host that died after taking it and before the agent
-  got it is not asked again: the resumed host finds the question answered.
+  under is asking a new question. The answer is kept until the step's
+  result is on record, not dropped once taken, so a host that died after taking
+  it is not asked again: the resumed host finds the question answered. The
+  answer to a permission request is kept the same way.
 - An agent's form is closed: the agent takes only the fields it described, so
   the held question's `schema` says `additionalProperties: false`, and an
   answer with any other field is refused before the question settles.
@@ -1178,14 +1181,23 @@ understands what was already established. A reused session is not re-seeded.
 
 Aborting the step's context sends `session/cancel`; per the specification the
 agent still answers the original `session/prompt` with the `cancelled` stop
-reason, which the handler turns into the typed error. The client answers the
-turn's open permission requests as `cancelled` first, so the agent waits on
-none of them. An agent that has not answered the prompt 5 seconds after
+reason, which the handler turns into the typed error. An agent that has not answered the prompt 5 seconds after
 `session/cancel` has its connection closed, so an abort always ends. So has one
 that answered the prompt and still owes the answer to a steer 5 seconds after the
 abort (§ Steering a running turn); the abort does not wait for that. A turn
 that waits for another turn to open their shared session stops waiting as
 soon as it is aborted, and the open goes on.
+
+**Permission requests of a cancelled turn.** Whatever cancels a turn (an abort,
+an interrupt, `AcpSession.cancel()`), the client first answers every
+`session/request_permission` the turn still waits on, its subagents' included,
+with `{ outcome: { outcome: 'cancelled' } }`, so the agent waits on none of them.
+One that arrives between the cancel and the agent's answer to the prompt is
+answered the same way, and nobody is asked. So are those of a turn the agent
+started for a steer, which is stopped (§ Steering a running turn). The answer an approver or handler
+gives later is dropped. Requests of other sessions on the connection, and of the
+session's next turn, are untouched. A turn this host only lets go of (a lost
+lease, a cut) is not cancelled, so its requests are not answered.
 
 ### Live subprocesses
 

@@ -6,6 +6,12 @@ import type { AgentScope } from './agent-scope';
  */
 export interface HeldCall {
   readonly callId: string;
+  /**
+   * Tells this question from any other one under the same `callId`. Pass it back in the decision
+   * item: a copy of the decision that comes late then answers no question asked since. Absent on
+   * one that an earlier release asked.
+   */
+  readonly questionId?: string;
   /** The tool's name. */
   readonly name: string;
   /** The validated arguments: exactly what the tool receives if the call is approved. */

@@ -7,8 +7,13 @@
  * commits updated turns atomically on turn success.
  */
 
-import type { StorageAdapter } from '@noetic-tools/context';
-import type { ArtifactStore, Item, NoeticError, StepMeta } from '@noetic-tools/types';
+import type {
+  ArtifactStore,
+  Item,
+  NoeticError,
+  StepMeta,
+  StorageAdapter,
+} from '@noetic-tools/types';
 import { frameworkCast, NoeticConfigError, NoeticErrorImpl } from '@noetic-tools/types';
 import { z } from 'zod';
 import { hashText } from '../../util/hash-text';
@@ -113,7 +118,7 @@ export type CassetteIdFactory = (scope: string, path?: string, ordinal?: number)
 const CassetteLayerWriteSchema = z.object({
   executionId: z.string(),
   layerId: z.string(),
-  state: z.unknown(),
+  state: z.unknown().default(undefined),
 });
 
 /** @internal Zod schema validating a single `CassetteEntry`. */
@@ -121,9 +126,9 @@ export const CassetteEntrySchema = z.object({
   path: z.string().min(1),
   stepId: z.string(),
   kind: z.string(),
-  request: z.unknown(),
+  request: z.unknown().default(undefined),
   requestHash: z.string(),
-  output: z.unknown(),
+  output: z.unknown().default(undefined),
   effect: z.boolean().optional(),
   connections: z.array(z.string()).optional(),
   acpSessions: z.array(z.string()).optional(),
@@ -346,11 +351,15 @@ function equalArrays(a: object, b: object): boolean | undefined {
   return true;
 }
 
+/** What a key without a value is on record as: it is not there. */
+const keysOf = (record: Record<string, unknown>): string[] =>
+  Object.keys(record).filter((key) => record[key] !== undefined);
+
 function equalRecords(a: object, b: object): boolean {
   const ra = frameworkCast<Record<string, unknown>>(a);
   const rb = frameworkCast<Record<string, unknown>>(b);
-  const keysA = Object.keys(ra);
-  const keysB = Object.keys(rb);
+  const keysA = keysOf(ra);
+  const keysB = keysOf(rb);
   if (keysA.length !== keysB.length) {
     return false;
   }
@@ -729,6 +738,15 @@ export class CassetteTurnSession {
     if (entry.acpSessions) {
       for (const id of entry.acpSessions) {
         this.replayedAcpSessions.add(id);
+      }
+    }
+  }
+
+  /** Counts the holds beneath `path` as read: what they came to is in the result that is replayed. */
+  acceptHoldsOf(path: string): void {
+    for (const entry of Object.values(this.recorded?.entries ?? {})) {
+      if (entry.kind === 'hold' && isBeneath(entry.path, path)) {
+        this.acceptHit(entry);
       }
     }
   }

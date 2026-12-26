@@ -5,7 +5,7 @@
 import { afterEach, describe, expect, it } from 'bun:test';
 import assert from 'node:assert';
 import type { StorageAdapter } from '@noetic-tools/context';
-import type { ContextData, ToolExecutionContext } from '@noetic-tools/types';
+import type { ContextData, ContextLayer, ToolExecutionContext } from '@noetic-tools/types';
 import { frameworkCast, isNoeticError, NoeticErrorImpl } from '@noetic-tools/types';
 import { z } from 'zod';
 import { inParallel } from '../../src/builders/control-flow-builders';
@@ -87,7 +87,7 @@ function setup(
 ): {
   server: FakeOpenRouter;
   charges: number[];
-  harness: (storage: StorageAdapter) => AgentHarness;
+  harness: (storage: StorageAdapter, contextLayers?: ContextLayer[]) => AgentHarness;
   agent: (durable?: boolean) => ReturnType<typeof callModel<ContextData, string, string>>;
 } {
   const server = startFakeOpenRouter(reply);
@@ -113,10 +113,11 @@ function setup(
   return {
     server,
     charges,
-    harness: (storage) =>
+    harness: (storage, contextLayers) =>
       new AgentHarness({
         name: 'rounds',
         params: {},
+        contextLayers,
         callModelDefaults: {
           provider: 'openrouter',
           apiKey: 'sk-test',
@@ -347,6 +348,49 @@ describe('durable model rounds', () => {
 
     expect(await host.run(agent(), 'go', ctx)).toBe('charged 5');
     expect(server.rounds).toHaveLength(7);
+    expect(ctx.tokens.total).toBe(6 * 15);
+  });
+
+  it('counts the rounds before a recall once when a failed run is retried in place', async () => {
+    const queue = new MessageQueue();
+    const { server, charges, harness, agent } = setup((n) => {
+      if (n === 2) {
+        queue.enqueue({
+          id: 'steer-1',
+          input: 'use the backup card',
+          deliveryMode: 'between-rounds',
+          options: {},
+          enqueuedAt: Date.now(),
+        });
+      }
+    });
+    server.dropAt.add(5);
+    const host = harness(createInMemoryStorage(), [
+      frameworkCast<ContextLayer>({
+        id: 'recalling',
+        slot: 0,
+        scope: 'execution',
+        hooks: {
+          recall: async () => 'a memory',
+          onSteer: async () => ({
+            recall: true,
+          }),
+        },
+      }),
+    ]);
+    const ctx = host.createContext();
+    bindSessionQueue(ctx, queue);
+    await expect(host.run(agent(), 'go', ctx)).rejects.toThrow();
+    expect(ctx.tokens.total).toBe(4 * 15);
+
+    expect(await host.run(agent(), 'go', ctx)).toBe('charged 5');
+    expect(charges).toEqual([
+      1,
+      2,
+      3,
+      4,
+      5,
+    ]);
     expect(ctx.tokens.total).toBe(6 * 15);
   });
 
@@ -709,3 +753,100 @@ describe('durable model rounds', () => {
     expect(entries.size).toBe(0);
   });
 });
+
+//#region Streams that end early
+
+// An abort, an interrupt or a dropped connection fails the turn and nothing else: a rejection
+// that nobody handles would end a Node process.
+
+const THREAD = {
+  threadId: 't',
+};
+
+const unhandled: string[] = [];
+const note = (error: unknown): void => {
+  unhandled.push(String(error));
+};
+afterEach(() => {
+  process.off('unhandledRejection', note);
+});
+
+/** What nobody handled while `run` went on, and shortly after. */
+async function unhandledIn(run: () => Promise<unknown>): Promise<string[]> {
+  unhandled.length = 0;
+  process.on('unhandledRejection', note);
+  await run();
+  await Bun.sleep(20);
+  return [
+    ...unhandled,
+  ];
+}
+
+async function untilStreaming(harness: AgentHarness): Promise<void> {
+  for await (const event of harness.getFullStream(THREAD)) {
+    if (event.type === 'response.created') {
+      return;
+    }
+  }
+}
+
+const ENDS: Record<string, (harness: AgentHarness, server: FakeOpenRouter) => Promise<unknown>> = {
+  'an abort': (harness) => harness.abort(THREAD),
+  'an interrupt': (harness) =>
+    harness.execute('two', {
+      ...THREAD,
+      deliveryMode: 'interrupt',
+    }),
+  'a dropped connection': async (_harness, server) => server.stop(),
+};
+
+describe('a stream that ends early', () => {
+  for (const [end, stop] of Object.entries(ENDS)) {
+    for (const hasTools of [
+      true,
+      false,
+    ]) {
+      it(`by ${end} leaves no rejection unhandled, ${hasTools ? 'with' : 'without'} tools`, async () => {
+        const server = startFakeOpenRouter(() => [
+          assistantMessage('done'),
+        ]);
+        servers.push(server);
+        server.hangAt.add(1);
+        const harness = new AgentHarness({
+          name: 'streams',
+          params: {},
+          agentGraph: callModel<ContextData, string, string>({
+            id: 'agent',
+            model: 'test/model',
+            tools: hasTools
+              ? [
+                  tool({
+                    name: 'look',
+                    description: 'Look.',
+                    input: z.object({}),
+                    output: z.string(),
+                    execute: async () => 'seen',
+                  }),
+                ]
+              : undefined,
+          }),
+          callModelDefaults: {
+            provider: 'openrouter',
+            apiKey: 'sk-test',
+            baseUrl: server.baseUrl,
+          },
+        });
+        await harness.execute('one', THREAD);
+        await untilStreaming(harness);
+        expect(
+          await unhandledIn(async () => {
+            await stop(harness, server);
+            await harness.waitForIdle();
+          }),
+        ).toEqual([]);
+      });
+    }
+  }
+});
+
+//#endregion

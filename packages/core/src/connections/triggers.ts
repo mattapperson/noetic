@@ -328,6 +328,8 @@ export class TriggerRunner {
   private syncing: Promise<void> = Promise.resolve();
   private readonly observer: Observer;
   private started = false;
+  /** The triggers that `loadAdded` found, by id: also those of a start that then failed. */
+  private readonly added = new Set<string>();
   private readonly removing = new Set<string>();
   private readonly adding = new Map<string, ConnectionTrigger>();
   private readonly accepting = new Map<string, Promise<unknown>>();
@@ -370,18 +372,18 @@ export class TriggerRunner {
 
   /**
    * Loads the triggers added on an earlier run, redelivers undelivered inbox
-   * entries, and starts listening.
+   * entries, and starts listening. One that rejected can be called again.
    *
    * @throws ConnectionUnsatisfiedError when a trigger that names its connection and
    *   event exactly asks for an event the connection does not offer, and has not asked
    *   to observe it (`record.<change>`, or an `observation`).
    */
   async start(): Promise<void> {
-    const added = await this.loadAdded();
+    await this.loadAdded();
     for (const trigger of [
       ...this.triggers.values(),
     ]) {
-      if (!added.has(trigger.id)) {
+      if (!this.added.has(trigger.id)) {
         this.check(trigger);
         continue;
       }
@@ -857,8 +859,7 @@ export class TriggerRunner {
   }
 
   /** Triggers added on an earlier run, read back from storage. */
-  private async loadAdded(): Promise<Set<string>> {
-    const added = new Set<string>();
+  private async loadAdded(): Promise<void> {
     for (const key of await this.options.storage.list(STORED_PREFIX)) {
       const parsed = StoredTriggerSchema.safeParse(await this.options.storage.get(key));
       if (!parsed.success) {
@@ -877,12 +878,11 @@ export class TriggerRunner {
       try {
         this.compiled.set(parsed.data.id, compileTrigger(parsed.data));
         this.triggers.set(parsed.data.id, parsed.data);
-        added.add(parsed.data.id);
+        this.added.add(parsed.data.id);
       } catch (e) {
         this.report(parsed.data.id, e);
       }
     }
-    return added;
   }
 
   /**
@@ -1471,26 +1471,28 @@ export class TriggerRunner {
     const { trigger } = slot;
     const { storage } = this.options;
     const seenKey = `${slot.base}/seen/${encodeURIComponent(entry.event.id)}`;
-    if ((await storage.get(seenKey)) !== null) {
-      await this.keepOutcome(trigger, () => storage.delete(inboxKey));
-      return;
-    }
+    let isSeen: boolean | undefined;
     const signal = this.controller.signal;
     const stopped = (): boolean => signal.aborted || this.triggers.get(trigger.id) !== trigger;
     let error = '';
     for (let attempt = 1; attempt <= MAX_DELIVERY_ATTEMPTS && !stopped(); attempt++) {
-      const failed = await this.tryDeliver(trigger, entry);
+      const failed = await this.tryDeliver(trigger, entry, async () => {
+        isSeen ??= (await storage.get(seenKey)) !== null;
+        return isSeen;
+      });
       // A turn that finished during shutdown still gets its receipt.
       if (stopped() && failed) {
         return;
       }
       if (!failed) {
         await this.keepOutcome(trigger, async () => {
-          await storage.set(seenKey, {
-            status: 'delivered',
-            messageId: entry.messageId,
-            threadId: entry.threadId,
-          });
+          if (!isSeen) {
+            await storage.set(seenKey, {
+              status: 'delivered',
+              messageId: entry.messageId,
+              threadId: entry.threadId,
+            });
+          }
           await storage.delete(inboxKey);
         });
         return;
@@ -1520,10 +1522,11 @@ export class TriggerRunner {
     }
   }
 
-  /** One delivery. Resolves with what went wrong, or nothing when the turn finished. */
+  /** One delivery, unless the event has its receipt. Resolves with what went wrong, or nothing. */
   private async tryDeliver(
     trigger: ConnectionTrigger,
     entry: InboxEntry,
+    isSeen: () => Promise<boolean>,
   ): Promise<
     | {
         error: unknown;
@@ -1531,6 +1534,9 @@ export class TriggerRunner {
     | undefined
   > {
     try {
+      if (await isSeen()) {
+        return undefined;
+      }
       await this.options.deliver({
         trigger: trigger.id,
         connection: entry.event.connection,

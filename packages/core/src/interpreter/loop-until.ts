@@ -3,9 +3,9 @@
  * iteration means for the loop.
  */
 
-import type { ContextData } from '@noetic-tools/context';
 import type {
   Context,
+  ContextData,
   ExecuteStepFn,
   Snapshot,
   Step,

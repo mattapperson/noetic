@@ -8,13 +8,13 @@
  * withdrawal, or of two decisions, exactly one wins, whichever processes they come from.
  */
 
-import type { StorageAdapter } from '@noetic-tools/context';
 import { storageGetMany } from '@noetic-tools/context';
-import type { HeldCall, ParallelPath } from '@noetic-tools/types';
+import type { HeldCall, ParallelPath, StorageAdapter } from '@noetic-tools/types';
 import { z } from 'zod';
 import { hashStepInput } from './durable/step-ledger';
 import { KeyedQueue } from './keyed-queue';
-import { changeStored } from './stored-record';
+import type { MayWrite } from './stored-record';
+import { changeStored, clearStored } from './stored-record';
 
 //#region Types
 
@@ -45,6 +45,8 @@ const PathRecordShape = z.object({
   gone: z.array(z.string()).optional(),
   /** The JSON node of a path that was added while the graph was open. */
   node: z.unknown().optional(),
+  /** The `nonce` of the graph's record that such a path was added to. */
+  graphNonce: z.string().optional(),
   /** The path's position among the graph's paths. */
   index: z.number(),
   /** Hash of the graph's input: what is decided for one input does not count for another. */
@@ -72,6 +74,8 @@ const PathRecordShape = z.object({
       message: z.string(),
     })
     .optional(),
+  /** The key of the call that it last failed for, when nobody knows whether that one acted. */
+  about: z.string().optional(),
   /** What the path last failed with, as the graph can bring it back. */
   failure: z.unknown().optional(),
   /** The last decision, and the hash it was for: the same one again changes nothing. */
@@ -81,8 +85,14 @@ const PathRecordShape = z.object({
       decision: PathDecisionSchema,
     })
     .optional(),
+  /** Hashes of what was decided so far, about whichever failure: see `isCopy`. */
+  given: z.array(z.string()).optional(),
   /** Set by a decision until the graph has acted on it: a parked turn has to be woken. */
   isNews: z.literal(true).optional(),
+  /** The lease term of the run that last opened or wrote it: an earlier holder leaves it alone. */
+  term: z.number().optional(),
+  /** The thread whose turn runs the graph. Records of earlier releases do not say. */
+  threadId: z.string().optional(),
 });
 
 /** @internal A path of an open graph, as stored. */
@@ -90,6 +100,28 @@ export type PathRecord = z.infer<typeof PathRecordShape>;
 
 /** Keeps fields that a later release put on the record itself, so that a change made here does not lose them. */
 const PathRecordSchema: z.ZodType<PathRecord> = PathRecordShape.loose();
+
+/** @internal A path that was decided about, and the decision's name (see `AcceptedDecision`). */
+interface DecidedPath {
+  readonly callId: string;
+  readonly of: string | undefined;
+  /** The same decision had been taken before. */
+  readonly isAgain: boolean;
+}
+
+/** @internal A decision that storage has. */
+export interface AcceptedDecision {
+  /** Names it within its execution, whichever harness asks: see `HeldCalls.untaken`. */
+  readonly of: string;
+  /** It had been accepted before. */
+  readonly isAgain: boolean;
+}
+
+/** @internal Called before storage says that a run took the decisions up. */
+export type OnTaking = (
+  executionId: string,
+  names: ReadonlyArray<string | undefined>,
+) => Promise<void>;
 
 type DecisionResult =
   | {
@@ -153,12 +185,13 @@ function decideRunning(record: PathRecord, decision: PathDecision): DecisionResu
       refused: 'the path was already given a different output',
     };
   }
-  // No news: the graph reads it when the path fails.
+  // The graph reads it when the path fails, so it brings no turn back: see `bringsBack`.
   return {
     next: {
       ...record,
       output: decision.output,
       hasOutput: true,
+      isNews: true,
     },
   };
 }
@@ -192,6 +225,56 @@ const DECIDE: Record<
   skipped: ENDED,
 };
 
+/** @internal Why a decision that may have been made already, about something else, is not taken. */
+export const MAYBE_A_COPY =
+  'it may be a copy of the answer to an earlier question under this id: give the questionId of the one it is for (see harness.pending())';
+
+/**
+ * @internal How many different answers are remembered under one id. Once there are as many, any that
+ * names no question may be a copy.
+ */
+export const MAX_EARLIER = 32;
+
+function decisionHash(decision: PathDecision): string {
+  return hashStepInput(decision) ?? '';
+}
+
+/** @internal What was decided about the path so far, for `PathRecord.given`. */
+export function givenTo({ given, decided }: PathRecord): string[] | undefined {
+  if (!decided) {
+    return given;
+  }
+  const hashes = new Set(given).add(decisionHash(decided.decision));
+  return [
+    ...hashes,
+  ].slice(0, MAX_EARLIER);
+}
+
+/**
+ * Whether `decision` may be one that was made about an earlier failure of the path, delivered
+ * again. One that names its failure by `argsHash` is none.
+ */
+function isCopy(record: PathRecord, decision: PathDecision, argsHash: string | undefined): boolean {
+  const given = givenTo(record) ?? [];
+  return (
+    argsHash === undefined &&
+    (given.length >= MAX_EARLIER || given.includes(decisionHash(decision)))
+  );
+}
+
+function withDecided(record: PathRecord, decided: PathRecord['decided']): PathRecord {
+  // The last one too, at once: an earlier release that writes the next failure drops `decided`.
+  const next = {
+    ...record,
+    given: givenTo(record),
+    decided,
+  };
+  return {
+    ...next,
+    given: givenTo(next),
+  };
+}
+
 /** What `decision` makes of `record`: the next record, `undefined` for no change, or a refusal. */
 function decide(
   record: PathRecord,
@@ -212,6 +295,11 @@ function decide(
       refused: 'the answer is for a call with different arguments: the path has run since',
     };
   }
+  if (isCopy(record, decision, argsHash)) {
+    return {
+      refused: MAYBE_A_COPY,
+    };
+  }
   if (decision.action === 'guide') {
     return {
       refused: 'a path takes an output, allow or deny, not guide',
@@ -221,17 +309,24 @@ function decide(
   return 'refused' in result
     ? result
     : {
-        next: {
-          ...result.next,
-          decided: {
-            argsHash: hash,
-            decision,
-          },
-        },
+        next: withDecided(result.next, {
+          argsHash: hash,
+          decision,
+        }),
       };
 }
 
 //#endregion
+
+/** @internal Whether the path was decided about in a way that gives a turn at rest something to do. */
+export function bringsBack({ isNews, state }: PathRecord): boolean {
+  return isNews === true && state !== 'running';
+}
+
+/** @internal The name of the last decision on the path. */
+export function decisionOf({ callId, decided }: PathRecord): string | undefined {
+  return decided && `path:${callId}:${decided.argsHash}`;
+}
 
 /** @internal `record` once what was decided on it has been acted on. */
 export function withoutNews({ isNews: _seen, ...record }: PathRecord): PathRecord {
@@ -314,6 +409,7 @@ export function describePaths(records: ReadonlyArray<PathRecord>): ParallelPath[
 export function heldCallOf(record: PathRecord): HeldCall {
   return {
     callId: record.callId,
+    questionId: pathArgsHash(record),
     name: record.id,
     args: null,
     argsHash: pathArgsHash(record),
@@ -335,7 +431,8 @@ export function pathSegment(id: string, count = 1): string {
 
 //#region PathRecords
 
-function pathPrefix(executionId: string): string {
+/** The prefix every path record of an execution is under. */
+export function pathPrefix(executionId: string): string {
   return `execution:${executionId}:path:`;
 }
 
@@ -343,7 +440,10 @@ function pathPrefix(executionId: string): string {
 export class PathRecords {
   private readonly queue = new KeyedQueue();
 
-  constructor(private readonly storage: StorageAdapter) {}
+  constructor(
+    private readonly storage: StorageAdapter,
+    private readonly onTaking: OnTaking,
+  ) {}
 
   /** The record of the path at `callId`, when there is one. */
   async load(executionId: string, callId: string): Promise<PathRecord | undefined> {
@@ -379,7 +479,15 @@ export class PathRecords {
   ): Promise<PathRecord | undefined> {
     const key = `${pathPrefix(executionId)}${callId}`;
     // Without `swap`, only this queue keeps two changes in this process apart.
-    return this.queue.run(key, () => changeStored(this.storage, key, PathRecordSchema, next));
+    return this.queue.run(key, () =>
+      changeStored(this.storage, key, PathRecordSchema, next, async (record, changed) => {
+        if (record?.isNews && !changed.isNews) {
+          await this.onTaking(executionId, [
+            decisionOf(record),
+          ]);
+        }
+      }),
+    );
   }
 
   /**
@@ -395,9 +503,7 @@ export class PathRecords {
       argsHash?: string;
     },
   ): Promise<
-    | {
-        callId: string;
-      }
+    | DecidedPath
     | {
         refused: string;
       }
@@ -420,18 +526,22 @@ export class PathRecords {
       };
     }
     let refused: string | undefined;
-    await this.change(executionId, path.callId, (record) => {
+    let isAgain = false;
+    const stored = await this.change(executionId, path.callId, (record) => {
       const result = record
         ? decide(record, answer.decision, answer.argsHash)
         : {
             refused: 'the path has ended',
           };
       refused = result && 'refused' in result ? result.refused : undefined;
+      isAgain = result === undefined;
       return result && 'next' in result ? result.next : undefined;
     });
     return refused === undefined
       ? {
           callId: path.callId,
+          of: stored && decisionOf(stored),
+          isAgain,
         }
       : {
           refused,
@@ -471,19 +581,73 @@ export class PathRecords {
    * Note that a run took the execution up. It goes by the records, so what was decided
    * before is no longer news, also of a graph the run never comes to.
    */
-  async acknowledge(executionId: string): Promise<void> {
+  async acknowledge(executionId: string, mayWrite: MayWrite): Promise<void> {
     for (const { callId, isNews } of await this.list(executionId)) {
       if (isNews) {
-        await this.change(executionId, callId, (record) => record && withoutNews(record));
+        await this.change(executionId, callId, (record) =>
+          record && mayWrite(record) ? withoutNews(record) : undefined,
+        );
       }
     }
   }
 
-  /** Forget these paths, or every path of the execution. */
-  async clear(executionId: string, callIds?: ReadonlyArray<string>): Promise<void> {
-    const prefix = pathPrefix(executionId);
-    const keys =
-      callIds?.map((callId) => `${prefix}${callId}`) ?? (await this.storage.list(prefix));
+  /**
+   * The run is done with these paths: forget them. Each ends first, so that what was decided about
+   * it is noted, and nothing more is. Another path at the same place, of a turn that started over
+   * since, is left alone.
+   */
+  async drop(
+    executionId: string,
+    records: ReadonlyArray<PathRecord>,
+    mayWrite: MayWrite,
+  ): Promise<void> {
+    for (const { callId, nonce } of records) {
+      await this.change(executionId, callId, (record) => {
+        const isOver = record && DECIDE[record.state] === ENDED;
+        return record?.nonce !== nonce || !mayWrite(record) || (isOver && !record.isNews)
+          ? undefined
+          : {
+              ...withoutNews(record),
+              ...(!isOver && {
+                state: 'withdrawn',
+              }),
+            };
+      });
+    }
+    for (const { callId, nonce } of records) {
+      await this.clearIf(executionId, callId, (path) => path?.nonce === nonce && mayWrite(path));
+    }
+  }
+
+  /**
+   * Forget the path while its execution can still go on, if `isOurs` still says so of the record
+   * that was read. Resolves whether it did.
+   */
+  clearIf(
+    executionId: string,
+    callId: string,
+    isOurs: (path: PathRecord | undefined) => boolean | Promise<boolean>,
+  ): Promise<boolean> {
+    const key = `${pathPrefix(executionId)}${callId}`;
+    return this.queue.run(key, () =>
+      clearStored(this.storage, key, {
+        isOurs: (raw) => isOurs(PathRecordSchema.safeParse(raw).data),
+        leave: (raw) => {
+          const { data } = PathRecordSchema.safeParse(raw);
+          const given = data && givenTo(data);
+          return (
+            given && {
+              given,
+            }
+          );
+        },
+      }),
+    );
+  }
+
+  /** Forget these paths of the execution, which is over. */
+  async clear(executionId: string, callIds: ReadonlyArray<string>): Promise<void> {
+    const keys = callIds.map((callId) => `${pathPrefix(executionId)}${callId}`);
     await Promise.all(keys.map((key) => this.queue.run(key, () => this.storage.delete(key))));
   }
 }

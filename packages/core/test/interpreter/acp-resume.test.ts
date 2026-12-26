@@ -461,6 +461,44 @@ describe('ACP prompt recovery', () => {
     }
   });
 
+  it('dispatches a keyed step beside the open session of another step', async () => {
+    const storage = createInMemoryStorage();
+    const first = harnessOn(storage);
+    const ctx = first.createContext();
+    await first.checkpoint(ctx);
+    await storage.set(`execution:${ctx.id}:pending:/old-worker#0/code:review#0/acp-session`, {
+      stepId: 'code:review',
+      sessionId: 'old',
+      agentId: 'fake-coder',
+      reattach: {
+        keeper: 'fixture',
+      },
+    });
+    const log = agentLog();
+    const { running, harness } = await resume({
+      storage,
+      executionId: ctx.id,
+      acpAgent: agent({
+        log,
+        calls: [],
+        kept: true,
+      }),
+      tools: [
+        counted('write', []),
+      ],
+      moved: true,
+    });
+    try {
+      expect(await running).toBe('done');
+      expect(log.newSessions).toBe(1);
+    } finally {
+      await Promise.all([
+        first.close(),
+        harness.close(),
+      ]);
+    }
+  });
+
   it.each([
     true,
     false,

@@ -1,5 +1,4 @@
-import type { ContextData } from '@noetic-tools/context';
-import type { StepLoop } from '@noetic-tools/types';
+import type { ContextData, StepLoop } from '@noetic-tools/types';
 import { NoeticConfigError } from '@noetic-tools/types';
 import { getDefaultRegistrar } from '../types/step-registrar';
 import { toUntil } from '../until/decider';

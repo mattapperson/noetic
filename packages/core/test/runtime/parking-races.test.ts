@@ -16,7 +16,8 @@ import { defineSource } from '../../src/connections/sources';
 import { AgentHarness } from '../../src/harness/agent-harness';
 
 import { createInMemoryStorage } from '../../src/runtime/in-memory-storage';
-import { assistantMessage, slowStorage } from '../_helpers';
+import { assistantMessage, messagesThat, slowStorage } from '../_helpers';
+import { gated } from '../harness/_worker';
 
 //#region Fixtures
 
@@ -203,6 +204,32 @@ function storedTurn(storage: StorageAdapter): Promise<StoredTurn['turn']> {
   return storage.get<StoredTurn>('session:t').then((record) => record?.turn);
 }
 
+/** `disk` for a host that dies as it is told of the write that `isLast`: nothing works after that. */
+function crashingAfter(
+  disk: StorageAdapter,
+  reason: string,
+  isLast: (key: string, next: unknown) => boolean | Promise<boolean>,
+): StorageAdapter {
+  let isDead = false;
+  const live = gated(disk, () => {
+    if (isDead) {
+      throw new Error(reason);
+    }
+  });
+  const land = async (key: string, next: unknown, saved = false): Promise<boolean> => {
+    if (saved && (await isLast(key, next))) {
+      isDead = true;
+      throw new Error(reason);
+    }
+    return saved;
+  };
+  return {
+    ...live,
+    swap: async (key, prev, next) => land(key, next, await live.swap?.(key, prev, next)),
+    swapGuarded: async (change) => land(change.key, change.next, await live.swapGuarded?.(change)),
+  };
+}
+
 async function orphanedSteer(): Promise<StorageAdapter> {
   const disk = createInMemoryStorage({
     swap: true,
@@ -218,20 +245,11 @@ async function orphanedSteer(): Promise<StorageAdapter> {
   const sender = harnessOn({
     mailbox: [],
     m: model('a'),
-    storage: {
-      ...disk,
-      async swapGuarded(args) {
-        const saved = (await disk.swapGuarded?.(args)) ?? false;
-        if (
-          saved &&
-          args.key === 'session:t' &&
-          JSON.stringify(args.next).includes('must-be-dropped')
-        ) {
-          throw new Error('crash before waking the steer');
-        }
-        return saved;
-      },
-    },
+    storage: crashingAfter(
+      disk,
+      'crash before waking the steer',
+      (key, next) => key === 'session:t' && JSON.stringify(next).includes('must-be-dropped'),
+    ),
   });
   await expect(
     sender.execute('must-be-dropped', {
@@ -245,16 +263,11 @@ async function orphanedSteer(): Promise<StorageAdapter> {
   const stopper = harnessOn({
     mailbox: [],
     m: model('b'),
-    storage: {
-      ...disk,
-      async swap(key, prev, next) {
-        const saved = (await disk.swap?.(key, prev, next)) ?? false;
-        if (saved && key === 'session:t' && !(await storedTurn(disk))) {
-          throw new Error('crash after removing the park');
-        }
-        return saved;
-      },
-    },
+    storage: crashingAfter(
+      disk,
+      'crash after removing the park',
+      async (key) => key === 'session:t' && !(await storedTurn(disk)),
+    ),
   });
   await expect(stopper.abort(THREAD)).rejects.toThrow('crash after removing the park');
   await stopper.close();
@@ -660,16 +673,11 @@ describe('abort() on a thread whose turn is parked', () => {
 
     const stopper = harnessOn({
       ...rig,
-      storage: {
-        ...storage,
-        async swap(key, prev, next) {
-          const saved = (await storage.swap?.(key, prev, next)) ?? false;
-          if (saved && key === 'session:t' && !(await storedTurn(storage))) {
-            throw new Error('crash after removing cancelled park');
-          }
-          return saved;
-        },
-      },
+      storage: crashingAfter(
+        storage,
+        'crash after removing cancelled park',
+        async (key) => key === 'session:t' && !(await storedTurn(storage)),
+      ),
     });
     await expect(stopper.abort(THREAD)).rejects.toThrow('crash after removing cancelled park');
     await stopper.close();
@@ -733,7 +741,8 @@ describe('abort() on a thread whose turn is parked', () => {
     expect(seen).toEqual([
       {
         text: 'follow-up',
-        resourceId: 'wake-scope',
+        // It was sent for no resource: the wake's is for the turn that was cancelled.
+        resourceId: undefined,
       },
     ]);
     if (race === 'a sender retry') {
@@ -955,6 +964,8 @@ describe('abort() on a thread whose turn is parked', () => {
     expect(await sweeper.getNextWakeTime()).toBeUndefined();
     expect(await storedTurn(disk)).toBeUndefined();
     expect(forwards).toBe(action === 'stale drop' ? 1 : 0);
+    // The aborted turn's message gets no answer, nor does a dropped steer, and the record says so.
+    expect(await messagesThat(sweeper, 'dropped')).toHaveLength(action === 'stale drop' ? 1 : 2);
     await sweeper.close();
   });
 
@@ -1010,7 +1021,7 @@ describe('abort() on a thread whose turn is parked', () => {
     assert((await newer.getAgentResponse(THREAD)).parked);
     resume.resolve();
     await stale.waitForIdle();
-    expect(JSON.stringify(await disk.get('session:t'))).not.toContain('old-steer');
+    expect(await messagesThat(newer, 'waiting')).toEqual([]);
     await Promise.all([
       newer.close(),
       stale.close(),
@@ -1092,7 +1103,7 @@ describe('abort() on a thread whose turn is parked', () => {
     read.resolve();
     const result = await response;
     expect(result).toMatchObject({
-      message: 'The resumed turn failed.',
+      message: 'The message got no answer, as its turn failed. It can be sent again.',
     });
     await Promise.all([
       a.close(),
@@ -1306,7 +1317,16 @@ describe('abort() on a thread whose turn is parked', () => {
     await wake;
     await waking.waitForIdle();
     expect((await storedTurn(storage))?.executionId).toBe(next?.executionId);
-    expect(JSON.stringify(await storage.get('session:t'))).not.toContain('old-wake');
+    // The record says the replaced message gets no answer, and names it nowhere else.
+    const { unanswered: _named, ...session } = z
+      .looseObject({
+        unanswered: z.array(z.unknown()),
+      })
+      .parse(await storage.get('session:t'));
+    expect(await messagesThat(replacement, 'dropped')).toEqual([
+      'old-wake',
+    ]);
+    expect(JSON.stringify(session)).not.toContain('old-wake');
     await waking.close();
     await replacement.close();
   });
@@ -1352,9 +1372,17 @@ describe('abort() on a thread whose turn is parked', () => {
     expect(await crashed.wake(THREAD)).toEqual([
       't',
     ]);
-    await expect(crashed.getAgentResponse(THREAD)).rejects.toThrow(
-      'crash after resume became running',
+    // The record has the turn live, so nobody is told that it failed.
+    const told = crashed.getAgentResponse(THREAD).then(
+      () => 'an answer',
+      () => 'a failure',
     );
+    expect(
+      await Promise.race([
+        told,
+        Bun.sleep(50).then(() => 'nothing'),
+      ]),
+    ).toBe('nothing');
     await crashed.close();
     let followed = 0;
     const recovering = new AgentHarness({
@@ -1414,13 +1442,14 @@ describe('abort() on a thread whose turn is parked', () => {
 });
 
 describe('an answer that lands while the turn is parking', () => {
-  it('still finishes the turn, however the two are timed', async () => {
-    for (const delay of [
-      0,
-      15,
-      40,
-      90,
-    ]) {
+  // A test for each: together they take as long as one may.
+  for (const delay of [
+    0,
+    15,
+    40,
+    90,
+  ]) {
+    it(`still finishes the turn, ${delay} ms after the call is held`, async () => {
       const base = createInMemoryStorage({
         swap: true,
       });
@@ -1495,8 +1524,8 @@ describe('an answer that lands while the turn is parking', () => {
         5,
       ]);
       await harness.close();
-    }
-  });
+    });
+  }
 });
 
 it('lets a sibling park after a named branch cancels in its after-step hook', async () => {

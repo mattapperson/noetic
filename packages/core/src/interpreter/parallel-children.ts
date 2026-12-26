@@ -129,7 +129,7 @@ export function childContextFactory({
       ...(isContextImpl(ctx) && ctx.cassetteTurn
         ? {
             id:
-              previous?.id ?? ctx.cassetteTurn.idFactory('fork', `${ctx.currentPath()}${segment}`),
+              previous?.id ?? ctx.cassetteTurn.idFactory('fork', `${ctx.cassettePath()}${segment}`),
             cassetteTurn: ctx.cassetteTurn,
             cassetteCollector: ctx.cassetteCollector,
           }

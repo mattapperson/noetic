@@ -3,7 +3,6 @@
  * `acp-agent` with its tools (spec 27), and `runCode`.
  */
 
-import type { ContextData } from '@noetic-tools/context';
 import type {
   AcpContentBlock,
   AcpPermissionHandler,
@@ -11,6 +10,7 @@ import type {
   AcpPermissionPolicy,
   AcpPermissionRule,
   Context,
+  ContextData,
   ProcessSubprocessRequest,
   Step,
   SubprocessAdapter,

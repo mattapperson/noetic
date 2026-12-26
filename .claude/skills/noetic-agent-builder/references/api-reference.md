@@ -400,7 +400,7 @@ await harness.execute({ type: 'noetic:paths', parallel: 'tasks', drop: ['a', 'b'
 await harness.execute({ type: 'noetic:paths', parallel: 'tasks', close: true }, { threadId });
 ```
 
-Each resolves `{ status: 'applied' | 'duplicate' }` once stored, whatever the turn is doing (in a list: nothing). Same `key` and nodes: `duplicate`, until the graph is over. All or nothing: a refusal is `paths_refused` with `code` `'not_open' | 'closed' | 'key_reused' | 'id_used' | 'in_use' | 'invalid'` and `reason`. Just after the start, before the turn reaches the graph, it is `not_open`: retry. Nodes get the document's tools, connections, workflows and params, no others. Dropped ids and keys stay used.
+Each resolves `{ status: 'applied' | 'duplicate' }` once stored, whatever the turn is doing (in a list: nothing). Same `key` and nodes: `duplicate`, until the graph is over. All or nothing: a refusal is `paths_refused` with `code` `'not_open' | 'closed' | 'key_reused' | 'id_used' | 'in_use' | 'invalid'` and `reason`. Just after the start, before the turn reaches the graph, it is `not_open`: retry. Nodes get the document's tools, connections, workflows and params, no others. Dropped ids and keys stay used. An addition or close is a decision about the turn: the options passed with it are those the turn it wakes runs with until it next comes to rest (an added path that waits behind a held one longer than that gets the turn's own), and a message in the same list follows that turn instead of replacing it.
 
 `(await harness.getStoredThread(threadId))?.paths` is `ParallelPath[]` while the graph is open: `{ id, callId, parallel, dependsOn, status: 'pending' | 'running' | 'held' | 'blocked' | 'done' | 'failed' | 'withdrawn' | 'skipped', blockedBy?, error?: { kind, message } }`. Outputs given by hand are not checked against the path's type. A path that depends on work outside the graph checks for it and throws until it is done; the host then sends `allow`.
 
@@ -701,7 +701,8 @@ Requests are a queue (subscribe ONCE — a second subscriber steals them); decis
 ### Interrupting and releasing live agents
 
 ```typescript
-harness.abort(scope)    // interrupts a running turn; the agent is sent session/cancel
+harness.abort(scope)    // interrupts a running turn; the agent is sent session/cancel,
+                        // and its open permission requests are answered 'cancelled'
 harness.close()         // closes every agent connection the harness holds or is opening; no agent starts after it
 ```
 
@@ -743,7 +744,7 @@ step.acpAgent({ id: 'sub', agent: customAcpAgent({ agentId: 'researcher',
   transport: loopbackTransport(toAcpAgent(subHarness)) }), prompt: '…' });
 ```
 
-The gate is injected per-turn via `ExecuteOptions.extraContextLayers` (ADDITIVE — the harness's own layers keep running; plain `contextLayers` overrides/replaces them) and fails closed via `onBeforeToolCallError: 'deny'`. Session id = harness `threadId` verbatim. `session/cancel` → `harness.abort({ threadId })` → `stopReason: 'cancelled'`. Tool calls stream as ACP `tool_call`/`tool_call_update` (status `pending` while an ask is parked). The gate rides `beforeToolCall` layer hooks, which receive the pending call's `callId` (same id as the `tool_call_started` framework event; the event always precedes the gate).
+The gate is injected per-turn via `ExecuteOptions.extraContextLayers` (ADDITIVE — the harness's own layers keep running; plain `contextLayers` overrides/replaces them) and fails closed via `onBeforeToolCallError: 'deny'`. Session id = harness `threadId` verbatim. `session/cancel` → `harness.abort({ threadId })` → `stopReason: 'cancelled'`. The served agent's `dispose()` (and `serveAcp().close()`) stops the running turn and every queued prompt, and settles once nothing runs. Tool calls stream as ACP `tool_call`/`tool_call_update` (status `pending` while an ask is parked). The gate rides `beforeToolCall` layer hooks, which receive the pending call's `callId` (same id as the `tool_call_started` framework event; the event always precedes the gate).
 
 ### channel
 
@@ -1838,7 +1839,7 @@ Not run for a step replayed from the ledger; `afterStep` not run for a failed or
 
 ### Sessions and the Message Queue
 
-Each `threadId` is a **session**: a long-lived broadcaster + message queue + item log carried across turns. `execute()` enqueues a message on the session identified by `options.threadId` (or a default thread) and returns `Promise<void>` once the message is accepted. Response is observed via session-scoped accessors.
+Each `threadId` is a **session**: a long-lived broadcaster + message queue + item log carried across turns. `execute()` enqueues a message on the session identified by `options.threadId` (or a default thread) and returns `Promise<void>` once the message is accepted. Messages on one thread are taken in call order, whatever their form or `deliveryMode`; one stored behind a waiting turn stays ahead of later ones, even when that turn is abandoned. A message sent with a decision follows the decided turn, which is always resumed first (an `interrupt` is then taken as `next-item`, unless the turn is running now). A message with nothing in it (blank or whitespace-only text, `[]`, a user item with no other content) rejects with `NoeticConfigError` `EMPTY_MESSAGE`, unless its `messageId` is one the thread already has (that resumes or replays the turn). A `messageId` must be unique within its thread, whoever sends the message. Response is observed via session-scoped accessors.
 
 ```typescript
 const harness = new AgentHarness({
@@ -1884,9 +1885,9 @@ For standalone threads with no active readers, the harness keeps up to 32 idle c
 | `next-turn` (default) | Queue and run after the current turn completes. |
 | `between-rounds` | Steer: add the message before the next model call within the active turn (including the first). |
 | `next-item` | Steer: apply once the model finishes its current output item; the stream stops there, finished tool calls run, the next round sees it. |
-| `interrupt` | Abort the in-flight turn, keep the items it finished, place message at head of queue, restart. |
+| `interrupt` | Abort the in-flight turn, keep the items it finished, place message at head of queue, restart. It stops the turn that the thread has as it is sent, and waits as `next-turn` behind one that began since. A turn still opening loses no message: those it had go first, in the interrupt's turn (with the interrupt's options) when it was waiting for the thread's lease, else in the history. So does a message sent again to resume a cut or failed turn, with what that turn had finished; its approved calls do not run, and a call that may have started is answered as one that may have taken effect. With storage, one that a turn already answered stops nothing when it comes again with the same `messageId`. |
 
-Steers are offered at four points (the fourth, `held`, is a round stuck on held tool calls; applying there skips them) — `item_done`, `before_tool_call`, `before_round` — to each layer's [`onSteer`](#onsteer) hook. Events: `steer_accepted`, `steer_pending` (waiting on tool calls), `steer_dropped`, `inbox_injected` (applied), `model_call_steered` (stream stopped at an item boundary). A `spawn` child takes steers only with `steers: 'forward'`. With durability on, steers sent into a running turn are kept in the session record until it ends; a resumed turn applies the ones not yet applied (dedupe by item id; a text steer's id is `steer-<messageId>`).
+Steers are offered at four points (the fourth, `held`, is a round stuck on held tool calls; applying there skips those nobody has decided; a decided call runs or is refused as decided) — `item_done`, `before_tool_call`, `before_round` — to each layer's [`onSteer`](#onsteer) hook. Events: `steer_accepted`, `steer_pending` (waiting on tool calls), `steer_dropped` (by a layer, or because the thread gave the message up), `inbox_injected` (applied), `model_call_steered` (stream stopped at an item boundary). A step that fails and runs again (`execution.retry`, `onError` of a `loop`/`schedule`) gets the steers its failed attempt applied again, `onSteer` and `inbox_injected` included. A steer the model has not heard when an `interrupt` stops its turn runs after the `interrupt`; one heard in a finished round does not run again. When another message replaces a cut turn, a steer that turn had taken goes with it (`retry` in `getStoredThread()`), and a harness that still had it queued tells its followers with `turn_started` + `turn_aborted`. A `spawn` child takes steers only with `steers: 'forward'`. With durability on, steers sent into a running turn are kept in the session record until it ends; a resumed turn applies the ones not yet applied (dedupe by item id; a text steer's id is `steer-<messageId>`).
 
 ### Stream Idle Timeout
 
@@ -1973,14 +1974,14 @@ For decision models the OpenRouter adapter calls the native decisions API; for a
 
 | Method | Description |
 |--------|-------------|
-| `getAgentResponse(scope?)` | Resolves once the session drains its queue. |
+| `getAgentResponse(scope?)` | Resolves once the session drains its queue. Rejects with `cancelled` when the turn was aborted, even before it began, and when the harness closed or forgot the thread with the message still waiting. A turn that parked or was cut resolves with `parked` or `cut`; once it has ended, on this harness or another over the same storage, the call reads the record and gives its answer or its error. While a message sent behind that turn is still to be answered, it waits for that one. |
 | `getItemStream(scope?)` | Cumulative item snapshots across every turn. |
 | `getSessionOutput(scope?)` | Display output from storage: the latest snapshot of every item the thread streamed, unfinished included. Recorded when the harness has `interactive: true`; readable from any harness over the same storage. Throws `OutputStoreError`. |
 | `saveSessionOutput(items, scope)` | Save display snapshots (objects with a string `type`) by id; resolves the whole output. Model history untouched. |
 | `getTextStream(scope?)` / `getReasoningStream(scope?)` | Text / reasoning deltas. |
 | `getFullStream(scope?)` | Raw SDK + framework events. |
 | `getContextStream(scope?)` | Snapshots as context layers update and requests are handed off. |
-| `abort(scope?)` | Cancel in-flight turn; queued messages preserved. `{ drainMs }` drains first and resolves with the `DrainReport` (see Cancellation). |
+| `abort(scope?)` | Cancel in-flight turn; settles once it has ended, not waiting for queued messages, which are preserved. Rejects if storage fails to end it. Never await it in the turn it stops or in `turnOptions`, which it waits for: call it there without awaiting. `{ drainMs }` drains first and resolves with the `DrainReport` (see Cancellation). |
 | `getStatus(scope?)` | `{ kind: 'idle' \| 'generating' \| 'draining' \| 'aborting' }`; `draining` carries `deadline`. `getStatus({ executionId })` gives a `run()` execution's `ExecutionStatus` (same kinds, no `turnId`). |
 | `getQueueSize(scope?)` | Count of queued messages. |
 
@@ -2040,7 +2041,7 @@ const msg2 = harness.tryRecv(channel, ctx);
 |------|-------------|
 | `ctx.abort(reason?)` | Synchronous, no layer teardown. Cascades **down** the execution tree — every live `inParallel` path and `spawn` child (and their descendants) is aborted too; never up, so aborting one path leaves the parent and siblings running. First call wins, so `ctx.abortReason` is stable. |
 | `await harness.cancel(ctx, reason \| { reason?, drainMs? })` | Same abort, plus context-layer teardown per context — `onComplete` with `outcome: 'aborted'`, then `dispose` — run bottom-up (children before parents). No-op on an already-cancelled context. Resolves with the `DrainReport` when a drain ran, `undefined` otherwise. |
-| `await harness.abort(scope?)` | Session-level: cancels the in-flight *turn* for a thread (queued messages preserved), which aborts that turn's context tree. |
+| `await harness.abort(scope?)` | Session-level: cancels the in-flight *turn* for a thread (queued messages preserved, and not waited for), which aborts that turn's context tree. |
 
 **Graceful stop.** `harness.cancel(ctx, { drainMs })` and `harness.abort({ threadId, drainMs })` first hold every new step, model round and tool call, let `callModel` rounds and `decide` calls already in flight finish and be charged for up to `drainMs`, then cancel as usual. A second cancel during the drain cancels at once. `{name}:drain_started` (`{ executionId, deadline, inFlight }`) and `{name}:drain_finished` (`{ executionId, reason: 'settled' | 'deadline' | 'stopped', durationMs, finished, cutOff }`) report it. Both stops resolve with that same report (`DrainReport`) once the cancel is done; a second stop resolves with it too. Each call there is `{ kind, model, executionId, round?, dispatchId?, generationId?, cost?, usage? }`: a `finished` call the provider billed carries `cost` and `usage` exactly as charged to its context (a round rejected and asked again included), even when its step ended `cancelled` without `lastStepMeta`; a round is finished once its response is in, even if its stream is still open at the deadline. Rounds cut off at the deadline keep their dispatch records pending (with the generation id, when headers arrived) and are priced like any other cut-off call — match `cutOff` to `pendingSpend()` by `dispatchId`. The session's `getStatus()` is `{ kind: 'draining', turnId, deadline }` meanwhile; a `run()` execution's `getStatus({ executionId: ctx.id })` is `{ kind: 'draining', deadline }`.
 
@@ -2271,7 +2272,9 @@ interface StorageAdapter {
 }
 // environment.storage.lease?: { holder?: string; ttlMs?: number; waitMs?: number; now?: () => number;
 //   cut?: { attempts?: number /* 3 */; delayMs?: number /* 1e3 */; maxDelayMs?: number /* 6e4 */ } }
+// waitMs: a message not on record fails with lease_lost after it; one on record (a copy of the one that runs too) waits on for its answer, so it is no time limit for getAgentResponse()
 // HarnessResponse.cut?: { reason: 'lease_lost' | 'ledger_write_failed'; attempt?: number; wakeAt: number } — event `{name}:turn_cut`
+// A parked or cut turn that ends on another harness emits here `{name}:turn_replayed { messageIds, text }` with its answer, or `{name}:turn_started` + `{name}:turn_aborted` when it failed or was given up. Read from the record: every `park.taskPollMs`, or at the next `wake()` without `park` or with `autoWake: false`
 ```
 
 On storage with `swap` (`createFileStorage`, `createSqliteStorage`, `createInMemoryStorage({ swap: true })`), each `harness.execute()` turn takes its thread's lease: one harness writes a turn, a replaced harness stops with `lease_lost`, and a failed ledger write stops the turn with `ledger_write_failed` (within a path of an open graph, one that storage refuses twice holds the path instead). A failed write **cuts** the turn rather than failing it: the response resolves with `cut`, the turn stays on record, and a routine `wake()` runs it again after a back-off (1 s doubling, at most 60 s), failing it only after `cut.attempts`. A `lease_lost` while the other holder still runs the turn is a cut too (no `attempt`, `wakeAt` = its lease end); once that holder finished it, the response rejects as before. A host with a stable single-instance identity (a Durable Object) passes it as `holder`, so it takes its own leases over at once after a restart.
@@ -2282,10 +2285,12 @@ On storage with `swap` (`createFileStorage`, `createSqliteStorage`, `createInMem
 new AgentHarness({ version: 'v2', /* … */ });   // any string you change when the flow changes
 // agentGraph: hydrateWorkflow(doc, …) or workflow({ document | ref }) with no version → 'workflow-<hash of the documents>'
 //   Each turn stores the documents under execution:<id>:flow and resumes on them under any later harness.
-harness.listStuckRuns(): Promise<StuckTurn[]>;  // { threadId, executionId, path, from, to, rebuild? }
+harness.listStuckRuns(): Promise<StuckTurn[]>;  // { threadId, executionId, path, from, to, questionId?, reason?, calls?, rebuild? }
+// calls: what `continue` goes past, { path, name?, args?, finished }: code makes each again if its arguments change
 // StuckTurn.rebuild / event `{name}:flow_rebuild_failed`: { version, reason: FlowRebuildReason, message }
 // FlowRebuildReason: 'no_builder' | 'unreadable' | 'build_failed' | 'hash_mismatch'
-harness.execute({ type: 'noetic:decision', action: 'continue' | 'restart' | 'abandon' }, { threadId });
+harness.execute({ type: 'noetic:decision', action: 'continue' | 'restart' | 'abandon', questionId? }, { threadId });
+// execute() rejected because storage failed: send the same decision (or answer) again with its `questionId` (from listStuckRuns() or pending()), on any host. It counts once; without the id, a late one settles whatever stop the thread is stuck at.
 harness.getAuditTrail(scope: { threadId } | { executionId }): Promise<TrailMark[]>;
 // TrailMark: { executionId, path, stepId, kind, completedAt, version?, term?, holder?, receipt? }
 // Tool calls a resume of the execution replays: { callId, name, path, settled }.
@@ -2293,7 +2298,7 @@ harness.getAuditTrail(scope: { threadId } | { executionId }): Promise<TrailMark[
 harness.recordedToolCalls(executionId: string): Promise<RecordedToolCall[]>;
 ```
 
-A turn that began on a JSON workflow `agentGraph` resumes on that workflow, rebuilt from the documents the turn stored and run with the resuming harness's tools; nothing is set up for it, and there is no `turn_stuck`. If the rebuild fails the turn moves forward as below and `flow_rebuild_failed` says why. A flow built in TypeScript has no source: a turn resumed under another `version` keeps the steps that still match. If the first step that differs already had a lasting effect (a `once`/`effects` connection operation, or a `durable: true` tool), the turn stops with `NoeticError` `turn_stuck` and waits: `wake()` skips it until that decision arrives. Give an effect step a `replayKey` to keep it matching across edits. Trail marks outlive the ledger and `clearCheckpoint`; only `forget` deletes them.
+A turn that began on a JSON workflow `agentGraph` resumes on that workflow, rebuilt from the documents the turn stored and run with the resuming harness's tools; nothing is set up for it, and there is no `turn_stuck`. If the rebuild fails the turn moves forward as below and `flow_rebuild_failed` says why. A flow built in TypeScript has no source: a turn resumed under another `version` keeps the steps that still match. If the first step that differs already had a lasting effect (a `once`/`effects` connection operation, or a `durable: true` tool), the turn stops with `NoeticError` `turn_stuck` and waits: `wake()` skips it until that decision arrives. The first decision wins; a later one is refused (`decision_refused`) and changes nothing. Give an effect step a `replayKey` to keep it matching across edits. Trail marks outlive the ledger and `clearCheckpoint`; only `forget` deletes them.
 
 ### Forgetting threads and executions
 
@@ -2302,26 +2307,32 @@ harness.forget(scope: { threadId } | { executionId }, options?: { keepTrail?: bo
 // ForgetReport: { threadId?, executionIds: string[], spend: SpendSettlement[] }
 harness.listStoredThreads(options?: { prefix?: string }): Promise<string[]>;
 harness.getStoredThread(threadId: string): Promise<StoredThread | undefined>;
-// StoredThread: { threadId, hasHistory, turn?: StoredTurn, paths?: ParallelPath[] } — decide whether to seedSessionHistory without reading keys
+// StoredThread: { threadId, hasHistory, turn?: StoredTurn, paths?: ParallelPath[], messages?: StoredMessage[] } — decide whether to seedSessionHistory without reading keys; `turn.stopped`: it failed or was aborted
+// StoredMessage: { id, status: 'waiting' | 'dropped' | 'retry' } | { id, status: 'answered', text } — one per message: kept until the turn ends | gets no answer (interrupted, aborted, abandoned, dropped steer) | runs once delivered again (another turn replaced its failed or cut one) | answered. Do not forward to a client as is
 harness.listStoredExecutions(options?: { prefix?: string }): Promise<StoredExecution[]>;
 // StoredExecution: { executionId, parts: ExecutionPart[], resumable }  — parts: snapshot|ledger|trail|held|intent|pending|child|flow|other
 ```
 
-When a thread or run is over, `forget` deletes everything core keeps for it — never build `session:`/`execution:`/`turn-lease:`/`output:` keys yourself. A thread's forget covers its record, lease, display output, thread- and execution-scoped layer state, and every execution it ran (the record lists them in `executions`); an execution's forget leaves thread records alone. Pending spend is settled first: priced through the provider (up to `patienceMs`), else written off at its ceiling, or at 0 with `unbounded: true`. Settlements carry `model` and `path` for attribution. A turn running/queued in this harness, a second concurrent forget, or a lease held elsewhere after `waitMs`, is refused with `lease_lost`; the forget holds and renews the thread lease until done, and a message sent to the thread on this harness meanwhile waits and starts it afresh. A spend record that cannot be settled stops it with `ledger_write_failed` before anything is deleted. `forget({})` throws `INVALID_FORGET_SCOPE`. Spawns a subprocess adapter runs out of process are linked (`execution:<run>:child:<child>`, with the adapter's source and a `settled` mark) and forgotten with their run, transitively: an unfinished child is stopped first through the adapter that ran it (environment, the step's own via the step registry, or one passed in `subprocesses`); if none can be known the forget throws `FORGET_CHILD_UNREACHABLE` before deleting anything. Then spend is settled and keys deleted. Each forgotten run's connection-pool leases go too: one still held here is released (its connection freed), and stored lease records — crash leftovers included — are deleted. Layer state is deleted for known thread-scoped layer ids (configured, seen durable by the harness, or named in the thread record's `layers`). Sweep with `listStoredThreads({ prefix })`; decide resumability with `listStoredExecutions()`'s `resumable` (a trail alone is not a checkpoint).
+When a thread or run is over, `forget` deletes everything core keeps for it — never build `session:`/`execution:`/`turn-lease:`/`output:` keys yourself. A thread's forget covers its record, lease, display output, thread- and execution-scoped layer state, and every execution it ran (the record lists them in `executions`); an execution's forget leaves thread records alone. A host that died just before its turn was on record can leave that turn's workflow document (no messages or answers), which a thread's forget does not find: `listStoredExecutions()` lists it with `parts: ['flow']`, and `forget({ executionId })` removes it. Pending spend is settled first: priced through the provider (up to `patienceMs`), else written off at its ceiling, or at 0 with `unbounded: true`. Settlements carry `model` and `path` for attribution. A turn running/queued in this harness, a second concurrent forget, or a lease held elsewhere after `waitMs`, is refused with `lease_lost`; the forget holds and renews the thread lease until done, and a message sent to the thread on this harness meanwhile waits and starts it afresh. A spend record that cannot be settled stops it with `ledger_write_failed` before anything is deleted. `forget({})` throws `INVALID_FORGET_SCOPE`. Spawns a subprocess adapter runs out of process are linked (`execution:<run>:child:<child>`, with the adapter's source and a `settled` mark) and forgotten with their run, transitively: an unfinished child is stopped first through the adapter that ran it (environment, the step's own via the step registry, or one passed in `subprocesses`); if none can be known the forget throws `FORGET_CHILD_UNREACHABLE` before deleting anything. Then spend is settled and keys deleted. Each forgotten run's connection-pool leases go too: one still held here is released (its connection freed), and stored lease records — crash leftovers included — are deleted. Layer state is deleted for known thread-scoped layer ids (configured, seen durable by the harness, or named in the thread record's `layers`). Sweep with `listStoredThreads({ prefix })`; decide resumability with `listStoredExecutions()`'s `resumable` (a trail alone is not a checkpoint).
 
 ### Held tool calls
 
 ```typescript
 // approveToolCall may return { action: 'hold', dueAt?, onDue?: 'deny' | 'keep' }
 // a tool may return hold({ request?, dueAt?, onDue? }) to leave its result open
+// an answer after the deadline settled the call, or after abort() of its turn, is refused: hold_refused
 harness.pending(scope?: { threadId } | { executionId }): Promise<HeldCall[]>;
 // answer with a decision item passed to execute() on the call's thread:
-harness.execute({ type: 'noetic:decision', callId, argsHash?, action: 'allow' | 'deny' | 'guide', guidance? }, { threadId });
-harness.execute({ type: 'noetic:decision', callId, argsHash?, output }, { threadId });
+harness.execute({ type: 'noetic:decision', callId, questionId?, argsHash?, action: 'allow' | 'deny' | 'guide', guidance? }, { threadId });
+harness.execute({ type: 'noetic:decision', callId, questionId?, argsHash?, output }, { threadId });
+// Pass the questionId from pending(): a callId can be asked about again, and a decision with no questionId that repeats
+// an answer already given under its callId in the same turn is refused (hold_refused), since it may be a late copy. In a later turn only the questionId stops one.
 // a function_call_output item naming a held call is refused (hold_refused): use the { callId, output } decision
+// one for a call that has a result, or that is not in the conversation, reaches the model as a user message that says so
 // output must be a JSON value. Add executionId to answer a call held by a run you started yourself
-// (parseAndRunWorkflow), which has no thread. Several decisions in one list: all read first, then taken in order.
-// HeldCall: { callId, name, args, argsHash, reason: 'approval' | 'result' | 'outcome' | 'question' | 'path', dueAt?, onDue?, request?, question?: { message, schema?, url? } }  — a question takes { output } (checked against schema) or deny (declined); a path (path: ParallelPath) takes { output }, allow (again) or deny
+// (parseAndRunWorkflow), which has no thread; one that is a thread's turn is answered as that turn. Several decisions in one list: all read first, then taken in order.
+// A refused one rejects execute() and stops the rest and the message sent along; those before it stay taken. Way out: harness.pending({ threadId }), then answer what is left.
+// HeldCall: { callId, questionId?, name, args, argsHash, reason: 'approval' | 'result' | 'outcome' | 'question' | 'path', dueAt?, onDue?, request?, question?: { message, schema?, url? } }  — a question takes { output } (checked against schema) or deny (declined); a path (path: ParallelPath) takes { output }, allow (again) or deny
 
 // Showing a person: the approver decides, onHeld shows what it held. Once per question per process.
 new AgentHarness({
@@ -2330,14 +2341,14 @@ new AgentHarness({
     // return a HeldResolution ({ action, guidance? } | { output }) to answer, undefined to leave it held
     return (await card(call, signal)) ? { action: 'allow' } : { action: 'deny', guidance: 'no' };
   },
-  steerWhileHeld: 'defer', // default 'apply': a steer skips held calls; 'defer' waits behind them
+  steerWhileHeld: 'defer', // default 'apply': a steer skips the held calls nobody has decided (a decision sent with it or before it still counts); 'defer' waits behind them
 });
 // signal aborts when settled another way; signal.reason: HeldCallSettled
 // HeldCallSettled: { callId, name, argsHash, reason, by: 'answer' | 'due' | 'skipped' | 'cancelled' } // settled by another harness → 'answer'
 readHeldCallEvent(event, agentName?): { type: 'held', call: HeldCall } | { type: 'settled', settled: HeldCallSettled } | undefined
 ```
 
-A call that needs approval with no approver, or whose approver answers `hold`, is held: its siblings run, nothing is written for it, and the turn waits (and parks, with `park` on) until the decision. A decision is never written to the conversation and starts no turn. Refusals of an answer are `NoeticError` `hold_refused`; a decision that does not fit at all (no stuck turn, wrong kind of action) is `decision_refused`. Events: `{name}:tool_call_held`, `{name}:tool_call_settled` (aborted/interrupted turns settle `cancelled` and clear their held calls).
+A call that needs approval with no approver, or whose approver answers `hold`, is held: its siblings run, nothing is written for it, and the turn waits (and parks, with `park` on) until the decision. A decision is never written to the conversation and starts no turn. Its `callId` is the one `pending()`, `onHeld` or `readHeldCallEvent()` gives: in a parallel path, and in what a tool's or a `runCode` step's code starts, that is `<model's id>@<place>`, and the model's id alone is refused. A step id or input that differs on each resume makes the work start over and ask again, without end: once there are ten answers that a run had and parked without using, one warning is logged, and the turn goes on. Refusals of an answer are `NoeticError` `hold_refused`; a decision that does not fit at all (no stuck turn, wrong kind of action) is `decision_refused`. Events: `{name}:tool_call_held`, `{name}:tool_call_settled` (aborted/interrupted turns settle `cancelled` and clear their held calls).
 
 ### Triggers as data, durable `emit`
 
@@ -2428,13 +2439,15 @@ harness.approve({ toolName, toolArgs, callId, ctx, park? }): Promise<SteeringDec
 
 The approver decides; with none, or on `hold`, the action is held and `approve` resolves once a decision passed to `harness.execute()` answers it. Asked by `needsApproval` tools, connection operations that need approval (from a model or a step), long-task questions, ACP permission requests with no policy `default`, the served-agent gate after its `askTimeoutMs` (when set), `chatTools()` gated tools (set `approveToolCall: chatApprover()` to ask in chat; `approval: 'channel'` opts back into the in-memory flow), and `plan({ requireApproval: true })`. A parked response lists held calls as `held`.
 
+One answer approves one call. It is kept until the step it was given in is on record, so a turn that is cut off does not ask again. `needsApproval` allows one run of the tool: a run that failed used it up, so a retry asks again. `harness.approve()` is a question that the step's own code asks: the answer holds for that question until the step is over, a retry included, as long as the call id and the arguments are the same, and other arguments ask again. Two calls of `approve()` under one `callId` are two questions, also when they are made at once: `pending()` lists both, each held under an id of its own and with its own `questionId`. Answer with the `callId` that `pending()` or `onHeld` gives. An approver may call `ctx.harness.approve()` itself, with the `ctx` it is given: that is a question of its own, asked once, and withdrawn if it is still open when the approver is done. Asking the same thing twice is two questions, so two people can have to agree. A layer's `beforeToolCall` hook can ask in the same way, with `ctx.approve()`; give it a `timeouts.beforeToolCall` as long as a person may take. Each call that an approver or a layer decides about has questions of its own: each round of a model, and each permission request of an ACP agent, also when several are open at once or are alike. An approver that says yes after its turn was stopped (`abort()`, `interrupt`) approves nothing. A decision that is delivered twice never answers the second one: pass the `questionId` of the held call with each decision.
+
 ### `durable` on a tool
 
-`tool({ durable })`: unset records the result and re-runs a call cut off mid-flight with the same key (except one an ACP agent was waiting on, which fails instead); `true` holds such a call as `reason: 'outcome'` (answer with `{ output }` or `{ action: 'allow' }`); `false` never records, so the call always runs again.
+`tool({ durable })`: unset records the result and re-runs a call cut off mid-flight with the same key (except one an ACP agent was waiting on, which fails instead); `true` holds such a call as `reason: 'outcome'` (answer with `{ output }` or `{ action: 'allow' }`); `false` never records its result, so the call always runs again; what a person decided about it is kept, so nobody is asked again.
 
 ### Tool calls and `idempotencyKey`
 
-Each tool call in a model round is recorded as it finishes, so a resumed round runs only the call that was cut off. `ToolExecutionContext.idempotencyKey` (`<execution>:tool:<step path>/round#<n>:<callId>`) is the same on every attempt of a call: a tool with a lasting effect passes it to what it writes to. A tool run by an `invokeTool` step gets one too, keyed by the step's place in the run. A message delivered again with the same `messageId` while its turn is still running or queued is dropped, not run as a second turn.
+Each tool call in a model round is recorded as it finishes, so a resumed round runs only the call that was cut off. `ToolExecutionContext.idempotencyKey` (`<execution>:tool:<step path>/round#<n>:<callId>`) is the same on every attempt of a call: a tool with a lasting effect passes it to what it writes to. A tool run by an `invokeTool` step gets one too, keyed by the step's place in the run. A connection's operation that code runs (`tool.execute(args, { ctx })`) has a key made from its place and its arguments: use the step's own `ctx`, and make times and random ids in a recorded step. With other arguments on a rerun (a new time, a list read anew), a call that may have been sent before stops the turn with `turn_stuck` if the operation is declared `once`, `effects` or `destructiveHint` (one `continue` decision lets all such calls go on; a `harness.run()` that you keep yourself fails with `connection_outcome_unknown` and `changed: { sent, now }` instead; when a person has to say what became of an earlier call and no `onHeld` is set, a `step.call` there fails with that error and `howToSettle`, the text on how to answer and run again, which a tool gives in the `reason` of `turn_stuck`; a `durable` tool that was cut off and is called again as it was waits for the answer), and is sent if it is not: declare `once` on payments, and read lists in a recorded step. An operation given to a model or an ACP agent as a tool is not protected by `once` / `effects`: a retry of the step around it makes a new call with a new key. For a payment, give them a `tool()` whose `execute` runs `step.call({ id, connection, op, args })` through `ctx.harness.run(send, undefined, ctx)`, without `durable: true`. A message delivered again with the same `messageId` while its turn is still running or queued is dropped, not run as a second turn.
 
 ### Parked turns
 
@@ -2442,19 +2455,21 @@ Each tool call in a model round is recorded as it finishes, so a resumed round r
 // environment.storage.park?: boolean | { graceMs?: number }   (needs swap storage)
 // AgentHarness({ now?: () => number })
 harness.wake(scope?: { threadId?: string; executionId?: string; options?: ExecuteOptions }): Promise<string[]>;
-// AgentHarness({ turnOptions?: (turn: StoredTurn) => ExecuteOptions | Promise<ExecuteOptions> }) — options for a woken turn when wake() names none
+// AgentHarness({ turnOptions?: (turn: StoredTurn) => ExecuteOptions | Promise<ExecuteOptions> }) — options for a woken turn when wake() names none. Set it when you pass options to execute() and a turn may resume in a fresh process: a steer does not bring its tools
+// StoredTurn: { threadId, executionId, messageIds, startedBy, resourceId?, version?, parked?, stopped?, cut? } — whose turn it is: startedBy / resourceId, not messageIds[0] (a kept message goes first)
+// A resumed turn keeps its resourceId and takes options only from the last decision about it, until the turn next ends, parks, fails or gets stuck after a run took the decision up (a cut or a dead host is no rest; a `restart` gives up those before it; its `keptSteers` counts only until a run takes it up), wake({ options }), or the message that started it sent again, in that order; else those it ran with here, or turnOptions. Never those of a steer or another person's message (spec 23 § Which options a turn runs with)
 // ExecuteOptions.tools?: Tool[] — tools for one turn, ahead of the harness's own
-// ExecuteOptions.keptSteers?: 'apply' | 'drop' — 'drop': the turn removes steers its stored record kept (fenced) and emits steer_dropped { messageId, reason: 'kept_steers' } per steer
+// ExecuteOptions.keptSteers?: 'apply' | 'drop' — 'drop': the turn removes steers its stored record kept (fenced) and emits steer_dropped { messageId, reason: 'kept_steers' } per steer. The event has reason 'given_up' for a steer the thread gave up as it was sent, and `point` instead for one a layer dropped: no turn answers it
 harness.getNextWakeTime(): Promise<number | undefined>;   // earliest parked deadline or next cron() tick
 harness.onWakeTimeChange(listener: (at: number | undefined) => void | Promise<void>): () => void; // told when that time changes; a parking turn waits for it
-harness.waitForIdle(): Promise<void>;                     // due scheduled events are read; every turn finished or parked
+harness.waitForIdle(): Promise<void>;                     // due scheduled events are read; every turn finished or parked, those execute() was called for (messages, decisions, steers that wake a parked turn) included; never await it in a turn, a wake time listener or turnOptions
 // defineSource({ events, schedule: { next(cursor, now), begin(now) } }) — a source that knows when its events are due
 // HarnessResponse.parked?: { wakeAt: number }   — event `{name}:turn_parked`
 ```
 
 `park` also takes `{ graceMs?, autoWake?, wakeDebounceMs? }`. By default the harness that parked a turn wakes it (a deadline timer and a listener on the awaited event); set `autoWake: false` for a serverless host and call `wake()` yourself.
 
-With `park` on, a turn whose every step in flight is a `step.wait` on a `replay: 'durable'` event stops holding its process: its record is marked parked, its lease is handed back, and `getAgentResponse()` resolves with `parked`. `wake()` resumes due and cut-off turns; `wake({ threadId })` resumes one now. A woken turn replays its ledger and listens from the wait's recorded cursor.
+With `park` on, a turn whose every step in flight is a `step.wait` on a `replay: 'durable'` event stops holding its process: its record is marked parked, its lease is handed back, and `getAgentResponse()` resolves with `parked`. `wake()` resumes due and cut-off turns; `wake({ threadId })` resumes one now. When `options` are one person's and others share the thread, name the turn too, `wake({ threadId, executionId, options })`, or it may resume another person's turn with them. Auto-wake and the Cloudflare Workflows preset (`runTurn`) do. `runTurn` needs durable storage, and wakes a turn ahead of its own that lost its instance with no options, so set `turnOptions` on its harness. A woken turn replays its ledger and listens from the wait's recorded cursor.
 
 ### `createFileStorage`
 
@@ -2883,7 +2898,7 @@ The harness runs these hooks through `harness.notifyDecision(layers, record, ctx
 
 ### onSteer
 
-Called while a steer (a `between-rounds` or `next-item` message) is queued, at each steer point of a running model call: `item_done` (applying stops the stream), `before_tool_call` (applying skips the rest of the round), `before_round`. Layers run in slot order as a pipeline; each sees the action and items the previous layer left. Omitted fields keep their value. Throw/timeout (default 5 s) leaves the steer unchanged. Applied items then pass through `onItemAppend`.
+Called while a steer (a `between-rounds` or `next-item` message) is queued, at each steer point of a running model call: `item_done` (applying stops the stream), `before_tool_call` (applying skips the rest of the round), `before_round`, `held` (applying skips the held calls nobody has decided). The model is told that a skipped call never ran, or that it may have taken effect when its tool may have begun. Layers run in slot order as a pipeline; each sees the action and items the previous layer left. Omitted fields keep their value. Throw/timeout (default 5 s) leaves the steer unchanged. Applied items then pass through `onItemAppend`.
 
 ```typescript
 import { SteerAction, SteerPoint } from '@noetic-tools/core';
@@ -2905,7 +2920,7 @@ interface OnSteerParams<TState> {
 interface OnSteerResult<TState> {
   action?: SteerAction;
   items?: Item[];   // replace what the model sees
-  recall?: boolean; // re-run recall once applied (any layer asking is enough)
+  recall?: boolean; // re-run recall once applied (any layer asking is enough); a resume repeats it once
   state?: TState;
 }
 ```

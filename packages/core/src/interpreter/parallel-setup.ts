@@ -3,8 +3,13 @@
  * replays or records how they settle, and everything wrapped around each path's step.
  */
 
-import type { ContextData } from '@noetic-tools/context';
-import type { Context, ExecuteStepFn, Step, StepInParallel } from '@noetic-tools/types';
+import type {
+  Context,
+  ContextData,
+  ExecuteStepFn,
+  Step,
+  StepInParallel,
+} from '@noetic-tools/types';
 import { frameworkCast } from '@noetic-tools/types';
 import { pathSegment } from '../runtime/path-records';
 import { openParallelCassette } from './cassette-parallel';

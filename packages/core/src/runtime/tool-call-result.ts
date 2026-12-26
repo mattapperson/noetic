@@ -1,4 +1,4 @@
-import type { HeldCall, SteeringDecision } from '@noetic-tools/types';
+import type { Context, HeldCall, SteeringDecision } from '@noetic-tools/types';
 
 /** How the approval stage settled a call, as recorded on its `tool.call` span. */
 export const ApprovalOutcome = {
@@ -65,4 +65,14 @@ export interface ToolCallHold {
   readonly matched: boolean;
   /** What the body's own ask left, when it was the body that asked. */
   readonly earlier?: EarlierApproval;
+}
+/** @internal See `ContextImpl.placeOfAsk`. */
+export interface PlaceOfAsk<C extends Context = Context> {
+  /** A hash of `path`. */
+  readonly id: string;
+  readonly path: string;
+  readonly ctx: C;
+  /** Run `work`, which may wait for a person. */
+  ask<T>(work: (ctx: C) => Promise<T>): Promise<T>;
+  leave(): void;
 }

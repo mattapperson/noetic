@@ -281,7 +281,7 @@ const OwedSchema = z.object({
     id: z.string(),
     type: z.string(),
     time: z.string(),
-    payload: z.unknown(),
+    payload: z.unknown().default(undefined),
     cursor: z.null(),
   }),
   tries: z.number(),

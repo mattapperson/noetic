@@ -158,6 +158,19 @@ describe('agent child end-to-end', () => {
     expect(kinds).toContain('message:assistant');
   });
 
+  it('answers 400 for a chat message with no text', async () => {
+    const response = await fetch(`${BASE}/chat`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        text: ' ',
+      }),
+    });
+    expect(response.status).toBe(400);
+  });
+
   it('serves a next-turn preview once idle', async () => {
     const response = await fetch(`${BASE}/preview`);
     expect(response.status).toBe(200);

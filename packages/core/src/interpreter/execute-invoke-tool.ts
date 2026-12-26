@@ -7,6 +7,7 @@ import type { Span, SteeringDecision } from '@noetic-tools/types';
 import {
   frameworkCast,
   identifyToolCall,
+  isNoeticError,
   NoeticErrorImpl,
   presentToolCall,
   presentToolContent,
@@ -14,21 +15,43 @@ import {
   toolIdentityData,
   validateSchema,
 } from '@noetic-tools/types';
-import { orderedCallId } from '../connections/durability';
+import { orderedCallId, stepPathOf } from '../connections/durability';
 import { ToolAttr } from '../observability/genai-attributes';
-import { ContextImpl } from '../runtime/context-impl';
+import {
+  assertRecording,
+  assertRunning,
+  ContextImpl,
+  verifyRecording,
+} from '../runtime/context-impl';
 import { cassettePathOf } from '../runtime/durable/cassette-helpers';
 import { runToolWithCassette } from '../runtime/durable/cassette-tool';
-import type { HeldRecord, HoldHost } from '../runtime/held-calls';
+import type { Denial, LeftFor, StepLedger } from '../runtime/durable/step-ledger';
+import {
+  AGAIN,
+  isOfSameCall,
+  isStorageFailure,
+  nameOf,
+  questionOf,
+  tidyUp,
+} from '../runtime/durable/step-ledger';
+import type { HeldAnswer, HeldRecord, HoldHost } from '../runtime/held-calls';
 import {
   heldArgsHash,
   heldCallsOf,
   heldScopeOf,
-  holdAndWait,
   mayWriteHolds,
+  questionIdOf,
+  shownArgs,
 } from '../runtime/held-calls';
-import { awaitApproval, earlierStepApproval } from '../runtime/tool-approval';
-import { isToolHold } from '../runtime/tool-call';
+import {
+  awaitApproval,
+  canWaitForPerson,
+  earlierStepApproval,
+  howToSettle,
+  waitForAnswer,
+  warnWaitsUnheard,
+} from '../runtime/tool-approval';
+import { isToolHold, runToolCode, toolOutputText } from '../runtime/tool-call';
 import { emitToolUi } from '../runtime/tool-ui';
 import { buildToolExecutionContext, emitFrameworkEvent, getBroadcaster } from './action-deps';
 import type {
@@ -133,6 +156,27 @@ async function argsOf<TContext, I, O>(
 }
 
 /**
+ * What tells the call that the step makes from others of its tool (`callHash`), before it runs. None
+ * if its arguments cannot be had yet: a function gives them, which can start steps of its own, or the
+ * step fails for them.
+ */
+export async function callHashOf<TContext, I, O>(
+  step: StepInvokeTool<TContext, I, O>,
+  input: I,
+): Promise<string | undefined> {
+  if (typeof step.args === 'function') {
+    return undefined;
+  }
+  try {
+    const args = step.args ? Object.assign({}, input, step.args) : input;
+    const parsed = await validateSchema(step.tool.input, args);
+    return parsed.success ? heldArgsHash(step.tool.name, parsed.value) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
  * Gates run in order — input validation, the `beforeToolCall` layers, then the
  * harness approver for a tool that declares `needsApproval` — and a refusal at
  * any gate throws `steering_denied` before the tool runs.
@@ -206,17 +250,16 @@ async function runInvokeTool<TContext, I, O>(
     });
   };
 
-  if (layers && layers.length > 0) {
-    const decision = await harness.beforeToolCall(
-      layers,
-      step.tool.name,
-      parsedArgs,
-      baseCtx,
-      step.id,
-    );
+  const refuseUnlessAllowed = (decision: SteeringDecision): void => {
     if (decision.action !== SteeringAction.Allow) {
       refuse(decision);
     }
+  };
+
+  if (layers && layers.length > 0) {
+    refuseUnlessAllowed(
+      await harness.beforeToolCall(layers, step.tool.name, parsedArgs, baseCtx, step.id),
+    );
   }
 
   // Held calls of this step, and its idempotency key, go under its dispatch path:
@@ -233,23 +276,46 @@ async function runInvokeTool<TContext, I, O>(
     args: parsedArgs,
     argsHash: heldArgsHash(step.tool.name, parsedArgs),
   };
+  // What it does is on record at its path, also if the step itself is not.
+  const place = stepPathOf(baseCtx) ?? holdId;
+  const action = {
+    place,
+    call: held.argsHash,
+  };
+  const finished = {
+    ...action,
+    name: held.name,
+    shown: shownArgs(parsedArgs),
+  };
+  const ledger = ledgerFor(step.tool, baseCtx);
+  // Though the record of the step is gone, or was never written.
+  const own = ledger?.ownResultOf(action);
+  if (own) {
+    emitCompleted(false, JSON.stringify(own.output), own.output);
+    return frameworkCast<O>(own.output);
+  }
   const holds = heldCallsOf(harness);
   const holdScope = heldScopeOf(baseCtx);
+  // A question of an earlier run is asked on where it is, though the step was given something else.
+  const askedAs = await questionIdOf(baseCtx, held);
 
   // The body already ran, and left its result for a person to give: the turn
   // parked on it, or was cut off, and this is the step coming back. Running the
   // body again would ask the question a second time.
-  const prior = await holds.prior(holdScope, holdId);
-  const left = prior.record;
-  if (left?.reason === 'result' && left.argsHash === held.argsHash) {
+  const prior = await holds.prior(holdScope, askedAs, () => mayWriteHolds(baseCtx));
+  const giveHeld = async (record: HeldRecord, left?: LeftFor): Promise<O> => {
     const result = await heldResult(
       {
         harness,
         ctx: baseCtx,
         stepId: step.id,
       },
-      left,
+      record,
     );
+    await keepGiven(ledger, finished, {
+      left,
+      result,
+    });
     emitToolUi({
       ctx: baseCtx,
       tool: step.tool,
@@ -258,32 +324,40 @@ async function runInvokeTool<TContext, I, O>(
       args: parsedArgs,
       output: result,
     });
-    emitCompleted(false, typeof result === 'string' ? result : JSON.stringify(result), result);
+    emitCompleted(false, toolOutputText(result), result);
     return frameworkCast<O>(result);
+  };
+  if (isResultOf(prior.record, held)) {
+    return giveHeld(prior.record);
   }
 
   // A durable call a host died inside had its approval before it started. What a
   // person is asked now is how it ended, not whether it may run.
-  const wasCutOff =
-    step.tool.durable === true &&
-    (await heldCallsOf(harness).wasStarted(
-      heldScopeOf(baseCtx),
-      holdId,
-      heldArgsHash(step.tool.name, parsedArgs),
-    ));
+  const begun = await begunOf(baseCtx, step.tool, {
+    ...held,
+    place,
+  });
+  const wasCutOff = begun.isBegun;
+  const done = begun.left?.result;
+  if (done) {
+    emitCompleted(false, JSON.stringify(done.output), done.output);
+    return frameworkCast<O>(done.output);
+  }
+  // So too if that step was somewhere else then.
+  const heldBefore = await heldAt(baseCtx, begun.left);
+  if (heldBefore) {
+    return giveHeld(heldBefore, begun.left);
+  }
 
   // A step held for approval keeps its answer, even if its tool stopped needing one.
-  const earlier = earlierStepApproval(
-    prior,
-    {
-      ctx: baseCtx,
-      holdId,
-      toolName: held.name,
-      argsHash: held.argsHash,
-    },
-    holds.now(),
-  );
-  if (!step.tool.needsApproval && earlier?.kind === 'refused') {
+  const earlier = earlierStepApproval(prior, {
+    ctx: baseCtx,
+    holdId: askedAs,
+    toolName: held.name,
+    argsHash: held.argsHash,
+    needsApproval: step.tool.needsApproval === true,
+  });
+  if (earlier?.kind === 'refused') {
     refuse(earlier.approval.decision);
   }
   if ((step.tool.needsApproval || earlier) && !wasCutOff) {
@@ -293,13 +367,11 @@ async function runInvokeTool<TContext, I, O>(
       toolArgs: parsedArgs,
       // The approver sees the step's id; the hold goes under an id unique to this call.
       callId: step.id,
-      recordId: holdId,
+      recordId: askedAs,
       ctx: baseCtx,
     });
     span.setAttribute(ToolAttr.APPROVAL, approval.outcome);
-    if (approval.decision.action !== SteeringAction.Allow) {
-      refuse(approval.decision);
-    }
+    refuseUnlessAllowed(approval.decision);
   }
 
   const effect = await armEffect({
@@ -307,6 +379,8 @@ async function runInvokeTool<TContext, I, O>(
     baseCtx,
     harness,
     held,
+    place,
+    begun,
     refuse,
   });
   if (effect.kind === 'answered') {
@@ -318,16 +392,197 @@ async function runInvokeTool<TContext, I, O>(
   // ledger entry is written, after this returns, so the intent stays until the
   // run's records are cleared: a host that dies in between resumes to a held
   // call, not to the tool running a second time unasked.
-  const disarm = effect.disarm;
+  const { disarm, isAgain } = effect;
 
-  return runApprovedTool({
+  const output = await runApprovedTool({
     step,
     baseCtx,
     harness,
     held,
+    askedAs,
     parsedArgs,
     disarm,
+    isAgain,
     emitCompleted,
+  });
+  await ledger?.keepDone(finished, output);
+  return output;
+}
+
+/** Where the code of `left` ran, if that is on record. */
+const codeOf = (left: LeftFor | undefined, ledger: StepLedger | undefined): string | undefined =>
+  left && ledger?.actions.codeAt(left);
+
+/** Keeps the `result` that a person gave for the step that does `own`, whose body ran as `left` if it is that. */
+async function keepGiven(
+  ledger: StepLedger | undefined,
+  own: Pick<LeftFor, 'place' | 'call' | 'name' | 'shown'>,
+  {
+    left,
+    result,
+  }: {
+    left: LeftFor | undefined;
+    result: unknown;
+  },
+): Promise<void> {
+  await ledger?.keepDone(left ?? own, result);
+  if (left) {
+    await ledger?.goOnFrom(left, own, result);
+    return;
+  }
+  ledger?.settle({
+    ...own,
+    code: own.place,
+  });
+}
+
+/** Whether the body of the call in `held` ran, and `record` is the question what it came to. */
+function isResultOf(
+  record: HeldRecord | undefined,
+  { argsHash }: Pick<HeldRecord, 'argsHash'>,
+): record is HeldRecord {
+  return record?.reason === 'result' && record.argsHash === argsHash;
+}
+
+/**
+ * The question what `left` came to, of the step that did it: if that is the very call, and no step has
+ * it yet.
+ */
+async function heldAt(
+  ctx: Context<ContextData>,
+  left: LeftFor | undefined,
+): Promise<HeldRecord | undefined> {
+  if (left?.match !== 'same' || left.hasEnded || left.isToCome) {
+    return undefined;
+  }
+  const { record } = await heldCallsOf(ctx.harness).prior(heldScopeOf(ctx), left.place, () =>
+    mayWriteHolds(ctx),
+  );
+  return left.call !== undefined &&
+    isResultOf(record, {
+      argsHash: left.call,
+    })
+    ? record
+    : undefined;
+}
+
+/** Where it is kept that `tool` was called and what it came to, if it must not run twice. */
+function ledgerFor(tool: Tool, ctx: Context<ContextData>): StepLedger | undefined {
+  return tool.durable === true && ctx instanceof ContextImpl ? ctx.ledger : undefined;
+}
+
+/** Whether a call had begun in an earlier run, or may have. */
+interface Begun {
+  readonly isBegun: boolean;
+  /** The action on record that it may be, if it has no record of its own. */
+  readonly left?: LeftFor;
+}
+
+/**
+ * Whether an earlier run asked to make `left` once more, after the step that made it had failed, and
+ * this run is to make it for the first time: that step was given other input, and is not known again.
+ */
+async function isLostTry(ctx: Context<ContextData>, left: LeftFor): Promise<boolean> {
+  if (
+    left.result ||
+    left.hasEnded ||
+    !(ctx instanceof ContextImpl) ||
+    ctx.ledger?.actions.isPassed(left)
+  ) {
+    return false;
+  }
+  const { record } = await heldCallsOf(ctx.harness).prior(
+    heldScopeOf(ctx),
+    nameOf(left, AGAIN),
+    () => false,
+  );
+  return record !== undefined;
+}
+
+/**
+ * What is on record of the call in an earlier run.
+ *
+ * @throws NoeticError `turn_stuck` when that can be the call, but does not come back as it was made.
+ */
+async function begunOf(
+  ctx: Context<ContextData>,
+  tool: Tool,
+  {
+    callId,
+    place,
+    argsHash,
+    name,
+  }: Pick<HeldRecord, 'callId' | 'argsHash' | 'name'> & {
+    place: string;
+  },
+): Promise<Begun> {
+  if (tool.durable !== true) {
+    return {
+      isBegun: false,
+    };
+  }
+  const ledger = ctx instanceof ContextImpl ? ctx.ledger : undefined;
+  const own = {
+    place,
+    call: argsHash,
+  };
+  ledger?.actions.stand(own);
+  if (await heldCallsOf(ctx.harness).wasStarted(heldScopeOf(ctx), callId, argsHash)) {
+    ledger?.actions.ask({
+      ...own,
+      code: place,
+    });
+    return {
+      isBegun: true,
+    };
+  }
+  const left = await ledger?.leftAction(
+    {
+      place,
+      calls: [
+        argsHash,
+      ],
+      byOrder: ctx instanceof ContextImpl ? ctx.flowPath() : undefined,
+      name,
+    },
+    () => assertRunning(ctx),
+  );
+  // Only a turn on record can be settled by a decision: any other run asks.
+  if (left && ledger?.isOfTurn && (left.match === 'other' || (await isLostTry(ctx, left)))) {
+    ledger.refuseOther(left, {
+      op: name,
+      isSame: left.match !== 'other',
+    });
+  }
+  return {
+    isBegun: left !== undefined,
+    left,
+  };
+}
+
+/**
+ * What a person says became of the call that `question` is about, which is `left` if the ledger has it.
+ *
+ * @throws NoeticError `turn_stuck` if nobody hears of the question (`canWaitForPerson`).
+ */
+async function answerAbout(
+  at: {
+    harness: AgentHarnessContract;
+    ctx: Context<ContextData>;
+  },
+  question: HeldRecord,
+  left: LeftFor | undefined,
+): Promise<HeldAnswer> {
+  const ledger = at.ctx instanceof ContextImpl ? at.ctx.ledger : undefined;
+  if (canWaitForPerson(at)) {
+    return waitForAnswer(at, question);
+  }
+  if (!left || !ledger || isOfSameCall(left)) {
+    warnWaitsUnheard(at.harness, question.name, question.callId);
+    return waitForAnswer(at, question);
+  }
+  return waitForAnswer(at, question, {
+    unanswered: () => ledger.unheard(left, question.name, howToSettle(at.ctx, question.callId)),
   });
 }
 
@@ -337,6 +592,8 @@ async function armEffect({
   baseCtx,
   harness,
   held,
+  place,
+  begun: { isBegun: isAgain, left },
   refuse,
 }: {
   tool: Tool;
@@ -348,6 +605,10 @@ async function armEffect({
     args: unknown;
     argsHash: string;
   };
+  /** Where the step is, if its calls are held under another id too. */
+  place: string;
+  /** Where an earlier attempt had started, or may have: nobody knows what it did. */
+  begun: Begun;
   refuse: (decision: SteeringDecision) => never;
 }): Promise<
   | {
@@ -357,6 +618,8 @@ async function armEffect({
   | {
       kind: 'run';
       disarm: () => Promise<void>;
+      /** An earlier attempt had started, and nobody knows what it did. */
+      isAgain: boolean;
     }
 > {
   const holds = heldCallsOf(harness);
@@ -365,43 +628,120 @@ async function armEffect({
   // intent with no result means a host died while it ran: a person says what happened.
   const durable = tool.durable === true;
   if (durable && baseCtx instanceof ContextImpl) {
-    baseCtx.ledger?.noteEffect(baseCtx.currentDispatch()?.path);
+    baseCtx.ledger?.noteEffect(baseCtx.currentDispatch()?.path, {
+      call: held.argsHash,
+    });
   }
-  if (durable && (await holds.wasStarted(holdScope, held.callId, held.argsHash))) {
-    const answer = await holdAndWait({
-      harness,
-      ctx: baseCtx,
-      record: {
+  const ledger = durable && baseCtx instanceof ContextImpl ? baseCtx.ledger : undefined;
+  const action = {
+    place,
+    call: held.argsHash,
+  };
+  /** With where the code ran if a person told what it came to: what that did is told with it. */
+  const arm = async (code?: string): Promise<void> => {
+    if (durable) {
+      const shown = shownArgs(held.args);
+      await verifyRecording(baseCtx);
+      await ledger?.begin({
+        ...action,
+        isKept: true,
+        name: held.name,
+        shown,
+        code,
+        isAnswered: code !== undefined,
+      });
+      await holds.arm(
+        holdScope,
+        {
+          ...held,
+          tool: held.name,
+          place: place === held.callId ? undefined : place,
+          shown,
+          beside: ledger?.besideOf(place),
+        },
+        () => mayWriteHolds(baseCtx),
+        async () => {
+          if (left) {
+            await ledger?.claim(left, action, {
+              isOwn: code !== undefined || left.match === 'same',
+            });
+          }
+        },
+      );
+      // The run can have stopped meanwhile, before the intent was written.
+      assertRecording(baseCtx);
+    }
+  };
+  const asksAbout = left ?? action;
+  const denied = isAgain ? ledger?.denialOf(asksAbout) : undefined;
+  if (denied) {
+    refuse(denied);
+  }
+  if (isAgain) {
+    const answer = await answerAbout(
+      {
+        harness,
+        ctx: baseCtx,
+      },
+      {
         ...held,
+        callId: ledger?.actions.hasEndedAt(place) ? nameOf(action, AGAIN) : held.callId,
+        ...(left && questionOf(left)),
         reason: 'outcome',
       },
-    });
+      left,
+    );
     if (answer.resolution?.hasOutput) {
+      const code = codeOf(left, ledger) ?? place;
+      // First: a run that is cut off here has the answer on record, and does not ask again.
+      await ledger?.keepDone(
+        {
+          ...action,
+          code,
+          about: left,
+        },
+        answer.resolution.output,
+      );
+      await arm(code);
       return {
         kind: 'answered',
         output: answer.resolution.output,
       };
     }
-    const action = answer.resolution?.action ?? SteeringAction.Deny;
-    if (action !== SteeringAction.Allow) {
-      refuse({
-        action,
-        guidance: answer.resolution?.guidance,
-      });
+    const said = answer.resolution?.action ?? SteeringAction.Deny;
+    if (said !== SteeringAction.Allow) {
+      const { guidance } = answer.resolution ?? {};
+      const denial: Denial = {
+        action: said === SteeringAction.Guide ? 'guide' : 'deny',
+        guidance,
+      };
+      if (answer.resolution && mayWriteHolds(baseCtx)) {
+        await ledger?.deny(asksAbout, denial);
+      }
+      refuse(denial);
     }
   }
-  if (durable && mayWriteHolds(baseCtx)) {
-    await holds.arm(holdScope, held.callId, held.argsHash);
-  }
+  await arm();
 
   return {
     kind: 'run',
+    isAgain,
     disarm: async () => {
-      if (durable && mayWriteHolds(baseCtx)) {
-        await holds.disarm(holdScope, held.callId);
+      if (durable) {
+        await tidyUp(async () => ledger?.giveUp(action));
+        await tidyUp(() => holds.disarm(holdScope, held.callId, () => mayWriteHolds(baseCtx)));
       }
     },
   };
+}
+
+/**
+ * Whether `error` says nothing of what the tool did. A run cut short was not the tool reporting back. Nor
+ * is storage that failed once it had begun: it can have left a result to a person who cannot be asked.
+ */
+function isOutcomeUnknown(error: unknown, hasBegun: boolean): boolean {
+  const kind = isNoeticError(error) ? error.noeticError.kind : undefined;
+  return kind === 'cancelled' || (hasBegun && isStorageFailure(error));
 }
 
 /** Run the approved call and keep its intent until the step records its result. */
@@ -410,8 +750,10 @@ async function runApprovedTool<TContext, I, O>({
   baseCtx,
   harness,
   held,
+  askedAs,
   parsedArgs,
   disarm,
+  isAgain,
   emitCompleted,
 }: {
   step: StepInvokeTool<TContext, I, O>;
@@ -423,8 +765,11 @@ async function runApprovedTool<TContext, I, O>({
     args: unknown;
     argsHash: string;
   };
+  /** What questions about it go under. */
+  askedAs: string;
   parsedArgs: I;
   disarm: () => Promise<void>;
+  isAgain: boolean;
   emitCompleted: (error: boolean, output?: string, result?: unknown) => void;
 }): Promise<O> {
   emitToolUi({
@@ -434,6 +779,7 @@ async function runApprovedTool<TContext, I, O>({
     phase: 'call',
     args: parsedArgs,
   });
+  let hasBegun = false;
   try {
     const stepPath = cassettePathOf(baseCtx);
     const cassettePath = stepPath ? `${stepPath}/tool:${step.tool.name}` : `tool:${step.tool.name}`;
@@ -444,6 +790,7 @@ async function runApprovedTool<TContext, I, O>({
       parsedArgs,
       cassettePath,
       stepId: step.id,
+      onRefused: isAgain ? undefined : disarm,
       awaitResultHoldReplay: (request) =>
         heldResult(
           {
@@ -453,6 +800,7 @@ async function runApprovedTool<TContext, I, O>({
           },
           {
             ...held,
+            callId: askedAs,
             reason: 'result',
             ...(request === undefined
               ? {}
@@ -463,20 +811,28 @@ async function runApprovedTool<TContext, I, O>({
         ),
       runLive: async (viewCtx, facadeHarness) => {
         // The step's place in the run is its key: a resumed step sends the same one.
-        const toolCtx = buildToolExecutionContext(viewCtx, facadeHarness, {
+        const lane = viewCtx instanceof ContextImpl ? viewCtx.enterCall() : viewCtx;
+        const toolCtx = buildToolExecutionContext(lane, facadeHarness, {
           recordId: held.callId,
+          tool: step.tool,
         });
-        const execResult = step.tool.execute(parsedArgs, toolCtx);
-
-        const ran = isAsyncGenerator(execResult)
-          ? await consumeToolGenerator({
-              generator: execResult,
-              stepId: step.id,
-              tool: step.tool,
-              ctx: baseCtx,
-              args: parsedArgs,
-            })
-          : await execResult;
+        const end = await runToolCode(baseCtx, toolCtx, () => {
+          hasBegun = true;
+          const execResult = step.tool.execute(parsedArgs, toolCtx);
+          return isAsyncGenerator(execResult)
+            ? consumeToolGenerator({
+                generator: execResult,
+                stepId: step.id,
+                tool: step.tool,
+                ctx: baseCtx,
+                args: parsedArgs,
+              })
+            : execResult;
+        });
+        if ('error' in end) {
+          throw end.error;
+        }
+        const ran = end.result;
         // The tool did its part and left the result for a person to give.
         if (isToolHold(ran)) {
           const result = await heldResult(
@@ -487,6 +843,7 @@ async function runApprovedTool<TContext, I, O>({
             },
             {
               ...held,
+              callId: askedAs,
               reason: 'result',
               ...(ran.dueAt === undefined
                 ? {}
@@ -529,7 +886,7 @@ async function runApprovedTool<TContext, I, O>({
       args: parsedArgs,
       output: result,
     });
-    emitCompleted(false, typeof result === 'string' ? result : JSON.stringify(result), result);
+    emitCompleted(false, toolOutputText(result), result);
     return frameworkCast<O>(result);
   } catch (e) {
     emitToolUi({
@@ -541,14 +898,12 @@ async function runApprovedTool<TContext, I, O>({
       error: e,
     });
     emitCompleted(true, e instanceof Error ? e.message : String(e));
+    if (!isOutcomeUnknown(e, hasBegun)) {
+      await disarm();
+    }
     if (e instanceof NoeticErrorImpl) {
-      // A run cut short was not the tool reporting back: its outcome stays unknown.
-      if (e.noeticError.kind !== 'cancelled') {
-        await disarm();
-      }
       throw e;
     }
-    await disarm();
     throw new NoeticErrorImpl({
       kind: 'step_failed',
       stepId: step.id,
@@ -576,11 +931,7 @@ async function heldResult(
   },
   record: HeldRecord,
 ): Promise<unknown> {
-  const answer = await holdAndWait({
-    harness: at.harness,
-    ctx: at.ctx,
-    record,
-  });
+  const answer = await waitForAnswer(at, record);
   if (answer.resolution?.hasOutput) {
     return answer.resolution.output;
   }

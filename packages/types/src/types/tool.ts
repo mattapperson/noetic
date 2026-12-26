@@ -245,7 +245,8 @@ export interface Tool<
    *   call that was running when the host died is held as `outcome` until a
    *   person says whether it landed (spec 08 § Held tool calls).
    * - `false`: the result is not recorded, so the call runs again on every resume.
-   *   For a cheap read whose answer should be fresh.
+   *   For a cheap read whose answer should be fresh. What a person decided
+   *   about the call is kept, so nobody is asked again.
    */
   durable?: boolean;
   /** Optional context declaration — the runtime generates a ContextLayer from this. */

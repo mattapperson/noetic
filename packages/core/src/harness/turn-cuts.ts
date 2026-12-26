@@ -20,8 +20,7 @@ export interface CutMark {
 
 /**
  * The parts of a stored turn a cut is read from. A turn is known by its messages,
- * not its execution: one whose checkpoint could not be written resumes under a
- * new execution id, and its cuts still count.
+ * not its execution.
  */
 interface CutTurn {
   readonly messageIds: ReadonlyArray<string>;

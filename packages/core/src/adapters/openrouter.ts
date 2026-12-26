@@ -1,3 +1,4 @@
+import { stripUnresolvedToolCalls, withoutLoneReasoning } from '@noetic-tools/context';
 import type {
   InputContentPart,
   InputFilePart,
@@ -209,7 +210,8 @@ function itemToInputItem(item: Item): OpenRouterInputItem | null {
     return {
       type: 'function_call',
       callId: item.callId,
-      id: item.id ?? crypto.randomUUID(),
+      // Derived, so a resumed round sends the id it sent before.
+      id: item.id ?? `fc_${item.callId}`,
       name: item.name,
       arguments: item.arguments,
     } satisfies OpenRouterAgent.FunctionCallItem;
@@ -269,6 +271,24 @@ export function itemsToInput(
     result.push(inputItem);
   }
   return result;
+}
+
+/**
+ * @internal As `itemsToInput`, for a whole history. A thread can have on record what no provider
+ * takes, so that is left out.
+ */
+export function historyToInput(
+  ...[items, onInput]: Parameters<typeof itemsToInput>
+): OpenRouterInputItem[] {
+  return itemsToInput(stripUnresolvedToolCalls(items), onInput);
+}
+
+/** @internal As `itemsToInput`, for what the model said in a round, without what `isLeftOut`. */
+export function outputToInput(
+  items: ReadonlyArray<Item>,
+  isLeftOut?: (item: Item) => boolean,
+): OpenRouterInputItem[] {
+  return itemsToInput(withoutLoneReasoning(items, isLeftOut));
 }
 
 //#endregion

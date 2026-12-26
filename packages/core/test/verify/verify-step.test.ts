@@ -4,16 +4,19 @@
 
 import { describe, expect, it } from 'bun:test';
 import assert from 'node:assert';
-import type { Context, Step } from '@noetic-tools/types';
+import type { Context, ContextData, Step } from '@noetic-tools/types';
 import { isNoeticConfigError, isNoeticError } from '@noetic-tools/types';
 import type { VerifyOutput } from '@noetic-tools/types/verify';
 import { VERIFICATION_RUN_ITEM_TYPE } from '@noetic-tools/types/verify';
 import { runCode, step } from '../../src/builders/step-builders';
 import type { VerifyEachOutput } from '../../src/builders/verify-builder';
 import { verify } from '../../src/builders/verify-builder';
+import { createInMemoryConnection } from '../../src/connections/in-memory-connection';
+import { AgentHarness } from '../../src/harness/agent-harness';
 import { execute } from '../../src/interpreter/execute';
 import { stepChildren } from '../../src/interpreter/step-walk';
 import { createInMemoryArtifactStore } from '../../src/runtime/in-memory-artifact-store';
+import { createInMemoryStorage } from '../../src/runtime/in-memory-storage';
 import {
   appConfig,
   contextOf,
@@ -827,4 +830,72 @@ describe('executeVerify', () => {
     ]);
     expect(out.outcome).toBe('pass');
   });
+});
+
+it('leaves a thread whose next message another harness takes', async () => {
+  const storage = createInMemoryStorage();
+  // Code starts the step: the graph does not show it.
+  const hostOfThread = () =>
+    new AgentHarness({
+      name: 'checks',
+      params: {},
+      verification: scriptedVerifier(),
+      connections: {
+        app: {
+          provider: createInMemoryConnection({
+            senses: {
+              net: INDEPENDENT,
+            },
+            operations: {
+              'ui.tap': {
+                effects: true,
+                run: () => 'tapped',
+              },
+            },
+          }),
+        },
+      },
+      agentGraph: runCode<ContextData, string, string>({
+        id: 'code',
+        execute: async (_input, ctx) => {
+          await ctx.harness.run(
+            step.verify({
+              id: 'check',
+              subject: 'app',
+              expect: [
+                NET_201,
+              ],
+              act: [
+                tap(),
+              ],
+            }),
+            'in',
+            ctx,
+          );
+          return 'checked';
+        },
+      }),
+      environment: {
+        storage: {
+          adapter: storage,
+        },
+      },
+    });
+  for (const message of [
+    'one',
+    'two',
+  ]) {
+    const host = hostOfThread();
+    await host.execute(message, {
+      threadId: 't',
+    });
+    expect(
+      (
+        await host.getAgentResponse({
+          threadId: 't',
+        })
+      ).text,
+    ).toBe('checked');
+    await host.close();
+  }
 });

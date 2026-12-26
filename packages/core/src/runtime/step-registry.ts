@@ -1,5 +1,4 @@
-import type { ContextData } from '@noetic-tools/context';
-import type { Step } from '@noetic-tools/types';
+import type { ContextData, Step } from '@noetic-tools/types';
 import { frameworkCast, NoeticConfigError } from '@noetic-tools/types';
 import { setDefaultRegistrar } from '../types/step-registrar';
 

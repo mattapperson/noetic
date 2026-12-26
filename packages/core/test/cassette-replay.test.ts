@@ -32,6 +32,8 @@ import {
   tool,
   when,
 } from '../src/index';
+import { notRunResult } from '../src/util/not-run';
+import type { FakeOpenRouter } from './_helpers';
 import { sleep, startFakeOpenRouter } from './_helpers';
 
 function assistantReply(
@@ -174,6 +176,120 @@ describe('Cassette Replay Mode (spec 39)', () => {
       'Live reply #2 to 3 items',
     ]);
     await replayHarness.close();
+  });
+
+  test('1a. a call that was not run replays the same, and its repeat has its own result', async () => {
+    const adapter = createInMemoryStorage();
+    const call = {
+      type: 'function_call',
+      id: 'fc_1',
+      callId: 'p1',
+      name: 'pay',
+      arguments: '{}',
+      status: 'completed',
+    } as const;
+    const asked: string[] = [];
+    let runs = 0;
+    const harnessOf = (server: FakeOpenRouter, strict: boolean) =>
+      new AgentHarness({
+        name: 'not-run-cassette',
+        params: {},
+        agentGraph: callModel<ContextData, string, string>({
+          id: 'chat',
+          model: 'mock/model',
+          tools: [
+            tool({
+              name: 'pay',
+              description: 'Pays.',
+              input: z.object({}),
+              output: z.string(),
+              execute: async () => {
+                runs += 1;
+                return 'paid';
+              },
+            }),
+          ],
+        }),
+        environment: {
+          storage: {
+            adapter,
+          },
+        },
+        callModelDefaults: {
+          provider: 'openrouter',
+          apiKey: 'sk-test',
+          baseUrl: server.baseUrl,
+        },
+        cassette: {
+          strict,
+        },
+      });
+    // The model asks again, with the id that the call had.
+    const server = startFakeOpenRouter((input) => {
+      asked.push(JSON.stringify(input));
+      return asked.length === 1
+        ? [
+            {
+              type: 'function_call',
+              id: 'fc_2',
+              call_id: 'p1',
+              name: 'pay',
+              arguments: '{}',
+              status: 'completed',
+            },
+          ]
+        : [
+            {
+              type: 'message',
+              id: 'msg_1',
+              role: 'assistant',
+              status: 'completed',
+              content: [
+                {
+                  type: 'output_text',
+                  text: 'done',
+                  annotations: [],
+                },
+              ],
+            },
+          ];
+    });
+    const turn = async (strict: boolean) => {
+      const harness = harnessOf(server, strict);
+      await harness.execute(
+        [
+          createMessage('one', 'user'),
+          call,
+          notRunResult(call),
+          createMessage('go on', 'user'),
+        ],
+        {
+          threadId: 't1',
+        },
+      );
+      const { text, items } = await harness.getAgentResponse({
+        threadId: 't1',
+      });
+      await harness.close();
+      return {
+        text,
+        results: items.flatMap((item) => (item.type === 'function_call_output' ? item.output : [])),
+      };
+    };
+    try {
+      const recorded = await turn(false);
+      expect(asked[0]).toContain('Not run');
+      expect(asked).toHaveLength(2);
+      expect(runs).toBe(1);
+      expect(recorded.text).toBe('done');
+      expect(recorded.results.at(-1)).toBe('paid');
+
+      expect(await turn(true)).toEqual(recorded);
+      expect(asked).toHaveLength(2);
+      expect(runs).toBe(1);
+    } finally {
+      server.stop();
+    }
   });
 
   test('1b. temporal layer clock is frozen across cold record and warm replay', async () => {
@@ -4537,19 +4653,22 @@ describe('Cassette Replay Mode (spec 39)', () => {
 
     // 3. onDue: 'keep' hold past its dueAt does NOT hang close()
     const keepStorage = createInMemoryStorage();
+    let keepDueAt = 0;
     const keepTool = tool({
       name: 'keep_hold',
       description: 'Holds with onDue: keep',
       input: z.object({}),
       output: z.string(),
-      execute: async () =>
-        hold({
-          dueAt: Date.now() + 20,
+      execute: async () => {
+        keepDueAt = Date.now() + 200;
+        return hold({
+          dueAt: keepDueAt,
           onDue: 'keep',
           request: {
             q: 'keep-me',
           },
-        }),
+        });
+      },
     });
     const keepServer = startFakeOpenRouter(() => [
       {
@@ -4587,15 +4706,23 @@ describe('Cassette Replay Mode (spec 39)', () => {
       await hKeep.execute('go', {
         threadId: 'keep',
       });
-      // Wait until the hold is open AND past its dueAt
-      await new Promise((r) => setTimeout(r, 60));
-      expect(
+      const countOpen = async (): Promise<number> =>
         (
           await hKeep.pending({
             threadId: 'keep',
           })
-        ).length,
-      ).toBe(1);
+        ).length;
+      // However slow the machine is, the hold opens, and is still open once it is past its dueAt.
+      const giveUpAt = Date.now() + 3e3;
+      while (Date.now() < giveUpAt && (await countOpen()) === 0) {
+        await new Promise((r) => setTimeout(r, 2));
+      }
+      expect(keepDueAt).toBeGreaterThan(0);
+      expect(await countOpen()).toBe(1);
+      while (Date.now() <= keepDueAt) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(await countOpen()).toBe(1);
       await hKeep.close();
     } finally {
       keepServer.stop();

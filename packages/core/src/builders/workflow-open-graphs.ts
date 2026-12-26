@@ -5,8 +5,7 @@
  * document has, and no others.
  */
 
-import type { ContextData } from '@noetic-tools/context';
-import type { Step, WorkflowDocument, WorkflowNode } from '@noetic-tools/types';
+import type { ContextData, Step, WorkflowDocument, WorkflowNode } from '@noetic-tools/types';
 import {
   hasOpenGraph,
   NoeticConfigError,

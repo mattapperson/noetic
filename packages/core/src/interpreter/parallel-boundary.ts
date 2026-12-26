@@ -4,8 +4,7 @@
  * parking between steps.
  */
 
-import type { ContextData } from '@noetic-tools/context';
-import type { Context, ExecuteStepFn, Step } from '@noetic-tools/types';
+import type { Context, ContextData, ExecuteStepFn, Step } from '@noetic-tools/types';
 import { frameworkCast, isNoeticError } from '@noetic-tools/types';
 import type { ContextImpl } from '../runtime/context-impl';
 import { watchLayerPlans } from '../runtime/layer-plans';
@@ -186,7 +185,7 @@ export interface PathHolds {
   /** `executeStep`, letting go of the hold while a path's own step runs. */
   around(executeStep: ExecuteStepFn): ExecuteStepFn;
   /** Runs `wait`, in which path `index` only waits: the turn may park until it is over. */
-  waiting<T>(index: number, wait: () => Promise<T>): Promise<T>;
+  waiting<T>(index: number, wait: () => Promise<T>, isForPerson?: boolean): Promise<T>;
 }
 
 export function createPathHolds(childContexts: ContextImpl[]): PathHolds {
@@ -222,11 +221,13 @@ export function createPathHolds(childContexts: ContextImpl[]): PathHolds {
         }
       };
     },
-    async waiting(index, wait) {
+    async waiting(index, wait, isForPerson) {
       const child = childContexts[index];
       const path = child.currentPath();
       const leave = child.ledger?.parking.enter(path);
-      child.ledger?.parking.wait(path, Number.POSITIVE_INFINITY);
+      child.ledger?.parking.wait(path, Number.POSITIVE_INFINITY, {
+        isForPerson,
+      });
       end(index);
       try {
         return await wait();

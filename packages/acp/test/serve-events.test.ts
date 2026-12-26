@@ -300,6 +300,88 @@ describe('budget stops', () => {
 });
 
 describe('turn claiming', () => {
+  it('ends with the answer that another host gave once the turn had parked', async () => {
+    const { outcome, updates } = await pump([
+      START,
+      fw('turn_parked', {
+        turnId: 't1',
+      }),
+      fw('turn_replayed', {
+        messageIds: [
+          'other',
+        ],
+        text: 'not ours',
+      }),
+      fw('turn_replayed', {
+        messageIds: [
+          'm1',
+        ],
+        text: 'the answer',
+      }),
+    ]);
+    expect(outcome).toEqual({
+      kind: 'stop',
+      stopReason: 'end_turn',
+    });
+    expect(updates).toEqual([
+      expect.objectContaining({
+        content: {
+          type: 'text',
+          text: 'the answer',
+        },
+      }),
+    ]);
+  });
+
+  it.each([
+    'turn_parked',
+    'turn_cut',
+  ])('follows a turn past its %s to the end of the turn that goes on with it', async (pause) => {
+    const text = (delta: string): StreamEvent =>
+      sdk('response.output_text.delta', {
+        delta,
+      });
+    const { outcome, updates } = await pump([
+      START,
+      fw(pause, {
+        turnId: 't1',
+      }),
+      fw('turn_started', {
+        turnId: 't2',
+        messageIds: [
+          'other',
+        ],
+      }),
+      text('not ours'),
+      fw('turn_completed', {
+        turnId: 't2',
+      }),
+      fw('turn_started', {
+        turnId: 't3',
+        messageIds: [
+          'm1',
+        ],
+      }),
+      text('ours'),
+      fw('turn_completed', {
+        turnId: 't3',
+        stopReason: 'max_tokens',
+      }),
+    ]);
+    expect(outcome).toEqual({
+      kind: 'stop',
+      stopReason: 'max_tokens',
+    });
+    expect(updates).toEqual([
+      expect.objectContaining({
+        content: {
+          type: 'text',
+          text: 'ours',
+        },
+      }),
+    ]);
+  });
+
   it('a non-primary coalesced claim stays silent and resolves at the boundary', async () => {
     const updates: ServeSessionUpdate[] = [];
     const outcome = await pumpTurnEvents({
@@ -375,6 +457,34 @@ describe('turn claiming', () => {
     expect(outcome).toEqual({
       kind: 'stop',
       stopReason: 'end_turn',
+    });
+  });
+
+  it('ends as cancelled when its message is dropped, though the stream stays open', async () => {
+    async function* events(): AsyncIterable<StreamEvent> {
+      yield fw('steer_dropped', {
+        messageId: 'another',
+        reason: 'given_up',
+      });
+      yield fw('steer_dropped', {
+        messageId: 'm1',
+        reason: 'given_up',
+      });
+      await new Promise(() => {});
+    }
+    const outcome = await pumpTurnEvents({
+      events: events(),
+      messageId: 'm1',
+      notify: async () => {},
+      present: (title) => ({
+        title,
+        status: 'in_progress',
+      }),
+      cancelRequested: () => false,
+    });
+    expect(outcome).toEqual({
+      kind: 'stop',
+      stopReason: 'cancelled',
     });
   });
 

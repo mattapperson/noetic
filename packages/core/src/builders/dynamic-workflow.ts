@@ -3,7 +3,6 @@
  * then hydrates and runs it within the same harness session.
  */
 
-import type { ContextData, ContextLayer } from '@noetic-tools/context';
 import { exportSpans } from '@noetic-tools/context';
 import type {
   AcpAgent,
@@ -11,6 +10,8 @@ import type {
   AgentHarnessContract,
   ConnectionAllowlist,
   Context,
+  ContextData,
+  ContextLayer,
   ExecuteStepFn,
   McpAllowlist,
   RunCodeGrant,

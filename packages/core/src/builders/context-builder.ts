@@ -1,4 +1,4 @@
-import type { ContextConfig, ContextLayer } from '@noetic-tools/context';
+import type { ContextConfig, ContextLayer } from '@noetic-tools/types';
 import { frameworkCast } from '@noetic-tools/types';
 
 /**

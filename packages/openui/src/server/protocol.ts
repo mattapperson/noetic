@@ -138,9 +138,15 @@ export function translateStreamEvent(
     // at finalization, AFTER the last model call, just before `turn_completed`.
     // Terminating on `response.completed` would cut the stream off after the
     // tool round, before any UI was rendered.
-    if (suffix === 'turn_completed') {
+    if (suffix === 'turn_completed' || suffix === 'turn_replayed') {
       return {
         type: 'done',
+      };
+    }
+    if (suffix === 'turn_aborted') {
+      return {
+        type: 'error',
+        message: stringField(event.data, 'reason') || 'The turn was aborted.',
       };
     }
     return null;

@@ -1,6 +1,6 @@
-import type { ContextData } from '@noetic-tools/context';
 import type {
   Context,
+  ContextData,
   DependentPath,
   ExecuteStepFn,
   NamedPath,
