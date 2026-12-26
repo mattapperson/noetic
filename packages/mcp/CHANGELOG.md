@@ -1,3 +1,19 @@
+## @noetic-tools/mcp-v2.0.0-next.1 (2026-12-26)
+
+* feat(core)!: keep messages in order and make each action once (#220) ([9b3c901](https://github.com/mattapperson/noetic/commit/9b3c901)), closes [#220](https://github.com/mattapperson/noetic/issues/220)
+
+### BREAKING CHANGE
+
+* `interrupt` stops only the turn that was there when it was sent. An action that may
+have taken place before a crash asks a person (`outcome` question, or `turn_stuck`) instead of being
+sent again. Hold ids and step names in storage changed: let open turns finish before you upgrade,
+update all hosts together, and send `questionId` with each decision. `execute('')` rejects. chat-sdk's
+`ApprovalRequest.requestId` names the question. `runTurn` on Cloudflare needs a harness with durable
+storage.
+
+Signed-off-by: Matt Apperson <mattapperson@Matts-iMac.local>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
 ## @noetic-tools/mcp-v1.2.0-next.3 (2026-12-22)
 
 * feat(mcp): support hosts that render MCP Apps (#209) ([a578214](https://github.com/mattapperson/noetic/commit/a578214)), closes [#209](https://github.com/mattapperson/noetic/issues/209)
