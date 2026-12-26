@@ -308,7 +308,13 @@ await harness.run(flow, input, ctx).catch(async (error) => {
     throw error;
   }
   // `allow`: another payment. Or `output`: the same one, with its result.
-  await harness.execute({ type: 'noetic:decision', callId: question.callId, ...scope, action: 'allow' });
+  await harness.execute({
+    type: 'noetic:decision',
+    callId: question.callId,
+    questionId: question.questionId,
+    ...scope,
+    action: 'allow',
+  });
   return harness.run(flow, input, ctx);
 });
 ```
@@ -362,10 +368,13 @@ The turn stops because nobody can tell whether `{ to: 'ann', at: 2 }` is the pay
 
 ```ts validate=none
 const [stuck] = await harness.listStuckRuns();
-// { threadId, path, reason: 'an earlier run made pays({"to":"ann","at":1}) at step …', … }
+// { threadId, questionId, path, reason: 'an earlier run made pays({"to":"ann","at":1}) at step …', … }
 
 // It is another payment: go on, with this call and all that follow in this run.
-await harness.execute({ type: 'noetic:decision', action: 'continue' }, { threadId: stuck.threadId });
+await harness.execute(
+  { type: 'noetic:decision', action: 'continue', questionId: stuck.questionId },
+  { threadId: stuck.threadId },
+);
 ```
 
 A `continue` goes past more than that call. The code can have done other things beside it, and does each again if it comes to it with other arguments. `reason` names the first of these, and `stuck.calls` lists all as `{ path, name?, args?, finished }`. Where `finished` is `false`, nobody knows whether the call went through.
@@ -597,8 +606,12 @@ You settle a stuck turn yourself:
 
 ```ts validate=none
 for (const turn of await harness.listStuckRuns()) {
-  // { threadId, executionId, path, from: 'v1', to: 'v2', rebuild? }
-  await harness.execute({ type: 'noetic:decision', action: 'continue' }, { threadId: turn.threadId });
+  // { threadId, executionId, questionId, path, from: 'v1', to: 'v2', rebuild? }
+  // After reviewing this stop, continue it by its question ID.
+  await harness.execute(
+    { type: 'noetic:decision', action: 'continue', questionId: turn.questionId },
+    { threadId: turn.threadId },
+  );
 }
 ```
 
