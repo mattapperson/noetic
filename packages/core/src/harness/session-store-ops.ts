@@ -3,14 +3,21 @@ import { pendingTasksOf, resumableWaitsOf } from '../interpreter/connection-step
 import type { EnsureContextWake } from '../runtime/durable/invocations';
 import {
   ContextInvocations,
+  isAbortedInvocation,
+  isAbortedRest,
+  isAbortedRun,
+  isFailedRun,
   isParkDue,
   isPeer,
+  isResting,
+  isTurnStopped,
   runnableInvocation,
 } from '../runtime/durable/invocations';
 import { DEFAULT_PARK_GRACE_MS } from '../runtime/durable/parking';
 import type { SessionStore } from '../runtime/durable/session-store';
 import { createSessionStore } from '../runtime/durable/session-store';
 import type { LedgerFence } from '../runtime/durable/step-ledger';
+import { KeyedQueue } from '../runtime/keyed-queue';
 import type { ConnectionGate } from './connection-gate';
 import type { TurnLeaseOptions, TurnRestoreOptions } from './deps/runtime';
 import {
@@ -23,13 +30,20 @@ import {
   storedCancellation,
   TurnLease,
 } from './deps/runtime';
-import type { Context, ExecuteOptions, Item, StorageAdapter, StoredTurn } from './deps/types';
+import type {
+  Context,
+  ExecuteOptions,
+  Item,
+  StorageAdapter,
+  StoredMessage,
+  StoredTurn,
+} from './deps/types';
 import type { ParkConfig, TurnLeaseConfig } from './harness-options';
 import { DEFAULT_TASK_POLL_MS, DEFAULT_WAKE_DEBOUNCE_MS, ParkWatchers } from './park-watchers';
-import type { Session } from './session';
-import { wakeKept } from './session';
-import type { StoredTurnRecord } from './thread-record';
-import { ThreadRecord } from './thread-record';
+import type { GivenUpTurn, QueuedOptions, Session } from './session';
+import { isTurnOf, resumeMessages, starterOf, wakeKept } from './session';
+import type { StoredTurnRecord, ThreadRecordHost } from './thread-record';
+import { messagesOf, ThreadRecord } from './thread-record';
 import { TurnCuts } from './turn-cuts';
 
 //#region Wake types
@@ -38,11 +52,7 @@ interface WakeThreads {
   forgetting(threadId: string): boolean;
   current(threadId: string): Session | undefined;
   open(threadId: string): Session;
-  options(
-    threadId: string,
-    turn: StoredTurnRecord,
-    cut: StoredTurn['cut'],
-  ): Promise<ExecuteOptions>;
+  options(threadId: string, turn: StoredTurnRecord, cut: StoredTurn['cut']): Promise<QueuedOptions>;
 }
 
 type WakeScope = {
@@ -63,16 +73,29 @@ interface SessionStoreHost {
   version(): string | undefined;
   ownsTurn(turn: StoredTurnRecord): boolean;
   restore(id: string, opts?: TurnRestoreOptions): Promise<Context | null>;
+  finishedWork: ThreadRecordHost['finishedWork'];
   /** Discard what the turn stored to resume from, and stop the agents it left running once `isOurs`. */
   dropExecution(id: string, isOurs: () => Promise<boolean>): Promise<void>;
+  /** Forget what the turn recorded, for it to run from the top, while `verify` does not throw. */
+  restartExecution(
+    id: string,
+    isOurs: () => Promise<boolean>,
+    verify: () => Promise<void>,
+  ): Promise<void>;
   parseItems(raw: unknown[]): Item[];
   layerIds(): string[];
   start(): Promise<void>;
   connections(): ConnectionGate;
-  wake(opts: { threadId: string; options?: ExecuteOptions }): Promise<string[]>;
+  wake(opts: {
+    threadId: string;
+    executionId: string;
+    options?: ExecuteOptions;
+  }): Promise<string[]>;
   now(): number;
   /** Whether a decision landed since a run last took the execution up. */
   hasAnswer(executionId: string): Promise<boolean>;
+  /** The names of the decisions about the execution that no run has taken up. */
+  untaken(executionId: string): Promise<ReadonlySet<string>>;
 }
 
 export class SessionStoreOps {
@@ -86,6 +109,8 @@ export class SessionStoreOps {
   readonly parkWatchers: ParkWatchers | undefined;
   /** Stored sessions for `execute()` threads. Present exactly when durability is on. */
   readonly store: SessionStore | undefined;
+  /** Shared by every record made here: see `ThreadRecordHost.queue`. */
+  private readonly recordQueue = new KeyedQueue();
 
   // It reaches the connections, so nothing holding `ctx.harness` may read it (spec 35 § Gates).
   readonly #host: SessionStoreHost;
@@ -117,7 +142,7 @@ export class SessionStoreOps {
   /** Whether waking `turn` now would achieve nothing, or run a cut turn before its back-off. */
   private async rests(threadId: string, turn: StoredTurnRecord): Promise<boolean> {
     // The wake that finds a cancelled turn is what ends it.
-    if (await this.wasCancelled(threadId, turn.executionId)) {
+    if (await this.isGivenUp(threadId, turn)) {
       return false;
     }
     if (turn.stuck) {
@@ -149,6 +174,15 @@ export class SessionStoreOps {
     return opts !== undefined && storedCancellation(opts, threadId, executionId);
   }
 
+  /** Whether `turn` was aborted, and what is left to do is to end it. */
+  async isGivenUp(threadId: string, turn: StoredTurnRecord): Promise<boolean> {
+    return (
+      isAbortedRest(turn) ||
+      isAbortedInvocation(turn) ||
+      (await this.wasCancelled(threadId, turn.executionId))
+    );
+  }
+
   /** Whether no other harness holds the thread: checked through `fence`, the lease held here, if any. */
   async isOurs(threadId: string, fence?: LedgerFence): Promise<boolean> {
     if (fence) {
@@ -157,11 +191,14 @@ export class SessionStoreOps {
     return !this.leaseOptions || !(await heldElsewhere(this.leaseOptions, threadId));
   }
 
-  /** Order cancellation against another runner waking the same parked turn. */
-  async dropParked(threadId: string, executionId: string): Promise<void> {
+  /**
+   * Order cancellation against another runner waking the same parked turn. Resolves false when that
+   * one was first, and the turn goes on.
+   */
+  async dropParked(threadId: string, executionId: string): Promise<boolean> {
     const record = this.record(threadId);
     if (!record) {
-      return;
+      return true;
     }
     const opts = this.leaseOptions;
     if (opts?.storage.swapGuarded) {
@@ -170,18 +207,16 @@ export class SessionStoreOps {
         threadId,
         executionId,
       });
-      await record.drop(executionId);
-      return;
+      return record.drop(executionId);
     }
     if (!opts || (await record.turn())?.invocationId === undefined) {
-      await record.drop(executionId);
-      return;
+      return record.drop(executionId);
     }
     const lease = await TurnLease.take(opts, threadId, {
       above: await record.term(),
     });
     try {
-      await record.drop(executionId, lease);
+      return await record.drop(executionId, lease);
     } finally {
       await lease.release();
     }
@@ -219,16 +254,28 @@ export class SessionStoreOps {
     }
     const runner = scope?.threadId ? threads.current(id)?.runner : undefined;
     // A named turn can be closing out its park. Wait for that runner to finish.
+    const before = abortsOf(threads.current(id));
     if (runner && runner.context === undefined) {
       await runner.whenIdle();
     }
     const row = await this.store?.load(id);
+    if (hasGivenUp(threads.current(id), row?.turn, before)) {
+      return false;
+    }
     const context = isPeer(row);
     const only = scope?.executionId;
     const turn =
       row?.turn ?? (context && this.leaseOptions ? await this.nextInvocation(id, only) : undefined);
     if (only !== undefined && turn?.executionId !== only) {
       return false;
+    }
+    if (turn && only === undefined && this.isInTheWay(row, turn, scope)) {
+      return this.startBehindStopped({
+        id,
+        executionId: turn.executionId,
+        threads,
+        call: scope?.options,
+      });
     }
     if (turn) {
       return this.wakeTurn({
@@ -240,11 +287,64 @@ export class SessionStoreOps {
         threads,
       });
     }
-    return this.leaseOptions?.storage.swapGuarded && !context && row?.steers?.length
+    // Of two hosts that start them, one finds them gone as its turn begins.
+    return this.leaseOptions && !context && row?.steers?.length
       ? wakeKept(threads.open(id), {
-          options: scope?.options,
+          call: scope?.options,
         })
       : false;
+  }
+
+  /**
+   * Whether `turn` was aborted or failed, and the record it is on keeps messages that only it holds
+   * up. Those that a failed turn had taken are its own. A wake that names the thread runs a failed
+   * turn again, ahead of what waits behind it.
+   */
+  isInTheWay(
+    row:
+      | {
+          steers?: ReadonlyArray<{
+            id: string;
+          }>;
+        }
+      | undefined,
+    turn: StoredTurnRecord,
+    scope?: WakeScope,
+  ): boolean {
+    const kept = row?.steers ?? [];
+    if (this.leaseOptions === undefined || kept.length === 0) {
+      return false;
+    }
+    return (
+      isAbortedRun(turn, kept) ||
+      (!scope?.threadId &&
+        isFailedRun(turn) &&
+        kept.some(({ id }) => !turn.takenSteers?.includes(id)))
+    );
+  }
+
+  /**
+   * Start what the thread kept behind a turn that was aborted or failed. Nothing brings that back
+   * unasked but its own messages, and what was kept behind it does not wait for them.
+   */
+  private async startBehindStopped({
+    id,
+    executionId,
+    threads,
+    call,
+  }: {
+    id: string;
+    executionId: string;
+    threads: WakeThreads;
+    call: ExecuteOptions | undefined;
+  }): Promise<boolean> {
+    if (!isAtRest(threads.current(id))) {
+      return false;
+    }
+    await this.dropAborted(id, executionId, 'orFailed');
+    return wakeKept(threads.open(id), {
+      call,
+    });
   }
 
   /** The invocation a recipient thread runs next, when one is ready and is `executionId`, if given. */
@@ -279,19 +379,20 @@ export class SessionStoreOps {
     scope: WakeScope | undefined;
     threads: WakeThreads;
   }): Promise<boolean> {
-    const cancelled =
-      (context || turn.parked || turn.stopped) && (await this.wasCancelled(id, turn.executionId));
-    if (turn.parked && cancelled) {
+    const cancelled = (context || turn.parked || turn.stopped) && (await this.isGivenUp(id, turn));
+    if (isResting(turn) && cancelled) {
       await this.dropParked(id, turn.executionId);
       return (
         !context &&
         wakeKept(threads.open(id), {
-          options: scope?.options,
+          call: scope?.options,
         })
       );
     }
     if (context && cancelled) {
-      await this.dropCancelledInvocation(id, turn.executionId, threads.current(id));
+      if (isAtRest(threads.current(id))) {
+        await this.dropAborted(id, turn.executionId);
+      }
       return false;
     }
     // A stuck turn waits for the host to settle it, however the wake was asked for.
@@ -315,28 +416,30 @@ export class SessionStoreOps {
     });
   }
 
-  private async dropCancelledInvocation(
-    id: string,
-    executionId: string,
-    session: Session | undefined,
-  ): Promise<void> {
+  /**
+   * Take an aborted turn off the record, with the invocation it ran, unless a host may still be
+   * running it. With `orFailed` also one that failed.
+   */
+  async dropAborted(id: string, executionId: string, orFailed?: 'orFailed'): Promise<void> {
     const opts = this.leaseOptions;
     const record = this.record(id);
-    if (!opts || !record || (session && session.runner.getStatus().kind !== 'idle')) {
-      return;
-    }
-    if (await heldElsewhere(opts, id)) {
+    if (!opts || !record || (await heldElsewhere(opts, id))) {
       return;
     }
     let lease: TurnLease | undefined;
     try {
       lease = await TurnLease.take(opts, id, {
         above: await record.term(),
+        onlyIfFree: true,
       });
       record.hold(lease);
       lease.bind(executionId);
-      if (await lease.cancelledNow()) {
+      const { turn, steers } = (await record.stored()) ?? {};
+      const isOver = turn && (isAbortedInvocation(turn) || isAbortedRun(turn, steers));
+      if (isOver || (await lease.cancelledNow())) {
         await record.dropCancelledRun(executionId);
+      } else if (orFailed && turn && isFailedRun(turn)) {
+        await record.dropFailedRun(executionId);
       }
     } catch (error) {
       if (!isNoeticError(error) || error.noeticError.kind !== 'lease_lost') {
@@ -370,20 +473,15 @@ export class SessionStoreOps {
     if (!scope?.threadId && this.leaseOptions && (await heldElsewhere(this.leaseOptions, id))) {
       return false;
     }
-    const options = scope?.options ?? (await threads.options(id, turn, cut));
+    const options = scope?.options
+      ? {
+          options: scope.options,
+        }
+      : await threads.options(id, turn, cut);
     if (!idle() || !this.#host.ownsTurn(turn)) {
       return false;
     }
-    session.runner.queue.enqueueAll(
-      turn.messageIds.map((messageId) => ({
-        id: messageId,
-        input: [],
-        deliveryMode: 'next-turn',
-        options,
-        resumeId: turn.executionId,
-        enqueuedAt: Date.now(),
-      })),
-    );
+    session.runner.queue.enqueueAll(resumeMessages(turn, options));
     return true;
   }
 
@@ -416,7 +514,7 @@ export class SessionStoreOps {
       }
       return true;
     }
-    return turn.stopped !== undefined || this.isBackingOff(cut, now);
+    return isTurnStopped(turn) || this.isBackingOff(cut, now);
   }
 
   /** The stored record for `threadId`, when durability is on. */
@@ -427,13 +525,22 @@ export class SessionStoreOps {
     return new ThreadRecord(
       {
         store: this.store,
+        queue: this.recordQueue,
         version: this.#host.version(),
         restore: (executionId, opts) => this.#host.restore(executionId, opts),
+        finishedWork: (executionId, options) => this.#host.finishedWork(executionId, options),
         dropExecution: (executionId, fence) =>
           this.#host.dropExecution(executionId, () => this.isOurs(threadId, fence)),
+        restartExecution: (executionId, fence) =>
+          this.#host.restartExecution(
+            executionId,
+            () => this.isOurs(threadId, fence),
+            async () => fence?.verify(),
+          ),
         parseItems: (raw) => this.#host.parseItems(raw),
         now: () => this.#host.now(),
         layerIds: () => this.#host.layerIds(),
+        untaken: (executionId) => this.#host.untaken(executionId),
       },
       threadId,
     );
@@ -468,10 +575,11 @@ export class SessionStoreOps {
             return undefined;
           }
         },
-        wake: async (threadId, options) =>
+        wake: async (threadId, { executionId, options }) =>
           (
             await this.#host.wake({
               threadId,
+              executionId,
               options,
             })
           ).length > 0,
@@ -532,7 +640,35 @@ function resolveLeaseOptions(
   };
 }
 
-/** A thread's turn in flight, as its record stores it. */
+/** Whether no turn runs here, or starts. */
+function isAtRest(session: Session | undefined): boolean {
+  return session === undefined || session.runner.getStatus().kind === 'idle';
+}
+
+type Aborts = ReadonlyArray<GivenUpTurn>;
+
+/** What the calls to `abort()` here gave up and have not ended, one entry for the last call of each turn. */
+export function abortsOf(session: Session | undefined): Aborts {
+  return [
+    ...(session?.givenUp.values() ?? []),
+  ];
+}
+
+/**
+ * Whether an `abort()` here gave up `turn` and could not end it, not counting those in `before`. A
+ * wake that was asked for before the `abort()` does not bring the turn back: only one that comes
+ * later does (spec 23a § After a turn has ended).
+ */
+export function hasGivenUp(
+  session: Session | undefined,
+  turn: StoredTurnRecord | undefined,
+  before: Aborts = [],
+): boolean {
+  return (
+    turn !== undefined &&
+    abortsOf(session).some((aborted) => !before.includes(aborted) && isTurnOf(aborted, turn))
+  );
+}
 
 /** A stored turn as a host sees it (`turnOptions`, `getStoredThread`). */
 export function storedTurnOf(
@@ -544,6 +680,13 @@ export function storedTurnOf(
     threadId,
     executionId: turn.executionId,
     messageIds: turn.messageIds,
+    // Every turn delivers a message.
+    startedBy: starterOf(turn) ?? '',
+    ...(turn.resourceId === undefined
+      ? {}
+      : {
+          resourceId: turn.resourceId,
+        }),
     ...(turn.version === undefined
       ? {}
       : {
@@ -554,12 +697,50 @@ export function storedTurnOf(
           parked: turn.parked,
         }
       : {}),
+    ...(turn.stopped
+      ? {
+          stopped: true,
+        }
+      : {}),
     ...(cut
       ? {
           cut,
         }
       : {}),
   };
+}
+
+/** How each message that `record` knows stands, but for those of the turn in flight. */
+export function storedMessagesOf({
+  turn,
+  steers = [],
+  unanswered = [],
+  done = [],
+}: NonNullable<Awaited<ReturnType<ThreadRecord['stored']>>>): StoredMessage[] {
+  // Part of an aborted turn was sent again. That turn never runs, so those messages need another.
+  const ofTurn = turn?.stopped && !isResting(turn) ? turn.messageIds : [];
+  const isDropped = (id: string): boolean => unanswered.some((message) => message.id === id);
+  const again = ofTurn.some(isDropped) ? ofTurn.filter((id) => !isDropped(id)) : [];
+  const messages: StoredMessage[] = [
+    ...done.flatMap((turn) =>
+      messagesOf(turn).map((id) => ({
+        id,
+        status: 'answered' as const,
+        text: turn.text,
+      })),
+    ),
+    ...unanswered,
+    ...again.map((id) => ({
+      id,
+      status: 'retry' as const,
+    })),
+    ...steers.map(({ id }) => ({
+      id,
+      status: 'waiting' as const,
+    })),
+  ];
+  // An older version could keep one that a finished turn had answered.
+  return messages.filter((message, at) => messages.findIndex(({ id }) => id === message.id) === at);
 }
 
 //#endregion

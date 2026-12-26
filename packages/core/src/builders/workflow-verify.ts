@@ -6,10 +6,10 @@
  * subject), run in parallel under the node's id with the worst outcome.
  */
 
-import type { ContextData } from '@noetic-tools/context';
 import type {
   ConnectionHandle,
   Context,
+  ContextData,
   Step,
   StepVerify,
   WorkflowVerifyMatcher,

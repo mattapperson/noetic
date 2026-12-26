@@ -36,7 +36,7 @@ Noetic wraps every framework-level failure in a structured `NoeticError` discrim
 | `spawn_summary_failed` | `stepId`, `childOutput: unknown`, `summaryCause: Error` | A spawn's child succeeded but a context layer's `onReturn` hook (such as a summarizer) failed. Never thrown: the spawn returns the child's unsummarized output, and this error is reported as a layer diagnostic and a `spawn.summary_failed` span event. |
 | `channel_timeout` | `channelName`, `timeout: number` | A `recv()` call — or a back-pressured `send()` parked on a full queue — exceeded its timeout. |
 | `channel_closed` | `channelName` | Attempted to send on a closed external channel. |
-| `cancelled` | `reason?: string` | The execution was cancelled via `ctx.abort()` or `harness.cancel()` — including a parent's cancellation cascading into an `inParallel` path or `spawn` child. Pending channel `recv` calls (and parked back-pressure `send` calls) on the aborted context reject with this kind immediately, and an in-flight model call or ACP agent turn is cut short. Under a [graceful stop](/docs/framework/runtime#graceful-stop) (`cancel(ctx, { drainMs })`), the steps, rounds and tool calls it held back throw this kind once the drain ends. |
+| `cancelled` | `reason?: string` | The execution was cancelled via `ctx.abort()`, `harness.cancel()` or `harness.abort()` — including a parent's cancellation cascading into an `inParallel` path or `spawn` child. Pending channel `recv` calls (and parked back-pressure `send` calls) on the aborted context reject with this kind immediately, and an in-flight model call or ACP agent turn is cut short. Under a [graceful stop](/docs/framework/runtime#graceful-stop) (`cancel(ctx, { drainMs })`), the steps, rounds and tool calls it held back throw this kind once the drain ends. `getAgentResponse()` rejects with this kind when the turn it waits for was aborted, whether or not that turn had started. What the flow threw or returned after the abort does not change that, and an error it threw before the abort stays that error. |
 | `budget_exceeded` | `field: 'cost' \| 'steps' \| 'duration'`, `limit`, `actual` | A budget guard detected the run exceeded its limits. |
 | `steering_denied` | `guidance?: string` | A context layer's steering hook (`beforeToolCall` / `afterModelCall`) returned a deny decision and the runtime blocked the action, or the harness `approveToolCall` approver refused an `invokeTool` call to a tool with `needsApproval`. `guidance` carries the corrective feedback, if any. |
 | `item_schema_mismatch` | `category: 'items' \| 'developerMessages' \| 'toolCalls' \| 'toolResults'`, `itemType?: string` | An item failed extension-schema validation in the `ItemSchemaRegistry`: a category item (e.g. a tool result) matched none of the schemas registered for its category, or an unknown item type matched no registered schema under strict mode. `itemType` is set for the unknown-type case. |
@@ -48,14 +48,14 @@ Noetic wraps every framework-level failure in a structured `NoeticError` discrim
 | `acp_link_lost` | `stepId`, `cause` | A recoverable link dropped. A leased turn cuts and wakes to collect the original prompt. |
 | `acp_outcome_unknown` | `stepId`, optional `sessionId`, optional `cause` | The original prompt may have run and its answer cannot be recovered. A reported failure, such as an authentication error, remains available as the cause. |
 | `subprocess_outcome_unknown` | `stepId`, optional `cause` | The subprocess may have run and the step has no recorded result. |
-| `connection_outcome_unknown` | `connection`, `op`, `key`, optional `retry` | The provider may have applied the write. A known task or a safe same-key retry can cut and wake the turn. |
+| `connection_outcome_unknown` | `connection`, `op`, `key`, optional `retry`, optional `changed`, optional `howToSettle` | The provider may have applied the write, or an earlier run of the code left one like it that no step came back to. `key` names it. `changed` has the arguments of the call that was `sent` and of the one that came `now`, when your code [ran again with other ones](/docs/framework/connections#gates) in a run that takes no decision; a turn stops with `turn_stuck`. A known task or a safe same-key retry can cut and wake the turn. |
 | `connection_resume_refused` | `connection`, `reason` | A resumed run's connection was replaced and cannot safely be driven again. |
 | `decision_refused` | `threadId`, `action`, `reason` | A decision passed to `harness.execute()` does not fit what the thread is waiting on: no turn is stuck, it carries both an `action` and an `output`, or its action is the wrong kind for the decision. |
 | `hold_refused` | `callId`, `reason` | `harness.execute()` could not take a decision for a [held tool call](/docs/framework/steps/invoke-tool#human-in-the-loop-approval) or a path of an [open graph](/docs/framework/operators/in-parallel#open-graphs). |
 | `paths_refused` | `threadId`, `parallel`, `code`, `reason` | `harness.execute()` could not [change the paths of an open graph](/docs/framework/operators/in-parallel#adding-paths). `code` is `not_open`, `closed`, `key_reused`, `id_used`, `in_use` or `invalid`. Nothing was changed. |
 | `lease_lost` | `executionId`, `term`, `reason` | Another harness holds or took this thread's turn. See [one writer per turn](/docs/framework/durability#one-writer-per-turn). A turn this stops mid-run is cut, not failed: its response resolves with `cut`. |
-| `turn_stuck` | `executionId`, `path`, `from`, `to` | A turn resumed under a newer flow version would have to redo a step that already had a lasting effect, so it stopped. A turn that began on a JSON workflow resumes on that workflow and does not reach this unless it could not be rebuilt. See [flow versions](/docs/framework/durability#flow-versions). |
-| `ledger_write_failed` | `executionId`, `path`, `cause` | Under a turn lease, a durable record could not be written, or a step's pending record or held call could not be read, so the turn stopped (in a path of an [open graph](/docs/framework/operators/in-parallel#open-graphs), storage that refuses what a step gave holds the path instead). It is cut and runs again after a back-off; only once it has been cut `lease.cut.attempts` times does it fail with this error. Also thrown by `harness.forget()` when a spend record (`path` `spend:<id>`) could not be settled; nothing was deleted. |
+| `turn_stuck` | `executionId`, `path`, `from`, `to`, `reason?` | A turn resumed under a newer flow version would have to redo a step that already had a lasting effect, so it stopped. A turn that began on a JSON workflow resumes on that workflow and does not reach this unless it could not be rebuilt. It also stops a turn that began on an earlier release when its code now starts another step where an agent's tools had run. And it stops a resumed turn whose code calls a `durable: true` tool, or an operation that is `once` or has `effects` by `step.call`, with other arguments than the run before, while no step came back to the earlier call: `reason` names that call. See [code that starts its steps in another way](/docs/framework/durability#code-that-starts-its-steps-in-another-way) and [flow versions](/docs/framework/durability#flow-versions). |
+| `ledger_write_failed` | `executionId`, `path`, `cause` | Under a turn lease, a durable record could not be written, or a step's pending record or held call could not be read, so the turn stopped (in a path of an [open graph](/docs/framework/operators/in-parallel#open-graphs), storage that refuses what a step gave holds the path instead). It is cut and runs again after a back-off; only once it has been cut `lease.cut.attempts` times does it fail with this error. On storage without a lease the run fails with it when a `durable` tool or an operation with a lasting effect could not be noted before it began: `cause` says that it `was not called`, so you can send the message again. A `durable` tool can also have acted already, when storage fails as the tool leaves its result to a person: `cause` is then the storage error alone. The next run does not call the tool again, but asks what came of it (a held call with the reason `outcome`). Also thrown by `harness.forget()` when a spend record (`path` `spend:<id>`) could not be settled; nothing was deleted. |
 | `verify_act_failed` | `stepId`, `cause: Error`, `run?: BlobRef` | A `step.verify`'s `act` threw. The verification run is recorded first, with the failure as evidence, and `run` points at it. |
 | `replay_diverged` | `threadId`, optional `path`, optional `stepId`, `reason`, optional `diff` | A cassette replay diverged in `strict: true` mode (miss, request/schema change, unconsumed entries/turns, blocked live call), hit an effect/stateful prefix guard before going live, or received an unsupported mid-turn steer. |
 
@@ -82,13 +82,13 @@ type NoeticError =
   | { kind: 'connection_input_required'; connection: string; request: { id: string; message: string; schema?: JsonSchema } }
   | { kind: 'acp_link_lost'; stepId: string; cause: Error }
   | { kind: 'acp_outcome_unknown'; stepId: string; sessionId?: string; cause?: Error }
-  | { kind: 'connection_outcome_unknown'; connection: string; op: string; key: string; retry?: 'same-key' | 'task' }
+  | { kind: 'connection_outcome_unknown'; connection: string; op: string; key: string; retry?: 'same-key' | 'task'; changed?: { sent: unknown; now: unknown }; howToSettle?: string }
   | { kind: 'connection_resume_refused'; connection: string; reason: string }
   | { kind: 'decision_refused'; threadId: string; action: string; reason: string }
   | { kind: 'hold_refused'; callId: string; reason: string }
   | { kind: 'paths_refused'; threadId: string; parallel: string; code: PathsRefusal; reason: string }
   | { kind: 'lease_lost'; executionId: string; term: number; reason: string }
-  | { kind: 'turn_stuck'; executionId: string; path: string; from: string; to: string }
+  | { kind: 'turn_stuck'; executionId: string; path: string; from: string; to: string; reason?: string }
   | { kind: 'ledger_write_failed'; executionId: string; path: string; cause: Error }
   | { kind: 'verify_act_failed'; stepId: string; cause: Error; run?: BlobRef }
   | { kind: 'replay_diverged'; threadId: string; path?: string; stepId?: string; reason: 'missing' | 'step_changed' | 'request_changed' | 'schema_changed' | 'unconsumed_entries' | 'unconsumed_turns' | 'live_call_blocked' | 'effect_prefix_required' | 'stateful_prefix_required' | 'steer_unsupported'; diff?: { expected: unknown; actual: unknown } };
@@ -289,6 +289,12 @@ Every `code` a `NoeticConfigError` can carry, with its cause and fix.
 
 **Fix:** Pass `agentGraph` to the `AgentHarness` constructor, or drive steps directly with `harness.run(step, input, ctx)`.
 
+#### EMPTY_MESSAGE
+
+**Cause:** `harness.execute()` was given a message with nothing in it: an empty or whitespace-only string, an empty list, or user items whose content is empty or blank text. Nothing was stored or queued.
+
+**Fix:** Pass text, or an item with other content, such as an image, a file or a custom item. To run a flow that needs no message, say why it runs, for example `execute('Daily digest')`. To resume or read a turn again, pass the `messageId` of the message that started it; then the input may be empty. A message still waiting to run keeps its own words.
+
 #### CONTEXT_INVOCATION_REQUIRED
 
 The thread belongs to a named context. Submit allowed input Items through `contextInvocations(harness, ensureWake)` for a channel route.
@@ -396,6 +402,12 @@ The invocation is pinned to another compiled entry revision. Select the matching
 **Cause:** A command was given `stdin` and sent to a subprocess adapter that reaches a remote runner — most often a JSON workflow `runCode` node, which passes its input on stdin. The runner's frames carry no end of input, so the command would wait for one and never finish.
 
 **Fix:** Run it through an adapter on this machine (`createLocalSubprocessAdapter()`), or give the command its input as an argument or a file.
+
+#### WORKFLOW_TURN_NOT_RECORDED
+
+**Cause:** `runTurn()` ran a turn on a harness that kept no record of the thread, so it has no durable storage. The turn ran once, and its step is not retried. Without the record it cannot resume a parked turn, nor tell one message's answer from another's.
+
+**Fix:** Give the harness storage, for example `environment: { storage: { adapter: createD1Storage({ database: env.DB }) } }`. See [Cloudflare Workers](/docs/framework/platform-packages).
 
 ### Cassette Replay Mode
 

@@ -11,6 +11,11 @@ export function sanitizeToolNameForWire(name: string): string {
   return name.replace(/[^a-zA-Z0-9_-]/g, '_');
 }
 
+/** The name of the tool that stands for operation `op` of `connection`. */
+export function toolNameOf(connection: string, op: string): string {
+  return `${connection}_${sanitizeToolNameForWire(op)}`;
+}
+
 /** Match a wire tool name against both the original and the sanitised name. */
 export function findTool(tools: ReadonlyArray<Tool>, wireName: string): Tool | undefined {
   return tools.find(

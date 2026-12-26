@@ -180,6 +180,8 @@ const handler = serveOpenUi(harness, { surface });
 
 `serveOpenUi` translates the harness's `response.*` and `openui.*` events into the wire protocol, ingests client interactions as `ui-event` items (carrying the document version they were rendered against, so stale interactions are flagged), and answers a reconnect with a single snapshot instead of replaying the stream. The matching client descriptor is `noeticStreamAdapter()`.
 
+The stream of a prompt carries only the turn that answers it, and closes when that turn ends: after a `done` message, or after an `error` message with the reason when the turn failed or was aborted, or the prompt was dropped before a turn took it. If another harness over the same storage finishes the turn, the stream gets the `done` alone: what the turn rendered was streamed by that harness. While the turn is [parked](/docs/framework/durability#parked-turns), the stream stays open.
+
 ## JSON workflow runtime
 
 A `callModel` node in a [JSON workflow](/docs/framework/json-runtime) opts into the codec by reference. Because a codec is a runtime object, the node names a `library` ref and the caller supplies the live codec through `HydrationContext.uiLibraries` — the same registry-resolution pattern [`acp-agent` nodes](/docs/framework/acp-agents#json-workflows) use for adapters:

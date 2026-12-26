@@ -306,7 +306,31 @@ const instanceId = await startTurn(env.TURNS, { threadId, messageId, input: text
 await wakeTurn(env.TURNS, instanceId);
 ```
 
-The instance runs the turn until it parks, sleeps until the turn's deadline or a wake, and runs it again. A cut turn sleeps until its back-off is over the same way. This preset has no object that is always there, so for a `cron()` trigger add a Cloudflare Cron Trigger whose `scheduled` handler calls `harness.start()` and awaits `harness.waitForIdle()`. Everything the turn did is in the harness's storage, so a Workflow step that is retried repeats nothing.
+The instance runs the turn until it parks, sleeps until the turn's deadline or a wake, and runs it again. A cut turn sleeps until its back-off is over the same way. This preset has no object that is always there, so for a `cron()` trigger add a Cloudflare Cron Trigger whose `scheduled` handler calls `harness.start()` and awaits `harness.waitForIdle()`. What the turn did is in the harness's storage, so a Workflow step that is retried goes on from the last finished step. The exception is a turn that failed or was cut, when another message ran before the retry: it starts over, and finished steps run again. Give tools with side effects an idempotency key made from the message id.
+
+The harness needs durable storage. `runTurn` fails with [`WORKFLOW_TURN_NOT_RECORDED`](/docs/framework/errors) without it.
+
+People may share a thread. Each message has its own instance, which wakes only its own turn, with the `options` you give `runTurn`, and resolves only that turn's answer. Build those options for the person who sent the message:
+
+```ts validate=none
+return runTurn({
+  harness: buildHarness(this.env),
+  step,
+  turn: event.payload,
+  options: { tools: await toolsFor(senderOf(event.payload.messageId)) },
+});
+```
+
+- If an `interrupt` replaces the turn, or you abort it, its instance resolves `{ text: '', gone: true }`. A thread keeps the answers of its last 20 turns, so an instance that looks later than that resolves `gone` too, as does one whose thread you forgot. On D1, `abort()` from a Worker that has nothing in hand does not stop a turn that runs in another.
+- A turn that failed or was cut by a crash runs again when Workflows retries the step, even if another message had the thread meanwhile. A message that arrives while another Worker runs a long turn waits for it, however long that takes.
+- A message that a running turn took as a steer shares that turn's outcome: its answer, or `gone` if the turn is interrupted or aborted. If the turn fails and is not run again, the message runs as a turn of its own.
+- A message that waits behind another turn looks again after a minute, then less and less often, up to two hours apart. That stays clear of the Workflow's step limit. `wakeTurn()` makes it look at once.
+- If the turn ahead loses its instance, the message behind it moves the thread on. It wakes a turn that is ten minutes past its deadline, or that a crash cut, and never passes its own `options`: give the harness [`turnOptions`](/docs/framework/durability) so that the turn gets the right ones. If the turn ahead failed and its retries are over, the message replaces it.
+- A message behind a turn that waits for a person, or that is [stuck](/docs/framework/durability), waits until somebody answers or settles it.
+- An instance whose own turn is stuck waits the same way: find the turn with `harness.listStuckRuns()` and settle it, and the instance resolves its answer, or `gone` if you abandon it.
+- `abort()` ends the turn in flight. It does not give up a message that waits behind it, or one whose failed turn was replaced: their instances still run them. To stop such a message, terminate its instance too.
+- To run a message again that was given up, call `harness.execute()` with its `messageId`. `startTurn()` finds the instance that already ended.
+- The Worker that ends a turn also starts the messages waiting behind it. It does not have their `options`, so they start without any. Their own instance passes them from the next wake on.
 
 ### Cron Triggers
 

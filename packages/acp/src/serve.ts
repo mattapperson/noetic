@@ -25,6 +25,7 @@ import type {
 } from '@noetic-tools/types';
 import {
   frameworkCast,
+  isEmptyMessage,
   NoeticConfigError,
   presentToolCall,
   sameToolName,
@@ -57,15 +58,29 @@ interface ServeSession {
   cwd: string;
   harness: AcpServeHarness;
   gateLayer?: ContextLayer;
-  /** Set by `session/cancel`; read by the pump to map the abort to `cancelled`. */
-  cancelRequested: boolean;
   /** Whether this session's history-save pump is running. */
   pumping: boolean;
   /** Ends the history-save pump's item-stream consumer (set once the pump starts). */
   stopSavePump?: () => void;
   /** Item ids already persisted — the item stream re-emits cumulative snapshots. */
   persistedIds: Set<string>;
+  /** The connection is gone: no prompt of this session may reach the harness any more. */
+  isClosed: boolean;
+  /** Settles when the connection has let go of the session: whoever waits is answered then. */
+  readonly gone: PromiseWithResolvers<void>;
+  /** The prompts being handed to the harness, which may not have them yet. */
+  readonly sending: Set<Promise<void>>;
+  /** Counts the times the session was cancelled: a prompt taken before one is cancelled by it. */
+  cancels: number;
+  /** The events of each prompt that has no answer yet. */
+  readonly waiting: Set<AttachedEvents>;
 }
+
+/**
+ * How long a closing session waits while nothing changes in it: its turn does not end, as when a
+ * tool ignores its abort signal, or a harness that says it has work starts none of it.
+ */
+const CLOSE_STALL_MS = 1e3;
 
 //#endregion
 
@@ -276,6 +291,7 @@ class ServeAgent implements acp.Agent {
   private readonly presenter: Presenter;
   private readonly broker: ServePermissionBroker;
   private clientCapabilities: acp.ClientCapabilities | undefined;
+  private isDisposed = false;
 
   constructor(
     private readonly conn: AgentSideConnection,
@@ -370,20 +386,40 @@ class ServeAgent implements acp.Agent {
 
   async prompt(params: acp.PromptRequest): Promise<acp.PromptResponse> {
     const session = this.requireSession(params.sessionId);
+    // Whatever the prompt waits for, a tool that never ends included, it is answered at the end.
+    return Promise.race([
+      this.runPrompt(session, params),
+      session.gone.promise.then(() => CANCELLED),
+    ]);
+  }
 
+  private async runPrompt(
+    session: ServeSession,
+    params: acp.PromptRequest,
+  ): Promise<acp.PromptResponse> {
+    const { cancels } = session;
+    const isCancelled = (): boolean => session.isClosed || session.cancels !== cancels;
     const input = await this.resolveInput(session, params.prompt);
-    if (input.length === 0) {
+    if (isCancelled()) {
+      return CANCELLED;
+    }
+    // Checked before it is saved: `execute()` refuses it, and history would keep it.
+    if (isEmptyMessage(input)) {
       return {
         stopReason: 'end_turn',
       };
     }
     await this.persistItems(session, input);
+    if (isCancelled()) {
+      return CANCELLED;
+    }
     this.startSavePump(session);
 
     // Attach BEFORE execute(): `turn_started` is emitted synchronously inside
     // execute(), and the session broadcaster discards events whenever a
     // previously-consumed stream has no live consumer.
     const events = attachEvents(session.harness, session.sessionId);
+    session.waiting.add(events);
     // A question the run holds for a person goes to the editor, or is declined.
     const answerQuestions = servedQuestionAnswerer({
       conn: this.conn,
@@ -393,7 +429,7 @@ class ServeAgent implements acp.Agent {
     });
     const messageId = crypto.randomUUID();
     try {
-      await session.harness.execute(input, {
+      const sent = session.harness.execute(input, {
         threadId: session.sessionId,
         messageId,
         // ADDITIVE: the gate joins the harness's own layers; the override
@@ -404,6 +440,8 @@ class ServeAgent implements acp.Agent {
             ]
           : undefined,
       });
+      session.sending.add(sent);
+      await sent.finally(() => session.sending.delete(sent));
 
       const outcome = await pumpTurnEvents({
         events,
@@ -414,7 +452,7 @@ class ServeAgent implements acp.Agent {
             update,
           }),
         present: this.presenter.present,
-        cancelRequested: () => session.cancelRequested,
+        cancelRequested: isCancelled,
         observe: answerQuestions,
       });
       if (outcome.kind === 'error') {
@@ -429,11 +467,8 @@ class ServeAgent implements acp.Agent {
       // Release the broadcaster consumer even when execute() rejects before
       // the pump runs — a leaked live iterator would suppress the discard
       // rule for every later turn on this session.
+      session.waiting.delete(events);
       await events.close();
-      // The flag is NOT reset at prompt start: a fast follow-up prompt must
-      // not erase an in-flight turn's cancellation. It is turn-scoped by
-      // resetting here, once this turn's outcome is decided.
-      session.cancelRequested = false;
     }
   }
 
@@ -442,31 +477,61 @@ class ServeAgent implements acp.Agent {
     if (!session) {
       return;
     }
-    session.cancelRequested = true;
+    session.cancels += 1;
+    const sending = [
+      ...session.sending,
+    ];
+    const cancelled = [
+      ...session.waiting,
+    ];
     this.broker.cancelSession(session.sessionId);
-    await session.harness.abort({
-      threadId: session.sessionId,
-      reason: 'cancelled',
-    });
+    const abort = () =>
+      session.harness.abort({
+        threadId: session.sessionId,
+        reason: 'cancelled',
+      });
+    await abort();
+    if (sending.length === 0) {
+      return;
+    }
+    // The harness may not have had the prompt yet, and has it once this settles.
+    await Promise.allSettled(sending);
+    // One that has its answer by then needs no other abort, which would stop a later prompt.
+    if (cancelled.some((events) => session.waiting.has(events))) {
+      await abort();
+    }
   }
 
-  /** Cancel every live session — the transport-shutdown path (`serveAcp().close()`). */
+  /**
+   * Cancel every live session — the transport-shutdown path (`serveAcp().close()`). Settles once
+   * nothing of them runs; the prompts queued behind their turns are stopped too. A turn whose tool
+   * does not heed its abort is waited for no longer than `CLOSE_STALL_MS`: it is still aborted, its
+   * result counts for nothing, and what is queued behind it is stopped when it ends.
+   */
   async dispose(): Promise<void> {
+    this.isDisposed = true;
     const sessions = [
       ...this.sessions.values(),
     ];
     this.sessions.clear();
     await Promise.all(
       sessions.map(async (session) => {
-        session.cancelRequested = true;
+        session.isClosed = true;
         this.broker.cancelSession(session.sessionId);
         session.stopSavePump?.();
-        await session.harness
-          .abort({
-            threadId: session.sessionId,
-            reason: 'connection closed',
-          })
-          .catch(() => undefined);
+        const stopping = stopTurns(session);
+        if (!(await settlesInTime(session, stopping))) {
+          console.warn(
+            `[noetic] ACP session '${session.sessionId}' closed while its turn still runs: something in it does not heed its abort signal. Its result is dropped.`,
+          );
+        }
+        // Whoever still waits is told so: no turn will answer them.
+        await Promise.all(
+          [
+            ...session.waiting,
+          ].map((events) => events.close()),
+        );
+        session.gone.resolve();
       }),
     );
   }
@@ -506,6 +571,11 @@ class ServeAgent implements acp.Agent {
             },
           })
         : this.source;
+    if (this.isDisposed) {
+      throw RequestError.internalError({
+        message: 'the connection is closed',
+      });
+    }
     const session: ServeSession = {
       sessionId,
       cwd,
@@ -518,9 +588,13 @@ class ServeAgent implements acp.Agent {
             presentation: this.presenter,
           })
         : undefined,
-      cancelRequested: false,
       pumping: false,
       persistedIds: new Set(),
+      isClosed: false,
+      gone: Promise.withResolvers(),
+      cancels: 0,
+      sending: new Set(),
+      waiting: new Set(),
     };
     this.sessions.set(sessionId, session);
     return session;
@@ -693,6 +767,103 @@ class ServeAgent implements acp.Agent {
   }
 
   //#endregion
+}
+
+const CANCELLED: acp.PromptResponse = {
+  stopReason: 'cancelled',
+};
+
+/** Whether a turn of the session runs, as far as the harness can tell. */
+function isRunning({ harness, sessionId }: ServeSession): boolean {
+  const status = harness.getStatus?.({
+    threadId: sessionId,
+  });
+  return status !== undefined && status.kind !== 'idle';
+}
+
+/** Whether the harness has a turn or a prompt of the session in hand. */
+function isBusy(session: ServeSession): boolean {
+  const { harness, sessionId, sending, waiting } = session;
+  if (sending.size > 0 || isRunning(session)) {
+    return true;
+  }
+  return harness.getQueueSize
+    ? harness.getQueueSize({
+        threadId: sessionId,
+      }) > 0
+    : waiting.size > 0;
+}
+
+/**
+ * Stop the session's turn and every one queued behind it. An `abort()` ends one turn, and the
+ * next starts as it settles. The last call finds nothing in hand, and what an earlier one let
+ * start has shown by then.
+ */
+async function stopTurns(session: ServeSession): Promise<void> {
+  let waited = 0;
+  let last = '';
+  for (;;) {
+    const wasBusy = isBusy(session);
+    await session.harness
+      .abort({
+        threadId: session.sessionId,
+        reason: 'connection closed',
+      })
+      .catch(() => undefined);
+    if (!wasBusy && !isBusy(session)) {
+      return;
+    }
+    const inHand = describeInHand(session);
+    if (inHand !== last) {
+      // The turn behind the one that ended has started: stop it before it gets anywhere.
+      waited = 0;
+      last = inHand;
+      continue;
+    }
+    if (waited >= CLOSE_STALL_MS) {
+      return;
+    }
+    // By a timer: an `abort()` that settles before its turn has ended would leave it no time to.
+    const from = Date.now();
+    await new Promise((resolve) => setTimeout(resolve, 1));
+    waited += Date.now() - from;
+  }
+}
+
+/** Whether `stopping` settles before the harness has made no progress for `CLOSE_STALL_MS`. */
+async function settlesInTime(session: ServeSession, stopping: Promise<void>): Promise<boolean> {
+  let last = '';
+  for (;;) {
+    const inHand = describeInHand(session);
+    if (inHand === last) {
+      return false;
+    }
+    last = inHand;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const hasSettled = await Promise.race([
+      stopping.then(() => true),
+      new Promise<false>((resolve) => {
+        timer = setTimeout(() => resolve(false), CLOSE_STALL_MS);
+      }),
+    ]);
+    clearTimeout(timer);
+    if (hasSettled) {
+      return true;
+    }
+  }
+}
+
+/** What the harness has in hand for the session: while it changes, the session is still closing. */
+function describeInHand(session: ServeSession): string {
+  const queued = session.harness.getQueueSize?.({
+    threadId: session.sessionId,
+  });
+  return [
+    isRunning(session),
+    queued,
+    session.sending.size,
+    session.waiting.size,
+  ].join();
 }
 
 async function pumpItems(

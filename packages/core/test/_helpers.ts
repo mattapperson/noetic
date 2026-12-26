@@ -8,6 +8,7 @@ import * as fsp from 'node:fs/promises';
 import type {
   AdapterSets,
   ContextData,
+  DeliveryMode,
   FsAdapter,
   FsStats,
   ShellAdapter,
@@ -16,7 +17,10 @@ import type {
 import { isNoeticError } from '@noetic-tools/types';
 import { z } from 'zod';
 import { createInMemorySubprocessAdapter } from '../src/adapters/in-memory-subprocess-adapter';
+import type { AgentHarness } from '../src/harness/agent-harness';
 import { callDecide } from '../src/harness/decide-call';
+import type { QueuedInterrupt, QueuedPlain } from '../src/runtime/message-queue';
+import { NO_AIM } from '../src/runtime/message-queue';
 
 //#region Test-only Node adapters
 //
@@ -103,6 +107,7 @@ import type {
   LLMResponse,
   MessageItem,
   Step,
+  StoredMessage,
   Tool,
   ToolExecutionContext,
 } from '@noetic-tools/types';
@@ -670,6 +675,20 @@ export function sleep(ms: number): Promise<void> {
 }
 
 /**
+ * What `response` rejects with, or that it did not within a second. Bun waits inside
+ * `expect(…).rejects`, where no time limit ends a test whose promise never settles.
+ */
+export function told(response: Promise<object>): Promise<string> {
+  return Promise.race([
+    response.then(
+      () => 'resolved',
+      (error: unknown) => String(error),
+    ),
+    sleep(1e3).then(() => 'nothing'),
+  ]);
+}
+
+/**
  * Creates a scripted callModel function that returns responses in order.
  * For use with AgentHarness `_testCallModel` option.
  */
@@ -882,6 +901,7 @@ export interface FakeOpenRouterRound {
   tools: string[];
   /** The round's `tool_choice`, as sent. */
   toolChoice: unknown;
+  instructions: string | undefined;
 }
 
 /**
@@ -908,11 +928,19 @@ export interface FakeOpenRouter {
   readonly cutAt: Map<number, number>;
   readonly incompleteAt: Set<number>;
   readonly hangAt: Set<number>;
+  /** Rounds that stop after so many finished items, and send the rest once `until` resolves. */
+  readonly pauseAt: Map<
+    number,
+    {
+      items: number;
+      until: Promise<void>;
+    }
+  >;
   stop(): void;
 }
 
 export function startFakeOpenRouter(
-  reply: (input: unknown[]) => unknown[],
+  reply: (input: unknown[]) => unknown[] | Promise<unknown[]>,
   opts?: {
     /** Stream each message as a live response does: `added`, a text delta, then `done`. */
     streamed?: boolean;
@@ -923,8 +951,14 @@ export function startFakeOpenRouter(
   const cutAt = new Map<number, number>();
   const incompleteAt = new Set<number>();
   const hangAt = new Set<number>();
+  const pauseAt: FakeOpenRouter['pauseAt'] = new Map();
   const decisionPaths: string[] = [];
+  // A port is soon given out again, and a harness of an earlier test can still ask for its model there.
+  const place = `/at-${crypto.randomUUID()}`;
   const server = Bun.serve({
+    // On this address alone: a server on all of them can get a port that another program has here,
+    // and that one would then be the one to answer.
+    hostname: '127.0.0.1',
     port: 0,
     async fetch(request) {
       // Only model rounds are served; model and generation lookups find nothing.
@@ -934,8 +968,13 @@ export function startFakeOpenRouter(
         });
       }
       const { pathname } = new URL(request.url);
+      if (pathname.startsWith('/at-') && !pathname.startsWith(place)) {
+        return new Response('{}', {
+          status: 404,
+        });
+      }
       if (pathname.endsWith('/api/alpha/decisions')) {
-        decisionPaths.push(pathname);
+        decisionPaths.push(pathname.replace(place, ''));
         return new Response(
           new ReadableStream({
             start(controller) {
@@ -962,6 +1001,7 @@ export function startFakeOpenRouter(
             )
             .default([]),
           tool_choice: z.unknown().optional(),
+          instructions: z.string().nullish(),
         })
         .parse(await request.json());
       rounds.push({
@@ -974,12 +1014,13 @@ export function startFakeOpenRouter(
               ],
         ),
         toolChoice: body.tool_choice,
+        instructions: body.instructions ?? undefined,
       });
       const round = rounds.length;
       const stream = fakeResponseStream({
         round,
         model: body.model,
-        output: reply(body.input),
+        output: await reply(body.input),
         status: incompleteAt.has(round) ? 'incomplete' : 'completed',
         streamed: opts?.streamed,
       });
@@ -993,6 +1034,23 @@ export function startFakeOpenRouter(
           new ReadableStream({
             start(controller) {
               controller.enqueue(new TextEncoder().encode(firstEvent));
+            },
+          }),
+          {
+            headers,
+          },
+        );
+      }
+      const pause = pauseAt.get(round);
+      if (pause) {
+        const first = itemsOf(stream, pause.items);
+        return new Response(
+          new ReadableStream({
+            async start(controller) {
+              controller.enqueue(new TextEncoder().encode(first));
+              await pause.until;
+              controller.enqueue(new TextEncoder().encode(stream.slice(first.length)));
+              controller.close();
             },
           }),
           {
@@ -1018,14 +1076,16 @@ export function startFakeOpenRouter(
     },
   });
   return {
-    baseUrl: `http://localhost:${server.port}/api/v1`,
-    origin: `http://localhost:${server.port}`,
+    // Not `localhost`: macOS keeps about half of the new connections to that name until a restart.
+    baseUrl: `http://127.0.0.1:${server.port}${place}/api/v1`,
+    origin: `http://127.0.0.1:${server.port}`,
     rounds,
     decisionPaths,
     dropAt,
     cutAt,
     incompleteAt,
     hangAt,
+    pauseAt,
     stop: () => server.stop(true),
   };
 }
@@ -1088,7 +1148,8 @@ function streamedEvents(item: unknown, index: number): unknown[] {
   ];
 }
 
-function fakeResponseStream({
+/** The body of one streamed response, as the Responses API sends it. */
+export function fakeResponseStream({
   round,
   model,
   output,
@@ -1334,3 +1395,25 @@ export function slowStorage(storage: StorageAdapter, ms: number): StorageAdapter
       : {}),
   };
 }
+
+/** The ids of the messages that thread `t` has on record with this status. */
+export async function messagesThat(
+  harness: Pick<AgentHarness, 'getStoredThread'>,
+  status: StoredMessage['status'],
+): Promise<string[]> {
+  const { messages = [] } = (await harness.getStoredThread('t')) ?? {};
+  return messages.filter((message) => message.status === status).map(({ id }) => id);
+}
+
+/** The mode of a queued message. An `interrupt` says what it is to stop: here, nothing. */
+export const inMode = (
+  deliveryMode: DeliveryMode,
+): Pick<QueuedPlain, 'deliveryMode'> | Pick<QueuedInterrupt, 'deliveryMode' | 'stops'> =>
+  deliveryMode === 'interrupt'
+    ? {
+        deliveryMode,
+        stops: Promise.resolve(NO_AIM),
+      }
+    : {
+        deliveryMode,
+      };

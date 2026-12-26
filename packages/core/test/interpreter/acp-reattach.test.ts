@@ -12,6 +12,7 @@ import type { StorageAdapter } from '@noetic-tools/context';
 import type {
   AcpAgent,
   AcpAgentConnection,
+  AcpClientHost,
   AcpConnectOptions,
   AcpPromptOptions,
   AcpSession,
@@ -36,6 +37,7 @@ import { inParallel } from '../../src/builders/control-flow-builders';
 import { spawn } from '../../src/builders/spawn-builder';
 import { runCode, step } from '../../src/builders/step-builders';
 import { tool } from '../../src/builders/tool-builder';
+import { createInMemoryConnection } from '../../src/connections/in-memory-connection';
 import { AgentHarness } from '../../src/harness/agent-harness';
 import { ACP_RESUME_NOTICE } from '../../src/interpreter/acp-resume';
 
@@ -98,6 +100,8 @@ interface KeptAgentOptions {
   broken?: boolean;
   /** What its sessions are opened with, and what it would open one with now. */
   fingerprint?: string;
+  /** What the agent asks its host while its turn runs. A keeper asks the next host again. */
+  asks?: (host: AcpClientHost) => Promise<void>;
   loadCompleted?: (sessionId: string) => boolean;
 }
 
@@ -179,6 +183,7 @@ function keptSession({
     async prompt(prompt) {
       opts.seen.prompts.push(promptText(prompt));
       await opts.onPrompt?.(connect.host.tools, opts.seen.prompts.length);
+      await opts.asks?.(connect.host);
       if (!reattached) {
         return await answerFirstHost(opts, prompt);
       }
@@ -192,6 +197,7 @@ function keptSession({
               return undefined;
             }
             await opts.onCollect?.(connect.host.tools, promptId);
+            await opts.asks?.(connect.host);
             for (const part of text.split(' ')) {
               connect.host.onSessionUpdate({
                 sessionId,
@@ -724,6 +730,234 @@ it.each<
   }
 });
 
+it.each<{
+  before: string[];
+  after: string[];
+  wraps?: boolean;
+  durable?: true;
+}>([
+  {
+    before: [
+      'a',
+    ],
+    durable: true,
+    after: [
+      'b',
+    ],
+  },
+  {
+    before: [
+      'a',
+      'b',
+    ],
+    durable: true,
+    after: [
+      'c',
+      'd',
+    ],
+  },
+  {
+    // The keeper gives the next host the call whose result the agent did not get.
+    before: [
+      'a',
+      'b',
+    ],
+    durable: true,
+    after: [
+      'b',
+      'c',
+    ],
+  },
+  // Its call is on record as well as that of its body, or that one alone.
+  ...[
+    true as const,
+    undefined,
+  ].flatMap((durable) => [
+    {
+      before: [
+        'a',
+      ],
+      after: [
+        'b',
+      ],
+      wraps: true,
+      durable,
+    },
+    {
+      before: [
+        'a',
+        'b',
+      ],
+      after: [
+        'b',
+        'c-rent',
+        'd',
+      ],
+      wraps: true,
+      durable,
+    },
+    {
+      before: [
+        'a-food',
+        'b',
+      ],
+      after: [
+        'c-rent',
+      ],
+      wraps: true,
+      durable,
+    },
+  ]),
+])('makes the equal calls that an agent which runs on makes after $before: $after (a step.call: $wraps, durable: $durable)', async ({
+  before,
+  after,
+  wraps = false,
+  durable,
+}) => {
+  const paid: string[] = [];
+  const send = (to: string): string => {
+    paid.push(to);
+    return `payment ${paid.length} to ${to}`;
+  };
+  const pay = tool({
+    name: 'pay',
+    description: 'Pays Ann.',
+    input: z.object({
+      to: z.string(),
+      note: z.string().optional(),
+    }),
+    output: z.string(),
+    durable,
+    async execute({ to }, { ctx }) {
+      if (!wraps) {
+        return send(to);
+      }
+      return frameworkCast<string>(
+        await ctx.harness.run(
+          step.call({
+            id: 'send',
+            connection: 'bank',
+            op: 'send',
+            args: {
+              to,
+            },
+          }),
+          undefined,
+          ctx,
+        ),
+      );
+    },
+  });
+  const said: string[] = [];
+  const callAll = async (tools: AcpToolHost | undefined, ids: ReadonlyArray<string>) => {
+    assert(tools);
+    for (const agentCallId of ids) {
+      const { output } = await tools.call({
+        name: 'pay',
+        args: {
+          to: 'ann',
+          note: agentCallId.split('-')[1],
+        },
+        agentCallId,
+        signal: new AbortController().signal,
+      });
+      said.push(output);
+    }
+  };
+  const storage = createInMemoryStorage({
+    swap: true,
+  });
+  const build = (agent: AcpAgent) =>
+    new AgentHarness({
+      name: 'equal-calls',
+      params: {},
+      connections: {
+        bank: {
+          provider: createInMemoryConnection({
+            instance: 'bank',
+            operations: {
+              send: {
+                effects: true,
+                run: (args) =>
+                  send(
+                    z
+                      .object({
+                        to: z.string(),
+                      })
+                      .parse(args).to,
+                  ),
+              },
+            },
+          }),
+        },
+      },
+      agentGraph: runCode({
+        id: 'root',
+        execute: (_input: string, ctx) =>
+          ctx.harness.run(
+            step.acpAgent<ContextData, string, string>({
+              id: 'code',
+              agent,
+              prompt: 'Pay Ann twice.',
+              tools: [
+                pay,
+              ],
+            }),
+            'go',
+            ctx,
+          ),
+      }),
+      environment: {
+        storage: {
+          adapter: storage,
+          lease: {
+            cut: {
+              delayMs: 0,
+            },
+          },
+          park: {
+            autoWake: false,
+          },
+        },
+      },
+    });
+  const first = build(
+    keptAgent({
+      seen: seen(),
+      first: 'link-lost',
+      onPrompt: (tools) => callAll(tools, before),
+    }),
+  );
+  const second = build(
+    keptAgent({
+      seen: seen(),
+      collected: 'all paid',
+      onCollect: (tools) => callAll(tools, after),
+    }),
+  );
+  const delivery = {
+    threadId: 'thread',
+    messageId: 'start',
+  };
+  try {
+    await first.execute('begin', delivery);
+    expect((await first.getAgentResponse(delivery)).cut?.reason).toBe('acp_link_lost');
+    await second.wake();
+    expect((await second.getAgentResponse(delivery)).text).toBe('all paid');
+    const ids = new Set([
+      ...before,
+      ...after,
+    ]);
+    expect(paid).toHaveLength(ids.size);
+    expect(new Set(said).size).toBe(ids.size);
+  } finally {
+    await Promise.all([
+      first.close(),
+      second.close(),
+    ]);
+  }
+});
+
 /** Run the step until its agent is mid-turn, as a host that then dies leaves it. */
 async function cutOff(storage: StorageAdapter, first: Seen, fingerprint?: string): Promise<string> {
   const harness = harnessOn(storage);
@@ -969,6 +1203,138 @@ describe('a durable turn cuts and wakes on the same ACP prompt', () => {
       ]);
     }
   });
+});
+
+/** What an agent asks a person by way of its host. */
+const ASKED: Record<string, (host: AcpClientHost) => Promise<unknown>> = {
+  'a question': async (host) =>
+    host.onElicitation?.(
+      {
+        mode: 'form',
+        sessionId: 'kept-session',
+        message: 'Which branch?',
+        requestedSchema: {
+          type: 'object',
+          properties: {},
+        },
+      },
+      {
+        requestId: 7,
+      },
+    ),
+  'a permission': async (host) =>
+    host.approvePermission?.({
+      sessionId: 'kept-session',
+      toolCall: {
+        toolCallId: 'tool-1',
+        title: 'Push',
+        rawInput: {},
+      },
+      options: [],
+    }),
+};
+
+it.each(
+  Object.keys(ASKED).flatMap((what) =>
+    [
+      'acp_link_lost',
+      'ledger_write_failed',
+    ].map((reason) => ({
+      what,
+      reason,
+    })),
+  ),
+)('asks a person once for what an agent asks each host: %j', async ({ what, reason }) => {
+  const backing = createInMemoryStorage({
+    swap: true,
+  });
+  let failWrite = reason === 'ledger_write_failed';
+  const storage: StorageAdapter = {
+    ...backing,
+    async swap(key, prior, next) {
+      if (failWrite && key.includes(':ledger:')) {
+        failWrite = false;
+        throw new Error('storage dropped the result');
+      }
+      return backing.swap!(key, prior, next);
+    },
+  };
+  const answers: unknown[] = [];
+  let asked = 0;
+  const build = (options: Omit<KeptAgentOptions, 'asks'>): AgentHarness =>
+    new AgentHarness({
+      name: 'acp-asks',
+      params: {},
+      agentGraph: coder(
+        keptAgent({
+          ...options,
+          asks: async (host) => {
+            answers.push(await ASKED[what]?.(host));
+          },
+        }),
+      ),
+      environment: {
+        storage: {
+          adapter: storage,
+          lease: {
+            cut: {
+              delayMs: 0,
+            },
+          },
+          park: {
+            autoWake: false,
+          },
+        },
+      },
+      onHeld: async ({ reason: held }) => {
+        asked += 1;
+        return held === 'question'
+          ? {
+              output: {},
+            }
+          : {
+              action: 'allow',
+            };
+      },
+    });
+  const scope = {
+    threadId: 'thread',
+  };
+  const first = build({
+    seen: seen(),
+    first: reason === 'acp_link_lost' ? 'link-lost' : 'answered',
+  });
+  const second = build({
+    seen: seen(),
+    collected: 'original answer',
+  });
+  try {
+    await first.execute('begin', {
+      ...scope,
+      messageId: 'start',
+    });
+    expect(String((await first.getAgentResponse(scope)).cut?.reason)).toBe(reason);
+    await second.wake();
+    expect((await second.getAgentResponse(scope)).text).toBe('original answer');
+    expect(answers).toHaveLength(2);
+    expect(answers[1]).toEqual(answers[0]);
+    expect(answers[0]).toMatchObject(
+      what === 'a question'
+        ? {
+            action: 'accept',
+          }
+        : {
+            decision: 'allow',
+          },
+    );
+    expect(asked).toBe(1);
+    expect(await second.pending(scope)).toEqual([]);
+  } finally {
+    await Promise.all([
+      first.close(),
+      second.close(),
+    ]);
+  }
 });
 
 it('does not send a second prompt through a cached shared session after a cut', async () => {

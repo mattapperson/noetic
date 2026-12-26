@@ -188,6 +188,11 @@ export class EventBroadcaster {
     return this.err;
   }
 
+  /** @internal Whether anyone reads the events now. */
+  get hasConsumers(): boolean {
+    return this.iterators.size > 0;
+  }
+
   /** @internal Remove an iterator from the set. */
   removeIterator(iter: BroadcastIterator): void {
     this.iterators.delete(iter);

@@ -715,7 +715,7 @@ describe('gated calls', () => {
     ]);
   });
 
-  test('gate 5: a beforeCall refusal is steering_denied for steps but skipped for model calls', async () => {
+  test('gate 5: a beforeCall refusal is steering_denied, and the layers are not asked again about a call they were asked about', async () => {
     const seen: string[] = [];
     const { runtime } = rig({
       hooks: {
@@ -737,15 +737,23 @@ describe('gated calls', () => {
       kind: 'steering_denied',
       guidance: 'no taps today',
     });
+    const ofCode = callOptions({
+      caller: 'model',
+    });
+    expect(noeticErrorOf(await rejected(app.call('ui.tap', {}, ofCode))).kind).toBe(
+      'steering_denied',
+    );
     await app.call(
       'ui.tap',
       {},
-      callOptions({
-        caller: 'model',
-      }),
+      {
+        ...ofCode,
+        isSteered: true,
+      },
     );
     expect(seen).toEqual([
       'step',
+      'model',
     ]);
   });
 

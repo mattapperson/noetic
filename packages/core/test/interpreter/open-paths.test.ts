@@ -24,6 +24,7 @@ import { heldCallsOf } from '../../src/runtime/held-calls';
 import { createInMemoryStorage } from '../../src/runtime/in-memory-storage';
 import { until } from '../../src/until/predicates';
 import { sleep, textOnlyResponse } from '../_helpers';
+import { holding } from '../harness/_holding-storage';
 import type { Dependent, DependentInput, Path } from './_path-fixtures';
 import { after, eventually, failing, gate, path } from './_path-fixtures';
 
@@ -381,9 +382,13 @@ describe('a failed path', () => {
 
     state.ok = true;
     await second.execute(
-      decide('a', {
-        action: 'allow',
-      }),
+      decide(
+        'a',
+        {
+          action: 'allow',
+        },
+        (await second.pending(THREAD))[0]?.argsHash,
+      ),
       THREAD,
     );
     expect(await text(second)).toBe('a=a-out c=c-out b=b(a-out) d=d(c-out) e=e(b(a-out))');
@@ -1055,8 +1060,8 @@ describe('decisions', () => {
       let isOver = false;
       await eventually(async () => {
         if (!isOver) {
-          // Whoever was not told that a decision was taken sends it again, and a tool whose
-          // result was lost asks again before it runs once more. No path fails for storage.
+          // Whoever was not told that a decision was taken sends it again. No path fails for
+          // storage.
           const paths = await pathsOf(harness).catch(() => []);
           expect(paths.filter(({ id, error }) => error && id !== 'a')).toEqual([]);
           await allow().catch(() => undefined);
@@ -1521,6 +1526,63 @@ describe('a graph', () => {
     await harness.close();
   });
 
+  it('that a sibling cancelled leaves its paths to the host that took the turn over', async () => {
+    const storage = swapStorage();
+    const broken = gate();
+    let isBroken = false;
+    const open = (adapter: StorageAdapter, x: () => Promise<string>) =>
+      rig(adapter, [
+        inParallel<ContextData, string, string>({
+          id: 'outer',
+          mode: 'all',
+          paths: [
+            graph([
+              failing('a', []),
+            ]),
+            runCode<ContextData, string, string>({
+              id: 'x',
+              execute: x,
+            }),
+          ],
+          merge: (results) => results.join(' + '),
+        }),
+      ]);
+    const held = holding(
+      storage,
+      ({ name, key }) => isBroken && name === 'write' && key.endsWith('[a]'),
+    );
+    const slow = open(held.adapter, async () => {
+      await broken.promise;
+      isBroken = true;
+      throw new Error('x broke');
+    });
+    const isAsked = async () => (await slow.pending(THREAD)).some(({ name }) => name === 'a');
+    await slow.execute('go', THREAD);
+    await eventually(isAsked);
+    broken.open();
+    await held.reached;
+    await storage.delete('turn-lease:t');
+    const begun = gate();
+    const next = open(storage, () => {
+      begun.open();
+      return new Promise(() => {});
+    });
+    void next
+      .wake({
+        threadId: 't',
+      })
+      .catch(() => undefined);
+    await begun.promise;
+    await sleep(40);
+
+    held.release();
+    await sleep(40);
+    expect(await isAsked()).toBe(true);
+    void next.abort(THREAD).catch(() => undefined);
+    await next.close();
+    await slow.close();
+  });
+
   it('that a sibling cancelled keeps what was decided when what encloses it runs again', async () => {
     const log: string[] = [];
     const broken = gate();
@@ -1942,7 +2004,7 @@ describe('an open graph under a newer flow, a lost write or a lost race', () => 
     let isSpoiled = false;
     const adapter = spoiled(storage, async (record, swapIn) => {
       const isSwapped = await swapIn();
-      if (wasNews && !record.isNews && !isSpoiled) {
+      if (record.id === 'a' && wasNews && !record.isNews && !isSpoiled) {
         isSpoiled = true;
         throw new Error('the connection was lost');
       }
@@ -2643,9 +2705,12 @@ describe('a path that is run again', () => {
         const [held] = await harness.pending(THREAD);
         assert(held);
         await harness.execute(
-          decide(held.callId, {
-            action,
-          }),
+          {
+            ...decide(held.callId, {
+              action,
+            }),
+            questionId: held.questionId,
+          },
           THREAD,
         );
       };

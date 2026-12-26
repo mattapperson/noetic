@@ -25,7 +25,7 @@ import type {
   EventStream,
   FreshScope,
 } from '@noetic-tools/types';
-import type { ToolCallHold } from '../runtime/tool-call-result';
+import type { PlaceOfAsk, ToolCallHold } from '../runtime/tool-call-result';
 
 //#region Types
 
@@ -80,6 +80,12 @@ export interface GatedCallOptions {
   readonly toolCallId?: string;
   /** For a model's call: how its tool pipeline holds it. */
   readonly hold?: ToolCallHold;
+  /** For a call that the code of a tool or a step makes: its place. */
+  readonly place?: PlaceOfAsk;
+  /** The layers were asked about this very call. */
+  readonly isSteered?: boolean;
+  /** Have the call approved, also when the policy asks for nothing. */
+  readonly mustAsk?: boolean | undefined;
   /**
    * For steps and documents: the operations the handle or manifest declares
    * (gate 1). Absent for model tools, which may call anything exposed.

@@ -114,6 +114,7 @@ export interface AgentConfig<TParams extends Record<string, unknown> = Record<st
  *    finished tool calls run, and the next round sees the message.
  *  - `interrupt`: cancel the in-flight LLM stream, keep the items the turn
  *    finished, append the message, and restart the turn from the merged history.
+ *    The messages of a turn that was still opening are kept too, ahead of this one.
  *
  *  Context layers can change when a steer lands with the `onSteer` hook.
  */
@@ -166,6 +167,13 @@ interface CallModelRequestBase {
   _decisionSample?: number;
   /** @internal Steering attempt within this context assembly. */
   _contextAttempt?: number;
+  /**
+   * @internal How many rounds this step has had. The calls a step makes between recalls
+   * share it, so each of its rounds has one number, in the ledger too.
+   */
+  _rounds?: {
+    taken: number;
+  };
   /** @internal Context contributors indexed by the original item object. */
   _contextOrigins?: ReadonlyMap<Item, Pick<ContextInputOrigin, 'layerIds' | 'placement'>>;
   /** Optional signal for cancelling the in-flight call (used by session abort). */
@@ -254,7 +262,8 @@ export interface ExecuteOptions {
    * in the `turn_started` framework event (`messageIds`), allowing callers to
    * correlate their own UI state (e.g. flipping a `queued` indicator to
    * `sent`) with the message they submitted. A random id is generated when
-   * omitted.
+   * omitted. It must be unique within the thread, whoever sends the message: one
+   * the thread already has names a message delivered again.
    */
   messageId?: string;
   /**
@@ -265,6 +274,10 @@ export interface ExecuteOptions {
    * `{name}:steer_dropped` with `{ messageId, reason: 'kept_steers' }` for each
    * removed steer absent from the saved conversation. Ordinary queued messages,
    * live queue entries, and messages this harness saved for a parked turn stay.
+   *
+   * The event also comes with `reason: 'given_up'`, for a steer whose thread had
+   * given it up as it was sent, and with `point` in place of `reason`, for one that
+   * a context layer dropped. No turn answers a message it names.
    */
   keptSteers?: KeptSteers;
 }
@@ -466,10 +479,14 @@ export interface AgentHarnessContract<
   _observeContext?(ctx: Context, stepId: string): ContextObservation | undefined;
 
   /**
-   * Cancel the in-flight turn, if any. Queued messages are preserved — the
-   * runner re-kicks from the queue once abort completes. With `drainMs` the
-   * turn drains first (see `CancelOptions`), reports `draining` status, and
-   * resolves with the drain's report. Resolves `undefined` when no drain ran.
+   * Cancel the in-flight turn, if any, and settle once it has ended. Rejects when
+   * storage fails to end it. Queued messages are preserved and run next, which this
+   * does not wait for. With `drainMs` the turn drains first (see `CancelOptions`),
+   * reports `draining` status, and resolves with the drain's report. Resolves
+   * `undefined` when no drain ran.
+   *
+   * Do not await it in the turn it stops (a tool, a step, a layer hook) or in
+   * `turnOptions`: it waits for that turn. Call it there without awaiting it.
    */
   abort(scope?: SessionScope & CancelOptions): Promise<DrainReport | undefined>;
 

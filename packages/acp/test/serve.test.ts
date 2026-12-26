@@ -1610,6 +1610,52 @@ describe('session surface edges', () => {
     await rig.close();
   });
 
+  it.each([
+    [
+      'a prompt of whitespace',
+      ' \n',
+    ],
+    [
+      'a slash command whose run returns nothing',
+      '/quiet',
+    ],
+  ])('%s ends the turn without executing or saving it', async (_name, text) => {
+    const saved: unknown[] = [];
+    const rig = await createServeRig({
+      script: {},
+      serve: {
+        commands: [
+          {
+            name: 'quiet',
+            description: 'Says nothing',
+            run: () => '',
+          },
+        ],
+        history: {
+          load: async () => null,
+          save: async (_sessionId, item) => {
+            saved.push(item);
+          },
+        },
+      },
+    });
+    const session = await rig.connection.newSession({
+      cwd: '/workspace',
+    });
+    const result = await session.prompt({
+      content: [
+        {
+          type: 'text',
+          text,
+        },
+      ],
+    });
+    expect(result.stopReason).toBe('end_turn');
+    expect(rig.mock.executed).toHaveLength(0);
+    expect(saved).toEqual([]);
+    await rig.close();
+  });
+
   it('mcpServers from session/new reach the per-session factory', async () => {
     let capturedServers: ReadonlyArray<unknown> | undefined;
     const transport = await loopbackTransport(

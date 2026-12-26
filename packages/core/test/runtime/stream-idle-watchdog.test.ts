@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { createStreamIdleWatchdog } from '../../src/harness/model-stream';
+import { awaitWithAbort, createStreamIdleWatchdog } from '../../src/harness/model-stream';
 import { sleep } from '../_helpers';
 
 describe('createStreamIdleWatchdog', () => {
@@ -93,5 +93,24 @@ describe('createStreamIdleWatchdog', () => {
     await sleep(60);
     expect(controller.signal.aborted).toBe(true);
     expect(abortedWhenCallbackRan).toBe(false);
+  });
+});
+
+describe('awaitWithAbort', () => {
+  test('leaves no rejection unhandled when it does not wait for the promise', async () => {
+    const unhandled: unknown[] = [];
+    const note = (error: unknown): void => {
+      unhandled.push(error);
+    };
+    process.on('unhandledRejection', note);
+    try {
+      const failing = sleep(1).then(() => Promise.reject(new Error('late')));
+      const stopped = AbortSignal.abort(new Error('stop'));
+      await expect(awaitWithAbort(failing, stopped)).rejects.toThrow('stop');
+      await sleep(20);
+    } finally {
+      process.off('unhandledRejection', note);
+    }
+    expect(unhandled).toEqual([]);
   });
 });

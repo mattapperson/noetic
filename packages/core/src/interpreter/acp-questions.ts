@@ -14,16 +14,13 @@ import type {
   ContextData,
   HeldQuestion,
 } from '@noetic-tools/types';
-import { frameworkCast } from '@noetic-tools/types';
+import { frameworkCast, isNoeticError } from '@noetic-tools/types';
 import { ContextImpl } from '../runtime/context-impl';
 import type { HoldHost } from '../runtime/held-calls';
-import {
-  heldArgsHash,
-  heldCallsOf,
-  heldScopeOf,
-  holdAndWait,
-  mayWriteHolds,
-} from '../runtime/held-calls';
+import { closeHeld, heldArgsHash, holdAndWait, mayWriteHolds } from '../runtime/held-calls';
+import { wasCut } from './acp-resume';
+import { isDoneAgain } from './step-answers';
+import type { RecordedCleanup } from './step-scope';
 
 //#region Types
 
@@ -118,7 +115,7 @@ export interface QuestionAsker {
     info: AcpElicitationInfo,
     scope?: AgentScope,
   ) => Promise<AcpCreateElicitationResponse>;
-  /** Drop every question this step asked, answered or not: the step is over. */
+  /** Drop every question this step asked, answered or not: no host asks them again. */
   release(): Promise<void>;
 }
 
@@ -128,7 +125,7 @@ export interface QuestionAsker {
  * JSON-RPC id for it — which a keeper keeps when it asks a reattached host
  * again — so a resumed host asked the same question finds it, answered or
  * not, and never asks the person twice. Without that id, the ordinal among
- * identical requests stands in. An answer is kept until the step ends, so one
+ * identical requests stands in. An answer is kept until the step is on record, so one
  * taken just before the host died is still there when the question comes back.
  * The agent is waiting on the answer, so the turn stays live while it is held.
  */
@@ -194,10 +191,14 @@ export function questionAsker(opts: QuestionAskerOptions): QuestionAsker {
       if (!mayWriteHolds(opts.ctx)) {
         return;
       }
-      const holds = heldCallsOf(harness);
-      const scope = heldScopeOf(opts.ctx);
       for (const callId of asked) {
-        await holds.close(scope, callId);
+        await closeHeld(
+          {
+            harness,
+            ctx: opts.ctx,
+          },
+          callId,
+        );
       }
       asked.clear();
     },
@@ -219,6 +220,44 @@ function responseOf(
   return {
     action: 'cancel',
   };
+}
+
+/** Whether the keeper can still ask the next attachment the questions this attempt was asked. */
+function mayAskAgain(error: unknown, ctx: Context<ContextData>): boolean {
+  if (wasCut(ctx)) {
+    return true;
+  }
+  return (
+    isNoeticError(error) &&
+    [
+      'acp_link_lost',
+      'lease_lost',
+      'ledger_write_failed',
+    ].includes(error.noeticError.kind)
+  );
+}
+
+/**
+ * Releases `questions` once no host can be asked them again. An answer is kept until the step's
+ * result is on record, so nobody is asked twice when a host dies after taking it (spec 27
+ * § Questions the agent asks).
+ */
+export function releaseOnceOver(
+  questions: QuestionAsker,
+  ctx: Context<ContextData>,
+  onRecorded: (cleanup: RecordedCleanup) => void,
+): void {
+  onRecorded(async (stored, failed, error) => {
+    const isAskedAgain = failed
+      ? mayAskAgain(error, ctx)
+      : isDoneAgain(ctx, [
+          stored,
+          failed,
+        ]);
+    if (!isAskedAgain) {
+      await questions.release().catch(() => undefined);
+    }
+  });
 }
 
 //#endregion

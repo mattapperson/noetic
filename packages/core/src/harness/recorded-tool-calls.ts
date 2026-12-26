@@ -9,10 +9,10 @@
 
 import type { RecordedToolCall, TrailMark } from '@noetic-tools/types';
 import { z } from 'zod';
+import { CALL_KIND, CALL_SEGMENT, ROUND_KIND } from '../runtime/durable/carried-calls';
 import type { StepLedgerEntry, StepLedgerWindow } from '../runtime/durable/step-ledger';
 import { stubOf } from '../runtime/durable/step-ledger';
 import type { StepLedgerStore } from './deps/runtime';
-import { CALL_KIND, CALL_SEGMENT, ROUND_KIND } from './model-rounds';
 
 //#region Types
 
@@ -114,6 +114,13 @@ function collectEntry(
 
 //#region Public API
 
+/** What a recovered ledger window holds, in the order it was recorded. */
+export function inOrder({ entries, seqs }: StepLedgerWindow): StepLedgerEntry[] {
+  return [
+    ...entries.values(),
+  ].sort((a, b) => (seqs.get(a.path) ?? 0) - (seqs.get(b.path) ?? 0));
+}
+
 /**
  * The tool calls a recovered ledger window holds, in the order they were recorded.
  * A call is `settled` when its result is on record too, in the same entry or as a
@@ -122,10 +129,7 @@ function collectEntry(
 export function recordedToolCalls(window: StepLedgerWindow): RecordedToolCall[] {
   const requests = new Map<string, Request>();
   const settled = new Set<string>();
-  const ordered = [
-    ...window.entries.values(),
-  ].sort((a, b) => (window.seqs.get(a.path) ?? 0) - (window.seqs.get(b.path) ?? 0));
-  for (const entry of ordered) {
+  for (const entry of inOrder(window)) {
     collectEntry(entry, requests, settled);
   }
   return [
@@ -138,22 +142,18 @@ export function recordedToolCalls(window: StepLedgerWindow): RecordedToolCall[] 
 
 //#endregion
 
-/** Keep what this execution did before dropping its replay entries. */
-export async function keepTrailAndClear(
+/** Keep what this execution did, before its replay entries are dropped. */
+export async function keepTrail(
   store: StepLedgerStore | undefined,
   executionId: string,
+  { entries, seqs }: StepLedgerWindow,
 ): Promise<void> {
-  if (!store) {
-    return;
-  }
-  const { entries, seqs } = await store.load(executionId);
   for (const [path, entry] of entries) {
     const seq = seqs.get(path);
     if (seq !== undefined) {
-      await store.mark(executionId, seq, stubOf(entry));
+      await store?.mark(executionId, seq, stubOf(entry));
     }
   }
-  await store.clear(executionId);
 }
 
 export async function readTrail(

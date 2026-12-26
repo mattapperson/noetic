@@ -13,8 +13,8 @@
  * writes count.
  */
 
-import type { StorageAdapter, StorageGuard } from '@noetic-tools/context';
-import { NoeticErrorImpl } from '@noetic-tools/types';
+import type { StorageAdapter, StorageGuard } from '@noetic-tools/types';
+import { isNoeticError, NoeticErrorImpl } from '@noetic-tools/types';
 import { Panic, Result } from 'better-result';
 import { z } from 'zod';
 import { SessionRecordSchema, sessionKey } from './session-store';
@@ -92,6 +92,24 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+/** By storage, the leases that this process has, or is about to have, by thread. */
+const live = new WeakMap<StorageAdapter, Map<string, Set<LeaseRecord>>>();
+
+function noteLive(storage: StorageAdapter, threadId: string, lease: LeaseRecord): void {
+  const threads = live.get(storage) ?? new Map<string, Set<LeaseRecord>>();
+  live.set(storage, threads);
+  threads.set(threadId, (threads.get(threadId) ?? new Set()).add(lease));
+}
+
+function noteOver(storage: StorageAdapter, threadId: string, lease: LeaseRecord): void {
+  const threads = live.get(storage);
+  const leases = threads?.get(threadId);
+  leases?.delete(lease);
+  if (leases?.size === 0) {
+    threads?.delete(threadId);
+  }
+}
+
 /** True when an unexpired lease belongs to someone other than the allowed holder. */
 function isHeldBy(record: LeaseRecord | null, holder: string, now: number): boolean {
   return record !== null && record.holder !== holder && record.heldUntil > now;
@@ -148,7 +166,6 @@ async function readLease(storage: SwapStorage, threadId: string): Promise<Stored
 
 //#endregion
 
-/** @internal True when a harness other than `opts.holder` holds the thread's lease now. */
 /**
  * @internal
  * When another harness's lease on the thread runs out, in epoch ms, or undefined
@@ -163,9 +180,9 @@ export async function heldElsewhereUntil(
   return held ? record.heldUntil : undefined;
 }
 
+/** @internal True when a harness other than `opts.holder` holds the thread's lease now. */
 export async function heldElsewhere(opts: TurnLeaseOptions, threadId: string): Promise<boolean> {
-  const { record } = await readLease(opts.storage, threadId);
-  return record !== null && record.holder !== opts.holder && record.heldUntil > opts.now();
+  return (await heldElsewhereUntil(opts, threadId)) !== undefined;
 }
 
 /** Whether the holder of `fence` still has its lease, read from storage. */
@@ -197,6 +214,22 @@ export function uncancelledGuard(threadId: string, executionId: string): Storage
       return mark?.executionId !== executionId || mark.paths !== undefined;
     },
   };
+}
+
+/** The lease still says that the turn on record was cancelled, and another is to replace that. */
+class PreviousTurnError extends Error {
+  constructor() {
+    super('The previous cancelled turn is still on record.');
+  }
+}
+
+/** Whether a turn could not be marked as cancelled since it has not begun on record yet. */
+export function isBeforeBegin(error: unknown): boolean {
+  return (
+    isNoeticError(error) &&
+    error.noeticError.kind === 'ledger_write_failed' &&
+    error.noeticError.cause instanceof PreviousTurnError
+  );
 }
 
 /** Order a stop against spawn admission even when the turn is handing back its lease. */
@@ -239,7 +272,7 @@ export async function cancelSpawn(
         );
         if (!direct && !guard.check(await storage.get(session))) {
           if (owns) {
-            throw new Error('The previous cancelled turn is still on record.');
+            throw new PreviousTurnError();
           }
           return;
         }
@@ -292,6 +325,8 @@ export class TurnLease implements LedgerFence {
   private boundTo: string | undefined;
   /** The renewal in flight, if one is. */
   private renewing: Promise<void> | undefined;
+  /** The lease as it was taken. */
+  private readonly taken: LeaseRecord;
   /** The hand-back, once it began. */
   private releasing: Promise<void> | undefined;
 
@@ -299,15 +334,37 @@ export class TurnLease implements LedgerFence {
     private readonly opts: TurnLeaseOptions,
     private readonly threadId: string,
     private record: LeaseRecord,
-  ) {}
+  ) {
+    this.taken = record;
+  }
+
+  /** Swap `next` in for `prev`. It counts as live from before storage has it. */
+  private static async swapIn(
+    opts: TurnLeaseOptions,
+    threadId: string,
+    prev: unknown,
+    next: LeaseRecord,
+  ): Promise<boolean> {
+    noteLive(opts.storage, threadId, next);
+    let isTaken = false;
+    try {
+      isTaken = await opts.storage.swap(leaseKey(threadId), prev, next);
+      return isTaken;
+    } finally {
+      if (!isTaken) {
+        noteOver(opts.storage, threadId, next);
+      }
+    }
+  }
 
   /**
    * Take the thread's lease. A lease another harness holds is waited on for up to
    * `waitMs`: a holder that died stops renewing, so its lease runs out and the turn
-   * can be picked up without the host retrying.
+   * can be picked up without the host retrying. So is one that another harness takes
+   * first when both find it free.
    *
    * @throws NoeticError `lease_lost` when another harness still holds it after the
-   *   wait, or when another harness won the swap; `cancelled` when `signal` aborts
+   *   wait, or takes it first once the wait is over; `cancelled` when `signal` aborts
    *   while it waits.
    */
   static async take(
@@ -318,50 +375,63 @@ export class TurnLease implements LedgerFence {
       signal?: AbortSignal;
       /** A term the new one must be above: what the thread's record was last written at. */
       above?: number;
+      /**
+       * Not from any holder, this very harness included: `lease_lost` at once while someone has it.
+       * One of this holder that no turn here has is nobody's: storage did not take it back, or the
+       * process that had it died.
+       */
+      onlyIfFree?: true;
     },
   ): Promise<TurnLease> {
     const signal = wait?.signal;
-    let stored = await readLease(opts.storage, threadId);
-    let now = opts.now();
     const giveUpAt = Date.now() + opts.waitMs;
-    while (isHeldBy(stored.record, opts.holder, now)) {
-      const left = giveUpAt - Date.now();
+    for (;;) {
+      const stored = await readLease(opts.storage, threadId);
+      const now = opts.now();
+      const isHeld = isHeldBy(stored.record, opts.holder, now);
+      if (
+        wait?.onlyIfFree &&
+        stored.record &&
+        stored.record.heldUntil > now &&
+        !isLeftOver(opts, threadId, stored.record)
+      ) {
+        throw new NoeticErrorImpl({
+          kind: 'lease_lost',
+          executionId: threadId,
+          term: stored.record.term,
+          reason: `thread "${threadId}" is held by "${stored.record.holder}"`,
+        });
+      }
+      const next: LeaseRecord = {
+        id: opts.storage.swapGuarded ? crypto.randomUUID() : undefined,
+        term: Math.max(nextTerm(stored, now), (wait?.above ?? 0) + 1),
+        holder: opts.holder,
+        heldUntil: now + opts.ttlMs,
+        cancelled: stored.record?.cancelled,
+      };
+      if (!isHeld && (await TurnLease.swapIn(opts, threadId, stored.raw, next))) {
+        return new TurnLease(opts, threadId, next);
+      }
       if (signal?.aborted) {
         throw new NoeticErrorImpl({
           kind: 'cancelled',
           reason: typeof signal.reason === 'string' ? signal.reason : 'aborted',
         });
       }
+      const left = giveUpAt - Date.now();
       if (left <= 0) {
         throw new NoeticErrorImpl({
           kind: 'lease_lost',
           executionId: threadId,
-          term: stored.record?.term ?? 0,
-          reason: `thread "${threadId}" is held by "${stored.record?.holder ?? 'another harness'}"`,
+          term: isHeld ? (stored.record?.term ?? 0) : next.term,
+          reason: isHeld
+            ? `thread "${threadId}" is held by "${stored.record?.holder ?? 'another harness'}"`
+            : `another harness took thread "${threadId}" first`,
         });
       }
-      const untilFree = (stored.record?.heldUntil ?? now) - now;
+      const untilFree = isHeld ? (stored.record?.heldUntil ?? now) - now : LEASE_POLL_MS;
       await sleep(Math.min(left, untilFree, LEASE_POLL_MS), signal);
-      stored = await readLease(opts.storage, threadId);
-      now = opts.now();
     }
-    const next: LeaseRecord = {
-      id: opts.storage.swapGuarded ? crypto.randomUUID() : undefined,
-      term: Math.max(nextTerm(stored, now), (wait?.above ?? 0) + 1),
-      holder: opts.holder,
-      heldUntil: now + opts.ttlMs,
-      cancelled: stored.record?.cancelled,
-    };
-    const won = await opts.storage.swap(leaseKey(threadId), stored.raw, next);
-    if (!won) {
-      throw new NoeticErrorImpl({
-        kind: 'lease_lost',
-        executionId: threadId,
-        term: next.term,
-        reason: `another harness took thread "${threadId}" first`,
-      });
-    }
-    return new TurnLease(opts, threadId, next);
   }
 
   get term(): number {
@@ -454,11 +524,15 @@ export class TurnLease implements LedgerFence {
   }
 
   /**
-   * Renew on a timer for as long as the turn runs. `onLost` is called once, when a
-   * renewal or a ledger write shows the lease is gone, so the turn can be aborted.
+   * Renew on a timer from here on. `onLost`, once the turn runs and has given one, is
+   * called once, when a renewal or a ledger write shows the lease is gone, so the turn
+   * can be aborted.
    */
-  keep(onLost: (reason: string) => void): void {
+  keep(onLost?: (reason: string) => void): void {
     this.onLost = onLost;
+    if (this.timer !== undefined) {
+      return;
+    }
     const every = Math.max(1, Math.floor(this.opts.ttlMs / 3));
     this.timer = setInterval(() => {
       void this.renew();
@@ -547,18 +621,25 @@ export class TurnLease implements LedgerFence {
 
   /** Stop renewing, and wait for a renewal in flight, keeping the lease as it stands. */
   async stop(): Promise<void> {
+    await this.stopRenewing();
+    noteOver(this.opts.storage, this.threadId, this.taken);
+  }
+
+  private async stopRenewing(): Promise<void> {
     this.stopTimer();
     await this.renewing;
   }
 
   /** Hand the lease back so the next turn need not wait for it to run out. */
   release(): Promise<void> {
-    this.releasing ??= this.handBack();
+    this.releasing ??= this.handBack().finally(() =>
+      noteOver(this.opts.storage, this.threadId, this.taken),
+    );
     return this.releasing;
   }
 
   private async handBack(): Promise<void> {
-    await this.stop();
+    await this.stopRenewing();
     if (this.lostReason !== undefined) {
       return;
     }
@@ -626,6 +707,18 @@ export class TurnLease implements LedgerFence {
 }
 
 //#endregion
+
+/** Whether `record` is a lease of this holder that nothing here has any more. */
+function isLeftOver(
+  { storage, holder }: TurnLeaseOptions,
+  threadId: string,
+  record: LeaseRecord,
+): boolean {
+  const leases = [
+    ...(live.get(storage)?.get(threadId) ?? []),
+  ];
+  return record.holder === holder && !leases.some((lease) => sameLease(record, lease));
+}
 
 function sameLease(
   record: LeaseRecord | null | undefined,

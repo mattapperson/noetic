@@ -15,6 +15,8 @@ import {
 } from '@noetic-tools/types';
 import type { EmitOption } from '../runtime/broadcaster-utils';
 import { emitOn } from '../runtime/broadcaster-utils';
+import { heldCallsOf, heldScopeOf, holdIdOf } from '../runtime/held-calls';
+import { withEveryCallAnswered } from '../util/answered-calls';
 import { chargeSpent } from '../util/spent';
 import {
   commitLayerUsage,
@@ -43,7 +45,6 @@ import type {
   ContextLayer,
   ContextRerenderRequest,
   FunctionCallItem,
-  FunctionCallOutputItem,
   InputMessageItem,
   Item,
   LLMResponse,
@@ -65,6 +66,7 @@ import {
 } from './context-assembly';
 import { trackUsage } from './message-helpers';
 import { wrapModelError } from './model-error';
+import { parseRecordedItems } from './recorded-items';
 import { parseStructuredOutput } from './structured-output';
 import { isContextImpl, isFunctionCall, isMutableContext } from './typeguards';
 
@@ -180,19 +182,28 @@ async function assembleTurnItems(params: {
   banded: BandedView;
   steeringTail: InputMessageItem[];
   viewPolicy: ProjectionPolicy;
+  /** Items of the log that count as rounds of this call, which no budget cuts. */
+  ownRounds: ReadonlyArray<Item>;
 }): Promise<ReadonlyArray<Item>> {
-  const { ctx, layers, banded, steeringTail, viewPolicy } = params;
+  const { ctx, layers, banded, steeringTail, viewPolicy, ownRounds } = params;
   const rawHistoryItems: ReadonlyArray<Item> = ctx.itemLog.items;
   if (layers === undefined || layers.length === 0) {
     return rawHistoryItems;
   }
-  const projectedHistoryItems = await ctx.harness.projectHistory(layers, rawHistoryItems, ctx);
-  return assembleModelItems({
+  const projectedHistoryItems = await ctx.harness.projectHistory(
+    layers,
+    ownRounds.length === 0
+      ? rawHistoryItems
+      : rawHistoryItems.filter((item) => !ownRounds.includes(item)),
+    ctx,
+  );
+  const view = assembleModelItems({
     history: projectedHistoryItems,
     banded,
     policy: viewPolicy,
     steeringTail,
   });
+  return view.toSpliced(view.length - steeringTail.length, 0, ...ownRounds);
 }
 
 interface BuildModelRequestParams<TContext, I, O> {
@@ -324,29 +335,57 @@ function judgeCache(params: {
 /**
  * Keep what an interrupted call finished, so the restarted turn knows what
  * already ran. A call cut off mid-round leaves tool calls with no output,
- * which no provider accepts in history, so each gets one.
+ * which no provider accepts in history, so each gets one. This run waits for
+ * the tools it starts, and has answered those of a run that it resumed. So the
+ * only ones without output whose tool had begun are held.
  */
-function keepFinishedItems(ctx: Context<ContextData>, items: ReadonlyArray<Item>): void {
-  const answered = new Set(
-    items
-      .filter((item): item is FunctionCallOutputItem => item.type === 'function_call_output')
-      .map((item) => item.callId),
-  );
+async function keepFinishedItems(ctx: Context<ContextData>, { items }: LLMResponse): Promise<void> {
+  const holds = heldCallsOf(ctx.harness);
+  const scope = heldScopeOf(ctx);
+  const answered = await withEveryCallAnswered(items, async ({ callId }) => {
+    const { record } = await holds.prior(scope, holdIdOf(ctx, callId), () => false);
+    const hasBegun = record !== undefined && (await holds.hasBegun(scope, record));
+    if (!hasBegun && isContextImpl(ctx)) {
+      ctx.noteNotRun(callId);
+    }
+    return hasBegun;
+  });
+  for (const item of answered) {
+    ctx.itemLog.append(item);
+  }
+}
+
+/** The id of `item`, if it has one. */
+function idIn(item: Item): string[] {
+  return 'id' in item && item.id !== undefined
+    ? [
+        item.id,
+      ]
+    : [];
+}
+
+/**
+ * In a spawned child or a parallel path, put back the calls that this step had finished in the
+ * turn that this one replaced, so that no finished tool runs again (spec 23a § Children and paths of a replaced turn).
+ */
+function appendCarriedCalls(ctx: Context<ContextData>): Item[] {
+  if (!isContextImpl(ctx)) {
+    return [];
+  }
+  const items =
+    parseRecordedItems(ctx, [
+      ...ctx.carriedCalls(),
+    ]) ?? [];
+  // An earlier attempt of the step left them in the conversation, and they still count as its rounds.
+  const ids = new Set(items.flatMap(idIn));
+  const already = ctx.appendedItems().filter((item) => idIn(item).some((id) => ids.has(id)));
+  if (already.length > 0) {
+    return already;
+  }
   for (const item of items) {
     ctx.itemLog.append(item);
   }
-  for (const call of items.filter(isFunctionCall)) {
-    if (answered.has(call.callId)) {
-      continue;
-    }
-    ctx.itemLog.append({
-      id: `cancelled-${call.callId}`,
-      type: 'function_call_output',
-      status: 'incomplete',
-      callId: call.callId,
-      output: 'Cancelled before it ran.',
-    } satisfies FunctionCallOutputItem);
-  }
+  return items;
 }
 
 /**
@@ -451,6 +490,7 @@ export async function executeCallModel<TContext, I, O>(
     layers,
     input,
   });
+  const carriedCalls = appendCarriedCalls(baseCtx);
 
   const { tools: resolvedTools, allowedToolNames } = resolveToolsAndRestrictions(
     listedTools,
@@ -490,6 +530,10 @@ export async function executeCallModel<TContext, I, O>(
     viewPolicy,
     budgetMap,
     systemPromptTokens,
+    carriedCalls,
+    rounds: {
+      taken: 0,
+    },
   };
   let recallQuery = typeof input === 'string' ? input : '';
   let rerender = rerenderRequests;
@@ -522,6 +566,10 @@ type ViewCallScope<TContext, I, O> = Omit<
   viewPolicy: ProjectionPolicy;
   budgetMap: Map<string, number>;
   systemPromptTokens: number;
+  /** What the step goes on from (`appendCarriedCalls`). */
+  carriedCalls: ReadonlyArray<Item>;
+  /** The step's rounds so far, over every view it was called on. */
+  rounds: NonNullable<CallModelRequest['_rounds']>;
 };
 
 /**
@@ -607,6 +655,8 @@ async function callOnFreshView<TContext, I, O>(
       banded,
       steeringTail,
       viewPolicy,
+      // Once recall runs again they are history, as the rounds after them are.
+      ownRounds: scope.rounds.taken === 0 ? scope.carriedCalls : [],
     });
 
     const request = buildModelRequest({
@@ -628,6 +678,7 @@ async function callOnFreshView<TContext, I, O>(
         retries,
       });
     }
+    request._rounds = scope.rounds;
     spanAttributes = undefined;
     const discardCompletions = isContextImpl(baseCtx) ? baseCtx.discardCompletions() : undefined;
     const response = await baseCtx.harness.callModel(request).catch((e: unknown) => {
@@ -659,7 +710,7 @@ async function callOnFreshView<TContext, I, O>(
     // is not this step's output — surface cancellation instead.
     if (baseCtx.aborted) {
       if (baseCtx.abortReason === INTERRUPT_REASON) {
-        keepFinishedItems(baseCtx, response.items);
+        await keepFinishedItems(baseCtx, response);
       }
       throw new NoeticErrorImpl({
         kind: 'cancelled',

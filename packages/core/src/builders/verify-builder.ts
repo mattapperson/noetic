@@ -9,9 +9,9 @@
  * `@noetic-tools/verify` or `open-verification`.
  */
 
-import type { ContextData } from '@noetic-tools/context';
 import type {
   ConnectionHandle,
+  ContextData,
   CustomItemMap,
   StepEmitItemsOption,
   StepReplay,

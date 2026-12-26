@@ -6,7 +6,7 @@
 import { Database } from 'bun:sqlite';
 import { describe, expect, it } from 'bun:test';
 import assert from 'node:assert';
-import type { ContextData, HarnessResponse, StorageAdapter } from '@noetic-tools/core';
+import type { ContextData, StorageAdapter, StoredThread } from '@noetic-tools/core';
 import { AgentHarness, callModel } from '@noetic-tools/core';
 import type { SharedAlarmStorageLike } from '../src/alarm-wake';
 import { alarmWake, durableObjectHolder, sharedAlarm } from '../src/alarm-wake';
@@ -423,11 +423,35 @@ describe('a cut turn in a Durable Object', () => {
 });
 
 describe('runTurn after the turn was taken by another harness', () => {
-  it('waits out the other lease, then delivers the message again for its answer', async () => {
+  it('waits out the other lease, then reads the answer the other harness recorded', async () => {
     const instance = fakeInstance();
     const delivered: string[] = [];
-    const answers: HarnessResponse[] = [
-      {
+    const inFlight: StoredThread = {
+      threadId: 't',
+      hasHistory: false,
+      turn: {
+        threadId: 't',
+        executionId: 'e-1',
+        messageIds: [
+          'm-1',
+        ],
+        startedBy: 'm-1',
+      },
+    };
+    let stored: StoredThread | undefined;
+    const harness: TurnHarness = {
+      execute: async (_input, options) => {
+        delivered.push(String(options?.messageId));
+        stored = inFlight;
+      },
+      wake: () => expect.unreachable(),
+      getStatus: () => ({
+        kind: 'generating',
+        startedAt: 0,
+        turnId: 'run-1',
+      }),
+      getStoredThread: async () => stored,
+      getAgentResponse: async () => ({
         items: [],
         usage: {
           inputTokens: 0,
@@ -438,31 +462,7 @@ describe('runTurn after the turn was taken by another harness', () => {
           reason: 'lease_lost',
           wakeAt: 5e3,
         },
-      },
-      {
-        items: [],
-        usage: {
-          inputTokens: 0,
-          outputTokens: 0,
-        },
-        text: 'answered by the other harness',
-        replayed: true,
-      },
-    ];
-    const harness: TurnHarness = {
-      execute: async (_input, options) => {
-        delivered.push(String(options?.messageId));
-      },
-      // The other harness finished the turn: nothing is left to wake.
-      wake: async () => [],
-      getStatus: () => ({
-        kind: 'idle',
       }),
-      getAgentResponse: async () => {
-        const next = answers.shift();
-        assert(next);
-        return next;
-      },
     };
     const outcome = runTurn({
       harness,
@@ -476,12 +476,23 @@ describe('runTurn after the turn was taken by another harness', () => {
     });
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(instance.waits[0]?.timeout).toBe(5e3);
+    // The other harness finished the turn: nothing is left to wake.
+    stored = {
+      threadId: 't',
+      hasHistory: true,
+      messages: [
+        {
+          id: 'm-1',
+          status: 'answered',
+          text: 'answered by the other harness',
+        },
+      ],
+    };
     instance.expire();
     expect(await outcome).toEqual({
       text: 'answered by the other harness',
     });
     expect(delivered).toEqual([
-      'm-1',
       'm-1',
     ]);
   });

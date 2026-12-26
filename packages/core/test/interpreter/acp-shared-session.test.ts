@@ -5,6 +5,7 @@
  */
 
 import { afterEach, describe, expect, it } from 'bun:test';
+import assert from 'node:assert';
 import type {
   AcpAgent,
   AcpClientHost,
@@ -458,5 +459,55 @@ describe('turns on a shared session', () => {
     // The place it gave up is passed on.
     await harness.execute('third', on('b'));
     expect((await harness.getAgentResponse(on('b'))).text).toBe('did third');
+  });
+});
+
+describe('a permission request that nobody but the harness answers', () => {
+  it('does not wait for itself when its approver asks under its id', async () => {
+    const fake = fakeAgent();
+    const answers: unknown[] = [];
+    fake.during = async () => {
+      answers.push(await fake.host.approvePermission?.(REQUEST));
+    };
+    const harness: AgentHarness = new AgentHarness({
+      name: 'asks',
+      params: {},
+      environment: {
+        subprocess: createInMemorySubprocessAdapter(),
+      },
+      agentGraph: step.acpAgent<ContextData, string, string>({
+        id: 'code',
+        agent: fake.agent,
+        prompt: () => 'go',
+        tools: [],
+      }),
+      onHeld: async ({ name }) => {
+        expect(name).toBe('manager');
+        return {
+          action: 'allow',
+        };
+      },
+      approveToolCall: async ({ toolName, toolArgs, callId, ctx }) => {
+        assert(ctx.harness.approve && callId !== undefined);
+        return toolName === 'manager'
+          ? {
+              action: 'hold',
+            }
+          : ctx.harness.approve({
+              toolName: 'manager',
+              toolArgs,
+              callId,
+              ctx,
+            });
+      },
+    });
+    open.push(harness);
+    await harness.execute('go', on('a'));
+    await until(() => answers.length === 1);
+    expect(answers).toEqual([
+      {
+        decision: 'allow',
+      },
+    ]);
   });
 });

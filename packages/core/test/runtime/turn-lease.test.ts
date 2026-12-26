@@ -1,7 +1,7 @@
 // One writer per turn: the turn lease, the fenced step ledger, and two harnesses
 // racing one turn. See specs/23-durable-execution § One writer per turn.
 
-import { describe, expect, it } from 'bun:test';
+import { describe, expect, it, spyOn } from 'bun:test';
 import assert from 'node:assert';
 import type { StorageAdapter } from '@noetic-tools/context';
 import type { CallModelRequest, ContextData, Item, LLMResponse } from '@noetic-tools/types';
@@ -308,6 +308,56 @@ describe('TurnLease', () => {
     expect(refused.kind).toBe('lease_lost');
   });
 
+  /** Storage on which another harness takes the free lease just before the first swap lands. */
+  function losingFirstSwap(clock: Clock): {
+    storage: StorageAdapter;
+    rival: Promise<TurnLease>;
+  } {
+    const shared = createInMemoryStorage(SWAP);
+    const rival = Promise.withResolvers<TurnLease>();
+    let isFirst = true;
+    return {
+      rival: rival.promise,
+      storage: {
+        ...shared,
+        async swap(key, prev, next) {
+          if (isFirst) {
+            isFirst = false;
+            rival.resolve(await TurnLease.take(leaseOptions(shared, 'rival', clock), 't'));
+          }
+          return (await shared.swap?.(key, prev, next)) ?? false;
+        },
+      },
+    };
+  }
+
+  it('waits for the harness that took a free lease first', async () => {
+    const clock: Clock = {
+      t: 0,
+    };
+    const { storage, rival } = losingFirstSwap(clock);
+    const taking = TurnLease.take(
+      {
+        ...leaseOptions(storage, 'b', clock),
+        waitMs: 2e3,
+      },
+      't',
+    );
+    const winner = await rival;
+    expect(winner.term).toBe(1);
+    await winner.release();
+    expect((await taking).term).toBe(2);
+  });
+
+  it('gives up at once when another harness takes it first and there is no wait', async () => {
+    const clock: Clock = {
+      t: 0,
+    };
+    const { storage } = losingFirstSwap(clock);
+    const refused = await failure(() => TurnLease.take(leaseOptions(storage, 'b', clock), 't'));
+    expect(refused.kind).toBe('lease_lost');
+  });
+
   it('stops asserting once its time runs out without a renewal', async () => {
     const storage = createInMemoryStorage(SWAP);
     const clock: Clock = {
@@ -350,6 +400,27 @@ describe('TurnLease', () => {
       'another harness took the lease',
     ]);
     await stale.release();
+  });
+
+  it('renews on one timer, which goes with the lease, however often it is told to', async () => {
+    const lease = await TurnLease.take(
+      leaseOptions(createInMemoryStorage(SWAP), 'a', {
+        t: 0,
+      }),
+      't',
+    );
+    const started = spyOn(globalThis, 'setInterval');
+    const stopped = spyOn(globalThis, 'clearInterval');
+    try {
+      lease.keep();
+      lease.keep(() => {});
+      await lease.release();
+      expect(started).toHaveBeenCalledTimes(1);
+      expect(stopped).toHaveBeenCalledTimes(1);
+    } finally {
+      started.mockRestore();
+      stopped.mockRestore();
+    }
   });
 
   it('a released lease can be taken at once, at the next term', async () => {
@@ -797,7 +868,16 @@ describe('two harnesses racing one turn', () => {
     assert(done());
   }
 
-  it('refuses a second harness while the first holds the turn', async () => {
+  /** The first harness has `m-1` running; the second has that message, or another, sent to it too. */
+  async function twoOnOneTurn(messageId: string): Promise<{
+    clock: Clock;
+    slow: Model;
+    first: AgentHarness;
+    eager: Model;
+    second: AgentHarness;
+    /** One for each time the second told of an answer. */
+    told: string[];
+  }> {
     const storage = createInMemoryStorage(SWAP);
     const clock: Clock = {
       t: 0,
@@ -819,7 +899,67 @@ describe('two harnesses racing one turn', () => {
       holder: 'b',
       clock,
     });
-    await second.execute('hello', delivery);
+    const told: string[] = [];
+    const listen = async (): Promise<void> => {
+      for await (const { type } of second.getFullStream(scope)) {
+        if (type.endsWith(':turn_replayed')) {
+          told.push(type);
+        }
+      }
+    };
+    void listen();
+    await second.execute('hello', {
+      threadId: 't',
+      messageId,
+    });
+    return {
+      clock,
+      slow,
+      first,
+      eager,
+      second,
+      told,
+    };
+  }
+
+  it('answers a copy of the message by the harness that holds its turn', async () => {
+    const { slow, first, eager, second, told } = await twoOnOneTurn('m-1');
+    const heard = second.getAgentResponse(scope);
+    await second.waitForIdle();
+    expect(eager.calls).toBe(0);
+
+    slow.release();
+    const response = await first.getAgentResponse(scope);
+    expect(assistantTexts(response.items)).toEqual([
+      'a-1',
+      'a-2',
+    ]);
+    await second.wake(scope);
+    expect((await heard).text).toBe(response.text);
+    await second.wake(scope);
+    await second.waitForIdle();
+    expect(told).toHaveLength(1);
+    expect(eager.calls).toBe(0);
+  });
+
+  it('takes the turn over for a copy that waits, once the lease of a dead holder ends', async () => {
+    const { clock, eager, second } = await twoOnOneTurn('m-1');
+    const heard = second.getAgentResponse(scope);
+    await second.waitForIdle();
+    await second.wake(scope);
+    expect(eager.calls).toBe(0);
+
+    // The first harness is never heard of again.
+    clock.t = TTL;
+    await second.wake(scope);
+    expect(assistantTexts((await heard).items)).toEqual([
+      'b-1',
+      'b-2',
+    ]);
+  });
+
+  it('refuses a message that is not on record while the first holds the turn', async () => {
+    const { slow, first, eager, second } = await twoOnOneTurn('m-2');
     const refused = await failure(() => second.getAgentResponse(scope));
     expect(refused.kind).toBe('lease_lost');
     expect(eager.calls).toBe(0);

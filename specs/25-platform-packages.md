@@ -411,14 +411,66 @@ A `cron()` trigger therefore runs on the alarm preset as it does on Node, with t
 
 1. Step `turn-0` delivers the message with `harness.execute()` and reads the response.
 2. While the response is parked, `step.waitForEvent('wait-<n>', { type: TURN_WAKE_EVENT, timeout })` sleeps until the turn's deadline or a wake event. With no deadline it sleeps `maxWaitMs` (default 24 hours). A wait that times out is the deadline arriving, not an error.
-3. Step `turn-<n>` calls `harness.wake({ threadId })` and reads the response. A turn woken with nothing to do parks again and the loop repeats. A turn that was cut (`23-durable-execution` § Cut turns) waits the same way, until its `wakeAt`. One cut because another harness took it, and which that harness then finished, has nothing left to wake: the step delivers the message again, which answers with the turn's recorded answer.
-4. It resolves `{ text }`, or `{ text: '', gone: true }` when there was no turn left to wake. A turn that is there but could not be woken, because another Worker holds its lease or is running it, is not gone: the step throws, and Workflows retries it.
+3. Step `turn-<n>` finds the turn by its message id in `harness.getStoredThread()` and calls `harness.wake({ threadId, executionId, options })` for it, then reads the response. A turn woken with nothing to do parks again and the loop repeats. A turn that was cut (`23-durable-execution` § Cut turns) waits the same way, until its `wakeAt`. A turn that has finished, here or on another harness, is answered with its recorded answer.
+4. It resolves `{ text }`, or `{ text: '', gone: true }` when the turn ended without an answer or there was none left to wake. A thread keeps the answers of its last 20 turns (`23a-step-level-resume` § Sessions), so an instance that looks after 20 more have finished resolves `gone` for a turn that may have been answered. A turn that is there but could not be woken, because another Worker holds its lease or is running it, is not gone: the instance looks again later.
+
+`runTurn` needs a harness with durable storage: the record says which turn has the message and whose answer is whose. A turn that leaves no record fails with `WORKFLOW_TURN_NOT_RECORDED`, after it ran: before that, a thread with no record looks like a new one. The step returns that it found none and `runTurn` throws outside it, so Workflows does not retry the step and the turn runs once.
+
+Several people may share a thread, with an instance for each message. An instance passes its `options` to its own turn only, and resolves that turn's answer only:
+
+- **Given up.** A message whose turn was interrupted, aborted or abandoned resolves `gone`, and the turn that replaced it is left to its own instance. The record names such messages (`dropped`, `23a-step-level-resume` § Sessions), so a retried step, or another Worker, does not run them again. A message aborted before its turn began, or before its cut turn went on, while it waited for the lease, is one of them. On D1, which cannot guard a write with the lease, `abort()` from a Worker that has nothing in hand does not stop a turn that a live Worker is running, or that a dead one still holds the lease of. It gives up a failed or cut turn whose lease has run out. A turn that failed or was cut is not given up, even once another message has replaced it: its message is delivered again.
+- **Taken as a steer.** A steer that a running turn took shares that turn's outcome: its answer if it finishes, and `gone` if it is interrupted or aborted, on every storage. An `interrupt` does not hand it on to the turn that replaces its own. If the turn fails and is not run again, the steer is still on record, and runs as a turn of its own.
+- **Run by another instance.** The harness that ends a turn goes on with the messages kept behind it, in that Worker and without the options they were sent with (`23-durable-execution` § A message for a parked thread). The first instance still answers with its own turn's answer, and the second finds its turn parked or finished.
+- **Several messages in one turn.** The turn runs with the options of the first, so that one's instance wakes it. The others wait, and resolve the same answer. If the turn failed and the first one's instance is out of retries, another delivers its own message again. That runs the whole turn again, with the harness's `turnOptions` and not the later message's options, and the later instance fails with it if it fails again.
+
+What an instance does next comes from the thread's record alone. Each time it looks, the message is in one of these states:
+
+| The record says | The instance |
+|---|---|
+| Its turn finished | Resolves the recorded answer. |
+| Its message is `dropped`, as is a steer that `keptSteers: 'drop'` dropped | Resolves `gone`. |
+| Nothing about it, on the first step or while no Worker has taken it yet | Delivers it, with its own options and `deliveryMode`. |
+| It is to run again (`retry`): its failed or cut turn, or the one that took it as a steer, was replaced by another message's | Delivers it, with its own options and `deliveryMode: 'next-turn'`. |
+| Nothing about it, and another Worker is running the thread's turn | The delivery waits for the lease. If it does not get it, the instance looks again later and delivers the message then. |
+| Nothing about it any more: 20 turns have finished since its own, the thread was forgotten, or an earlier version of the package gave it up | Resolves `gone`. |
+| Its turn is parked, before or past its deadline | Wakes it by `executionId` with its own options. |
+| Its turn is running in this Worker | Waits for it, and does not deliver it again. |
+| Its turn is running in another Worker | The wake waits for the lease. If it does not get it, the instance looks again later. |
+| Its turn failed, or a crash cut it | Runs it again, with its own options. A failure fails the step, and Workflows retries it. |
+| Its turn is stuck (`23-durable-execution` § Versions) | Looks again later. The host finds the turn with `listStuckRuns()` and settles it. |
+| It waits, and no turn is on record | Delivers it, with its own options and `deliveryMode: 'next-turn'`. |
+| It waits behind a turn that is parked with a deadline | Leaves that turn to its own instance until ten minutes past the deadline. Then wakes it. |
+| It waits behind a turn that is parked with no deadline | Looks again later. An answer to the held call, or the turn's own instance, moves it on. |
+| It waits behind a turn that is neither parked nor stopped: running in some Worker, or cut by a crash | Looks again. Ten minutes after it first saw the turn so, it wakes it. A live Worker holds the lease, so that wake does nothing there. |
+| It waits behind a turn that failed, or was aborted and left on record | Looks again. Ten minutes after it first saw the turn so, it delivers its own message, which replaces that turn. |
+| It is a later message of a turn that failed | Looks again. Ten minutes after it first saw the turn so, it delivers its own message, which runs the turn again without this message's options. A failure fails the step, and Workflows retries it. |
+| It waits behind a stuck turn | Looks again later. The host finds the turn with `listStuckRuns()` and settles it. |
+
+**Delivered again.** A message is sent with the caller's `deliveryMode` until a Worker has taken it, and as `next-turn` after that: an `interrupt` sent again would replace a turn that was sent after it. So is one that no Worker took, once the turn that kept it out has made way for another. A Worker that dies after it was given an `interrupt` and before it recorded it leaves nothing to tell, so the retry interrupts.
+
+An instance names the turn ahead by `executionId` and passes no `options` when it wakes it, so the harness's `turnOptions` supplies them; without `turnOptions` that turn runs with none. If the wake fails, the instance looks again later.
+
+**What it leaves to the host.**
+
+- `abort()` acts on the turn in flight. A message that waits behind it, or that is to run again, is not given up by it, and its instance runs it later. To stop one, terminate its instance.
+- An abort that lands between an instance's look and its delivery is taken for one that came before a new send: the message runs.
+- `forget()` before the first step of an instance is recorded leaves nothing to tell, so the retried step delivers the message to the new thread.
+- An instance that looks after its message has left the record's last 100 unanswered ones resolves `gone`, also for one that was to run again.
+- A given-up message runs again when the host calls `execute()` with its id. `startTurn()` finds the instance that already ended.
+
+**The grace.** A turn past its deadline may still have its instance: Workflows retries a step that throws, five times by default, 10 seconds apart and doubling, which takes about five minutes. The ten minutes let it come back. If a slower one comes back after its turn was woken, nothing is repeated: the lease lets one of them run the turn, and the other finds its answer on record.
+
+**How long it sleeps.** Nothing tells an instance that a turn it does not wake has moved on, so it looks again after about as long as it has waited so far: a minute at least, two hours at most. It also looks when the grace of the turn ahead ends, but not sooner than an eighth of that time. `wakeTurn()` makes it look at once, and does not lengthen the next sleep. A look is two Workflow steps, `wait-<n>` and `turn-<n>`. At two hours apart that is 24 steps a day: the 1,024 a Workflow has on the Free plan last about six weeks, and the default 10,000 on the Paid plan more than a year.
+
+The harness may also set the message aside while a step waits for it: it waited for the lease, and the turn ahead parked meanwhile. The step then ends with what the record says, rather than wait for an answer that is not coming.
+
+The step result carries since when the message has waited, whether any Worker has taken it yet, and since when it has seen the turn ahead neither parked nor over (`waiting`), so a replay sleeps as long. For a message no Worker has taken, it names the turn that kept it out (`waiting.undelivered`). Results stored by an earlier version of the package have none of these, and replay as they are: their messages count as taken.
 
 `startTurn(binding, turn)` creates the instance under `turnInstanceId(threadId, messageId)`, so a message delivered twice starts one instance. The id is a readable part cut to fit, then `_` and a hash of the two ids as a pair, so `('a-b', 'c')` and `('a', 'b-c')` are different instances and the id is never over the 100 characters Workflows allows. `wakeTurn(binding, instanceId)` sends the wake event; Workflows keeps an event sent before the instance reaches its wait.
 
 The Workflows preset has no object that is always there, so a `cron()` trigger needs something to start the harness at each tick: a Cloudflare Cron Trigger whose `scheduled` handler calls `harness.start()` and awaits `harness.waitForIdle()`.
 
-The Workflow decides only when the harness runs. What a turn did is in the harness's storage, so a Workflow step that is retried, and a turn woken twice, replay from the step ledger and repeat nothing.
+The Workflow decides only when the harness runs. What a turn did is in the harness's storage, so a Workflow step that is retried, and a turn woken twice, replay from the step ledger. The ledger lasts as long as its turn is on record. If a turn failed or was cut and another message ran before its retry, the retry is a new turn, and steps that had finished run again. A tool with side effects therefore needs an idempotency key that is the same on every run, such as one made from the message id.
 
 ### Cron Triggers
 

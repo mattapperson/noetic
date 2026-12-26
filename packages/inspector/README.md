@@ -22,7 +22,7 @@ Three processes:
 |---|---|---|
 | Next.js dev server | 3900 | UI only — never imports core |
 | Host (`server/host.ts`) | 4700 | agent-file read/save + watch, child lifecycle, reverse proxy |
-| Agent child (`server/child.ts`) | 4701 | runs the harness, serves chat + inspector HTTP/SSE |
+| Agent child (`server/child.ts`) | 4701 | runs the harness, serves chat + inspector HTTP/SSE. `POST /chat` answers 400 to a body it cannot read or whose `text` is blank |
 
 The editor edits `.data/agent.ts` (seeded from `agent/default-agent.ts`).
 Saving triggers the host to restart the agent child — a **fresh Bun process

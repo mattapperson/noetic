@@ -2,6 +2,7 @@
 // See specs/03-control-flow § Adding Paths.
 
 import { describe, expect, it } from 'bun:test';
+import assert from 'node:assert';
 import type { StorageAdapter } from '@noetic-tools/context';
 import type { DecisionItem, PathsItem, WorkflowDocument, WorkflowNode } from '@noetic-tools/types';
 import { frameworkCast, WorkflowDocumentSchema } from '@noetic-tools/types';
@@ -1043,7 +1044,7 @@ describe('dropping finished paths', () => {
     // Nothing of the graph is left behind once it is over.
     expect(
       (await storage.list('execution:')).filter((key) =>
-        /:(graph|addition|dropped|path):/.test(key),
+        /:(graph|addition|dropped|gone|path):/.test(key),
       ),
     ).toEqual([]);
     await third.close();
@@ -1732,5 +1733,43 @@ describe('where a graph may take additions', () => {
     });
     await expect(harness.execute('go', THREAD)).rejects.toThrow(/cassette/);
     await harness.close();
+  });
+});
+
+describe('an added path that starts over on another input of its graph', () => {
+  it('takes no copy of an earlier decision for its next failure', async () => {
+    const world = outside();
+    const storage = swapStorage();
+    const first = await started(host(storage, world));
+    await first.execute(adding('k', check('a')), THREAD);
+    await reaches(first, 'a:held');
+    const again: DecisionItem = {
+      type: 'noetic:decision',
+      callId: 'a',
+      action: 'allow',
+    };
+    await first.execute(again, THREAD);
+    await eventually(() => world.log.length === 2);
+    await reaches(first, 'a:held');
+    await parks(first);
+    await first.close();
+    const [key] = (await storage.list('execution:')).filter((one) => one.includes(':path:'));
+    assert(key);
+    await storage.set(key, {
+      ...z.looseObject({}).parse(await storage.get(key)),
+      inputHash: 'another',
+    });
+
+    const second = host(storage, world);
+    await second.wake(THREAD);
+    await eventually(() => world.log.length === 3);
+    await reaches(second, 'a:held');
+    const refused = await second.execute(again, THREAD).then(
+      () => 'taken',
+      (error: unknown) => String(error),
+    );
+    expect(refused).toContain('give the questionId');
+    expect(world.log).toHaveLength(3);
+    await second.close();
   });
 });

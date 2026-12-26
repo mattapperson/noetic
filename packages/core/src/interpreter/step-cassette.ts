@@ -120,6 +120,9 @@ export function openStepCassette({
     tainted: isCassetteTainted(ctx),
   });
   if (lookup.hit) {
+    if (stepPath) {
+      turn.acceptHoldsOf(stepPath);
+    }
     return {
       cassette,
       recorded: lookup.entry,

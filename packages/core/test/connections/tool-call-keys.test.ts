@@ -123,7 +123,7 @@ describe('connection tool idempotency keys', () => {
         return outputs;
       });
     const first = await keysOfRun();
-    expect(first[0]).toMatch(/^derived-[0-9a-f]{8}$/);
+    expect(first[0]).toMatch(/^code-[0-9a-z]+$/);
     expect(first[0]).not.toBe(first[1]);
     expect(await keysOfRun()).toEqual(first);
   });

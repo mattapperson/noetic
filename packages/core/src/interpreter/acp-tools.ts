@@ -46,16 +46,25 @@ import type { SplitStepTools } from '../connections/step-tools';
 import { offeredTools, stepConnectionsOf } from '../connections/step-tools';
 import { ToolAttr } from '../observability/genai-attributes';
 import { drainsOf } from '../runtime/drain';
+import type { HoldPlace } from '../runtime/held-calls';
 import {
+  closeHeld,
+  dropApprovalsOfCall,
   heldCallsOf,
   heldScopeOf,
+  keepFromParking,
   mayWriteHolds,
   noticeHeld,
   toHeldCall,
   waitOnHeldCalls,
 } from '../runtime/held-calls';
 import type { ToolProgressReport } from '../runtime/tool-call';
-import { createToolResultItem, executeToolCall, resolveWireJsonSchema } from '../runtime/tool-call';
+import {
+  createToolResultItem,
+  executeToolCall,
+  resolveWireJsonSchema,
+  tidyUp,
+} from '../runtime/tool-call';
 import { sanitizeToolNameForWire } from '../util/tool-name';
 import type { AcpEventBridge } from './acp-events';
 import type { BridgedCallRecord, BridgeMode } from './acp-resume';
@@ -140,6 +149,9 @@ async function runRecorded(
     onStart: async () => {
       started = true;
       await record.running?.(true);
+    },
+    onRefused: async () => {
+      await record.running?.(false);
     },
   });
   // Its question is on record now, and the body runs again once it is answered.
@@ -561,7 +573,7 @@ export class AcpToolRunner implements AcpToolHost {
     }
     const scope = binding.events.scopeFor(sessionId);
     void heldCallsOf(binding.ctx.harness)
-      .rescope(heldScopeOf(binding.ctx), call.heldAs, scope)
+      .rescope(heldScopeOf(binding.ctx), call.heldAs, scope, () => mayWriteHolds(binding.ctx))
       .catch(() => undefined);
   }
 
@@ -871,9 +883,12 @@ export class AcpToolRunner implements AcpToolHost {
   ): ReturnType<typeof executeToolCall> {
     const { signal } = call;
     const callId = call.params.callId;
+    // The agent waits for the answer, also while a step that the tool runs waits for a person.
+    const release = keepFromParking(binding.ctx);
     try {
       return await this.settleHeld(binding, record, call, signal);
     } finally {
+      release();
       // However the call ends, it is no longer waiting on a person.
       const known = callId === undefined ? undefined : this.calls.get(callId);
       if (known) {
@@ -924,6 +939,7 @@ export class AcpToolRunner implements AcpToolHost {
           heldScopeOf(ctx),
           held.callId,
           scope,
+          () => mayWriteHolds(ctx),
         );
         held = renamed ? toHeldCall(renamed) : held;
       }
@@ -974,9 +990,7 @@ export class AcpToolRunner implements AcpToolHost {
       // The agent stopped waiting for this call: nobody is left to give an answer to.
       if (gaveUp) {
         this.known(params.callId ?? held.callId).heldAs = undefined;
-        if (mayWriteHolds(ctx)) {
-          await heldCallsOf(ctx.harness).close(heldScopeOf(ctx), held.callId, 'cancelled');
-        }
+        await closeHeld(placeOf(ctx), held.callId, 'cancelled');
         return {
           output: CANCELLED_OUTPUT,
           error: true,
@@ -989,12 +1003,20 @@ export class AcpToolRunner implements AcpToolHost {
       return result;
     }
     const holds = heldCallsOf(ctx.harness);
-    if (result.armed && stored) {
-      await holds.disarm(heldScopeOf(ctx), record.id);
-    }
-    if (result.settled) {
-      await holds.close(heldScopeOf(ctx), record.id);
-    }
+    await tidyUp(async () => {
+      if ((result.armed || result.settled) && stored) {
+        await holds.disarm(heldScopeOf(ctx), record.id, () => mayWriteHolds(ctx));
+      }
+      if (result.settled) {
+        await closeHeld(placeOf(ctx), record.id);
+      }
+    });
+    await tidyUp(() =>
+      dropApprovalsOfCall(placeOf(ctx), {
+        callId: record.id,
+        isStored: stored,
+      }),
+    );
     return result;
   }
 
@@ -1009,9 +1031,11 @@ export class AcpToolRunner implements AcpToolHost {
     };
     await record.store(result);
     const holds = heldCallsOf(ctx.harness);
-    if (mayWriteHolds(ctx) && (await holds.load(heldScopeOf(ctx), record.id))) {
-      await holds.close(heldScopeOf(ctx), record.id);
-    }
+    await tidyUp(async () => {
+      if (mayWriteHolds(ctx) && (await holds.load(heldScopeOf(ctx), record.id))) {
+        await closeHeld(placeOf(ctx), record.id);
+      }
+    });
     return result;
   }
 
@@ -1055,10 +1079,12 @@ export class AcpToolRunner implements AcpToolHost {
       // intent or its answered hold, left them behind. The record says it is done.
       const holds = heldCallsOf(binding.ctx.harness);
       const executionId = heldScopeOf(binding.ctx);
-      await holds.disarm(executionId, record.id);
-      if (await holds.load(executionId, record.id)) {
-        await holds.close(executionId, record.id);
-      }
+      await tidyUp(async () => {
+        await holds.disarm(executionId, record.id, () => mayWriteHolds(binding.ctx));
+        if (await holds.load(executionId, record.id)) {
+          await closeHeld(placeOf(binding.ctx), record.id);
+        }
+      });
     }
     const lost =
       !replayed && record.mayHaveRun ? await this.giveUpLost(binding.ctx, record) : undefined;
@@ -1076,6 +1102,7 @@ export class AcpToolRunner implements AcpToolHost {
           layers: binding.layers,
           callId,
           recordId: record.id,
+          numbered: record.numbered,
           // A provisional call's events wait for its owner: its progress is not shown.
           ...(binding.provisional
             ? {}
@@ -1149,6 +1176,13 @@ export class AcpToolRunner implements AcpToolHost {
     binding.events.bridgedCallCompleted(callId, completion);
     return result;
   }
+}
+
+function placeOf(ctx: Context<ContextData>): HoldPlace {
+  return {
+    harness: ctx.harness,
+    ctx,
+  };
 }
 
 /**

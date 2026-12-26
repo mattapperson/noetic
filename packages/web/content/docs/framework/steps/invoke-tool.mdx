@@ -125,7 +125,7 @@ Standard Schema support covers tool input/output/event schemas and `callModel` /
 
 ## Human-in-the-Loop Approval
 
-Set `needsApproval: true` on a tool and give the harness an approver with `approveToolCall`. Before every call to that tool runs, the harness asks the approver, which returns a steering decision: `allow` runs the call; `deny` (or `guide`) refuses it, with `guidance` as the reason. The approver may be async and may wait — for example on a channel a human answers.
+Set `needsApproval: true` on a tool and give the harness an approver with `approveToolCall`. Before every call to that tool runs, the harness asks the approver, which returns a steering decision: `allow` runs the call; `deny` (or `guide`) refuses it, with `guidance` as the reason. The approver may be async and may wait — for example on a channel a human answers. It may also pass the question on with `ctx.harness.approve()`, giving it the `ctx` it was given, under the same `callId` or another. That is a question of its own: `pending()` shows it with a hash after the `callId` you gave. When the turn parks meanwhile, the approver runs again and finds the answer.
 
 ```ts
 import { z } from 'zod';
@@ -176,30 +176,53 @@ const harness = new AgentHarness({
 });
 ```
 
-The approver receives `{ toolName, toolArgs, callId, ctx }`. `toolArgs` are the validated arguments — exactly what `execute` receives — and `callId` is the same id the `tool_call_started` event carries (the model's call id, or the step id for `invokeTool`).
+The approver receives `{ toolName, toolArgs, callId, questionId, ctx }`. `toolArgs` are the validated arguments — exactly what `execute` receives — and `callId` is the same id the `tool_call_started` event carries (the model's call id, or the step id for `invokeTool`). `questionId` is the one the call is held under if the approver answers `hold`.
 
 **Order.** Approval is the last gate before `execute`. [`beforeToolCall` gating layers](/docs/framework/context-layers/custom-layers) run first, so a layer refusal stops the call before the approver is asked.
 
 **Refusal.** A refused call never runs. On the model-driven path the model receives an error tool result (`Tool call denied: <guidance>`), the same shape as a gating-layer refusal. An `invokeTool` step throws `NoeticError` kind `steering_denied` carrying the guidance. An approver that throws refuses the call.
 
-**No approver, or `hold`.** A harness without `approveToolCall` does not run the call unapproved: it **holds** it. So does an approver that answers `{ action: 'hold' }`, after sending the request wherever it likes. Nothing is written to the conversation for a held call. The rest of the round's calls run, and the turn waits.
+**No approver, or `hold`.** A harness without `approveToolCall` does not run the call unapproved: it **holds** it. So does an approver that answers `{ action: 'hold' }`, after sending the request wherever it likes. Nothing is written to the conversation for a held call. The rest of the round's calls run, and the turn waits. Once there are ten answers about a tool that a run had and parked without using, the harness logs a warning once and asks on: the work that asks has [another input in each run, or does slow work again before each call](/docs/framework/durability#tools-that-run-a-sub-agent). A call that the approver, or an ACP `permissions` rule, allows by itself never counts toward that.
 
 ```ts validate=none
 const [held] = await harness.pending({ threadId });
-// held: { callId, name, args, argsHash, reason: 'approval', dueAt?, … }
+// held: { callId, questionId, name, args, argsHash, reason: 'approval', dueAt?, … }
 
 await harness.execute(
-  { type: 'noetic:decision', callId: held.callId, argsHash: held.argsHash, action: 'allow' },
+  { type: 'noetic:decision', callId: held.callId, questionId: held.questionId, action: 'allow' },
   { threadId },
 );
 ```
 
 - The answer is a decision item passed to `execute()` on the call's thread. It takes `allow`, `deny` or `guide` (with `guidance`), is never written to the conversation, and starts no turn of its own. The first answer wins; the same answer again is a no-op, and a different one fails with `hold_refused`.
+- Several decisions can go in one `execute()`. They are taken in order. One that is refused (its call was already answered differently, or is no longer held) makes `execute()` reject and stops the ones after it, while those before it stay taken. A message in the same input is not sent. To go on, list what is left with `pending()` and answer that:
+
+```ts validate=none
+try {
+  await harness.execute(decisions, { threadId });
+} catch (error) {
+  // Those before the refused one count. Ask again about what nobody has answered.
+  const left = await harness.pending({ threadId });
+  await harness.execute(await askAbout(left), { threadId });
+}
+```
+
+- `questionId` ties the answer to the question the person saw. Always pass it. The same `callId` can be asked about again, for example when a step is tried again after its tool failed, and your queue or webhook may deliver a decision twice. With `questionId`, a late copy is refused and the second question stays open. Without it, the harness can't tell a copy from a new answer, so it refuses one that repeats an answer already given under that `callId` in the same turn (`hold_refused`). It doesn't look at earlier turns. An `invokeTool` step has the same `callId` in every turn, so a late copy without `questionId` from one turn approves the call in the next. Only `questionId` prevents that, or `argsHash` if the arguments differ. An answer returned from `onHeld` names its question by itself.
 - `argsHash` ties the answer to the exact call the person saw. An answer for other arguments is refused.
-- A hold may carry `dueAt`: when it passes the call is denied, or stays held with `onDue: 'keep'`.
+- A hold may carry `dueAt`: when it passes the call is denied, or stays held with `onDue: 'keep'`. An answer that comes once the call was denied is refused with `hold_refused`.
+- Once you `abort()` the turn, `pending()` no longer lists its calls, and answers to them are refused with `hold_refused`, along with any message in the same `execute()`. If your storage lets the turn go on when you send its message again, it keeps the answers it already had and asks only about the rest.
 - The answer stands even if the tool stopped needing approval while the call was held, because you redeployed it without `needsApproval` or relaxed a connection's `policy`. A call a person denied never runs.
-- The stream emits `{name}:tool_call_held` with the same fields as `pending()`, and `{name}:tool_call_settled` (`{ callId, name, argsHash, reason, by }`) once the call stops being held. `readHeldCallEvent(event)` reads either, validated.
+- A person is asked once. When the turn is cut off after they approved, by a crash or a storage failure, the run that comes back uses their answer: a tool whose result was stored does not run again, and one that may have started runs again with the same `idempotencyKey` (with `durable: true` it is held as `outcome` instead). `needsApproval` allows one run of the tool: a run that failed used it up, so a retry asks again. `harness.approve()` is a question that the step's own code asks: the answer holds for that question until the step is over, a retry included, as long as the call id and the arguments are the same, and other arguments ask again. What an approver or a layer asks a person itself, with the `ctx` it is given, counts for the one call it decides about: the next one asks again, also when it is alike.
+- The stream emits `{name}:tool_call_held` with the same fields as `pending()`, and `{name}:tool_call_settled` (`{ callId, name, argsHash, reason, by }`) once the call stops being held. `readHeldCallEvent(event)` reads either, validated, and gives the [id to answer](#which-id-to-answer) as `callId`.
 - On storage with [`park`](/docs/framework/durability#parked-turns) on, a turn whose only work left is a held call parks. Any harness on that storage can list it, answer it and finish the turn, and no finished call runs again.
+
+### Which id to answer
+
+Always answer with the `callId` that `pending()`, `onHeld` or `readHeldCallEvent()` gives you. It is the model's own call id, except where calls can run side by side: in a parallel path, in a sub-agent or model call that the code of a tool or a `runCode` step starts, and in a subagent of an [ACP agent](/docs/framework/acp-agents#subagents). Some providers number their calls from 0 in each response, so two of those calls can have the same id. There the held call's id names its place too, such as `call_0@19r60qc62no`, and one approval starts exactly one call.
+
+The `callId` in the raw stream event, and the one your approver is given, is the model's own. To send a request elsewhere for a call that can run beside others, send it from [`onHeld`](#showing-a-person-onheld), which has the id to answer.
+
+A decision that gives only the model's id for such a call is refused with `hold_refused`, and the error lists the ids to choose from. Nothing starts. If you store held ids, or compare them with the model's call ids, treat them as opaque. A call that was already waiting when you upgraded can be answered under the id you have: its answer is used if the call can be told for certain, and otherwise you are asked again.
 
 ### Showing a person: `onHeld`
 
@@ -231,7 +254,7 @@ const harness = new AgentHarness({
 - A handler lives in its process. After a restart, list what is still held with `pending()` and answer it with `execute()`.
 - A **question** (`reason: 'question'`) is a person being asked for input — a long task's `input_required`, or a coding agent's question. `call.question` has the `message`, and the form's JSON `schema` or a `url`. Answer with `{ output }`, which must fit the schema (otherwise it is refused and the question stays open), or `{ action: 'deny' }` to decline.
 
-A message that arrives while a call is held is a [steer](/docs/framework/runtime#steering-a-running-turn) like any other. Sent with `deliveryMode: 'between-rounds'` or `'next-item'`, it skips the held calls and the turn goes on with it. Set `steerWhileHeld: 'defer'` on the harness to keep the call's question open instead: the steer waits behind the held calls and lands once they are answered. A layer's `onSteer` still has the last word at the `held` steer point. A default (`next-turn`) message waits for the turn to end and does not disturb it.
+A message that arrives while a call is held is a [steer](/docs/framework/runtime#steering-a-running-turn) like any other. Sent with `deliveryMode: 'between-rounds'` or `'next-item'`, it skips the held calls that nobody has answered, and the turn goes on with it. A call you answered is not skipped, whether the answer came before the message or in the same `execute()`: an allowed call runs, a denied one is refused, and an `output` is passed on. That holds on the harness that takes the turn up after a crash too, also for a tool with `durable: false`: it runs again without asking you again. Set `steerWhileHeld: 'defer'` on the harness to keep the call's question open instead: the steer waits behind the held calls and lands once they are answered. A layer's `onSteer` still has the last word at the `held` steer point. A default (`next-turn`) message waits for the turn to end and does not disturb it.
 
 A tool can also leave its own **result** open, by returning `hold()` once it has done its part:
 
@@ -246,13 +269,16 @@ const askPerson = tool({
   },
 });
 
-// Later, when the person replies:
-await harness.execute({ type: 'noetic:decision', callId, output: 'Use the new address.' }, { threadId });
+// Later, when the person replies, with the ids that pending() showed:
+await harness.execute(
+  { type: 'noetic:decision', callId, questionId, output: 'Use the new address.' },
+  { threadId },
+);
 ```
 
-The `output` is a JSON value, and the decision is the only way to give it: a `function_call_output` item that names a held call is refused with `hold_refused`. A call held by a run you started yourself, such as [`parseAndRunWorkflow`](/docs/framework/json-runtime), has no thread, so add the run's `executionId` to the decision.
+The `output` is a JSON value, and the decision is the only way to give it: a `function_call_output` item that names a held call is refused with `hold_refused`, and so is one for a call that the model was told did not run. A call held by a run you started yourself, such as [`parseAndRunWorkflow`](/docs/framework/json-runtime), has no thread, so add the run's `executionId` to the decision. A decision that names a thread's turn by its `executionId` works as one sent to that thread.
 
-A tool marked `durable: true` adds a third kind of hold. If the host dies while it runs, the resumed turn does not run it again: it holds the call with `reason: 'outcome'`. Answer with `{ output }` if it did land, or `{ action: 'allow' }` to run it again.
+A tool marked `durable: true` adds a third kind of hold. If the host dies while it runs, the resumed turn does not run it again: it holds the call with `reason: 'outcome'`. Answer with `{ output }` if it did land, or `{ action: 'allow' }` to run it again. A tool whose only effect is a sub-agent it runs does [not need it](/docs/framework/durability#tools-that-run-a-sub-agent).
 
 Traces show the outcome: each `tool.call` span carries `tool.approval` — `approved` or `denied`.
 

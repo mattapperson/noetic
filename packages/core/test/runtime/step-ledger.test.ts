@@ -1634,4 +1634,52 @@ describe('step replay controls', () => {
       })?.output,
     ).toBe('other');
   });
+
+  it('comes to thousands of steps that code started without reading all records for each', () => {
+    const entries = new Map<string, StepLedgerEntry>();
+    const seqs = new Map<string, number>();
+    const pathOf = (at: number): string => `/code#0/pays:${at}#0`;
+    for (let at = 0; at < 4e3; at += 1) {
+      seqs.set(pathOf(at), at);
+      entries.set(pathOf(at), {
+        path: pathOf(at),
+        stepId: 'pays',
+        kind: 'invokeTool',
+        output: at,
+        completedAt: '2026-01-01T00:00:00.000Z',
+        effect: true,
+        version: '1',
+        items: [],
+      });
+    }
+    const ledger = new StepLedger({
+      executionId: 'exec',
+      recovered: {
+        entries,
+        seqs,
+        nextSeq: 4e3,
+      },
+    });
+    ledger.runAs('2');
+    const comesTo = (at: number, isReplayed: boolean): void =>
+      ledger.noteReached(
+        {
+          prefix: '/code#0/pays:',
+          path: pathOf(at),
+        },
+        isReplayed,
+      );
+    const began = performance.now();
+    for (let at = 0; at < 3999; at += 1) {
+      comesTo(at, true);
+    }
+    // One is left, which the first new step would take the place of.
+    expect(() => comesTo(4e3, false)).toThrow();
+    comesTo(3999, true);
+    for (let at = 4e3; at < 8e3; at += 1) {
+      comesTo(at, false);
+    }
+    // Reading them all for each took minutes.
+    expect(performance.now() - began).toBeLessThan(2e3);
+  });
 });

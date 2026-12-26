@@ -116,13 +116,19 @@ ordinary output.
 
 Providers connect when the harness starts — on the first `execute()` or `run()`,
 or on an explicit `await harness.start()` for a harness that only reacts to
-triggers. Construction stays synchronous. A connection that drops is marked
+triggers. A start that fails is tried again by the next turn or `start()`
+(`08-runtime`). Construction stays synchronous. A connection that drops is marked
 unavailable: its tools and steps report it, and every other connection keeps
 working while it reconnects. `harness.getConnectionStatus(name?)` reports each
 one's state. `await harness.close()` stops triggers and releases every
 connection and pool lease (and closes the harness's ACP sessions) when the
 host is done; it closes everything even when one part throws, then rethrows
-the first failure.
+the first failure. A turn on record that has connections is not started or gone on
+with after that: it is left for the next host (`23a-step-level-resume` § Sessions).
+One that waits for a person is handed to it at once, with its lease
+(`23-durable-execution` § Parked turns).
+One without connections finishes. The closing host may still hold the turn's lease for
+a moment, so a next host that wakes it with `lease.waitMs: 0` may need a later wake.
 
 The harness keeps its registry, secret resolver and verifier private: nothing
 holding `ctx.harness` — a tool, a step, a context layer — can reach a
@@ -434,7 +440,9 @@ After the last attempt the trigger keeps the admitted event and emits
 receipt suppresses later deliveries of a completed event; an event the filter
 turned away leaves no record. `getTriggerOutcomes(triggerId)` lists pending,
 delivered and failed outcomes without event payloads. Delivered means the turn
-completed or parked. `replayTriggerEvent(triggerId, eventId)` delivers again an
+completed or parked, or that the thread keeps the message, for after a turn that
+is parked or runs on another host say: whichever host goes on with the thread
+answers it, and events behind it do not wait for that. `replayTriggerEvent(triggerId, eventId)` delivers again an
 event the trigger still holds and is not delivering, under its original event,
 message and thread ids. It resolves `false` when there is none: the event was
 delivered, or never became a turn.
@@ -784,7 +792,8 @@ declares one as `defineSource({ events, schedule })`; `cron()` has one.
 - `harness.getNextWakeTime()` includes the earliest `next` among the triggers on
   scheduled connections (`23-durable-execution` § Parked turns).
 - `harness.waitForIdle()` resolves once every scheduled event that is due has been
-  read by its trigger and every turn has finished or parked. It stops waiting
+  read by its trigger and every turn has finished or parked, those of messages
+  still waiting to run included (`08-runtime` § Sessions and the Message Queue). It stops waiting
   on a due event after 10 s, so a source that cannot deliver holds no caller.
 
 So a host with no process between events runs a `cron()` trigger unchanged: it
@@ -915,7 +924,96 @@ A refusal fails a step with `steering_denied` and returns a tool error to the
 model. Author-written steps are gated like everything else. On a harness with
 no approver, a step's call that needs approval is held for a person
 (`08-runtime` § Held tool calls), whether a `step.call` or a JSON `call` node
-makes it.
+makes it. The answer stays until the step's result is on record, so a turn that
+is cut off after it does not ask again.
+
+A connection's tool that a step or code runs itself, such as
+`invokeTool({ tool })` or `tool.execute()`, also in the body of another tool, is
+asked about as `harness.approve()` in that code is: it waits there, and each
+call is a question of its own, with an idempotency key of its own. The answer
+holds for that call until the step is over, a retry included (`08-runtime`
+§ Held tool calls), and also when the policy is relaxed. Each such call goes
+past the layers, which are asked about the connection's tool under its own name:
+once, by the step for `invokeTool({ tool })`, and here for any other. What a
+layer asks a person about it is on record beneath that call.
+
+A call of code is told from the others by where that code runs (its step, or the
+tool call it is part of), by its connection, operation and arguments, and by its
+order among those that are equal in all of that. So its answers and its key are
+the same when the code runs again and its other calls come in another order.
+Equal calls count by the `ctx` that they are made with, so a step must use its own:
+several steps that pay through the `ctx` of the code around them, with equal
+arguments, are not told apart after a resume, and one can be given another's result.
+A step that is equal to one that was refused or failed before it counts as its
+retry, and is given the no that was kept.
+
+**Arguments that differ from run to run.** Code that runs again (after a park, a dead
+host or a failed try) can call an operation with other arguments than the last time,
+such as the time or a random id. That call matches none that was sent, and can still be
+one of them. Nothing on record can tell. What happens depends on what the operation is
+declared to do:
+
+- **Declared to have a lasting effect**: `once: true`, `effects: true`, or a
+  `destructiveHint: true` that the server itself sent. While a call that this code sent to
+  the operation has not come again, none with other arguments is sent. In a turn on record it
+  stops with `turn_stuck`: `path` is the place of the call that was sent, and `reason` has the
+  arguments of both. In a run that takes no decision (one that the app keeps itself, or without
+  storage) it stops with `connection_outcome_unknown`: `key` is that of the call that was sent,
+  and `changed` has the arguments of both.
+- **Anything else**, also when nothing is declared: it is sent, under a key of its own.
+  A payment that is declared as nothing in particular can so be done twice.
+
+So declare `once` on every operation that must not happen twice, and make times and ids in
+a step that is on record and give the call what that step returned. The same goes for a list
+that code goes through: read anew, it can lack what was paid, or have something new before
+it, and the next payment then looks like the one that was made. The hint only makes the
+harness more careful here. It allows nothing that a `policy` does not.
+
+- **Other work of the code goes first.** The call waits until the code beside it has come to
+  the one that was sent, for as long as that code has something running that does not wait the
+  same way, or has been silent for less than a second. After 30 seconds it stops in any case:
+  that work may wait for this call. An abort or `close()` ends the wait; after `close()` the
+  next host looks again. When chains that run side by side come to a new call before the one that
+  was sent, and that one follows only after it, the call is stopped too.
+- **What is known to be another call** is sent: one that has an approval or a question of its
+  own on record from before.
+- **What a failed step sent** counts as not come to for what that step does when it is tried
+  again, and not for the steps beside it. A call that the server refused was not sent. Without
+  storage the same holds for the tries of one run.
+- **It ends the turn**, also out of the tool of a model, which is not told: it would call the
+  tool again. Code cannot catch its way out of it: what a step or a tool makes of it is no
+  result, and it starts nothing more (`23a-step-level-resume` § Steps that a tool runs). That goes
+  for `close()` too, in a turn on record.
+- **After that** the turn waits for a decision (`23-durable-execution` § Versions), and the
+  messages after it wait too. `continue` says that these are other calls: the run that follows
+  goes past all that code sent in earlier runs, and past all that a tool or a `step.call` left
+  (`23a-step-level-resume` § Actions that no step came to), whichever the turn had stopped at. It is
+  noted for each call that was sent (`…/passed:`), so the runs after that one go past it too. The
+  very same call still goes out under its first key. What the run after a `continue` sends itself
+  can stop a later one, or a retry. So what the code did beside the call that stopped it goes out
+  again too, if its arguments change: `reason` names the first of those calls and says how many there
+  are, and `calls` in `harness.listStuckRuns()` has all, those of unknown outcome first. `restart` runs the turn from the top, with every payment, and
+  `abandon` drops it. Nothing of the turn counts for the next one.
+  Whether that one went through is for a person to find out from the service, by its `key`.
+
+This is for operations that code calls as tools (`tool.execute()`, `invokeTool`). A
+`step.call` that code starts is a step, and is found again as one
+(`23a-step-level-resume`). To make changing values in a recorded step is right for both.
+
+An operation that a model or an ACP agent is given as a tool is not covered, whatever it is
+declared to do. Its key has the id of the tool call in it. A call that was cut off is sent
+again under the same key when the turn goes on with that call. When code tries the step around
+the model or the agent again, or an agent starts anew after its host died, the call is made
+anew, with a new id and so a new key. It is then sent without a question, also for `once`.
+
+An operation that must not happen twice is given to them as a tool whose code runs it as a
+`step.call`. That step is found again: with `once` it goes on under its first key, or with the
+result on record, and any other operation with a lasting effect that was sent and has no result
+for this call is refused, which the model or agent sees as the tool's error
+(`connection_outcome_unknown`). Such a tool need not be `durable: true`. If it is, the tool and
+the step in it count as one action, but a person is asked about the tool's call first, also
+where `once` lets the step go on by itself. An `allow` is for the tool alone: the step still
+refuses an operation without `once` that may have been sent.
 
 ## Errors
 
@@ -1017,7 +1115,8 @@ server's hints about the operation: `title`, `readOnlyHint`,
 the MCP tool's `annotations` (a malformed hint is dropped, not the tool). They
 are claims, not guarantees: a host may use them to choose a default `policy`
 (a read-only operation allowed, a destructive one approved), but the gates
-never trust them in place of a `policy` or a profile's `guarded`.
+never trust them in place of a `policy` or a profile's `guarded`. A `destructiveHint: true`
+only adds care: the turn stops before code does the operation again with other arguments (§ Gates).
 
 An operation may also carry `ui`: the server's own interface for it.
 `resourceUri` names the page that shows its result, and `visibility` who may
@@ -1223,13 +1322,32 @@ step's ledger key, or for a model tool call `<execution>:tool:<step path>/round#
 `ToolExecutionContext.callId`: the model's call id on `callModel`, and the
 agent's own call id for a call an ACP agent makes through the tool bridge, so
 the two paths give the same key. The bridge refuses an agent call id already
-used in the session. A call with no id — a tool a step runs with no call
-(`invokeTool`), or an agent call the agent neither named over MCP nor
-announced — takes `derived-<digest>` of the step's ledger path and the call's
-order among the step's calls, so two equal calls get two keys and a resumed
-step, making its calls in the same order, gets the same ones. Operations a profile marks `once` —
+used in the session. An agent call the agent neither named over MCP nor
+announced takes `derived-<digest>` of the step's ledger path and the call's
+order among the step's calls. A call that the code of a step or a tool makes has
+the key `<execution>:tool:code-<hash of its place>` (§ Gates), not that of the
+tool call it is part of, which can make several. Operations a profile marks `once` —
 lasting effects such as posting a message or installing an app — must return
 their original outcome for a repeated key instead of acting again.
+
+A run's snapshot says that its keys are made this way (`keysByPlace`, spec 23).
+If it does not, an earlier release may have begun the run, and have sent a call whose
+result is not on record. Code that belongs to a tool call with an id then sends its
+first call under the key that release used, `<execution>:tool:<step path>/round#<n>:<callId>`.
+That release gave all calls of such code this one key, so a service may have dropped
+the others as repeats. For code without such an id the key went by the order of the
+calls, and cannot be told for certain. So each other call of either is asked about
+first, also when the policy allows it, under a key of its own, and a warning says that
+it may have been sent or dropped. A run on leased storage with neither a snapshot nor
+a step on record sent nothing, and is not asked about. A run that has ended counts as
+one of this version from then on, also on a context that the host keeps.
+
+A call that code makes as a tool (`tool.execute()`, `invokeTool`) has its place and its operation on record from before it is
+sent, if it is declared to have a lasting effect, until the run is over. That is how a
+run that goes on knows of it. It has the arguments as they are, for the message that names them,
+as a held call has, with a secret still as its name. It has no result: a call with equal
+arguments is sent again under the same key. Without that note such a call is not sent: one of a
+run that is over, or whose turn goes on elsewhere, sends nothing more.
 
 **Pending entries.** A `call` saves an intent after approval and input checks
 and before dispatch. It records the operation, arguments hash, identity and
@@ -1239,7 +1357,16 @@ A replacement replays a recorded output, awaits a known task on the same
 surface, or retries a read under the connection's resume policy. A write
 marked `once` can use the original key if the operation, arguments and
 connection instance still match. The provider must return the original
-outcome for that key. Other unresolved writes, including writes whose provider
+outcome for that key. A call that was refused, or whose long operation failed,
+is over: the step is sent with a new key when its code starts it again, also
+on another host. To cancel a running operation is only to ask for it, and it can go
+through all the same: until its provider says that it failed, the next try waits
+for the same task and does not send the operation again. If a call
+marked `once` went through and a step around it failed after that, the same call is
+sent with the same key again, whatever input its steps have then
+(`23a-step-level-resume` § Actions that no step came to). Without
+storage the key has the arguments in it, as the step after a failed one can get
+its number. Other unresolved writes, including writes whose provider
 gave no usable response, raise `connection_outcome_unknown`. A leased turn
 can cut and wake after a lost response when the pending record gives it a
 safe way to recover the outcome. A `wait` records its cursor and deadline
@@ -1254,6 +1381,9 @@ may park (`23-durable-execution` § Parked turns), and parking leaves the
 operation running rather than cancelling it. A question the operation asks
 (`input_required`) is held for a person (`08-runtime` § Held tool calls); only
 where nobody can be asked does the call fail with `connection_input_required`.
+When storage fails as the question is put on record, or as its answer is taken,
+the turn ends and the operation runs on: the next run of the step waits for it
+under the same id, and asks again.
 
 **A wait that replays from a cursor.** A `wait` on an event whose manifest says
 `replay: 'durable'` does not depend on the connection instance it began on. Its

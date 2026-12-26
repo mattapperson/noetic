@@ -29,6 +29,7 @@ import { z } from 'zod';
 import { callModel, invokeTool } from '../../src/builders/step-builders';
 import { hold, tool } from '../../src/builders/tool-builder';
 import { AgentHarness } from '../../src/harness/agent-harness';
+import { SessionStoreOps } from '../../src/harness/session-store-ops';
 import { createInMemoryStorage } from '../../src/runtime/in-memory-storage';
 import type { FakeOpenRouter } from '../_helpers';
 import { slowStorage, startFakeOpenRouter } from '../_helpers';
@@ -109,9 +110,9 @@ const THREAD = {
 
 /**
  * `lookup` runs freely, `refund` needs approval, and `ask_person` posts a question
- * and leaves its result open.
+ * and leaves its result open, for `answerWithinMs` when given.
  */
-function setup(reply: (input: unknown[]) => unknown[]): Setup {
+function setup(reply: (input: unknown[]) => unknown[], answerWithinMs?: number): Setup {
   const server = startFakeOpenRouter(reply);
   servers.push(server);
   const runs: string[] = [];
@@ -153,6 +154,7 @@ function setup(reply: (input: unknown[]) => unknown[]): Setup {
         request: {
           question,
         },
+        dueAt: answerWithinMs === undefined ? undefined : Date.now() + answerWithinMs,
       });
     },
   });
@@ -885,13 +887,8 @@ describe('a held call on durable storage', () => {
     assert(held);
     expect(held.name).toBe('refund');
 
-    // What the host passes with the decision reaches the turn it resumes.
-    const wake = spyOn(second, 'wake');
+    const wake = spyOn(SessionStoreOps.prototype, 'wake');
     const executionId = await executionOf(storage);
-    const options = {
-      ...THREAD,
-      resourceId: 'the-approver',
-    };
     await second.execute(
       {
         type: 'noetic:decision',
@@ -899,14 +896,20 @@ describe('a held call on durable storage', () => {
         argsHash: held.argsHash,
         action: 'allow',
       },
-      options,
+      {
+        ...THREAD,
+        resourceId: 'the-approver',
+      },
     );
     // The wake names the run that was answered, so it never starts a later one.
-    expect(wake).toHaveBeenCalledWith({
-      threadId: 't',
-      executionId,
-      options,
-    });
+    expect(wake).toHaveBeenCalledWith(
+      {
+        threadId: 't',
+        executionId,
+      },
+      expect.anything(),
+    );
+    wake.mockRestore();
     const response = await second.getAgentResponse(THREAD);
     expect(response.parked).toBeUndefined();
     expect(response.text).toBe('order A1 found | refunded 420');
@@ -919,6 +922,95 @@ describe('a held call on durable storage', () => {
     expect(server.rounds).toHaveLength(2);
     expect(await second.pending(THREAD)).toEqual([]);
     await second.close();
+  });
+});
+
+/** `inner` as a host sees it that dies when it is about to delete `callId`'s held record. */
+function diesClosing(
+  inner: StorageAdapter,
+  callId: string,
+): {
+  storage: StorageAdapter;
+  died: Promise<void>;
+} {
+  const death = Promise.withResolvers<void>();
+  let isDead = false;
+  const whileAlive = <T>(run: () => Promise<T>): Promise<T> =>
+    isDead ? new Promise<T>(() => {}) : run();
+  return {
+    died: death.promise,
+    storage: {
+      get: (key) => whileAlive(() => inner.get(key)),
+      set: (key, value) => whileAlive(() => inner.set(key, value)),
+      list: (prefix) => whileAlive(() => inner.list(prefix)),
+      delete: (key) => {
+        if (key.endsWith(`:held:${callId}`)) {
+          isDead = true;
+          death.resolve();
+        }
+        return whileAlive(() => inner.delete(key));
+      },
+    },
+  };
+}
+
+describe('a host that dies as it closes a held call, on storage without swap', () => {
+  it('leaves the next host the other call only, whose answer finishes the turn', async () => {
+    const { runs, harness } = setup(
+      modelAsking([
+        call('ask_person', {
+          question: 'Ship to the old address?',
+        }),
+        call('refund', {
+          amount: 420,
+        }),
+      ]),
+      20,
+    );
+    const storage = createInMemoryStorage();
+    const { storage: dying, died } = diesClosing(storage, 'call_ask_person');
+    const scope = {
+      ...THREAD,
+      messageId: 'm-1',
+    };
+    void harness({
+      storage: dying,
+    })
+      .execute('refund A1', scope)
+      .catch(() => undefined);
+    await died;
+    const [key] = (await storage.list('execution:')).filter((each) =>
+      each.endsWith(':held:call_ask_person'),
+    );
+    assert(key);
+    expect(await storage.get(key)).toMatchObject({
+      closed: true,
+    });
+
+    const next = harness({
+      storage,
+    });
+    const listed = async (): Promise<string[]> =>
+      (await next.pending(THREAD)).map(({ callId }) => callId);
+    expect(await listed()).toEqual([
+      'call_refund',
+    ]);
+    await next.execute('refund A1', scope);
+    expect(await listed()).toEqual([
+      'call_refund',
+    ]);
+    await decide(next, THREAD, {
+      callId: 'call_refund',
+      action: 'allow',
+    });
+    expect((await next.getAgentResponse(THREAD)).text).toEndWith('| refunded 420');
+    expect(runs).toEqual([
+      'ask_person',
+      'refund',
+    ]);
+    const left = await storage.list('execution:');
+    expect(left.filter((each) => each.includes(':held:'))).toEqual([]);
+    await next.close();
   });
 });
 
@@ -1171,9 +1263,9 @@ function followHeld(h: AgentHarness): HeldCallEvent[] {
   return seen;
 }
 
-async function until(check: () => boolean, what: string): Promise<void> {
+async function until(check: () => boolean | Promise<boolean>, what: string): Promise<void> {
   for (let i = 0; i < 2e3; i += 1) {
-    if (check()) {
+    if (await check()) {
       return;
     }
     await new Promise((resolve) => setTimeout(resolve, 1));
@@ -1589,6 +1681,61 @@ describe('onHeld', () => {
       by: 'cancelled',
     });
     expect(runs.filter((run) => run === 'refund')).toEqual([]);
+  });
+
+  it('tells the model which of the held calls an interrupt stopped had begun', async () => {
+    const { server, runs, harness } = setup(
+      modelAsking([
+        call('lookup', {
+          order: 'A1',
+        }),
+        call('refund', {
+          amount: 420,
+        }),
+        call('ask_person', {
+          question: 'which one?',
+        }),
+        call('ship', {
+          order: 'A1',
+        }),
+      ]),
+    );
+    const h = harness({
+      approveToolCall: holdIt,
+    });
+    await h.execute('ship A1', THREAD);
+    await until(async () => (await h.pending(THREAD)).length === 3, 'the held calls');
+    const ship = (await h.pending(THREAD)).find(({ name }) => name === 'ship');
+    assert(ship);
+    await decide(h, THREAD, {
+      callId: ship.callId,
+      action: 'allow',
+    });
+    await until(() => runs.includes('ship'), 'the approved tool');
+    await until(async () => (await h.pending(THREAD)).length === 3, 'what it asks');
+    await h.execute('stop', {
+      ...THREAD,
+      deliveryMode: 'interrupt',
+    });
+    await until(() => server.rounds.length === 2, 'the turn of the interrupt');
+    const OutputSchema = z.object({
+      type: z.literal('function_call_output'),
+      output: z.string(),
+    });
+    const outputs = (server.rounds[1]?.input ?? []).flatMap(
+      (item) => OutputSchema.safeParse(item).data?.output ?? [],
+    );
+    expect(outputs).toEqual([
+      'order A1 found',
+      'Cancelled before it ran.',
+      'Interrupted while it was running. It may have taken effect.',
+      'Interrupted while it was running. It may have taken effect.',
+    ]);
+    expect(runs).toEqual([
+      'lookup',
+      'ask_person',
+      'ship',
+    ]);
   });
 
   it('is let go when the harness closes', async () => {

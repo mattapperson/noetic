@@ -10,19 +10,20 @@ import type {
   Tool,
 } from '@noetic-tools/types';
 import { frameworkCast } from '@noetic-tools/types';
+import { turnEndingIn } from '../interpreter/turn-ending';
 import { realHarnessOf } from '../util/harness-internals';
 import type { CassetteCloseHost, PendingRoot } from './cassette-close';
 import { drainCassetteForClose } from './cassette-close';
 import type { ConnectionGate } from './connection-gate';
 import { execute, isRootRunning, toStep } from './deps/interpreter';
 import type { CassetteManager, ChannelStore } from './deps/runtime';
-import { ContextImpl, collectContextTree, laneBase } from './deps/runtime';
+import { ContextImpl, collectContextTree, laneBase, liveRootOf } from './deps/runtime';
 import type { DurableRunsHost } from './durable-runs';
 import { DurableRuns } from './durable-runs';
 import { unknownFlowParam } from './flow-version';
 import { openGraphRefusal } from './graph-changes';
 import type { HarnessLayers } from './harness-layers';
-import { closeRunAgents } from './harness-lifetime';
+import { closeRunAgents, dropRunQuestions } from './harness-lifetime';
 import type { LlmGateway } from './llm-client';
 import { RootCassetteTurn } from './root-cassette-turn';
 import { RunTools } from './run-tools';
@@ -71,6 +72,8 @@ export interface RootRunsOptions {
 
 interface RootRun {
   ctx: Context;
+  /** It is the run of a session's turn. */
+  isTurn?: true;
   /** Whether a thread record keeps this run's turn. */
   storedTurn?: boolean;
 }
@@ -133,6 +136,9 @@ export class RootRuns {
 
   async run<I, O>(s: Steps<ContextData, I, O>, input: I, ctx: Context): Promise<O> {
     const root = toStep<ContextData, I, O>(s);
+    if (ctx instanceof ContextImpl) {
+      ctx.assertNotLeft();
+    }
     // Called from inside a step that a bare `execute()` is running on this
     // root (a tool running a step on `toolCtx.ctx`): join that run. Treating
     // the context as a fresh root would initialize its layers mid-run and, on
@@ -181,6 +187,7 @@ export class RootRuns {
     await this.dropRerunsOnFailure(ctx, () => layers.ensureInit(ctx));
     return this.executeClosingChannels(graph, '', {
       ctx,
+      isTurn: true,
       storedTurn: storesTurns(),
     });
   }
@@ -324,7 +331,7 @@ export class RootRuns {
     if (ctx.parent !== null) {
       return execute(s, input, ctx);
     }
-    const live = this.#live.get(ctx.id);
+    const live = this.liveFor(run);
     const entry = live ?? {
       ctx,
       depth: 0,
@@ -352,14 +359,35 @@ export class RootRuns {
       return result;
     } catch (error) {
       entry.failed = true;
-      throw cassetteTurn ? cassetteTurn.fail(error) : error;
+      const thrown = cassetteTurn ? cassetteTurn.fail(error) : error;
+      if (ctx.aborted && ctx instanceof ContextImpl && !turnEndingIn(thrown)) {
+        ctx.thrownOnceAborted = thrown;
+      }
+      throw thrown;
     } finally {
       entry.depth -= 1;
       if (entry.depth <= 0) {
-        await this.endOutermost(entry, run);
+        if (this.#live.get(ctx.id) === entry) {
+          await this.endOutermost(entry, run);
+        }
         cassetteTurn?.abandon();
       }
     }
+  }
+
+  /**
+   * The run in flight that `run` is part of. A turn that comes back on a context of its own is not
+   * part of the one that stopped, though work that it left may still go on: that is over with it.
+   */
+  private liveFor({ ctx, isTurn }: RootRun): LiveRoot | undefined {
+    const live = this.#live.get(ctx.id);
+    if (!live || !isTurn || liveRootOf(live.ctx) === liveRootOf(ctx)) {
+      return live;
+    }
+    if (live.ctx instanceof ContextImpl) {
+      live.ctx.endAttempt();
+    }
+    return undefined;
   }
 
   /** The cassette turn an outermost run records into, when it opens one of its own. */
@@ -379,6 +407,9 @@ export class RootRuns {
 
   private beginOutermost(entry: LiveRoot, { ctx, storedTurn }: RootRun): void {
     const { connections, harness, storage } = this.#options;
+    if (ctx instanceof ContextImpl) {
+      ctx.beginAttempt();
+    }
     // A restored or sequentially re-run root context reuses its id — clear
     // any closure from a previous completion so its channels work again.
     harness.channelStore.openExecution(ctx.id);
@@ -393,6 +424,15 @@ export class RootRuns {
     this.#live.delete(ctx.id);
     harness.channelStore.closeExecution(ctx.id);
     await closeRunAgents(harness, ctx.id);
+    if (ctx instanceof ContextImpl) {
+      // After its agents are let go of: the calls that they wait for are for the next host.
+      const asked = ctx.holdsOfRun();
+      ctx.endAttempt();
+      // A cassette keeps no ledger either, but its host may keep the questions.
+      if (entry.failed && !ctx.ledger && !ctx.cassetteTurn) {
+        await dropRunQuestions(harness, ctx.id, asked);
+      }
+    }
     if (entry.failed) {
       // A failed run keeps its pool leases, unrenewed, so a resume within the
       // reclaim window gets the same connections back and an abandoned one

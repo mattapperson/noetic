@@ -980,6 +980,62 @@ describe('a stored flow that cannot be rebuilt', () => {
     }
   });
 
+  it.each([
+    'swap',
+    'swapGuarded',
+  ] as const)('is not rebuilt when a restart lands as the turn opens, on %s', async (kind) => {
+    const shared = createInMemoryStorage({
+      swap: true,
+    });
+    const storage: StorageAdapter = {
+      ...shared,
+      swapGuarded: kind === 'swapGuarded' ? shared.swapGuarded : undefined,
+    };
+    const charges: number[] = [];
+    await cutOffAfterCharge({
+      storage,
+      charges,
+      version: 'v1',
+    });
+    let isTold = false;
+    const second = harnessOn({
+      storage: {
+        ...storage,
+        get: async (key) => {
+          // It has read the turn, and looks up the flow that the turn began on.
+          if (key.endsWith(':flow') && !isTold) {
+            isTold = true;
+            const { turn, ...record } = z
+              .looseObject({
+                turn: z.looseObject({}),
+              })
+              .parse(await storage.get('session:t'));
+            await storage.set('session:t', {
+              ...record,
+              turn: {
+                ...turn,
+                version: 'v2',
+                restart: true,
+              },
+            });
+          }
+          return storage.get(key);
+        },
+      },
+      m: model('b'),
+      row: NEW,
+      charges,
+      version: 'v2',
+    });
+    await second.execute('refund order 7', delivery);
+    await second.getAgentResponse(thread);
+    expect(isTold).toBe(true);
+    expect(charges).toEqual([
+      42,
+      50,
+    ]);
+  });
+
   it('is dropped with the turn when the host abandons it', async () => {
     const storage = createInMemoryStorage();
     const charges: number[] = [];

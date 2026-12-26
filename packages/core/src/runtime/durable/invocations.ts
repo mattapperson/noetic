@@ -369,6 +369,55 @@ export class ContextInvocations {
   }
 }
 
+/** True for a turn that failed or was cancelled, unless a decision about it landed since. */
+export function isTurnStopped(turn: StoredTurn): boolean {
+  return turn.stopped !== undefined && !turn.parked && !turn.answerReady;
+}
+
+/** Whether no host runs `turn` or goes on with it unasked: it is parked, or stuck. */
+export function isResting(turn: StoredTurn): boolean {
+  return turn.parked !== undefined || turn.stuck !== undefined;
+}
+
+/** Whether an abort stopped `turn` as it was resting, and could not take it off the record. */
+export function isAbortedRest(turn: StoredTurn): boolean {
+  return isResting(turn) && turn.stopped !== undefined;
+}
+
+/**
+ * Whether the thread gave up the invocation that `turn` runs: only an abort does. The mark is there
+ * before the invocation is withdrawn, so a wake or another abort can do that when the host did not.
+ */
+export function isAbortedInvocation(turn: StoredTurn): boolean {
+  return turn.invocationId !== undefined && turn.sentAgain !== undefined;
+}
+
+/**
+ * Whether an abort stopped `turn` as it ran, and it stays on record only for its messages, should
+ * they come again. All of them did when it goes on, and none is `kept` to run after it.
+ */
+export function isAbortedRun(
+  turn: StoredTurn,
+  kept: ReadonlyArray<{
+    id: string;
+  }> = [],
+): boolean {
+  const { sentAgain } = turn;
+  return (
+    sentAgain !== undefined &&
+    turn.invocationId === undefined &&
+    isTurnStopped(turn) &&
+    !turn.messageIds.every(
+      (id) => sentAgain.includes(id) && !kept.some((message) => message.id === id),
+    )
+  );
+}
+
+/** Whether `turn` failed as it ran, for good: nothing but its own messages, or a wake that names it, runs it. */
+export function isFailedRun(turn: StoredTurn): boolean {
+  return turn.sentAgain === undefined && turn.invocationId === undefined && isTurnStopped(turn);
+}
+
 /** True once a parked turn has something to do: its answer came, or its time did. */
 export function isParkDue(turn: StoredTurn, now: number): boolean {
   const until = turn.parked?.until;

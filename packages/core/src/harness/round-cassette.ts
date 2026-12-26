@@ -1,7 +1,11 @@
 /** The rounds of one model loop on the cassette (spec 39). */
 
 import type { CallModelRequest } from '@noetic-tools/types';
-import { cassettePathOf, fingerprintToolList } from '../runtime/durable/cassette-helpers';
+import {
+  cassettePathOf,
+  fingerprintToolList,
+  olderCassettePathOf,
+} from '../runtime/durable/cassette-helpers';
 import { canonicalizeItems, canonicalizeValue } from '../runtime/durable/cassette-policy';
 import type { ActiveCassette } from './cassette-boundary';
 import { activeCassetteOf, CassetteBoundary } from './cassette-boundary';
@@ -17,6 +21,7 @@ interface RoundCassetteOpts {
 
 interface RoundAttempt {
   round: number;
+  toolChoice: PreparedModelRequest['toolChoice']['first'];
   conversationInput: ReadonlyArray<unknown>;
   /** The round is asked again after an answer the loop rejected. */
   isRecovery: boolean;
@@ -44,15 +49,19 @@ export class RoundCassette {
     return cassette && new RoundCassette(cassette, opts);
   }
 
-  boundary({ round, conversationInput, isRecovery }: RoundAttempt): CassetteBoundary {
+  boundary({ round, toolChoice, conversationInput, isRecovery }: RoundAttempt): CassetteBoundary {
     if (!isRecovery) {
       this.firstAttemptInput = [
         ...conversationInput,
       ];
     }
     const { request, prepared, textFormat } = this.opts;
+    const older = olderCassettePathOf(this.cassette.ctx);
     return new CassetteBoundary(this.cassette, {
       path: this.stepPath ? `${this.stepPath}/round#${round}` : `round#${round}`,
+      ...(older !== undefined && {
+        olderPath: `${older}/round#${round}`,
+      }),
       stepId: request.nodeId ?? 'callModel',
       kind: 'model_round',
       request: canonicalizeValue({
@@ -60,7 +69,7 @@ export class RoundCassette {
         instructions: prepared.instructions,
         input: canonicalizeItems(this.firstAttemptInput ?? conversationInput),
         tools: fingerprintToolList(request.tools),
-        toolChoice: round === 0 ? prepared.toolChoice.first : prepared.toolChoice.rest,
+        toolChoice,
         allowedToolNames: request.allowedToolNames,
         serverTools: request._serverTools,
         textFormat,

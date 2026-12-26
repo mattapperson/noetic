@@ -23,30 +23,36 @@
  * reports what it paid. A retry in place replays those rounds on the same context,
  * so the ledger remembers which rounds were charged and the replay counts them no
  * more.
+ *
+ * A step whose layers ask for recall calls the model again on the new view. The rounds
+ * keep counting over those calls. The round before a recall says so in its record, and
+ * replay ends the call there too, so each round goes back into the call it was made in.
  */
 
+import { withoutLoneReasoning } from '@noetic-tools/context';
 import type { Item, ItemSchemaRegistry, RoundUsage } from '@noetic-tools/types';
 import { frameworkCast, isAssistantMessage } from '@noetic-tools/types';
 import { z } from 'zod';
 import { isFunctionCall } from '../interpreter/typeguards';
+import { CALL_KIND, CALL_SEGMENT, ROUND_KIND, roundPath } from '../runtime/durable/carried-calls';
 import type { StepLedger } from '../runtime/durable/step-ledger';
 import { hashStepInput } from '../runtime/durable/step-ledger';
+import type { HeldRecord } from '../runtime/held-calls';
+import { HeldRecordSchema } from '../runtime/held-calls';
 import type { ToolCallResult } from '../runtime/tool-call-result';
 import type { Bill } from './call-spend';
 import { noBill } from './call-spend';
-import { ContextImpl } from './deps/runtime';
+import { ContextImpl, flowPathOf } from './deps/runtime';
 
 //#region Types
 
-/** Ledger kind of a model-loop round's record. */
-export const ROUND_KIND = 'callModel:round';
-/** Ledger kind of one tool call's record within a round. */
-export const CALL_KIND = 'callModel:call';
-/** What follows a round's key in the key of a call recorded beneath it. */
-export const CALL_SEGMENT = '/call:';
+/** Ledger kind of the answer that a person gave to a call whose tool opts out of recording. */
+const ANSWER_KIND = 'callModel:answer';
+/** As `CALL_SEGMENT`, for such an answer. */
+const ANSWER_SEGMENT = '/answer:';
 
 /** What a recorded tool call left: the result the round went on with. */
-const CallOutputSchema = z.object({
+export const CallOutputSchema = z.object({
   output: z.string(),
   result: z.unknown().optional(),
   /**
@@ -90,17 +96,29 @@ export interface CallLedger {
    * The same on a resume, and what tells two calls with one call id apart.
    */
   readonly scope: string;
+  /** Where the call's record goes, and what its tool starts goes beneath. */
+  placeOf(call: CalledFunction): string;
   /** The recorded result of this call, when an earlier attempt of the round finished it. */
   take(call: CalledFunction): ToolCallResult | undefined;
   /** Record what the call produced. Resolves whether the record was stored. */
   record(call: CalledFunction, result: ToolCallResult): Promise<boolean>;
+  /**
+   * Record the held record that settled a call which runs again on a resume (`durable: false`),
+   * its answer with it. The call then finds it there, though the call it was for is over.
+   */
+  keepAnswer(call: CalledFunction, held: HeldRecord): Promise<boolean>;
+  /** What `keepAnswer` recorded for this call in an earlier attempt of the round. */
+  answerTo(call: CalledFunction): HeldRecord | undefined;
   /** Note that the call has a lasting effect: its record and its round's are marked so. */
   noteEffect(call: CalledFunction): void;
 }
 
 /** What one finished round added to the loop. */
 export interface RoundRecord {
-  /** Model output items and tool result items, in the order the loop gathered them. */
+  /**
+   * Model output items, tool result items and the steers applied while its tools ran,
+   * in the order the loop gathered them.
+   */
   items: Item[];
   /** Conversation input entries the round appended, in SDK input shape. */
   input: unknown[];
@@ -108,9 +126,19 @@ export interface RoundRecord {
   cost: number;
   /** The stream had not finished: `items` holds the output items it had, tools not yet run. */
   cut?: boolean;
+  /**
+   * Recall is to run again, for a steer among `items`, before the model is asked. The next
+   * round belongs to the call that follows it.
+   */
+  recall?: boolean;
+  /**
+   * Message ids of the steers the round applied or dropped, so that a host that goes on from it
+   * takes them for heard. A steer's items do not say: a layer may have rewritten them.
+   */
+  steers?: string[];
 }
 
-const RoundOutputSchema = z.object({
+export const RoundOutputSchema = z.object({
   items: z.array(z.unknown()),
   input: z.array(z.unknown()),
   usage: z.object({
@@ -122,6 +150,8 @@ const RoundOutputSchema = z.object({
   }),
   cost: z.number(),
   cut: z.boolean().optional(),
+  recall: z.boolean().optional(),
+  steers: z.array(z.string()).optional(),
 });
 
 /** A replayed round: its record plus the items it appended to the item log. */
@@ -217,11 +247,14 @@ export class RoundLedger {
     let replayed: ReplayedRound;
     try {
       replayed = {
-        items: schemas.parseMany(parsed.data.items),
+        // An earlier version left the reasoning that a round ended in, which would pass for the next one's.
+        items: withoutLoneReasoning(schemas.parseMany(parsed.data.items)),
         input: parsed.data.input,
         usage: parsed.data.usage,
         cost: parsed.data.cost,
         cut: parsed.data.cut,
+        recall: parsed.data.recall,
+        steers: parsed.data.steers,
         appended: schemas.parseMany(entry.items ?? []),
         charged: chargedRounds.get(ledger)?.has(this.key(round)) ?? false,
       };
@@ -229,7 +262,7 @@ export class RoundLedger {
       this.replaying = false;
       return undefined;
     }
-    if (replayed.cut && !replayed.items.some(goesOn)) {
+    if (replayed.cut && !hasMoreToDo(replayed.items)) {
       this.replaying = false;
       return undefined;
     }
@@ -259,6 +292,7 @@ export class RoundLedger {
     const stored = await ledger.record(
       {
         path: this.key(round),
+        ...flowPathOf(this.ctx),
         stepId: this.dispatch.stepId,
         kind: ROUND_KIND,
         inputHash: this.dispatch.inputHash,
@@ -294,8 +328,6 @@ export class RoundLedger {
   calls(round: number): CallLedger {
     const ledger = this.ctx.ledger;
     const stepId = this.dispatch.stepId;
-    const keyOf = (call: CalledFunction): string =>
-      `${this.key(round)}${CALL_SEGMENT}${call.callId}`;
     // A call is the same call only with the same name and arguments, asked for by
     // the same step input: a provider that numbers its calls from one each time
     // would otherwise hand a call the result of another conversation's.
@@ -305,42 +337,48 @@ export class RoundLedger {
         arguments: call.arguments,
         step: this.dispatch.inputHash,
       });
+    const placeOf = (call: CalledFunction, kind: typeof CALL_KIND | typeof ANSWER_KIND) => ({
+      path: `${this.key(round)}${kind === CALL_KIND ? CALL_SEGMENT : ANSWER_SEGMENT}${call.callId}`,
+      kind,
+      inputHash: hashOf(call),
+      contextNamespace: this.ctx.contextNamespace,
+      namespaceOwner: this.ctx.namespacePath(),
+    });
+    type Place = ReturnType<typeof placeOf>;
+    const read = ({ path, ...match }: Place): unknown =>
+      ledger?.take(path, {
+        id: stepId,
+        ...match,
+      })?.output;
+    const write = async (place: Place, output: unknown): Promise<boolean> => {
+      if (!ledger) {
+        return false;
+      }
+      return ledger.record(
+        {
+          ...place,
+          stepId,
+          output,
+          completedAt: new Date().toISOString(),
+        },
+        undefined,
+        this.ctx.namedWriterGuard(),
+      );
+    };
     return {
       scope: this.key(round),
+      placeOf: (call) => placeOf(call, CALL_KIND).path,
       noteEffect: (call) => {
-        ledger?.noteEffect(keyOf(call));
+        ledger?.noteEffect(placeOf(call, CALL_KIND).path);
         ledger?.noteEffect(this.key(round));
       },
       take: (call) => {
-        const entry = ledger?.take(keyOf(call), {
-          id: stepId,
-          kind: CALL_KIND,
-          inputHash: hashOf(call),
-          contextNamespace: this.ctx.contextNamespace,
-          namespaceOwner: this.ctx.namespacePath(),
-        });
-        const parsed = entry ? CallOutputSchema.safeParse(entry.output) : undefined;
-        return parsed?.success ? expandResult(parsed.data) : undefined;
+        const { data } = CallOutputSchema.safeParse(read(placeOf(call, CALL_KIND)));
+        return data && expandResult(data);
       },
-      record: async (call, result) => {
-        if (!ledger) {
-          return false;
-        }
-        return ledger.record(
-          {
-            path: keyOf(call),
-            stepId,
-            kind: CALL_KIND,
-            inputHash: hashOf(call),
-            contextNamespace: this.ctx.contextNamespace,
-            namespaceOwner: this.ctx.namespacePath(),
-            output: compactResult(result),
-            completedAt: new Date().toISOString(),
-          },
-          undefined,
-          this.ctx.namedWriterGuard(),
-        );
-      },
+      record: (call, result) => write(placeOf(call, CALL_KIND), compactResult(result)),
+      keepAnswer: (call, held) => write(placeOf(call, ANSWER_KIND), held),
+      answerTo: (call) => HeldRecordSchema.safeParse(read(placeOf(call, ANSWER_KIND))).data,
     };
   }
 
@@ -351,12 +389,29 @@ export class RoundLedger {
 
   /** Note that the rounds this loop recorded were charged to its context. */
   charged(): void {
+    this.noteCharged(this.recorded);
+  }
+
+  /** As `charged`, for each round from `from` up to `end`, replayed ones too. */
+  chargedAll(from: number, end: number): void {
+    const count = end - from;
+    this.noteCharged(
+      Array.from(
+        {
+          length: count,
+        },
+        (_, index) => from + index,
+      ),
+    );
+  }
+
+  private noteCharged(rounds: Iterable<number>): void {
     const ledger = this.ctx.ledger;
-    if (!ledger || this.recorded.size === 0) {
+    if (!ledger) {
       return;
     }
     const keys = chargedRounds.get(ledger) ?? new Set<string>();
-    for (const round of this.recorded) {
+    for (const round of rounds) {
       keys.add(this.key(round));
     }
     chargedRounds.set(ledger, keys);
@@ -438,24 +493,25 @@ function expandResult(stored: z.infer<typeof CallOutputSchema>): ToolCallResult 
 }
 
 /** A cut round holding a function call or an answer has something to go on from. */
-function goesOn(item: Item): boolean {
-  return isFunctionCall(item) || isAssistantMessage(item);
-}
-
-/** @internal The ledger key of round `round` of the model loop at step path `path`. */
-export function roundPath(path: string, round: number): string {
-  return `${path}/round#${round}`;
+export function hasMoreToDo(items: ReadonlyArray<Item>): boolean {
+  return items.some((item) => isFunctionCall(item) || isAssistantMessage(item));
 }
 
 //#endregion
+
+/** What a round cost, and whether recall is to run after it. */
+type RoundBill = Bill & Pick<RoundRecord, 'recall'>;
 
 interface RoundJournal {
   readonly enabled: boolean;
   mark(round: number): void;
   marked(round: number): boolean;
+  /** Has the round's records name a steer that it took. */
+  noteSteer(messageId: string): void;
   checkpoint(items: Item[]): void;
   wait(): Promise<void>;
-  record(bill: Bill): Promise<void>;
+  /** Resolves whether the round is on record. */
+  record(bill: RoundBill): Promise<boolean>;
   drop(): Promise<void>;
   check<
     T extends {
@@ -484,6 +540,7 @@ export function openRoundJournal({
     log: 0,
     input: 0,
     items: 0,
+    steers: new Set<string>(),
   };
   const markRound = (round: number): void => {
     marks = {
@@ -491,23 +548,33 @@ export function openRoundJournal({
       log: roundLedger?.mark() ?? 0,
       input: conversationInput.length,
       items: allItems.length,
+      steers: new Set(),
     };
   };
+  const steersTaken = (): Pick<RoundRecord, 'steers'> =>
+    marks.steers.size === 0
+      ? {}
+      : {
+          steers: [
+            ...marks.steers,
+          ],
+        };
   // The current round's checkpoint writes, in order. Its own record waits for
   // them, so a late checkpoint never replaces it.
   let checkpoints: Promise<void> = Promise.resolve();
-  const writeRound = async (record: RoundRecord): Promise<void> => {
+  const writeRound = async (record: RoundRecord): Promise<boolean> => {
     if (!roundLedger || signal?.aborted) {
-      return;
+      return false;
     }
     if (!(await roundLedger.record(marks.round, marks.log, record))) {
-      return;
+      return false;
     }
     emit('model_round_recorded', {
       round: marks.round,
       itemIds: itemIds(record.items),
       done: !record.cut,
     });
+    return true;
   };
   // A rejected round is asked again on the conversation it was asked on, or fails
   // the call, so a resume must not go on from the items it streamed. The same goes
@@ -536,11 +603,12 @@ export function openRoundJournal({
     return result;
   };
   // Record a round the loop goes on from, so a resumed loop can replay it.
-  const recordRound = async (bill: Bill): Promise<void> => {
+  const recordRound = async (bill: RoundBill): Promise<boolean> => {
     await checkpoints;
-    await writeRound({
+    return writeRound({
       items: allItems.slice(marks.items),
       input: conversationInput.slice(marks.input),
+      ...steersTaken(),
       ...bill,
     });
   };
@@ -558,10 +626,13 @@ export function openRoundJournal({
         ...finished,
       ],
       input: conversationInput.slice(marks.input),
+      ...steersTaken(),
       ...noBill,
       cut: true,
     };
-    checkpoints = checkpoints.then(() => writeRound(record));
+    checkpoints = checkpoints.then(async () => {
+      await writeRound(record);
+    });
     // `wait` gives a failure once the stream has ended; until then nobody is there to take it.
     checkpoints.catch(() => {});
   };
@@ -569,6 +640,9 @@ export function openRoundJournal({
     enabled: roundLedger !== undefined,
     mark: markRound,
     marked: (round: number) => marks.round === round,
+    noteSteer: (messageId: string) => {
+      marks.steers.add(messageId);
+    },
     checkpoint,
     wait: () => checkpoints,
     record: recordRound,

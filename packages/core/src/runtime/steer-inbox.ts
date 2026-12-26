@@ -11,6 +11,7 @@ import type {
 } from '@noetic-tools/types';
 import { frameworkCast, SteerAction, SteerPoint } from '@noetic-tools/types';
 import { ContextImpl, laneBase } from './context-impl';
+import { withLateResultsTold } from './late-results';
 import type { MessageQueue, QueuedMessage, SessionCtxExtension } from './message-queue';
 import { inputToItems, isSteer } from './message-queue';
 
@@ -24,12 +25,20 @@ export interface StagedSteers {
   recall: boolean;
 }
 
+interface AppliedSteer {
+  readonly message: QueuedMessage;
+  /** What joins the conversation: the steer's items as the layers left them. */
+  items: ReadonlyArray<Item>;
+}
+
 interface SteerInboxOpts {
   queue: MessageQueue;
   ctx: Context;
   layers: ContextLayer[];
   harness: AgentHarnessContract;
   emit: (eventType: string, data: Record<string, unknown>) => void;
+  /** Told of each steer that the call took, to apply or drop it. */
+  onTaken?: (messageId: string) => void;
   /** Whether an item with this id is already in the conversation. */
   inConversation: (itemId: string) => boolean;
 }
@@ -101,7 +110,7 @@ export function holdSteers(ctx: Context | undefined, alone = false): SteerHold |
 }
 
 /**
- * @internal Take the steers a replayed step had applied off the queue of its
+ * @internal Take the steers a replayed step or round had applied off the queue of its
  * session. A step above it that records in this run names them too.
  */
 export function dropReplayedSteers(ctx: Context, messageIds: ReadonlyArray<string>): void {
@@ -126,6 +135,8 @@ export class SteerInbox {
     items: [],
     recall: false,
   };
+  /** The messages that `staged` holds. */
+  private stagedMessages: QueuedMessage[] = [];
   /** Steers already reported as waiting on tool calls, so each is reported once. */
   private readonly reportedPending = new Set<string>();
 
@@ -133,6 +144,11 @@ export class SteerInbox {
 
   subscribe(listener: () => void): () => void {
     return this.opts.queue.subscribe(listener);
+  }
+
+  /** See `MessageQueue.changes`. */
+  get changes(): number {
+    return this.opts.queue.changes;
   }
 
   hasQueued(): boolean {
@@ -144,8 +160,27 @@ export class SteerInbox {
   }
 
   /**
+   * Whether a steer that stopped the stream skips `pendingCalls`, which are now held. It is
+   * applied already, but the model hears it only once the round ends: like a queued one, it
+   * is put to the layers, whose `apply` skips the calls.
+   */
+  async skipsHeld(pendingCalls: ReadonlyArray<FunctionCallItem>): Promise<boolean> {
+    for (const message of this.stagedMessages) {
+      await message.stored?.catch(() => undefined);
+      const items = steerItems(message);
+      const { action } = await this.judge(message, items, SteerPoint.Held, pendingCalls);
+      if (action === SteerAction.Apply) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
    * Offer every queued steer at `point`. Returns `true` when at least one was
-   * staged by this offer.
+   * staged by this offer. The thread's record comes first: a call that is held stays open
+   * until a host that takes the turn up can find the steer that skips it, and the record can
+   * say that the turn was given up, so that the steer is for the next one.
    */
   async offer(
     point: SteerPoint,
@@ -153,12 +188,18 @@ export class SteerInbox {
   ): Promise<boolean> {
     let stagedAny = false;
     for (const message of this.queued()) {
-      const verdict = await this.admit(message, point, pendingCalls);
-      // A sibling call may have taken it while the layers were judging.
-      if (!verdict || !this.apply(message)) {
+      await message.stored?.catch(() => undefined);
+      if (!this.queued().includes(message)) {
         continue;
       }
-      await this.stage(message.id, verdict.items, verdict.recall === true);
+      const verdict = await this.admit(message, point, pendingCalls);
+      // A sibling call may have taken it while the layers were judging.
+      const applied = verdict && this.apply(message, verdict.items);
+      if (!applied) {
+        continue;
+      }
+      applied.items = await this.pipe(verdict.items);
+      this.stage(applied, verdict.recall === true);
       stagedAny = true;
     }
     return stagedAny;
@@ -185,12 +226,16 @@ export class SteerInbox {
         return true;
       }
       offered.add(message.id);
+      // A host that dies after sending it must find it in storage. The record can also say that
+      // the turn was given up: then the steer is for the next one.
+      await message.stored?.catch(() => undefined);
+      if (!this.queued().includes(message)) {
+        continue;
+      }
       const verdict = await this.admit(message, SteerPoint.BeforeRound, []);
       if (!verdict) {
         continue;
       }
-      // A host that dies after sending it must find it in storage.
-      await message.stored?.catch(() => undefined);
       if (!(await deliver(message.id, verdict.items))) {
         return false;
       }
@@ -198,23 +243,47 @@ export class SteerInbox {
       if (!record(message.id, items)) {
         return false;
       }
-      this.apply(message);
-      noteSteer(this.opts.ctx, message.id);
+      this.apply(message, items);
+      this.noteTaken(message.id);
     }
   }
 
-  /** Hand over the staged steers and clear them. */
-  takeStaged(): StagedSteers {
+  /** Hand over the staged steers, which join `conversation`, and clear them. */
+  takeStaged(conversation: ReadonlyArray<Item> = []): StagedSteers {
     const { staged } = this;
     for (const messageId of staged.messageIds) {
-      noteSteer(this.opts.ctx, messageId);
+      this.noteTaken(messageId);
     }
     this.staged = {
       messageIds: [],
       items: [],
       recall: false,
     };
-    return staged;
+    this.stagedMessages = [];
+    return {
+      ...staged,
+      items: withLateResultsTold(staged.items, conversation),
+    };
+  }
+
+  /** Queue the staged steers again, each in its place, as the turn is given up: the model never heard them. */
+  returnStaged(): void {
+    const messages = this.stagedMessages;
+    this.stagedMessages = [];
+    this.staged = {
+      messageIds: [],
+      items: [],
+      recall: false,
+    };
+    const { queue } = this.opts;
+    const applied = APPLIED_STEERS.get(queue);
+    for (const message of messages) {
+      const at = applied?.findIndex((steer) => steer.message === message) ?? -1;
+      if (at !== -1) {
+        applied?.splice(at, 1);
+      }
+      queue.returnToPlace(message);
+    }
   }
 
   /**
@@ -231,13 +300,22 @@ export class SteerInbox {
     return steers.filter((message) => !applied.has(message.id));
   }
 
-  /** Take a steer that is applied. An attempt that is rewound puts it back. */
-  private apply(message: QueuedMessage): boolean {
-    const isTaken = this.take(message);
-    if (isTaken) {
-      APPLIED_STEERS.get(this.opts.queue)?.push(message);
+  /** Take a steer that is applied, unless it is gone. A retry may put it back. */
+  private apply(message: QueuedMessage, items: Item[]): AppliedSteer | undefined {
+    if (!this.take(message)) {
+      return undefined;
     }
-    return isTaken;
+    const applied = {
+      message,
+      items,
+    };
+    APPLIED_STEERS.get(this.opts.queue)?.push(applied);
+    return applied;
+  }
+
+  private noteTaken(messageId: string): void {
+    noteSteer(this.opts.ctx, messageId);
+    this.opts.onTaken?.(messageId);
   }
 
   private take(message: QueuedMessage): boolean {
@@ -251,14 +329,21 @@ export class SteerInbox {
     pendingCalls: ReadonlyArray<FunctionCallItem>,
   ): Promise<SteerVerdict | undefined> {
     const items = steerItems(message);
-    // A resumed turn re-queues the steers its last run kept; the ones that run
-    // already applied come back with the replayed rounds and steps.
-    if (steerInConversation(items, this.opts.inConversation)) {
+    // It was sent twice, or the turn is resumed: that re-queues the steers its last run
+    // kept, and those that run applied come back with the replayed rounds and steps.
+    if (
+      hasTakenSteer(this.opts.ctx, message.id) ||
+      steerInConversation(items, this.opts.inConversation)
+    ) {
       this.take(message);
-      noteSteer(this.opts.ctx, message.id);
+      this.noteTaken(message.id);
       return undefined;
     }
     const verdict = await this.judge(message, items, point, pendingCalls);
+    if (this.opts.ctx.aborted) {
+      // The turn is over: it can no longer take the steer, or drop it.
+      return undefined;
+    }
     if (verdict.action === SteerAction.Defer) {
       this.reportPending(message, point, pendingCalls);
       return undefined;
@@ -267,7 +352,7 @@ export class SteerInbox {
       return verdict;
     }
     if (this.take(message)) {
-      noteSteer(this.opts.ctx, message.id);
+      this.noteTaken(message.id);
       this.opts.emit('steer_dropped', {
         messageId: message.id,
         point,
@@ -316,10 +401,10 @@ export class SteerInbox {
     return layers.length > 0 ? (await harness.runAppendPipeline(layers, items, ctx)).items : items;
   }
 
-  private async stage(messageId: string, items: Item[], recall: boolean): Promise<void> {
-    const piped = await this.pipe(items);
-    this.staged.messageIds.push(messageId);
-    this.staged.items.push(...piped);
+  private stage({ message, items }: AppliedSteer, recall: boolean): void {
+    this.stagedMessages.push(message);
+    this.staged.messageIds.push(message.id);
+    this.staged.items.push(...items);
     this.staged.recall ||= recall;
   }
 
@@ -340,6 +425,22 @@ export class SteerInbox {
 }
 
 //#endregion
+
+/** @internal Whether the turn `ctx` runs in took a steer with this message id, to apply or drop it. */
+export function hasTakenSteer(ctx: Context, messageId: string): boolean {
+  const queue = findSessionQueue(ctx);
+  const applied = queue && APPLIED_STEERS.get(queue);
+  return (
+    applied?.some(({ message }) => message.id === messageId) === true ||
+    (ctx instanceof ContextImpl && ctx.ledger?.takenSteers().includes(messageId) === true)
+  );
+}
+
+/** @internal The steers that the turn `ctx` runs in applied, in order. */
+export function appliedSteersOf(ctx: Context): QueuedMessage[] {
+  const queue = findSessionQueue(ctx);
+  return (queue && APPLIED_STEERS.get(queue))?.map(({ message }) => message) ?? [];
+}
 
 /** @internal Whether every item of a steer is already in the conversation. */
 export function steerInConversation(
@@ -397,12 +498,13 @@ const HELD_QUEUES = new WeakMap<
 >();
 
 /** The steers each queue's running turn applied, in order. */
-const APPLIED_STEERS = new WeakMap<MessageQueue, QueuedMessage[]>();
+const APPLIED_STEERS = new WeakMap<MessageQueue, AppliedSteer[]>();
 
 /**
  * @internal Mark the steers applied so far on the turn `ctx` runs in. The returned
- * function puts those applied since back at the head of the queue: the attempt
- * that had them is thrown away, conversation and all.
+ * function readies the turn for another attempt: it puts those applied since back at
+ * the head of the queue, but for any that joined the log of `ctx`, where the next
+ * attempt finds it.
  */
 export function markAppliedSteers(ctx: Context): () => void {
   const queue = findSessionQueue(ctx);
@@ -412,7 +514,12 @@ export function markAppliedSteers(ctx: Context): () => void {
   }
   const start = applied.length;
   return () => {
-    for (const message of applied.splice(start).reverse()) {
+    const logged = new Set(ctx.itemLog.items.map((item) => ('id' in item ? item.id : undefined)));
+    const isLogged = ({ items }: AppliedSteer): boolean =>
+      steerInConversation(items, (id) => logged.has(id));
+    const since = applied.splice(start);
+    applied.push(...since.filter(isLogged));
+    for (const { message } of since.filter((steer) => !isLogged(steer)).reverse()) {
       if (ctx instanceof ContextImpl) {
         ctx.ledger?.forgetSteer(message.id);
       }
@@ -422,10 +529,10 @@ export function markAppliedSteers(ctx: Context): () => void {
 }
 
 /**
- * Has the record of the step `ctx` runs name a steer that was applied or dropped:
+ * @internal Has the record of the step `ctx` runs name a steer that was applied or dropped:
  * a spawned child's log, where it went, does not come back when the spawn is replayed.
  */
-function noteSteer(ctx: Context, messageId: string): void {
+export function noteSteer(ctx: Context, messageId: string): void {
   if (ctx instanceof ContextImpl) {
     ctx.ledger?.noteSteer(ctx.currentDispatch()?.path ?? ctx.currentPath() ?? '', messageId);
   }

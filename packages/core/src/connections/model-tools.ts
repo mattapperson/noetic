@@ -38,8 +38,9 @@ import type {
 } from '@noetic-tools/types';
 import { frameworkCast, isConnectionEntry } from '@noetic-tools/types';
 import { z } from 'zod';
-import { rootIdOf } from '../runtime/context-impl';
-import { callHoldOf, keyScopeOf } from '../runtime/tool-context';
+import { ContextImpl, keysByPlaceIn, liveRootOf, rootIdOf } from '../runtime/context-impl';
+import type { PlaceOfAsk } from '../runtime/tool-call-result';
+import { callHoldOf, isDirectCall, keyScopeOf, noteAsksInBody } from '../runtime/tool-context';
 import { harnessInternal } from '../util/harness-internals';
 import { isForModel } from '../util/model-visibility';
 import { orderedCallId, toolIdempotencyKey } from './durability';
@@ -117,6 +118,7 @@ const ANY_OUTPUT = z.unknown();
 const CUTS = new WeakMap<Tool, StepCut>();
 
 function cutting<T extends Tool>(tool: T, cut: StepCut): T {
+  noteAsksInBody(tool);
   CUTS.set(tool, cut);
   return tool;
 }
@@ -139,9 +141,71 @@ export function runtimeOf(harness: unknown): ConnectionRuntime | undefined {
   return harnessInternal<ConnectionRuntime>(harness, 'connectionRegistry');
 }
 
-/** The tool call's id, or — when a step runs the tool directly and there is no call — one from the step and the call's order. */
-function callIdOf(toolCtx: ToolExecutionContext): string {
-  return toolCtx.callId ?? orderedCallId(toolCtx.ctx, toolCtx.ctx);
+const warnedMaybeSent = new WeakSet<Context>();
+
+function warnMaybeSent(ctx: Context): void {
+  const root = liveRootOf(ctx);
+  if (!warnedMaybeSent.has(root)) {
+    warnedMaybeSent.add(root);
+    console.warn(
+      `[noetic] execution '${root.id}' has no record of how the operations that its code runs on connections were keyed: an earlier release began it, or its snapshot is gone. Some may have been sent. Each is held for approval first: allow only those that were not done.`,
+    );
+  }
+}
+
+/** The first call that a run sent under a key which an earlier release gave all calls of a tool's code. */
+const firstUnder = new WeakMap<Context, Map<string, string>>();
+
+function isFirstUnder(key: string, { ctx, path }: PlaceOfAsk): boolean {
+  const root = liveRootOf(ctx);
+  const known = firstUnder.get(root) ?? new Map<string, string>();
+  firstUnder.set(root, known);
+  const first = known.get(key) ?? path;
+  known.set(key, first);
+  return first === path;
+}
+
+/** What the call that `toolCtx` belongs to is sent with. */
+function sentWith(
+  toolCtx: ToolExecutionContext,
+  place: PlaceOfAsk | undefined,
+): {
+  toolCallId: string;
+  idempotencyKey: string;
+  mustAsk?: boolean;
+} {
+  const { callId, ctx } = toolCtx;
+  const byCall = (toolCallId: string) => ({
+    toolCallId,
+    // With where in the run the model made the call, when the caller knew: that
+    // tells apart two calls a provider gave one id.
+    idempotencyKey: toolIdempotencyKey(rootIdOf(ctx), toolCallId, keyScopeOf(toolCtx)),
+  });
+  if (!place) {
+    // A model's call, or one of work that has no place in the run.
+    return byCall(callId ?? orderedCallId(ctx, ctx));
+  }
+  const isOlder = !keysByPlaceIn(ctx);
+  if (isOlder && callId !== undefined) {
+    const sent = byCall(callId);
+    if (isFirstUnder(sent.idempotencyKey, place)) {
+      // An earlier release may have sent it already, and under this key.
+      return sent;
+    }
+    // That release gave each call of the tool's code the same key, so it had only the first one done.
+  }
+  // The tool that the code belongs to can have called others, and be one of several called at once.
+  const keyId = `code-${place.id}`;
+  if (isOlder) {
+    warnMaybeSent(ctx);
+  }
+  return {
+    toolCallId: callId ?? keyId,
+    idempotencyKey: toolIdempotencyKey(rootIdOf(ctx), keyId),
+    // An earlier release may have sent it too, but by the order of the calls: under which key
+    // cannot be told, and under another one it would be done twice.
+    mustAsk: isOlder,
+  };
 }
 
 /** The run's abort signal: cancelling the run cancels the call and any long operation it waits on. */
@@ -162,35 +226,67 @@ function scopeOf(ctx: Context): RuntimeResolveRequest['scope'] {
   };
 }
 
-async function callThrough(
-  runtime: ConnectionRuntime,
-  request: Omit<RuntimeResolveRequest, 'scope'> & {
-    readonly op: string;
-    readonly args: unknown;
-    readonly toolCtx: ToolExecutionContext;
-  },
-): Promise<unknown> {
-  const ctx = request.toolCtx.ctx;
+/** Where the code of a step or a tool makes the call. A model's own is known by its id. */
+function placeOfCall({
+  toolCtx,
+  name,
+  op,
+  args,
+}: {
+  toolCtx: ToolExecutionContext;
+  name: string;
+  op: string;
+  args: unknown;
+}): PlaceOfAsk | undefined {
+  const { ctx } = toolCtx;
+  return callHoldOf(toolCtx) || !(ctx instanceof ContextImpl)
+    ? undefined
+    : ctx.placeOfAsk({
+        connection: name,
+        op,
+        args,
+      });
+}
+
+interface ToolRequest extends Omit<RuntimeResolveRequest, 'scope'> {
+  readonly op: string;
+  readonly args: unknown;
+  readonly toolCtx: ToolExecutionContext;
+}
+
+function callThrough(runtime: ConnectionRuntime, request: ToolRequest): Promise<unknown> {
+  const { ctx } = request.toolCtx;
+  const call = (): Promise<unknown> => callAtPlace(runtime, request);
+  return ctx instanceof ContextImpl ? ctx.act(call) : call();
+}
+
+async function callAtPlace(runtime: ConnectionRuntime, request: ToolRequest): Promise<unknown> {
+  const { ctx } = request.toolCtx;
   const scope = scopeOf(ctx);
+  // Taken before anything is waited for: equal calls are told apart by their order.
+  const place = placeOfCall(request);
   const resolved = await runtime.resolve({
     ...request,
     scope,
     ctx,
     caller: 'model',
   });
-  const toolCallId = callIdOf(request.toolCtx);
-  const output = await resolved.call(request.op, request.args, {
-    signal: scope.signal,
-    caller: 'model',
-    // With where in the run the model made the call, when the caller knew: that
-    // tells apart two calls a provider gave one id.
-    idempotencyKey: toolIdempotencyKey(rootIdOf(ctx), toolCallId, keyScopeOf(request.toolCtx)),
-    toolCallId,
-    hold: callHoldOf(request.toolCtx),
-    ctx,
-  });
-  // The model never sees a sensitive blob (spec 35 § Refs and blobs).
-  return runtime.withholdSensitive(output);
+  const hold = callHoldOf(request.toolCtx);
+  try {
+    const output = await resolved.call(request.op, request.args, {
+      ...sentWith(request.toolCtx, place),
+      signal: scope.signal,
+      caller: 'model',
+      hold,
+      place,
+      isSteered: isDirectCall(request.toolCtx),
+      ctx,
+    });
+    // The model never sees a sensitive blob (spec 35 § Refs and blobs).
+    return await runtime.withholdSensitive(output);
+  } finally {
+    place?.leave();
+  }
 }
 
 function withTarget(schema: JsonSchemaObject, targets: ReadonlyArray<string>): JsonSchemaObject {

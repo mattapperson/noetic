@@ -12,11 +12,18 @@ import { recordedScopeOf, recordStepOutput } from '../expression/step-outputs';
 import type { ContextImpl } from '../runtime/context-impl';
 import { isBeneath } from '../runtime/durable/parking';
 import { hashStepInput } from '../runtime/durable/step-ledger';
-import type { GraphRecord } from '../runtime/graph-records';
-import type { HeldCalls } from '../runtime/held-calls';
-import { announcerOf, HELD_POLL_MS, heldCallsOf, heldScopeOf } from '../runtime/held-calls';
+import type { GraphPlace, GraphRecord } from '../runtime/graph-records';
+import { isOfEarlier } from '../runtime/graph-records';
+import type { HeldCalls, HoldHost, MayWrite } from '../runtime/held-calls';
+import {
+  announcerOf,
+  HELD_POLL_MS,
+  heldCallsOf,
+  heldScopeOf,
+  mayWriteHolds,
+} from '../runtime/held-calls';
 import type { PathRecord } from '../runtime/path-records';
-import { heldCallOf, withoutNews } from '../runtime/path-records';
+import { givenTo, heldCallOf, withoutNews } from '../runtime/path-records';
 import { harnessInternal } from '../util/harness-internals';
 import { releasePathLeases } from './connection-steps';
 import type { PathRun } from './parallel-run';
@@ -62,7 +69,7 @@ const complete: Transition = (record) => {
   if (record.state !== 'running') {
     return undefined;
   }
-  const { output: _output, hasOutput: _hasOutput, ...rest } = record;
+  const { output: _output, hasOutput: _hasOutput, ...rest } = withoutNews(record);
   return {
     ...rest,
     state: 'done',
@@ -102,12 +109,12 @@ const reopen: Transition = (record) =>
       }
     : undefined;
 
-/** The path failed: it takes the output kept for that, or waits for a decision. */
-function fail(error: NoeticErrorImpl): Transition {
+/** The path waits for a decision on `error`, unless it has the output that was kept for that. */
+function hold(error: NoeticErrorImpl): Transition {
   return (record) => {
     if (record.hasOutput) {
       return {
-        ...record,
+        ...withoutNews(record),
         state: 'done',
       };
     }
@@ -115,32 +122,47 @@ function fail(error: NoeticErrorImpl): Transition {
     const { decided: _decided, ...rest } = record;
     return {
       ...rest,
+      given: givenTo(record),
       state: 'held',
       error: {
         kind: error.noeticError.kind,
         message: error.message,
       },
+      about:
+        error.noeticError.kind === 'connection_outcome_unknown' ? error.noeticError.key : undefined,
       failure: encodeError(error),
     };
   };
 }
 
+/** The path failed. One that its record says ended meanwhile, or never ran, is left as it is. */
+function fail(error: NoeticErrorImpl): Transition {
+  return (record) => (record.state === 'running' ? hold(error)(record) : undefined);
+}
+
 /** The path is held again before it ran: another effect of it is as uncertain as the one just allowed. */
 function askNext(question: NoeticErrorImpl): Transition {
-  return (record) => (runsAgain(record) ? fail(question)(record) : claim(record));
+  return (record) => (runsAgain(record) ? hold(question)(record) : claim(record));
 }
 
 /** The path as new, for another input of the graph. */
 function startedOver(record: PathRecord, inputHash: string | undefined): PathRecord {
-  const { callId, id, graph, parallel, dependsOn, gone, node, index } = record;
+  const { callId, id, graph, graphNonce, parallel, dependsOn, gone, node, index } = record;
+  const given = givenTo(record);
   return {
     callId,
     id,
     graph,
+    ...(graphNonce !== undefined && {
+      graphNonce,
+    }),
     parallel,
     dependsOn,
     ...(gone && {
       gone,
+    }),
+    ...(given && {
+      given,
     }),
     node,
     index,
@@ -181,6 +203,7 @@ export class OpenGraph<TContext, I, O> {
   readonly outcomes: Array<PathOutcome<O> | undefined>;
   private readonly holds: HeldCalls;
   private readonly executionId: string;
+  private readonly threadId: string | undefined;
   private readonly graph: string;
   /** Per path, its record's `callId`: its place in the execution, which no other path has. */
   private readonly callIds: string[];
@@ -213,6 +236,8 @@ export class OpenGraph<TContext, I, O> {
     this.isGrowing = step._openPath !== undefined;
     this.holds = heldCallsOf(ctx.harness);
     this.executionId = heldScopeOf(ctx);
+    const host: HoldHost = ctx.harness;
+    this.threadId = host.heldThreadOf?.(frameworkCast<Context>(ctx));
     this.graph = ctx.currentPath();
     this.callIds = run.childContexts.map((child) => child.currentPath());
     this.declared = this.callIds.length;
@@ -244,6 +269,13 @@ export class OpenGraph<TContext, I, O> {
     }
   }
 
+  private get place(): GraphPlace {
+    return {
+      executionId: this.executionId,
+      graph: this.graph,
+    };
+  }
+
   private openPaths(): Promise<void> {
     const inputHash = hashStepInput(this.run.input);
     return this.stored(async () => {
@@ -264,12 +296,17 @@ export class OpenGraph<TContext, I, O> {
       }
       if (this.step._openPath) {
         // Last: once the graph has a record, paths may be added beside those it lists.
-        const graph = await this.holds.graphs.open(this.executionId, {
-          graph: this.graph,
-          parallel: this.step.id,
-          inputHash,
-          next: this.callIds.length,
-        });
+        const graph = await this.holds.graphs.open(
+          this.executionId,
+          {
+            graph: this.graph,
+            parallel: this.step.id,
+            inputHash,
+            next: this.callIds.length,
+            ...this.owner,
+          },
+          this.mayWrite,
+        );
         await this.adopt(await this.records(), graph);
         this.isGrowing = !graph.closed;
       }
@@ -303,13 +340,17 @@ export class OpenGraph<TContext, I, O> {
    */
   async forget(): Promise<void> {
     const within = (graph: string): boolean => graph === this.graph || isBeneath(graph, this.graph);
+    const graphs = await this.holds.graphs.recordsOf(this.executionId, within);
     const records = await this.holds.paths.list(this.executionId);
+    // After the reads: what they found is this turn's own, and nothing else goes.
+    await this.ctx.ledger?.verifyHeld();
     await this.holds.dropPaths(
       this.executionId,
       records.filter(({ graph }) => within(graph)),
+      this.mayWrite,
     );
-    await this.holds.graphs.forget(this.executionId, within);
-    await this.holds.dropWithin(this.executionId, this.graph);
+    await this.holds.graphs.forget(this.executionId, graphs, this.mayWrite);
+    await this.holds.dropWithin(this.executionId, this.graph, this.mayWrite);
     await dropPending(this.ctx, [
       this.graph,
     ]);
@@ -322,11 +363,7 @@ export class OpenGraph<TContext, I, O> {
   async giveUp(): Promise<void> {
     const records = await Promise.all(
       (await this.records()).map(({ callId }) =>
-        this.holds.paths.change(
-          this.executionId,
-          callId,
-          (current) => current && keepDecided(current),
-        ),
+        this.changePath(callId, (current) => current && keepDecided(current)),
       ),
     );
     const declared = new Set(this.callIds.slice(0, this.declared));
@@ -341,6 +378,7 @@ export class OpenGraph<TContext, I, O> {
             ]
           : [],
       ),
+      this.mayWrite,
     );
   }
 
@@ -469,13 +507,16 @@ export class OpenGraph<TContext, I, O> {
     };
   }
 
-  /** False for an error that ends the turn and no person can put right, and for one a cassette replays. */
+  /**
+   * False for an error that ends the turn and no person can put right, for one a cassette replays, and
+   * once the code around the graph failed: no decision could reach it.
+   */
   private mayHold(index: number, error: unknown): boolean {
     const { cassette, childContexts } = this.run;
     const child = childContexts[index];
     const isReplayed = cassette?.recorded?.outcomes[index] === 'rejected' && !child.cassetteTainted;
     const ending = runStopIn(error, frameworkCast<Context>(child));
-    return !isReplayed && !child.aborted && (!ending || needsPerson(ending));
+    return !isReplayed && !child.aborted && !child.isLeftBehind && (!ending || needsPerson(ending));
   }
 
   /** Waits until the held path is decided. The turn may park meanwhile, with no time to wake. */
@@ -519,7 +560,7 @@ export class OpenGraph<TContext, I, O> {
       if (abortSignal.aborted) {
         return undefined;
       }
-      return await this.run.holds.waiting(index, () => decided);
+      return await this.run.holds.waiting(index, () => decided, true);
     } finally {
       this.waiters.delete(index);
       abortSignal.removeEventListener('abort', abort);
@@ -543,9 +584,13 @@ export class OpenGraph<TContext, I, O> {
       const ending = runStopIn(failureOf(record), frameworkCast<Context>(child));
       const answered = ending && needsPerson(ending) ? ending.noeticError : undefined;
       const question = await this.stored(async () => {
-        await this.holds.forgetDenials(this.executionId, [
-          this.callIds[index],
-        ]);
+        await this.holds.forgetDenials(
+          this.executionId,
+          [
+            this.callIds[index],
+          ],
+          this.mayWrite,
+        );
         return renewPath(child, answered);
       });
       record = await this.transition(index, question ? askNext(question) : claim);
@@ -629,12 +674,15 @@ export class OpenGraph<TContext, I, O> {
     if (graph.closed && this.isGrowing) {
       this.end();
     }
-    await this.stored(() => this.holds.graphs.acknowledge(this.executionId, graph));
+    await this.stored(() => this.holds.graphs.acknowledge(this.executionId, graph, this.mayWrite));
   }
 
   /** Brings the run's paths in line with the graph's `records`, and deletes what dropped ones left. */
   private async adopt(records: ReadonlyArray<PathRecord>, graph: GraphRecord): Promise<void> {
-    await this.adoptAdded(records, graph);
+    await this.adoptAdded(
+      records.filter((record) => !isOfEarlier(graph, record)),
+      graph,
+    );
     const { leftovers = [] } = graph;
     if (leftovers.length === 0) {
       return;
@@ -643,8 +691,8 @@ export class OpenGraph<TContext, I, O> {
       this.leaveOut(this.callIds.indexOf(callId));
     }
     // Again: a run that was just opening the path may have made its record anew.
-    await this.holds.paths.clear(this.executionId, leftovers);
-    await this.holds.forgetDenials(this.executionId, leftovers);
+    await this.holds.graphs.clearPaths(this.executionId, graph, leftovers);
+    await this.holds.forgetDenials(this.executionId, leftovers, this.mayWrite);
     await dropPending(this.ctx, leftovers);
     for (const callId of leftovers) {
       await this.ctx.ledger?.dropWithin(callId);
@@ -652,23 +700,21 @@ export class OpenGraph<TContext, I, O> {
   }
 
   /** Takes up the added paths, and starts them: what fails later must not cost them that. */
-  private async adoptAdded(
-    records: ReadonlyArray<PathRecord>,
-    { next }: GraphRecord,
-  ): Promise<void> {
+  private async adoptAdded(records: ReadonlyArray<PathRecord>, graph: GraphRecord): Promise<void> {
     // One from `next` on is of an addition made since `graph` was read, and may be there without
     // the others of its item.
     const unknown = records.filter(
       ({ node, callId, index }) =>
-        node !== undefined && index < next && !this.callIds.includes(callId),
+        node !== undefined && index < graph.next && !this.callIds.includes(callId),
     );
     if (unknown.length === 0) {
       return;
     }
     // A process that was slow to add a path may have done so after the path ran and was dropped.
     const dropped = await this.holds.graphs.droppedOf(this.executionId, this.graph);
-    await this.holds.paths.clear(
+    await this.holds.graphs.clearPaths(
       this.executionId,
+      graph,
       unknown.map(({ callId }) => callId).filter((callId) => dropped.has(callId)),
     );
     const inputHash = hashStepInput(this.run.input);
@@ -727,10 +773,10 @@ export class OpenGraph<TContext, I, O> {
 
   /** An added path's record: as an earlier run left it for the same input, but open again, or started over. */
   private async openAdded(record: PathRecord, inputHash: string | undefined): Promise<PathRecord> {
-    const opened = await this.holds.paths.change(this.executionId, record.callId, (current) =>
+    const opened = await this.changePath(record.callId, (current) =>
       current && current.inputHash !== inputHash
         ? startedOver(current, inputHash)
-        : current && reopen(current),
+        : current && (reopen(current) ?? current),
     );
     return opened ?? record;
   }
@@ -757,7 +803,7 @@ export class OpenGraph<TContext, I, O> {
     for (const [index, callId] of this.callIds.entries()) {
       if (dropped.has(callId)) {
         this.leaveOut(index);
-        const path = await this.holds.graphs.dropped(this.executionId, callId);
+        const path = await this.holds.graphs.dropped(this.place, callId);
         if (path?.isDone) {
           this.gone.add(index);
         }
@@ -845,7 +891,7 @@ export class OpenGraph<TContext, I, O> {
       return await this.transition(index, change);
     } catch (error) {
       const callId = this.callIds[index];
-      if (!this.step._openPath || !(await this.holds.graphs.dropped(this.executionId, callId))) {
+      if (!this.step._openPath || !(await this.holds.graphs.dropped(this.place, callId))) {
         throw error;
       }
       this.dropped.add(index);
@@ -883,15 +929,16 @@ export class OpenGraph<TContext, I, O> {
       attempt: 1,
       state: 'pending',
     };
-    const opened = await this.holds.paths.change(this.executionId, place.callId, (record) => {
+    const opened = await this.changePath(place.callId, (record) => {
       if (!record || record.id !== place.id || record.inputHash !== inputHash) {
         return fresh;
       }
-      const next = {
-        ...withoutNews(record),
+      // The flow has it, whichever record of the graph it was added to.
+      const { graphNonce: _graphNonce, ...own } = withoutNews(record);
+      return {
+        ...own,
         ...place,
       };
-      return JSON.stringify(next) === JSON.stringify(record) ? undefined : next;
     });
     // A cassette holds what was decided, and replays it without asking again.
     const replayed = childContexts[index].cassetteTainted
@@ -957,8 +1004,7 @@ export class OpenGraph<TContext, I, O> {
    */
   private transition(index: number, change: Transition): Promise<PathRecord> {
     return this.stored(async () => {
-      const record = await this.holds.paths.change(
-        this.executionId,
+      const record = await this.changePath(
         this.callIds[index],
         (current) => current && change(current),
       );
@@ -972,9 +1018,44 @@ export class OpenGraph<TContext, I, O> {
     });
   }
 
+  /**
+   * `PathRecords.change` as the turn's writer. What it writes bears the term of its lease, and so
+   * does each record as it opens the graph: a write that an earlier holder still has under way then
+   * finds another record than the one it read, and leaves it alone.
+   */
+  private changePath(
+    callId: string,
+    change: (record: PathRecord | undefined) => PathRecord | undefined,
+  ): Promise<PathRecord | undefined> {
+    return this.holds.paths.change(this.executionId, callId, (record) => {
+      const changed = this.mayWrite(record) ? change(record) : undefined;
+      const next = changed && {
+        ...changed,
+        ...this.owner,
+      };
+      return JSON.stringify(next) === JSON.stringify(record) ? undefined : next;
+    });
+  }
+
   /** The step's own failure, for storage that failed under it. */
   private stepFailure(error: unknown): NoeticErrorImpl {
     return isNoeticError(error) ? error : new NoeticErrorImpl(toNoeticError(error, this.step.id));
+  }
+
+  private readonly mayWrite: MayWrite = (found) =>
+    mayWriteHolds(frameworkCast<Context>(this.ctx), found);
+
+  /** The term of the lease that the turn runs under, if it runs under one, and its thread, if any. */
+  private get owner(): Pick<PathRecord, 'term' | 'threadId'> {
+    const term = this.ctx.ledger?.writerTerm;
+    return {
+      ...(term !== undefined && {
+        term,
+      }),
+      ...(this.threadId !== undefined && {
+        threadId: this.threadId,
+      }),
+    };
   }
 
   private stored<T>(work: () => Promise<T>): Promise<T> {
@@ -982,7 +1063,9 @@ export class OpenGraph<TContext, I, O> {
   }
 
   private assertRunning(index: number): void {
-    assertParentRunning(frameworkCast<Context>(this.run.childContexts[index]));
+    const child = this.run.childContexts[index];
+    assertParentRunning(frameworkCast<Context>(child));
+    child.assertNotLeft();
   }
 
   //#endregion

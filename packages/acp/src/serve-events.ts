@@ -61,7 +61,7 @@ export interface PumpTurnParams {
   notify(update: ServeSessionUpdate): Promise<void>;
   /** Resolve presentation for a first-party tool call. */
   present(toolName: string, callId: string, args: unknown): ServeToolCallPresentation;
-  /** Whether `session/cancel` was received for this session. */
+  /** Whether the prompt was cancelled: `session/cancel` came since it was sent, or the session closed. */
   cancelRequested(): boolean;
   /** Sees every event of the turn as it is pumped. */
   observe?: (event: StreamEvent) => void;
@@ -503,7 +503,21 @@ export async function pumpTurnEvents(params: PumpTurnParams): Promise<ServeTurnO
   let claimed = false;
 
   for await (const event of params.events) {
+    // No turn answers a message that was dropped.
+    if (hasEventName(event, 'steer_dropped') && event.data.messageId === params.messageId) {
+      break;
+    }
     if (!claimed) {
+      const answer = replayedText(event, params.messageId);
+      if (answer !== undefined) {
+        // Another host ended the turn: nothing of what it streamed came here.
+        await flushOpenCalls(state, 'completed');
+        await notifyIfPrimary(params, answer !== '', textChunk('agent_message_chunk', answer));
+        return {
+          kind: 'stop',
+          stopReason: 'end_turn',
+        };
+      }
       const claim = matchClaim(event, params.messageId);
       if (claim.kind === 'ours') {
         claimed = true;
@@ -522,19 +536,43 @@ export async function pumpTurnEvents(params: PumpTurnParams): Promise<ServeTurnO
       await handleSdkEvent(state, event);
       continue;
     }
+    // The turn has not ended: a later one goes on with it, and names the message again. What
+    // comes in between is another turn's.
+    if (isPause(event) && matchesTurn(event, state.turnId)) {
+      claimed = false;
+      continue;
+    }
     const outcome = await handleFrameworkEvent(state, event);
     if (outcome) {
       return outcome;
     }
   }
 
-  // The stream ended without a boundary — the harness (or connection) is
-  // shutting down. Cancelled is the honest stop reason: the turn did not
-  // complete and no error was reported.
+  // The message was dropped, or the stream ended without a boundary: the harness (or
+  // connection) is shutting down. Cancelled is the honest stop reason: no turn
+  // completed for the prompt and no error was reported.
   return {
     kind: 'stop',
     stopReason: 'cancelled',
   };
+}
+
+/** The recorded answer to the prompt, when this is what `event` brings: '' for one that shares it. */
+function replayedText(event: StreamEvent, messageId: string): string | undefined {
+  const { messageIds, text } = event.data;
+  if (
+    !hasEventName(event, 'turn_replayed') ||
+    !Array.isArray(messageIds) ||
+    !messageIds.includes(messageId)
+  ) {
+    return undefined;
+  }
+  return messageIds[0] === messageId && typeof text === 'string' ? text : '';
+}
+
+/** Whether a turn parked, or was cut to run again later. */
+function isPause(event: StreamEvent): boolean {
+  return hasEventName(event, 'turn_parked') || hasEventName(event, 'turn_cut');
 }
 
 interface TurnState {

@@ -140,6 +140,47 @@ describe('ParkWatchers', () => {
     watchers.stopAll();
   });
 
+  it('watches a paused turn again when it is told to, unless another is watched by then', async () => {
+    const woken: string[] = [];
+    let parked = 'e';
+    const watchers = new ParkWatchers(
+      host({
+        listen: async () => await new Promise<never>(() => {}),
+        parked: async () => parked,
+        wake: async () => {
+          woken.push(parked);
+          return true;
+        },
+      }).host,
+      1,
+      1,
+    );
+    const due = () => ({
+      ...TURN,
+      until: Date.now() + 20,
+    });
+    watchers.watch('t', due());
+    const watchAgain = watchers.pause('t');
+    expect(watchers.has('t')).toBe(false);
+    await sleep(40);
+    expect(woken).toEqual([]);
+    watchAgain();
+    await eventually(() => woken.length === 1);
+    watchers.watch('t', due());
+    const tooLate = watchers.pause('t');
+    parked = 'other';
+    watchers.watch('t', {
+      executionId: 'other',
+      until: undefined,
+    });
+    tooLate();
+    await sleep(40);
+    expect(woken).toEqual([
+      'e',
+    ]);
+    watchers.stopAll();
+  });
+
   it('leaves no timer behind once it is stopped', async () => {
     const watchers = new ParkWatchers(host({}).host, 1e3, 1);
     watchers.watch('t', TURN, {

@@ -40,6 +40,14 @@ export interface AcpServeHarness {
       reason?: string;
     },
   ): Promise<unknown>;
+  /**
+   * With `getQueueSize`, tells a closing server when no turn runs and no prompt is queued.
+   * A stand-in without them is asked to `abort()` until its prompts are answered.
+   */
+  getStatus?(scope?: SessionScope): {
+    readonly kind: string;
+  };
+  getQueueSize?(scope?: SessionScope): number;
 }
 
 /**

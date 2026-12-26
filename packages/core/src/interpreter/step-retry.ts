@@ -19,6 +19,7 @@ import {
   fingerprintRequest,
   safeCloneState,
 } from '../runtime/durable/cassette-policy';
+import { markAppliedSteers } from '../runtime/steer-inbox';
 import { retryStep } from './execute-run-code';
 import { markNamedAttempt } from './named-context';
 
@@ -111,7 +112,7 @@ class RetryCassette {
     private readonly turn: CassetteTurnSession,
     private readonly stepId: string,
   ) {
-    this.stepPath = lane.currentPath();
+    this.stepPath = lane.cassettePath();
   }
 
   /** On replay, reapplies what the recorded failed attempts left behind before attempt 0 runs. */
@@ -225,7 +226,8 @@ function openRetryCassette(lane: ContextImpl | null, stepId: string): RetryCasse
 
 /**
  * Runs `dispatch`, again as often as the step's `execution.retry` allows. `release` lets go
- * of what a failed attempt still holds, before the next one starts.
+ * of what a failed attempt still holds as soon as it failed: a host that dies before the next one
+ * starts must not leave an answer that this one used up.
  */
 export function dispatchWithRetry<TContext, I, O>({
   step,
@@ -238,7 +240,7 @@ export function dispatchWithRetry<TContext, I, O>({
   ctx: Context<TContext>;
   lane: ContextImpl | null;
   dispatch: () => Promise<O>;
-  release: () => Promise<void>;
+  release: (error: unknown) => Promise<void>;
 }): Promise<O> {
   const retry = step.execution?.retry;
   // runCode shares the attempt budget between launch and its local body.
@@ -247,6 +249,7 @@ export function dispatchWithRetry<TContext, I, O>({
   }
   const cassette = openRetryCassette(lane, step.id);
   cassette?.reapplyRecorded();
+  const requeueSteers = markAppliedSteers(frameworkCast<Context>(ctx));
   let rewind: (() => Promise<void>) | undefined;
 
   return retryStep({
@@ -257,13 +260,20 @@ export function dispatchWithRetry<TContext, I, O>({
       if (attempt === 0 && retry.maxAttempts > 1 && lane?.contextNamespace !== undefined) {
         rewind = await markNamedAttempt(lane);
       }
-      await release();
       if (attempt > 0) {
         await rewind?.();
+        requeueSteers();
+        lane?.retryAttempt();
         cassette?.foldFailedAttempt(attempt);
       }
       cassette?.startAttempt();
-      return dispatch();
+      try {
+        return await dispatch();
+      } catch (error) {
+        lane?.endAttempt();
+        await release(error);
+        throw error;
+      }
     },
   });
 }

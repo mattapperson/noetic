@@ -1,0 +1,1731 @@
+{
+  "step code, one step after the other": [
+    [
+      "turn-lease:t",
+      {
+        "id": "d0e1b5bd-1926-4edd-9c6e-a4e9f7b97ed6",
+        "term": 1,
+        "holder": "af932f64-b14d-483f-bdbe-6cb4b88a3a4c",
+        "heldUntil": 1798239151674
+      }
+    ],
+    [
+      "session:t",
+      {
+        "items": [],
+        "executions": [
+          "49ecf29d-b760-4564-bbde-0177887fbc7c"
+        ],
+        "turn": {
+          "executionId": "49ecf29d-b760-4564-bbde-0177887fbc7c",
+          "messageIds": [
+            "m-1"
+          ],
+          "inputItems": [
+            {
+              "id": "user-4f00d025-0357-40d4-8f57-2aca52c0a91e",
+              "type": "message",
+              "role": "user",
+              "status": "completed",
+              "content": [
+                {
+                  "type": "input_text",
+                  "text": "go"
+                }
+              ]
+            }
+          ]
+        },
+        "term": 1
+      }
+    ],
+    [
+      "execution:49ecf29d-b760-4564-bbde-0177887fbc7c:snapshot",
+      {
+        "schemaVersion": 3,
+        "executionId": "49ecf29d-b760-4564-bbde-0177887fbc7c",
+        "threadId": "t",
+        "frontier": [
+          {
+            "stepId": "code",
+            "input": ""
+          }
+        ],
+        "layers": {},
+        "namespaceInput": [
+          {
+            "id": "user-4f00d025-0357-40d4-8f57-2aca52c0a91e",
+            "type": "message",
+            "role": "user",
+            "status": "completed",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "go"
+              }
+            ]
+          }
+        ],
+        "cwd": {
+          "current": "/"
+        },
+        "askUser": [],
+        "itemLog": {
+          "items": [
+            {
+              "id": "user-4f00d025-0357-40d4-8f57-2aca52c0a91e",
+              "type": "message",
+              "role": "user",
+              "status": "completed",
+              "content": [
+                {
+                  "type": "input_text",
+                  "text": "go"
+                }
+              ]
+            }
+          ]
+        },
+        "occurrences": {},
+        "state": {},
+        "usage": {
+          "tokens": {
+            "input": 0,
+            "output": 0,
+            "total": 0
+          },
+          "cost": 0
+        },
+        "channels": [],
+        "capturedAt": "2026-12-25T22:52:31.279Z"
+      }
+    ],
+    [
+      "execution:49ecf29d-b760-4564-bbde-0177887fbc7c:ledger:00000000",
+      {
+        "path": "/code#0/a#0",
+        "stepId": "a",
+        "kind": "runCode",
+        "output": "a",
+        "inputHash": "18wgke2vdk6",
+        "completedAt": "2026-12-25T22:52:31.278Z",
+        "term": 1,
+        "holder": "af932f64-b14d-483f-bdbe-6cb4b88a3a4c"
+      }
+    ],
+    [
+      "execution:49ecf29d-b760-4564-bbde-0177887fbc7c:ledger:00000001",
+      {
+        "path": "/code#0/a#1",
+        "stepId": "a",
+        "kind": "runCode",
+        "output": "a",
+        "inputHash": "hzfrgh26bz",
+        "completedAt": "2026-12-25T22:52:31.279Z",
+        "term": 1,
+        "holder": "af932f64-b14d-483f-bdbe-6cb4b88a3a4c"
+      }
+    ]
+  ],
+  "step code, a child": [
+    [
+      "turn-lease:t",
+      {
+        "id": "c7d95308-362b-45b6-9339-121bbe2622cb",
+        "term": 1,
+        "holder": "1e214f41-dfe8-49a2-ba12-64a68a29e02c",
+        "heldUntil": 1798239151822
+      }
+    ],
+    [
+      "session:t",
+      {
+        "items": [],
+        "executions": [
+          "2f35d169-8fed-4767-b806-ac5bd7b910d3"
+        ],
+        "turn": {
+          "executionId": "2f35d169-8fed-4767-b806-ac5bd7b910d3",
+          "messageIds": [
+            "m-1"
+          ],
+          "inputItems": [
+            {
+              "id": "user-d11ad908-1e36-4536-8798-3ea3c38862aa",
+              "type": "message",
+              "role": "user",
+              "status": "completed",
+              "content": [
+                {
+                  "type": "input_text",
+                  "text": "go"
+                }
+              ]
+            }
+          ]
+        },
+        "term": 1
+      }
+    ],
+    [
+      "execution:2f35d169-8fed-4767-b806-ac5bd7b910d3:snapshot",
+      {
+        "schemaVersion": 3,
+        "executionId": "2f35d169-8fed-4767-b806-ac5bd7b910d3",
+        "threadId": "t",
+        "frontier": [
+          {
+            "stepId": "code",
+            "input": ""
+          },
+          {
+            "stepId": "c",
+            "input": "1"
+          }
+        ],
+        "layers": {},
+        "namespaceInput": [
+          {
+            "id": "user-d11ad908-1e36-4536-8798-3ea3c38862aa",
+            "type": "message",
+            "role": "user",
+            "status": "completed",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "go"
+              }
+            ]
+          }
+        ],
+        "cwd": {
+          "current": "/"
+        },
+        "askUser": [],
+        "itemLog": {
+          "items": [
+            {
+              "id": "user-d11ad908-1e36-4536-8798-3ea3c38862aa",
+              "type": "message",
+              "role": "user",
+              "status": "completed",
+              "content": [
+                {
+                  "type": "input_text",
+                  "text": "go"
+                }
+              ]
+            }
+          ]
+        },
+        "occurrences": {},
+        "state": {},
+        "usage": {
+          "tokens": {
+            "input": 0,
+            "output": 0,
+            "total": 0
+          },
+          "cost": 0
+        },
+        "channels": [],
+        "capturedAt": "2026-12-25T22:52:31.422Z"
+      }
+    ],
+    [
+      "execution:2f35d169-8fed-4767-b806-ac5bd7b910d3:ledger:00000000",
+      {
+        "path": "/code#0/c#0/l#0/a#0",
+        "stepId": "a",
+        "kind": "runCode",
+        "output": "a",
+        "inputHash": "18wgke2vdk6",
+        "completedAt": "2026-12-25T22:52:31.422Z",
+        "term": 1,
+        "holder": "1e214f41-dfe8-49a2-ba12-64a68a29e02c"
+      }
+    ]
+  ],
+  "step code, parallel paths": [
+    [
+      "turn-lease:t",
+      {
+        "id": "a1d4d5b1-b4dd-4b32-ab35-a68cec91929e",
+        "term": 1,
+        "holder": "7d01e739-5325-4da7-ada2-88b66592d52d",
+        "heldUntil": 1798239151975
+      }
+    ],
+    [
+      "session:t",
+      {
+        "items": [],
+        "executions": [
+          "77fbe7e3-61c5-44a4-9611-b15e417d225f"
+        ],
+        "turn": {
+          "executionId": "77fbe7e3-61c5-44a4-9611-b15e417d225f",
+          "messageIds": [
+            "m-1"
+          ],
+          "inputItems": [
+            {
+              "id": "user-5b70cb68-2007-4896-8dad-43d08212dd46",
+              "type": "message",
+              "role": "user",
+              "status": "completed",
+              "content": [
+                {
+                  "type": "input_text",
+                  "text": "go"
+                }
+              ]
+            }
+          ]
+        },
+        "term": 1
+      }
+    ],
+    [
+      "execution:77fbe7e3-61c5-44a4-9611-b15e417d225f:snapshot",
+      {
+        "schemaVersion": 3,
+        "executionId": "77fbe7e3-61c5-44a4-9611-b15e417d225f",
+        "threadId": "t",
+        "frontier": [
+          {
+            "stepId": "code",
+            "input": ""
+          },
+          {
+            "stepId": "p",
+            "input": "1"
+          }
+        ],
+        "layers": {},
+        "namespaceInput": [
+          {
+            "id": "user-5b70cb68-2007-4896-8dad-43d08212dd46",
+            "type": "message",
+            "role": "user",
+            "status": "completed",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "go"
+              }
+            ]
+          }
+        ],
+        "cwd": {
+          "current": "/"
+        },
+        "askUser": [],
+        "itemLog": {
+          "items": [
+            {
+              "id": "user-5b70cb68-2007-4896-8dad-43d08212dd46",
+              "type": "message",
+              "role": "user",
+              "status": "completed",
+              "content": [
+                {
+                  "type": "input_text",
+                  "text": "go"
+                }
+              ]
+            }
+          ]
+        },
+        "occurrences": {},
+        "state": {},
+        "usage": {
+          "tokens": {
+            "input": 0,
+            "output": 0,
+            "total": 0
+          },
+          "cost": 0
+        },
+        "channels": [],
+        "capturedAt": "2026-12-25T22:52:31.575Z"
+      }
+    ],
+    [
+      "execution:77fbe7e3-61c5-44a4-9611-b15e417d225f:ledger:00000000",
+      {
+        "path": "/code#0/p#0[a]/a#0",
+        "stepId": "a",
+        "kind": "runCode",
+        "output": "a",
+        "inputHash": "18wgke2vdk6",
+        "completedAt": "2026-12-25T22:52:31.575Z",
+        "term": 1,
+        "holder": "7d01e739-5325-4da7-ada2-88b66592d52d"
+      }
+    ],
+    [
+      "execution:77fbe7e3-61c5-44a4-9611-b15e417d225f:ledger:00000001",
+      {
+        "path": "/code#0/p#0[l]/l#0/d#0",
+        "stepId": "d",
+        "kind": "runCode",
+        "output": "d",
+        "inputHash": "18wgke2vdk6",
+        "completedAt": "2026-12-25T22:52:31.575Z",
+        "term": 1,
+        "holder": "7d01e739-5325-4da7-ada2-88b66592d52d"
+      }
+    ]
+  ],
+  "step code, finished child then a cut one": [
+    [
+      "turn-lease:t",
+      {
+        "id": "5a012a0a-5604-4225-8cc5-c1b076c4abb1",
+        "term": 1,
+        "holder": "ec1485bd-1e0b-4363-9fb0-368e2c033ed7",
+        "heldUntil": 1798239152127
+      }
+    ],
+    [
+      "session:t",
+      {
+        "items": [],
+        "executions": [
+          "47c9868e-a02d-4aeb-9c88-dd2d0e715260"
+        ],
+        "turn": {
+          "executionId": "47c9868e-a02d-4aeb-9c88-dd2d0e715260",
+          "messageIds": [
+            "m-1"
+          ],
+          "inputItems": [
+            {
+              "id": "user-bcee9c45-ef26-4293-b635-e0c66f64a83b",
+              "type": "message",
+              "role": "user",
+              "status": "completed",
+              "content": [
+                {
+                  "type": "input_text",
+                  "text": "go"
+                }
+              ]
+            }
+          ]
+        },
+        "term": 1
+      }
+    ],
+    [
+      "execution:47c9868e-a02d-4aeb-9c88-dd2d0e715260:snapshot",
+      {
+        "schemaVersion": 3,
+        "executionId": "47c9868e-a02d-4aeb-9c88-dd2d0e715260",
+        "threadId": "t",
+        "frontier": [
+          {
+            "stepId": "code",
+            "input": ""
+          }
+        ],
+        "layers": {},
+        "namespaceInput": [
+          {
+            "id": "user-bcee9c45-ef26-4293-b635-e0c66f64a83b",
+            "type": "message",
+            "role": "user",
+            "status": "completed",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "go"
+              }
+            ]
+          }
+        ],
+        "cwd": {
+          "current": "/"
+        },
+        "askUser": [],
+        "itemLog": {
+          "items": [
+            {
+              "id": "user-bcee9c45-ef26-4293-b635-e0c66f64a83b",
+              "type": "message",
+              "role": "user",
+              "status": "completed",
+              "content": [
+                {
+                  "type": "input_text",
+                  "text": "go"
+                }
+              ]
+            }
+          ]
+        },
+        "occurrences": {},
+        "state": {},
+        "usage": {
+          "tokens": {
+            "input": 0,
+            "output": 0,
+            "total": 0
+          },
+          "cost": 0
+        },
+        "channels": [],
+        "capturedAt": "2026-12-25T22:52:31.727Z"
+      }
+    ],
+    [
+      "execution:47c9868e-a02d-4aeb-9c88-dd2d0e715260:ledger:00000001",
+      {
+        "path": "/code#0/c#0",
+        "stepId": "c",
+        "kind": "spawn",
+        "output": "a",
+        "inputHash": "18wgke2vdk6",
+        "completedAt": "2026-12-25T22:52:31.726Z",
+        "term": 1,
+        "holder": "ec1485bd-1e0b-4363-9fb0-368e2c033ed7"
+      }
+    ],
+    [
+      "execution:47c9868e-a02d-4aeb-9c88-dd2d0e715260:trail:00000000",
+      {
+        "path": "/code#0/c#0/a#0",
+        "stepId": "a",
+        "kind": "runCode",
+        "completedAt": "2026-12-25T22:52:31.726Z",
+        "term": 1,
+        "holder": "ec1485bd-1e0b-4363-9fb0-368e2c033ed7"
+      }
+    ]
+  ],
+  "a child, no code above": [
+    [
+      "turn-lease:t",
+      {
+        "id": "f1ad2cfd-f5c1-465f-8689-7a73e7f21b25",
+        "term": 1,
+        "holder": "1858df18-84b1-4276-b2db-430f7af524cc",
+        "heldUntil": 1798239152281
+      }
+    ],
+    [
+      "session:t",
+      {
+        "items": [],
+        "executions": [
+          "74b44268-58f0-4666-b106-e6f54e3723a6"
+        ],
+        "turn": {
+          "executionId": "74b44268-58f0-4666-b106-e6f54e3723a6",
+          "messageIds": [
+            "m-1"
+          ],
+          "inputItems": [
+            {
+              "id": "user-63ec95be-616c-4b90-a449-6c4a4d23baf7",
+              "type": "message",
+              "role": "user",
+              "status": "completed",
+              "content": [
+                {
+                  "type": "input_text",
+                  "text": "go"
+                }
+              ]
+            }
+          ]
+        },
+        "term": 1
+      }
+    ],
+    [
+      "execution:74b44268-58f0-4666-b106-e6f54e3723a6:snapshot",
+      {
+        "schemaVersion": 3,
+        "executionId": "74b44268-58f0-4666-b106-e6f54e3723a6",
+        "threadId": "t",
+        "frontier": [
+          {
+            "stepId": "c",
+            "input": ""
+          }
+        ],
+        "layers": {},
+        "namespaceInput": [
+          {
+            "id": "user-63ec95be-616c-4b90-a449-6c4a4d23baf7",
+            "type": "message",
+            "role": "user",
+            "status": "completed",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "go"
+              }
+            ]
+          }
+        ],
+        "cwd": {
+          "current": "/"
+        },
+        "askUser": [],
+        "itemLog": {
+          "items": [
+            {
+              "id": "user-63ec95be-616c-4b90-a449-6c4a4d23baf7",
+              "type": "message",
+              "role": "user",
+              "status": "completed",
+              "content": [
+                {
+                  "type": "input_text",
+                  "text": "go"
+                }
+              ]
+            }
+          ]
+        },
+        "occurrences": {},
+        "state": {},
+        "usage": {
+          "tokens": {
+            "input": 0,
+            "output": 0,
+            "total": 0
+          },
+          "cost": 0
+        },
+        "channels": [],
+        "capturedAt": "2026-12-25T22:52:31.880Z"
+      }
+    ],
+    [
+      "execution:74b44268-58f0-4666-b106-e6f54e3723a6:ledger:00000000",
+      {
+        "path": "/c#0/l#0/a#0",
+        "stepId": "a",
+        "kind": "runCode",
+        "output": "a",
+        "inputHash": "3nj1ggyqd3",
+        "completedAt": "2026-12-25T22:52:31.880Z",
+        "term": 1,
+        "holder": "1858df18-84b1-4276-b2db-430f7af524cc"
+      }
+    ]
+  ],
+  "parallel paths, no code above": [
+    [
+      "turn-lease:t",
+      {
+        "id": "ba7afc08-ba6e-4fba-8b9d-4b125131d8b1",
+        "term": 1,
+        "holder": "7787ee13-fba7-4c5d-a30e-928d64c019f6",
+        "heldUntil": 1798239152433
+      }
+    ],
+    [
+      "session:t",
+      {
+        "items": [],
+        "executions": [
+          "efbde9db-b900-47e8-941e-06043498ccbf"
+        ],
+        "turn": {
+          "executionId": "efbde9db-b900-47e8-941e-06043498ccbf",
+          "messageIds": [
+            "m-1"
+          ],
+          "inputItems": [
+            {
+              "id": "user-2a8d4836-bb19-4eab-afe6-344f552d100c",
+              "type": "message",
+              "role": "user",
+              "status": "completed",
+              "content": [
+                {
+                  "type": "input_text",
+                  "text": "go"
+                }
+              ]
+            }
+          ]
+        },
+        "term": 1
+      }
+    ],
+    [
+      "execution:efbde9db-b900-47e8-941e-06043498ccbf:snapshot",
+      {
+        "schemaVersion": 3,
+        "executionId": "efbde9db-b900-47e8-941e-06043498ccbf",
+        "threadId": "t",
+        "frontier": [
+          {
+            "stepId": "p",
+            "input": ""
+          }
+        ],
+        "layers": {},
+        "namespaceInput": [
+          {
+            "id": "user-2a8d4836-bb19-4eab-afe6-344f552d100c",
+            "type": "message",
+            "role": "user",
+            "status": "completed",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "go"
+              }
+            ]
+          }
+        ],
+        "cwd": {
+          "current": "/"
+        },
+        "askUser": [],
+        "itemLog": {
+          "items": [
+            {
+              "id": "user-2a8d4836-bb19-4eab-afe6-344f552d100c",
+              "type": "message",
+              "role": "user",
+              "status": "completed",
+              "content": [
+                {
+                  "type": "input_text",
+                  "text": "go"
+                }
+              ]
+            }
+          ]
+        },
+        "occurrences": {},
+        "state": {},
+        "usage": {
+          "tokens": {
+            "input": 0,
+            "output": 0,
+            "total": 0
+          },
+          "cost": 0
+        },
+        "channels": [],
+        "capturedAt": "2026-12-25T22:52:32.032Z"
+      }
+    ],
+    [
+      "execution:efbde9db-b900-47e8-941e-06043498ccbf:ledger:00000000",
+      {
+        "path": "/p#0[a]/a#0",
+        "stepId": "a",
+        "kind": "runCode",
+        "output": "a",
+        "inputHash": "3nj1ggyqd3",
+        "completedAt": "2026-12-25T22:52:32.032Z",
+        "term": 1,
+        "holder": "7787ee13-fba7-4c5d-a30e-928d64c019f6"
+      }
+    ],
+    [
+      "execution:efbde9db-b900-47e8-941e-06043498ccbf:ledger:00000001",
+      {
+        "path": "/p#0[l]/l#0/d#0",
+        "stepId": "d",
+        "kind": "runCode",
+        "output": "d",
+        "inputHash": "3nj1ggyqd3",
+        "completedAt": "2026-12-25T22:52:32.032Z",
+        "term": 1,
+        "holder": "7787ee13-fba7-4c5d-a30e-928d64c019f6"
+      }
+    ]
+  ],
+  "step code, a durable tool cut in its call": [
+    [
+      "turn-lease:t",
+      {
+        "id": "f1163aa4-25c6-47c3-8e66-762b51e6457b",
+        "term": 1,
+        "holder": "7e785b3a-9b99-4391-be33-5dce55b24d20",
+        "heldUntil": 1798239152586
+      }
+    ],
+    [
+      "session:t",
+      {
+        "items": [],
+        "executions": [
+          "01b77751-eedb-4508-8c21-2626819f2d56"
+        ],
+        "turn": {
+          "executionId": "01b77751-eedb-4508-8c21-2626819f2d56",
+          "messageIds": [
+            "m-1"
+          ],
+          "inputItems": [
+            {
+              "id": "user-4f57885a-96cf-4028-b7dd-e897132b16f8",
+              "type": "message",
+              "role": "user",
+              "status": "completed",
+              "content": [
+                {
+                  "type": "input_text",
+                  "text": "go"
+                }
+              ]
+            }
+          ]
+        },
+        "term": 1
+      }
+    ],
+    [
+      "execution:01b77751-eedb-4508-8c21-2626819f2d56:snapshot",
+      {
+        "schemaVersion": 3,
+        "executionId": "01b77751-eedb-4508-8c21-2626819f2d56",
+        "threadId": "t",
+        "frontier": [],
+        "layers": {},
+        "namespaceInput": [
+          {
+            "id": "user-4f57885a-96cf-4028-b7dd-e897132b16f8",
+            "type": "message",
+            "role": "user",
+            "status": "completed",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "go"
+              }
+            ]
+          }
+        ],
+        "cwd": {
+          "current": "/"
+        },
+        "askUser": [],
+        "itemLog": {
+          "items": [
+            {
+              "id": "user-4f57885a-96cf-4028-b7dd-e897132b16f8",
+              "type": "message",
+              "role": "user",
+              "status": "completed",
+              "content": [
+                {
+                  "type": "input_text",
+                  "text": "go"
+                }
+              ]
+            }
+          ]
+        },
+        "occurrences": {},
+        "state": {},
+        "usage": {
+          "tokens": {
+            "input": 0,
+            "output": 0,
+            "total": 0
+          },
+          "cost": 0
+        },
+        "channels": [],
+        "capturedAt": "2026-12-25T22:52:32.184Z"
+      }
+    ],
+    [
+      "execution:01b77751-eedb-4508-8c21-2626819f2d56:intent:/code#0/pays#0",
+      {
+        "argsHash": "1jfjauie8pi"
+      }
+    ]
+  ],
+  "step code, after a finished step, a durable tool cut in its call": [
+    [
+      "turn-lease:t",
+      {
+        "id": "604af68e-d366-440a-84e0-066716c390d4",
+        "term": 1,
+        "holder": "9271764e-61ab-4d18-9195-d07cfc5a5230",
+        "heldUntil": 1798239152737
+      }
+    ],
+    [
+      "session:t",
+      {
+        "items": [],
+        "executions": [
+          "8d8e5909-1f6f-4daa-b3c6-e09035d5d60e"
+        ],
+        "turn": {
+          "executionId": "8d8e5909-1f6f-4daa-b3c6-e09035d5d60e",
+          "messageIds": [
+            "m-1"
+          ],
+          "inputItems": [
+            {
+              "id": "user-0aea2bff-2a06-4392-bf28-397b33f29954",
+              "type": "message",
+              "role": "user",
+              "status": "completed",
+              "content": [
+                {
+                  "type": "input_text",
+                  "text": "go"
+                }
+              ]
+            }
+          ]
+        },
+        "term": 1
+      }
+    ],
+    [
+      "execution:8d8e5909-1f6f-4daa-b3c6-e09035d5d60e:snapshot",
+      {
+        "schemaVersion": 3,
+        "executionId": "8d8e5909-1f6f-4daa-b3c6-e09035d5d60e",
+        "threadId": "t",
+        "frontier": [
+          {
+            "stepId": "code",
+            "input": ""
+          }
+        ],
+        "layers": {},
+        "namespaceInput": [
+          {
+            "id": "user-0aea2bff-2a06-4392-bf28-397b33f29954",
+            "type": "message",
+            "role": "user",
+            "status": "completed",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "go"
+              }
+            ]
+          }
+        ],
+        "cwd": {
+          "current": "/"
+        },
+        "askUser": [],
+        "itemLog": {
+          "items": [
+            {
+              "id": "user-0aea2bff-2a06-4392-bf28-397b33f29954",
+              "type": "message",
+              "role": "user",
+              "status": "completed",
+              "content": [
+                {
+                  "type": "input_text",
+                  "text": "go"
+                }
+              ]
+            }
+          ]
+        },
+        "occurrences": {},
+        "state": {},
+        "usage": {
+          "tokens": {
+            "input": 0,
+            "output": 0,
+            "total": 0
+          },
+          "cost": 0
+        },
+        "channels": [],
+        "capturedAt": "2026-12-25T22:52:32.337Z"
+      }
+    ],
+    [
+      "execution:8d8e5909-1f6f-4daa-b3c6-e09035d5d60e:ledger:00000000",
+      {
+        "path": "/code#0/a#0",
+        "stepId": "a",
+        "kind": "runCode",
+        "output": "a",
+        "inputHash": "18wgke2vdk6",
+        "completedAt": "2026-12-25T22:52:32.337Z",
+        "term": 1,
+        "holder": "9271764e-61ab-4d18-9195-d07cfc5a5230"
+      }
+    ],
+    [
+      "execution:8d8e5909-1f6f-4daa-b3c6-e09035d5d60e:intent:/code#0/pays#0",
+      {
+        "argsHash": "1jfjauie8pi"
+      }
+    ]
+  ],
+  "step code, a durable tool cut in a child": [
+    [
+      "turn-lease:t",
+      {
+        "id": "681f31b6-0261-406d-9dba-c7aaaf00f520",
+        "term": 1,
+        "holder": "14de9fdd-9879-4176-9b52-a9c7eac77c27",
+        "heldUntil": 1798239152890
+      }
+    ],
+    [
+      "session:t",
+      {
+        "items": [],
+        "executions": [
+          "1e6953c2-cdf4-4f98-8a35-13b55130dc56"
+        ],
+        "turn": {
+          "executionId": "1e6953c2-cdf4-4f98-8a35-13b55130dc56",
+          "messageIds": [
+            "m-1"
+          ],
+          "inputItems": [
+            {
+              "id": "user-1fa60fc2-d379-4d63-963a-bf78d02d96c0",
+              "type": "message",
+              "role": "user",
+              "status": "completed",
+              "content": [
+                {
+                  "type": "input_text",
+                  "text": "go"
+                }
+              ]
+            }
+          ]
+        },
+        "term": 1
+      }
+    ],
+    [
+      "execution:1e6953c2-cdf4-4f98-8a35-13b55130dc56:snapshot",
+      {
+        "schemaVersion": 3,
+        "executionId": "1e6953c2-cdf4-4f98-8a35-13b55130dc56",
+        "threadId": "t",
+        "frontier": [],
+        "layers": {},
+        "namespaceInput": [
+          {
+            "id": "user-1fa60fc2-d379-4d63-963a-bf78d02d96c0",
+            "type": "message",
+            "role": "user",
+            "status": "completed",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "go"
+              }
+            ]
+          }
+        ],
+        "cwd": {
+          "current": "/"
+        },
+        "askUser": [],
+        "itemLog": {
+          "items": [
+            {
+              "id": "user-1fa60fc2-d379-4d63-963a-bf78d02d96c0",
+              "type": "message",
+              "role": "user",
+              "status": "completed",
+              "content": [
+                {
+                  "type": "input_text",
+                  "text": "go"
+                }
+              ]
+            }
+          ]
+        },
+        "occurrences": {},
+        "state": {},
+        "usage": {
+          "tokens": {
+            "input": 0,
+            "output": 0,
+            "total": 0
+          },
+          "cost": 0
+        },
+        "channels": [],
+        "capturedAt": "2026-12-25T22:52:32.488Z"
+      }
+    ],
+    [
+      "execution:1e6953c2-cdf4-4f98-8a35-13b55130dc56:intent:/code#0/c#0/pays#0",
+      {
+        "argsHash": "1jfjauie8pi"
+      }
+    ]
+  ],
+  "step code, an approval that waits": [
+    [
+      "turn-lease:t",
+      {
+        "id": "d1fe7358-1770-43f0-b364-610754ea0670",
+        "term": 1,
+        "holder": "6c36af26-f9fe-4d19-82b1-be5f09bfda9b",
+        "heldUntil": 1798239153194
+      }
+    ],
+    [
+      "session:t",
+      {
+        "items": [],
+        "executions": [
+          "4cbff830-c3d8-4ad3-9eaf-6ceb6dbabcce"
+        ],
+        "turn": {
+          "executionId": "4cbff830-c3d8-4ad3-9eaf-6ceb6dbabcce",
+          "messageIds": [
+            "m-1"
+          ],
+          "inputItems": [
+            {
+              "id": "user-7a9e5b6e-da93-45f8-8306-85609b476753",
+              "type": "message",
+              "role": "user",
+              "status": "completed",
+              "content": [
+                {
+                  "type": "input_text",
+                  "text": "go"
+                }
+              ]
+            }
+          ]
+        },
+        "term": 1
+      }
+    ],
+    [
+      "execution:4cbff830-c3d8-4ad3-9eaf-6ceb6dbabcce:snapshot",
+      {
+        "schemaVersion": 3,
+        "executionId": "4cbff830-c3d8-4ad3-9eaf-6ceb6dbabcce",
+        "threadId": "t",
+        "frontier": [],
+        "layers": {},
+        "namespaceInput": [
+          {
+            "id": "user-7a9e5b6e-da93-45f8-8306-85609b476753",
+            "type": "message",
+            "role": "user",
+            "status": "completed",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "go"
+              }
+            ]
+          }
+        ],
+        "cwd": {
+          "current": "/"
+        },
+        "askUser": [],
+        "itemLog": {
+          "items": [
+            {
+              "id": "user-7a9e5b6e-da93-45f8-8306-85609b476753",
+              "type": "message",
+              "role": "user",
+              "status": "completed",
+              "content": [
+                {
+                  "type": "input_text",
+                  "text": "go"
+                }
+              ]
+            }
+          ]
+        },
+        "occurrences": {},
+        "state": {},
+        "usage": {
+          "tokens": {
+            "input": 0,
+            "output": 0,
+            "total": 0
+          },
+          "cost": 0
+        },
+        "channels": [],
+        "capturedAt": "2026-12-25T22:52:32.792Z"
+      }
+    ],
+    [
+      "execution:4cbff830-c3d8-4ad3-9eaf-6ceb6dbabcce:held:/code#0/pays#0",
+      {
+        "callId": "/code#0/pays#0",
+        "name": "pays",
+        "args": {},
+        "argsHash": "1jfjauie8pi",
+        "reason": "approval",
+        "place": "/code#0/pays#0"
+      }
+    ]
+  ],
+  "step code, an approval that waits in a child": [
+    [
+      "turn-lease:t",
+      {
+        "id": "76ab92be-b8dd-4e58-bd1d-3ebba8b2f6fb",
+        "term": 1,
+        "holder": "df5bcee6-015a-45ed-b23a-680b13ff3191",
+        "heldUntil": 1798239153344
+      }
+    ],
+    [
+      "session:t",
+      {
+        "items": [],
+        "executions": [
+          "8fc187fb-ca59-4acc-9f3a-8d71855d3191"
+        ],
+        "turn": {
+          "executionId": "8fc187fb-ca59-4acc-9f3a-8d71855d3191",
+          "messageIds": [
+            "m-1"
+          ],
+          "inputItems": [
+            {
+              "id": "user-6448dff1-9d14-416d-8cb0-8cb184cd43aa",
+              "type": "message",
+              "role": "user",
+              "status": "completed",
+              "content": [
+                {
+                  "type": "input_text",
+                  "text": "go"
+                }
+              ]
+            }
+          ]
+        },
+        "term": 1
+      }
+    ],
+    [
+      "execution:8fc187fb-ca59-4acc-9f3a-8d71855d3191:snapshot",
+      {
+        "schemaVersion": 3,
+        "executionId": "8fc187fb-ca59-4acc-9f3a-8d71855d3191",
+        "threadId": "t",
+        "frontier": [],
+        "layers": {},
+        "namespaceInput": [
+          {
+            "id": "user-6448dff1-9d14-416d-8cb0-8cb184cd43aa",
+            "type": "message",
+            "role": "user",
+            "status": "completed",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "go"
+              }
+            ]
+          }
+        ],
+        "cwd": {
+          "current": "/"
+        },
+        "askUser": [],
+        "itemLog": {
+          "items": [
+            {
+              "id": "user-6448dff1-9d14-416d-8cb0-8cb184cd43aa",
+              "type": "message",
+              "role": "user",
+              "status": "completed",
+              "content": [
+                {
+                  "type": "input_text",
+                  "text": "go"
+                }
+              ]
+            }
+          ]
+        },
+        "occurrences": {},
+        "state": {},
+        "usage": {
+          "tokens": {
+            "input": 0,
+            "output": 0,
+            "total": 0
+          },
+          "cost": 0
+        },
+        "channels": [],
+        "capturedAt": "2026-12-25T22:52:32.942Z"
+      }
+    ],
+    [
+      "execution:8fc187fb-ca59-4acc-9f3a-8d71855d3191:held:/code#0/c#0/pays#0",
+      {
+        "callId": "/code#0/c#0/pays#0",
+        "name": "pays",
+        "args": {},
+        "argsHash": "1jfjauie8pi",
+        "reason": "approval",
+        "place": "/code#0/c#0/pays#0"
+      }
+    ]
+  ],
+  "step code, an agent in a child whose durable tool is cut": [
+    [
+      "turn-lease:t",
+      {
+        "id": "dcaaa470-2988-4c81-9635-8d5bf40c5e61",
+        "term": 1,
+        "holder": "8d465f3d-a585-4569-a66e-c45ef00cc20d",
+        "heldUntil": 1798239153494
+      }
+    ],
+    [
+      "session:t",
+      {
+        "items": [],
+        "executions": [
+          "edbd314f-9b90-410f-a8ca-ce3177c3b537"
+        ],
+        "turn": {
+          "executionId": "edbd314f-9b90-410f-a8ca-ce3177c3b537",
+          "messageIds": [
+            "m-1"
+          ],
+          "inputItems": [
+            {
+              "id": "user-c8d3b370-3a4d-4afa-b0c1-825995ceb145",
+              "type": "message",
+              "role": "user",
+              "status": "completed",
+              "content": [
+                {
+                  "type": "input_text",
+                  "text": "go"
+                }
+              ]
+            }
+          ]
+        },
+        "term": 1
+      }
+    ],
+    [
+      "execution:edbd314f-9b90-410f-a8ca-ce3177c3b537:snapshot",
+      {
+        "schemaVersion": 3,
+        "executionId": "edbd314f-9b90-410f-a8ca-ce3177c3b537",
+        "threadId": "t",
+        "frontier": [],
+        "layers": {},
+        "namespaceInput": [
+          {
+            "id": "user-c8d3b370-3a4d-4afa-b0c1-825995ceb145",
+            "type": "message",
+            "role": "user",
+            "status": "completed",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "go"
+              }
+            ]
+          }
+        ],
+        "cwd": {
+          "current": "/"
+        },
+        "askUser": [],
+        "itemLog": {
+          "items": [
+            {
+              "id": "user-c8d3b370-3a4d-4afa-b0c1-825995ceb145",
+              "type": "message",
+              "role": "user",
+              "status": "completed",
+              "content": [
+                {
+                  "type": "input_text",
+                  "text": "go"
+                }
+              ]
+            }
+          ]
+        },
+        "occurrences": {},
+        "state": {},
+        "usage": {
+          "tokens": {
+            "input": 0,
+            "output": 0,
+            "total": 0
+          },
+          "cost": 0
+        },
+        "channels": [],
+        "capturedAt": "2026-12-25T22:52:33.094Z"
+      }
+    ],
+    [
+      "execution:edbd314f-9b90-410f-a8ca-ce3177c3b537:ledger:00000000",
+      {
+        "path": "/code#0/c#0/agent#0/round#0",
+        "stepId": "agent",
+        "kind": "callModel:round",
+        "inputHash": "18wgke2vdk6",
+        "namespaceOwner": "[\"/code#0\",\"/c#0\"]",
+        "output": {
+          "items": [
+            {
+              "arguments": "{}",
+              "callId": "c1",
+              "id": "fc",
+              "name": "pays",
+              "status": "completed",
+              "type": "function_call"
+            }
+          ],
+          "input": [],
+          "usage": {
+            "inputTokens": 0,
+            "outputTokens": 0
+          },
+          "cost": 0,
+          "cut": true
+        },
+        "completedAt": "2026-12-25T22:52:33.110Z",
+        "term": 1,
+        "holder": "8d465f3d-a585-4569-a66e-c45ef00cc20d"
+      }
+    ],
+    [
+      "execution:edbd314f-9b90-410f-a8ca-ce3177c3b537:intent:c1",
+      {
+        "argsHash": "1jfjauie8pi"
+      }
+    ]
+  ],
+  "step code, an agent in a child whose tool waits for approval": [
+    [
+      "turn-lease:t",
+      {
+        "id": "b0aa6b2c-e731-4d49-aeee-f584fdbaa0ba",
+        "term": 1,
+        "holder": "fe730af0-a4c1-4c70-a696-965c7b84bf1e",
+        "heldUntil": 1798239153647
+      }
+    ],
+    [
+      "session:t",
+      {
+        "items": [],
+        "executions": [
+          "710eaaf8-785a-45fd-9014-508fa008bfb5"
+        ],
+        "turn": {
+          "executionId": "710eaaf8-785a-45fd-9014-508fa008bfb5",
+          "messageIds": [
+            "m-1"
+          ],
+          "inputItems": [
+            {
+              "id": "user-235e3fe7-b858-4416-828c-42f971876d64",
+              "type": "message",
+              "role": "user",
+              "status": "completed",
+              "content": [
+                {
+                  "type": "input_text",
+                  "text": "go"
+                }
+              ]
+            }
+          ]
+        },
+        "term": 1
+      }
+    ],
+    [
+      "execution:710eaaf8-785a-45fd-9014-508fa008bfb5:snapshot",
+      {
+        "schemaVersion": 3,
+        "executionId": "710eaaf8-785a-45fd-9014-508fa008bfb5",
+        "threadId": "t",
+        "frontier": [],
+        "layers": {},
+        "namespaceInput": [
+          {
+            "id": "user-235e3fe7-b858-4416-828c-42f971876d64",
+            "type": "message",
+            "role": "user",
+            "status": "completed",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "go"
+              }
+            ]
+          }
+        ],
+        "cwd": {
+          "current": "/"
+        },
+        "askUser": [],
+        "itemLog": {
+          "items": [
+            {
+              "id": "user-235e3fe7-b858-4416-828c-42f971876d64",
+              "type": "message",
+              "role": "user",
+              "status": "completed",
+              "content": [
+                {
+                  "type": "input_text",
+                  "text": "go"
+                }
+              ]
+            }
+          ]
+        },
+        "occurrences": {},
+        "state": {},
+        "usage": {
+          "tokens": {
+            "input": 0,
+            "output": 0,
+            "total": 0
+          },
+          "cost": 0
+        },
+        "channels": [],
+        "capturedAt": "2026-12-25T22:52:33.245Z"
+      }
+    ],
+    [
+      "execution:710eaaf8-785a-45fd-9014-508fa008bfb5:ledger:00000000",
+      {
+        "path": "/code#0/c#0/agent#0/round#0",
+        "stepId": "agent",
+        "kind": "callModel:round",
+        "inputHash": "18wgke2vdk6",
+        "namespaceOwner": "[\"/code#0\",\"/c#0\"]",
+        "output": {
+          "items": [
+            {
+              "arguments": "{}",
+              "callId": "c1",
+              "id": "fc",
+              "name": "pays",
+              "status": "completed",
+              "type": "function_call"
+            }
+          ],
+          "input": [],
+          "usage": {
+            "inputTokens": 0,
+            "outputTokens": 0
+          },
+          "cost": 0,
+          "cut": true
+        },
+        "completedAt": "2026-12-25T22:52:33.247Z",
+        "term": 1,
+        "holder": "fe730af0-a4c1-4c70-a696-965c7b84bf1e"
+      }
+    ],
+    [
+      "execution:710eaaf8-785a-45fd-9014-508fa008bfb5:held:c1",
+      {
+        "callId": "c1",
+        "name": "pays",
+        "args": {},
+        "argsHash": "1jfjauie8pi",
+        "rawHash": "1jfjauie8pi",
+        "reason": "approval",
+        "place": "/code#0/c#0/agent#0"
+      }
+    ]
+  ],
+  "step code, an agent in a path whose tool waits for approval": [
+    [
+      "turn-lease:t",
+      {
+        "id": "d8badd8a-85fb-4164-a66d-c50743671fb5",
+        "term": 1,
+        "holder": "1f292908-de46-43d6-8540-34428894cb84",
+        "heldUntil": 1798239153798
+      }
+    ],
+    [
+      "session:t",
+      {
+        "items": [],
+        "executions": [
+          "43f7c9f5-1c23-46c9-93a7-3761bcab7061"
+        ],
+        "turn": {
+          "executionId": "43f7c9f5-1c23-46c9-93a7-3761bcab7061",
+          "messageIds": [
+            "m-1"
+          ],
+          "inputItems": [
+            {
+              "id": "user-64663adb-b9bf-4da5-a636-17e667b52535",
+              "type": "message",
+              "role": "user",
+              "status": "completed",
+              "content": [
+                {
+                  "type": "input_text",
+                  "text": "go"
+                }
+              ]
+            }
+          ]
+        },
+        "term": 1
+      }
+    ],
+    [
+      "execution:43f7c9f5-1c23-46c9-93a7-3761bcab7061:snapshot",
+      {
+        "schemaVersion": 3,
+        "executionId": "43f7c9f5-1c23-46c9-93a7-3761bcab7061",
+        "threadId": "t",
+        "frontier": [
+          {
+            "stepId": "code",
+            "input": ""
+          },
+          {
+            "stepId": "p",
+            "input": "1"
+          }
+        ],
+        "layers": {},
+        "namespaceInput": [
+          {
+            "id": "user-64663adb-b9bf-4da5-a636-17e667b52535",
+            "type": "message",
+            "role": "user",
+            "status": "completed",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "go"
+              }
+            ]
+          }
+        ],
+        "cwd": {
+          "current": "/"
+        },
+        "askUser": [],
+        "itemLog": {
+          "items": [
+            {
+              "id": "user-64663adb-b9bf-4da5-a636-17e667b52535",
+              "type": "message",
+              "role": "user",
+              "status": "completed",
+              "content": [
+                {
+                  "type": "input_text",
+                  "text": "go"
+                }
+              ]
+            }
+          ]
+        },
+        "occurrences": {},
+        "state": {},
+        "usage": {
+          "tokens": {
+            "input": 0,
+            "output": 0,
+            "total": 0
+          },
+          "cost": 0
+        },
+        "channels": [],
+        "capturedAt": "2026-12-25T22:52:33.398Z"
+      }
+    ],
+    [
+      "execution:43f7c9f5-1c23-46c9-93a7-3761bcab7061:ledger:00000000",
+      {
+        "path": "/code#0/p#0[a]/a#0",
+        "stepId": "a",
+        "kind": "runCode",
+        "output": "a",
+        "inputHash": "18wgke2vdk6",
+        "completedAt": "2026-12-25T22:52:33.397Z",
+        "term": 1,
+        "holder": "1f292908-de46-43d6-8540-34428894cb84"
+      }
+    ],
+    [
+      "execution:43f7c9f5-1c23-46c9-93a7-3761bcab7061:ledger:00000001",
+      {
+        "path": "/code#0/p#0[agent]/agent#0/round#0",
+        "stepId": "agent",
+        "kind": "callModel:round",
+        "inputHash": "18wgke2vdk6",
+        "output": {
+          "items": [
+            {
+              "arguments": "{}",
+              "callId": "c1",
+              "id": "fc",
+              "name": "pays",
+              "status": "completed",
+              "type": "function_call"
+            }
+          ],
+          "input": [],
+          "usage": {
+            "inputTokens": 0,
+            "outputTokens": 0
+          },
+          "cost": 0,
+          "cut": true
+        },
+        "completedAt": "2026-12-25T22:52:33.398Z",
+        "term": 1,
+        "holder": "1f292908-de46-43d6-8540-34428894cb84"
+      }
+    ],
+    [
+      "execution:43f7c9f5-1c23-46c9-93a7-3761bcab7061:held:c1",
+      {
+        "callId": "c1",
+        "name": "pays",
+        "args": {},
+        "argsHash": "1jfjauie8pi",
+        "rawHash": "1jfjauie8pi",
+        "reason": "approval",
+        "place": "/code#0/p#0[agent]/agent#0"
+      }
+    ]
+  ]
+}

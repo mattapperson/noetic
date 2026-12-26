@@ -72,6 +72,7 @@
         "@noetic-tools/types": "workspace:*",
       },
       "devDependencies": {
+        "@noetic-tools/core": "workspace:*",
         "ai": "7.0.48",
         "bun-types": "latest",
         "chat": "4.36.0",
@@ -200,6 +201,7 @@
         "zod": "^4.0.0",
       },
       "devDependencies": {
+        "@noetic-tools/core": "workspace:*",
         "bun-types": "latest",
       },
       "peerDependencies": {

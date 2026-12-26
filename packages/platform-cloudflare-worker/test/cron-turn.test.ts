@@ -4,8 +4,14 @@
 
 import { Database } from 'bun:sqlite';
 import { describe, expect, it } from 'bun:test';
-import type { CallModelRequest, ContextData, LLMResponse } from '@noetic-tools/core';
-import { AgentHarness, callModel } from '@noetic-tools/core';
+import type {
+  CallModelRequest,
+  ContextData,
+  ExecuteOptions,
+  LLMResponse,
+} from '@noetic-tools/core';
+import { AgentHarness, callModel, tool } from '@noetic-tools/core';
+import { z } from 'zod';
 import type { AlarmWake, CronTick } from '../src';
 import { alarmWake, cronTurn, durableObjectEnvironment } from '../src';
 import type { FakeAlarm, Model } from './_helpers';
@@ -35,7 +41,17 @@ interface FakeObject {
 function objectOver(
   db: Database,
   call: (request: CallModelRequest) => Promise<LLMResponse>,
-  now = Date.now,
+  {
+    now = Date.now,
+    options,
+    turnOptions,
+  }: {
+    now?: () => number;
+    /** What a tick's turn runs with. */
+    options?: ExecuteOptions;
+    /** What a stored turn is woken with. */
+    turnOptions?: ExecuteOptions;
+  } = {},
 ): FakeObject {
   const harness = new AgentHarness({
     name: 'object',
@@ -54,6 +70,7 @@ function objectOver(
         sql: fakeObjectSql(db),
       },
     }),
+    turnOptions: turnOptions && (() => turnOptions),
     _testCallModel: call,
   });
   const alarm = fakeAlarm();
@@ -72,6 +89,7 @@ function objectOver(
       harness,
       wake,
       input: (tick) => `digest for ${tick.scheduledTime}`,
+      options,
     }),
   };
 }
@@ -190,7 +208,9 @@ describe('cronTurn', () => {
     const db = new Database(':memory:');
     const m = model('a');
     let now = 1e6;
-    const object = objectOver(db, m.call, () => now);
+    const object = objectOver(db, m.call, {
+      now: () => now,
+    });
     await object.wake.alarm();
     db.run(`
       CREATE TRIGGER refuse_ledger BEFORE INSERT ON noetic_storage
@@ -262,6 +282,55 @@ describe('cronTurn', () => {
     expect(response.text).toBe('b-2');
     expect(JSON.stringify(response.items)).toContain('digest for 120000');
     expect(second.alarm.at).toBeUndefined();
+    await second.harness.close();
+    await first.harness.abort(digestThread());
+    await lostTick;
+    await first.harness.close();
+  });
+
+  it('runs a tick with its options, and one the object was evicted in with those of `turnOptions`', async () => {
+    const offered: string[][] = [];
+    const only = (name: string): ExecuteOptions => ({
+      tools: [
+        tool({
+          name,
+          description: name,
+          input: z.object({}),
+          output: z.string(),
+          execute: async () => name,
+        }),
+      ],
+    });
+    const seeing =
+      (call: (request: CallModelRequest) => Promise<LLMResponse>) =>
+      (request: CallModelRequest): Promise<LLMResponse> => {
+        offered.push((request.tools ?? []).map(({ name }) => name));
+        return call(request);
+      };
+    const options = {
+      options: only('of_tick'),
+      turnOptions: only('of_host'),
+    };
+    const db = new Database(':memory:');
+    const lost = model('lost');
+    const first = objectOver(db, seeing(hanging(lost)), options);
+    const lostTick = first.tick(tickAt(6e4)).catch(() => undefined);
+    while (lost.calls === 0) {
+      await new Promise((resolve) => setTimeout(resolve, 1));
+    }
+    const second = objectOver(db, seeing(model('b').call), options);
+    await second.tick(tickAt(12e4));
+    expect(offered).toEqual([
+      [
+        'of_tick',
+      ],
+      [
+        'of_host',
+      ],
+      [
+        'of_tick',
+      ],
+    ]);
     await second.harness.close();
     await first.harness.abort(digestThread());
     await lostTick;

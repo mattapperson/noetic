@@ -257,20 +257,37 @@ export const DECISION_ITEM_TYPE = 'noetic:decision';
  * - With neither, it settles the thread's stuck turn
  *   (`harness.listStuckRuns()`): `continue`, `restart` or `abandon`.
  *
- * Pass the `argsHash` a held call was shown with to make sure the answer is for
- * that exact call. An `output` is a JSON value. A held call's result is given
+ * When `execute()` rejects because storage failed, send the same decision again, here or on
+ * another harness, with the `questionId` it had: it counts once, also when the first one was stored
+ * after all.
+ *
+ * A stuck turn has a `questionId` too, in `listStuckRuns()`: with it, a decision settles that stop
+ * and no other one, of this turn or a later one. Without it, a decision is for whichever stop the
+ * thread's turn is stuck at as it arrives.
+ *
+ * Pass the `questionId` a held call was shown with, so that the decision can answer that
+ * question only, however often it is delivered. The same `callId` can be asked about again,
+ * when a tool that failed is tried again, say. A decision without a `questionId` that
+ * repeats an answer already given under its `callId` in the same turn is taken for a copy and
+ * refused. A later turn does not know of it: an `invokeTool` step has the same `callId` in each
+ * turn, so there only the `questionId` keeps a late copy from approving the new call, or the
+ * `argsHash` when the arguments differ.
+ *
+ * An `output` is a JSON value. A held call's result is given
  * this way and no other: a `function_call_output` item that names a held call
  * is refused with `hold_refused`.
  *
  * A call is looked for in the turn of the thread `execute()` was called on. Give
  * `executionId` for one held by a run the host started itself, outside a thread:
  * a workflow run with `parseAndRunWorkflow`, whose id `harness.pending()` takes
- * the same way. That run is the host's to resume.
+ * the same way. That run is the host's to resume. An `executionId` that is a thread's turn is
+ * answered as that turn, which goes on.
  */
 export type DecisionItem =
   | {
       readonly type: typeof DECISION_ITEM_TYPE;
       readonly callId: string;
+      readonly questionId?: string;
       readonly argsHash?: string;
       readonly executionId?: string;
       readonly action: 'allow' | 'deny' | 'guide';
@@ -279,12 +296,14 @@ export type DecisionItem =
   | {
       readonly type: typeof DECISION_ITEM_TYPE;
       readonly callId: string;
+      readonly questionId?: string;
       readonly argsHash?: string;
       readonly executionId?: string;
       readonly output: unknown;
     }
   | {
       readonly type: typeof DECISION_ITEM_TYPE;
+      readonly questionId?: string;
       readonly action: 'continue' | 'restart' | 'abandon';
     };
 

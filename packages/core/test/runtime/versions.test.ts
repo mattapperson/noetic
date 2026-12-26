@@ -20,8 +20,9 @@ import { tool } from '../../src/builders/tool-builder';
 import { hydrateWorkflow } from '../../src/builders/workflow-source';
 import { workflow } from '../../src/builders/workflow-step';
 import { AgentHarness } from '../../src/harness/agent-harness';
+import { RULE } from '../../src/runtime/durable/left-actions';
 import { createInMemoryStorage } from '../../src/runtime/in-memory-storage';
-import { assistantMessage, makeMessage } from '../_helpers';
+import { assistantMessage, makeMessage, messagesThat } from '../_helpers';
 
 //#region Fixtures
 
@@ -271,8 +272,11 @@ describe('a turn resumed under a newer flow version', () => {
       50,
     ]);
     expect(await second.listStuckRuns()).toEqual([]);
-    // There is nothing left to settle: a second decision is refused.
-    expect(await kindOf(() => second.execute(decision('continue'), thread))).toBe(
+    // There is nothing left to settle. The same decision again changes nothing, another is refused.
+    await second.execute(decision('continue'), thread);
+    await second.waitForIdle();
+    expect(charges).toHaveLength(2);
+    expect(await kindOf(() => second.execute(decision('restart'), thread))).toBe(
       'decision_refused',
     );
     // And a decision of the wrong kind never reaches a turn.
@@ -333,6 +337,9 @@ describe('a turn resumed under a newer flow version', () => {
 
     await second.execute(decision('abandon'), thread);
     expect(await second.listStuckRuns()).toEqual([]);
+    expect(await messagesThat(second, 'dropped')).toEqual([
+      'm-1',
+    ]);
     expect(await second.wake(thread)).toEqual([]);
     expect(charges).toEqual([
       42,
@@ -351,7 +358,7 @@ describe('a turn resumed under a newer flow version', () => {
 });
 
 describe('a harness that names no version', () => {
-  it('discards what no longer matches, as before: the changed step runs again', async () => {
+  it(`discards what no longer matches, and ${RULE.holdsForFinished ? 'stops for' : 'makes'} a charge with another amount`, async () => {
     const storage = createInMemoryStorage();
     const charges: number[] = [];
     const first = harnessOn({
@@ -375,6 +382,24 @@ describe('a harness that names no version', () => {
       charges,
     });
     await second.execute('refund order 7', delivery);
+    if (RULE.holdsForFinished) {
+      await expect(second.getAgentResponse(thread)).rejects.toThrow('stuck');
+      expect(charges).toEqual([
+        42,
+      ]);
+      expect(await second.listStuckRuns()).toMatchObject([
+        {
+          reason: expect.stringContaining('42'),
+        },
+      ]);
+      await second.execute(
+        {
+          type: 'noetic:decision',
+          action: 'continue',
+        },
+        thread,
+      );
+    }
     expect((await second.getAgentResponse(thread)).text).toBe('b-1');
     expect(charges).toEqual([
       42,

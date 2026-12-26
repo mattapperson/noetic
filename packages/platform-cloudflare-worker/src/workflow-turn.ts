@@ -5,7 +5,10 @@
  *
  * The Workflow only decides when the harness runs. What the turn did is in the
  * harness's own storage, so a Workflow step that is retried, or a turn woken
- * twice, replays from the step ledger and repeats nothing.
+ * twice, replays from the step ledger. Finished steps run again only when the turn failed or
+ * was cut and another message ran before the retry, so tools with side effects need an
+ * idempotency key. What an instance does next comes from the thread's record: see the table
+ * in spec 25 § Cloudflare Workers.
  */
 
 import type {
@@ -14,6 +17,7 @@ import type {
   ExecuteInput,
   ExecuteOptions,
 } from '@noetic-tools/core';
+import { isNoeticError, NoeticConfigError } from '@noetic-tools/core';
 
 //#region Types
 
@@ -50,10 +54,11 @@ export interface TurnParams {
 
 /** @public The harness methods the Workflows preset calls. An `AgentHarness` fits. */
 export type TurnHarness = Pick<AgentHarnessContract, 'execute'> &
-  Pick<AgentHarness, 'wake' | 'getAgentResponse' | 'getStatus'>;
+  Pick<AgentHarness, 'wake' | 'getAgentResponse' | 'getStatus' | 'getStoredThread'>;
 
 /** @public Options for `runTurn`. */
 export interface RunTurnOptions {
+  /** A harness over durable storage: `runTurn` reads from it which turn has the message. */
   harness: TurnHarness;
   /** The `step` the Workflow's `run` was given. */
   step: WorkflowStepLike;
@@ -63,7 +68,8 @@ export interface RunTurnOptions {
   options?: Omit<ExecuteOptions, 'threadId' | 'messageId'>;
   /**
    * The longest one sleep lasts when the turn has no deadline of its own, such as
-   * one waiting on a held tool call. Default 24 hours; a Workflow waits a year at most.
+   * one waiting on a held tool call, or when the message waits behind another turn.
+   * Default 24 hours; a Workflow waits a year at most.
    */
   maxWaitMs?: number;
   now?: () => number;
@@ -74,8 +80,11 @@ export interface TurnOutcome {
   /** The turn's answer. Empty when `gone`. */
   text: string;
   /**
-   * True when the turn was no longer there to wake: another message replaced it,
-   * the host abandoned it, or it is stuck and waiting for the host.
+   * True when no answer will come: the turn was interrupted, aborted or abandoned. So it is
+   * for a message sent as a steer when that happened to the turn that took it, or that
+   * `keptSteers` dropped. A thread keeps the answers
+   * of its last 20 turns, so an instance that looks after 20 more have finished resolves `gone`
+   * for an answered turn too, as does one whose thread was forgotten.
    */
   gone?: boolean;
 }
@@ -86,10 +95,66 @@ interface TurnRun {
   parked?: {
     wakeAt?: number;
   };
-  /** Set when the run was cut because another harness took the turn. */
-  lostLease?: boolean;
   gone?: boolean;
+  /** Set while the message waits for a turn another instance or Worker has. */
+  waiting?: Waiting;
+  /** The harness kept no record of the turn it ran. */
+  unrecorded?: boolean;
 }
+
+/** How long the message has waited, for `lookAgain` and for a turn ahead that does not move. */
+interface Waiting {
+  /** Epoch ms of the first look that found it waiting. */
+  since: number;
+  /** Set when no Worker took the message yet: the turn that kept it out, if one was on record. */
+  undelivered?: {
+    executionId?: string;
+  };
+  /** The turn ahead, when it was neither parked nor over, and when that was first seen. */
+  ahead?: {
+    executionId: string;
+    since: number;
+  };
+}
+
+/** What one step runs with: the caller's options, and what the step before it recorded. */
+interface StepOptions extends RunTurnOptions, Pick<TurnRun, 'waiting'> {}
+
+/** A turn on record that is this message's own, or that it waits behind. */
+interface TurnAt {
+  kind: 'own' | 'behind';
+  executionId: string;
+  /** Set while the turn is parked, with its deadline if it has one. */
+  parked?: {
+    until?: number;
+  };
+  /** The turn failed, or was given up. */
+  isStopped: boolean;
+  /** It is another message's turn, and answers this one too. */
+  isShared: boolean;
+}
+
+/**
+ * Where a message stands on its thread: its turn finished, was given up or is on record, it
+ * waits behind another turn, or it is to run `next`: it waits behind none, or its turn failed
+ * and lost the thread to another. `absent` is a message the record does not name.
+ */
+type Place =
+  | {
+      kind: 'finished';
+      text: string;
+    }
+  | TurnAt
+  | {
+      kind: 'absent';
+      /** The turn on record, if there is one. */
+      executionId?: string;
+      /** The thread has no record at all. */
+      isUnrecorded?: true;
+    }
+  | {
+      kind: 'next' | 'gone';
+    };
 
 //#endregion
 
@@ -105,7 +170,27 @@ export const DEFAULT_MAX_WAIT_MS = 24 * 36e5;
 const INSTANCE_ID_MAX = 100;
 const INSTANCE_ID_UNSAFE = /[^a-zA-Z0-9_-]/g;
 const SHORTEST_WAIT_MS = 1e3;
+/** How long an instance first sleeps before it looks again at a turn that is not its to wake. */
+const SHORTEST_LOOK_MS = 6e4;
+/**
+ * The longest it sleeps. A look is two Workflow steps, so a wait this far apart spends 24 a
+ * day: the 1,024 of the Free plan last about six weeks, and the 10,000 that the Paid plan
+ * has by default more than a year.
+ */
+const LONGEST_LOOK_MS = 72e5;
+/**
+ * How long the turn ahead is left to its own instance once it is due, or stopped running.
+ * Workflows retries a step that throws five times by default, 10 s apart and doubling: an
+ * instance that is alive is back within about five minutes.
+ */
+const GRACE_MS = 6e5;
+const GONE: TurnRun = {
+  text: '',
+  gone: true,
+};
 const HASH_CHARS = 16;
+/** How often to see whether a harness that has not answered is still at it. */
+const STATUS_POLL_MS = 50;
 
 //#endregion
 
@@ -128,75 +213,329 @@ function waitFor(run: TurnRun, options: RunTurnOptions): number {
   if (wakeAt === undefined) {
     return longest;
   }
-  const now = (options.now ?? Date.now)();
-  return Math.min(longest, Math.max(SHORTEST_WAIT_MS, wakeAt - now));
+  return Math.min(longest, Math.max(SHORTEST_WAIT_MS, wakeAt - nowOf(options)));
 }
 
-async function answerOf(harness: TurnHarness, threadId: string): Promise<TurnRun> {
-  const response = await harness.getAgentResponse({
-    threadId,
-  });
-  // A cut turn waits for its back-off as a parked one waits for its deadline
-  // (spec 23 § Cut turns).
-  const parked = response.cut
-    ? {
-        wakeAt: response.cut.wakeAt,
-      }
-    : response.parked;
+const sleepUntil = (wakeAt: number | undefined): TurnRun => ({
+  text: '',
+  parked: {
+    wakeAt,
+  },
+});
+
+/** Where the turn's message stands, by the thread's stored record. */
+async function placeOf(options: RunTurnOptions): Promise<Place> {
+  const { threadId, messageId } = options.turn;
+  const stored = await options.harness.getStoredThread(threadId);
+  if (!stored) {
+    return {
+      kind: 'absent',
+      isUnrecorded: true,
+    };
+  }
+  const { turn, messages = [] } = stored;
+  const message = messages.find(({ id }) => id === messageId);
+  if (message?.status === 'answered') {
+    return {
+      kind: 'finished',
+      text: message.text,
+    };
+  }
+  if (message?.status === 'dropped') {
+    return {
+      kind: 'gone',
+    };
+  }
+  const isInTurn = turn?.messageIds.includes(messageId) === true;
+  if (!isInTurn && !message) {
+    return {
+      kind: 'absent',
+      executionId: turn?.executionId,
+    };
+  }
+  if (!turn || message?.status === 'retry') {
+    return {
+      kind: 'next',
+    };
+  }
+  // A turn made of several messages has the options of the one that started it: it is that one's.
+  const isOwn = turn.startedBy === messageId;
   return {
-    text: response.text,
-    ...(parked
-      ? {
-          parked,
-        }
-      : {}),
-    ...(response.cut?.reason === 'lease_lost'
-      ? {
-          lostLease: true,
-        }
-      : {}),
+    kind: isOwn ? 'own' : 'behind',
+    executionId: turn.executionId,
+    parked: turn.parked,
+    isStopped: turn.stopped === true,
+    isShared: isInTurn && !isOwn,
   };
 }
 
-async function firstRun(options: RunTurnOptions): Promise<TurnRun> {
-  const { threadId, messageId, input } = options.turn;
-  await options.harness.execute(input, {
-    ...options.options,
-    threadId,
-    messageId,
-  });
-  return answerOf(options.harness, threadId);
+function nowOf(options: RunTurnOptions): number {
+  return (options.now ?? Date.now)();
 }
 
-async function wokenRun(options: RunTurnOptions, previous: TurnRun): Promise<TurnRun> {
-  const { threadId } = options.turn;
-  const woken = await options.harness.wake({
-    threadId,
-    options: options.options,
+/**
+ * Sleep, and look again. Nothing tells this instance that a turn it does not wake has moved
+ * on, so it sleeps about as long as it has waited so far, and no further than the end of
+ * the grace of a turn that is due.
+ */
+function lookAgain(
+  options: StepOptions,
+  {
+    deadline,
+    ...waiting
+  }: {
+    deadline?: number;
+  } & Omit<Waiting, 'since'> = {},
+): TurnRun {
+  const now = nowOf(options);
+  const since = options.waiting?.since ?? now;
+  const interval = Math.min(LONGEST_LOOK_MS, Math.max(SHORTEST_LOOK_MS, now - since));
+  const graceEnd = (deadline ?? Number.POSITIVE_INFINITY) + GRACE_MS;
+  // A turn ahead that is due again and again does not get a look each time after a long wait.
+  const soonest = now + Math.max(SHORTEST_LOOK_MS, interval / 8);
+  const next = now + interval;
+  return {
+    ...sleepUntil(graceEnd > now ? Math.min(next, Math.max(soonest, graceEnd)) : next),
+    waiting: {
+      since,
+      ...waiting,
+    },
+  };
+}
+
+/** Wait behind the turn at `place`, noting since when it has been neither parked nor over. */
+function waitBehind(options: StepOptions, { executionId, parked }: TurnAt): TurnRun {
+  if (parked) {
+    return lookAgain(options, {
+      deadline: parked.until,
+    });
+  }
+  const seen = options.waiting?.ahead;
+  return lookAgain(options, {
+    ahead:
+      seen?.executionId === executionId
+        ? seen
+        : {
+            executionId,
+            since: nowOf(options),
+          },
   });
-  if (woken.length > 0) {
-    return answerOf(options.harness, threadId);
+}
+
+/** What a place says without the harness running anything, or undefined when it is not enough. */
+function runAt(options: StepOptions, place: Place): TurnRun | undefined {
+  if (place.kind === 'finished') {
+    return {
+      text: place.text,
+    };
   }
-  // Nothing was woken. If the turn is running in this isolate, its answer is the
-  // one to wait for. Otherwise there is no turn left to wake: a wake asked for by
-  // thread does not pass over a turn another harness holds, it waits for it, and
-  // fails (so that this step is retried) if it cannot have it.
-  const running =
-    options.harness.getStatus({
-      threadId,
-    }).kind !== 'idle';
-  if (running) {
-    return answerOf(options.harness, threadId);
+  if (place.kind === 'gone') {
+    return GONE;
   }
-  // The harness that took the turn may have finished it: delivering the message
-  // again gets its recorded answer, or resumes the turn if it was left cut off.
-  if (previous.lostLease) {
+  return place.kind === 'behind' ? waitBehind(options, place) : undefined;
+}
+
+/** What the harness answered: `failed` when it threw, `cut` when the turn waits for its back-off. */
+interface Answer {
+  failed?: {
+    reason: unknown;
+  };
+  cut?: {
+    wakeAt: number;
+  };
+}
+
+/**
+ * What the harness answers once it is done with the thread, or undefined when it has nothing
+ * to say: it set the message aside, to be read back from the record.
+ */
+async function answerOf(options: StepOptions): Promise<Answer | undefined> {
+  const answer: Promise<Answer> = options.harness
+    .getAgentResponse({
+      threadId: options.turn.threadId,
+    })
+    .catch((reason: unknown) => ({
+      failed: {
+        reason,
+      },
+    }));
+  const within = (ms: number): Promise<Answer | undefined> =>
+    Promise.race([
+      answer,
+      new Promise<undefined>((resolve) => setTimeout(resolve, ms, undefined)),
+    ]);
+  let settled = await within(STATUS_POLL_MS);
+  while (!settled && isRunning(options)) {
+    settled = await within(STATUS_POLL_MS);
+  }
+  return settled ?? within(0);
+}
+
+/**
+ * How the turn stands once the harness is done with the thread. The harness answers, or
+ * fails, for the last turn it ran, which may be another message's, so the record says whose
+ * that is.
+ */
+async function settledRun(options: StepOptions): Promise<TurnRun> {
+  const answer = await answerOf(options);
+  const place = await placeOf(options);
+  // A turn it shares with another message failed: this instance is the last one left to it.
+  const isLast = place.kind === 'behind' && place.isShared && place.isStopped;
+  const known = runAt(options, place);
+  if (known && !(isLast && answer?.failed && !isLeaseHeld(answer.failed.reason))) {
+    return known;
+  }
+  if (answer?.failed) {
+    return failedRun(options, place, answer.failed.reason);
+  }
+  if (place.kind === 'absent' && place.isUnrecorded) {
+    return {
+      text: '',
+      unrecorded: true,
+    };
+  }
+  if (place.kind === 'absent' || place.kind === 'next') {
+    // Its turn failed and another has replaced it, or this harness let go of it. The step is
+    // run again, and delivers it.
+    throw new Error(`Message "${options.turn.messageId}" has no turn on record yet.`);
+  }
+  if (place.kind === 'own' && place.parked) {
+    return sleepUntil(place.parked.until);
+  }
+  // A cut turn waits for its back-off (spec 23 § Cut turns). Any other is not running here.
+  return answer?.cut ? sleepUntil(answer.cut.wakeAt) : lookAgain(options);
+}
+
+/** The harness failed, for a turn that the record does not show to be another message's. */
+function failedRun(
+  options: StepOptions,
+  place: Place,
+  reason: unknown,
+): Promise<TurnRun> | TurnRun {
+  // It failed for another turn, and this message's own runs now or is queued to.
+  if (!isOver(place) && isRunning(options)) {
+    return settledRun(options);
+  }
+  // Another Worker is running the turn. That may outlast the retries of this step.
+  if (isLeaseHeld(reason)) {
+    return lookAgain(
+      options,
+      place.kind === 'absent'
+        ? {
+            undelivered: {
+              executionId: place.executionId,
+            },
+          }
+        : {},
+    );
+  }
+  throw reason;
+}
+
+/** Whether the message's own turn, on record or not, has ended without an answer. */
+function isOver(place: Place): boolean {
+  return place.kind === 'own' ? place.isStopped : place.kind !== 'absent' && place.kind !== 'next';
+}
+
+function isLeaseHeld(error: unknown): boolean {
+  return isNoeticError(error) && error.noeticError.kind === 'lease_lost';
+}
+
+/**
+ * Deliver the message, with its own options. A turn of another message that had stopped goes.
+ * Only a message no Worker took yet is sent as it was: later, an `interrupt` could replace a
+ * turn sent after it, and a steer go into one.
+ */
+async function deliver(options: StepOptions, place: Place): Promise<TurnRun> {
+  const { harness, turn, waiting } = options;
+  const isFirst =
+    place.kind === 'absent' && (!waiting || waiting.undelivered?.executionId === place.executionId);
+  await harness.execute(turn.input, {
+    ...options.options,
+    ...(!isFirst && {
+      deliveryMode: 'next-turn',
+    }),
+    threadId: turn.threadId,
+    messageId: turn.messageId,
+  });
+  return settledRun(options);
+}
+
+async function firstRun(options: StepOptions): Promise<TurnRun> {
+  const place = await placeOf(options);
+  if (place.kind === 'own') {
+    // The step is run again. Sent again, an `interrupt` would replace itself, and a message
+    // that is being given up would no longer be.
+    return wakeOwn(options, place);
+  }
+  return runAt(options, place) ?? deliver(options, place);
+}
+
+/**
+ * Wake the turn at `place` by name, since the thread may be on another person's by the time
+ * the wake looks. Undefined when nothing was woken and the record does not say either.
+ */
+async function wakeAt(
+  options: StepOptions,
+  { kind, executionId }: TurnAt,
+): Promise<TurnRun | undefined> {
+  const woken = await options.harness.wake({
+    threadId: options.turn.threadId,
+    executionId,
+    // The options are this message's. Another person's turn gets the harness's `turnOptions`.
+    ...(kind === 'own' && {
+      options: options.options,
+    }),
+  });
+  // If the turn is running in this isolate, its answer is the one to wait for.
+  return woken.length > 0 || isRunning(options)
+    ? settledRun(options)
+    : runAt(options, await placeOf(options));
+}
+
+/** Whether the turn ahead had its time: past its deadline, or seen neither parked nor over. */
+function isLeft(options: StepOptions, { executionId, parked }: TurnAt): boolean {
+  const seen = options.waiting?.ahead;
+  const since = parked ? parked.until : seen?.executionId === executionId ? seen.since : undefined;
+  return since !== undefined && since + GRACE_MS <= nowOf(options);
+}
+
+/** The message waits behind the turn at `place`, whose own instance may be gone. */
+async function runBehind(options: StepOptions, place: TurnAt): Promise<TurnRun> {
+  if (isRunning(options) || !isLeft(options, place)) {
+    return waitBehind(options, place);
+  }
+  return place.isStopped
+    ? deliver(options, place)
+    : ((await wakeAt(options, place)) ?? waitBehind(options, place));
+}
+
+async function wokenRun(options: StepOptions): Promise<TurnRun> {
+  const place = await placeOf(options);
+  if (place.kind === 'next' || options.waiting?.undelivered) {
     return firstRun(options);
   }
-  return {
-    text: '',
-    gone: true,
-  };
+  if (place.kind === 'behind') {
+    return runBehind(options, place);
+  }
+  if (place.kind !== 'own') {
+    // The record named the message once. It was forgotten since, or its answer pruned.
+    return runAt(options, place) ?? GONE;
+  }
+  return wakeOwn(options, place);
+}
+
+async function wakeOwn(options: StepOptions, place: TurnAt): Promise<TurnRun> {
+  // Nothing to wake: the turn is stuck until the host settles it, or another has just replaced it.
+  return (await wakeAt(options, place)) ?? lookAgain(options);
+}
+
+function isRunning({ harness, turn }: RunTurnOptions): boolean {
+  return (
+    harness.getStatus({
+      threadId: turn.threadId,
+    }).kind !== 'idle'
+  );
 }
 
 /** Sleeps until the wake event or the deadline, whichever is first. */
@@ -239,6 +578,12 @@ export async function turnInstanceId(threadId: string, messageId: string): Promi
  * Run a turn to its end from inside a Workflow's `run`. Call it with the `step`
  * and `event.payload` the Workflow was given, and return what it resolves.
  *
+ * Several messages on one thread have an instance each. An instance wakes only its own
+ * turn, with its own `options`, and resolves that turn's answer. A turn whose
+ * instance is gone is woken by the one behind it, with the harness's `turnOptions`.
+ *
+ * @throws NoeticConfigError `WORKFLOW_TURN_NOT_RECORDED` when the harness has no durable storage.
+ *
  * @example
  * ```ts
  * export class Turns extends WorkflowEntrypoint<Env, TurnParams> {
@@ -249,12 +594,22 @@ export async function turnInstanceId(threadId: string, messageId: string): Promi
  * ```
  */
 export async function runTurn(options: RunTurnOptions): Promise<TurnOutcome> {
-  const { step } = options;
-  let run = await step.do('turn-0', () => firstRun(options));
+  let run = await options.step.do('turn-0', () => firstRun(options));
   for (let n = 1; run.parked; n += 1) {
-    await sleep(step, `wait-${n}`, waitFor(run, options));
-    const previous = run;
-    run = await step.do(`turn-${n}`, () => wokenRun(options, previous));
+    await sleep(options.step, `wait-${n}`, waitFor(run, options));
+    const woken: StepOptions = {
+      ...options,
+      waiting: run.waiting,
+    };
+    run = await options.step.do(`turn-${n}`, () => wokenRun(woken));
+  }
+  // Outside the step, so that it is not retried: each retry would run the turn again.
+  if (run.unrecorded) {
+    throw new NoeticConfigError({
+      code: 'WORKFLOW_TURN_NOT_RECORDED',
+      message: `The harness given to runTurn kept no record of thread "${options.turn.threadId}": it has no durable storage.`,
+      hint: 'Give the harness durable storage, such as `environment: { storage: { adapter: createD1Storage(…) } }`: a turn that parks is resumed from it, and it says whose answer is whose.',
+    });
   }
   return {
     text: run.text,

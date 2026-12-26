@@ -97,6 +97,11 @@ export async function* streamToChatChunks(
       }
       return;
     }
+    const answer = turn.parked ? matchClaim(event, options.messageId) : undefined;
+    if (answer?.kind === 'replayed') {
+      yield* replayedChunks(turn, answer.text, separator, taskTitle);
+      return;
+    }
     if (followParking(turn, event, options.messageId)) {
       continue;
     }
@@ -120,6 +125,19 @@ export async function* streamToChatChunks(
       }
     }
     return;
+  }
+}
+
+/** Another host ended the turn, and nothing of what it streamed came here: its answer did. */
+function* replayedChunks(
+  turn: FollowedTurn,
+  text: string,
+  separator: string,
+  taskTitle: (toolName: string, callId: string) => string,
+): Iterable<string | ChatStreamChunk> {
+  yield* flushOpenCalls(turn.openCalls, taskTitle, 'complete');
+  if (text) {
+    yield `${turn.emittedText ? separator : ''}${text}`;
   }
 }
 
@@ -147,7 +165,8 @@ function followParking(turn: FollowedTurn, event: StreamEvent, messageId: string
     }
     return true;
   }
-  if (hasEventName(event, 'turn_parked') && matchesTurn(event, turn.id)) {
+  const isPaused = hasEventName(event, 'turn_parked') || hasEventName(event, 'turn_cut');
+  if (isPaused && matchesTurn(event, turn.id)) {
     turn.parked = true;
     return true;
   }

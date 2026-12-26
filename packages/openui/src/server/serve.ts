@@ -10,8 +10,10 @@
  */
 
 import type { AgentHarnessContract, StreamEvent } from '@noetic-tools/types';
+import { isEmptyMessage } from '@noetic-tools/types';
 import type { OpenUiSurfaceLayer } from '../layer/surface';
 import { createUiEventItem, UiEventSchema } from '../layer/surface';
+import { executeAndFollow } from './own-turn';
 import type { OpenUiServerMessage } from './protocol';
 import { encodeSseFrame, OPENUI_PROTOCOL, snapshotMessage, translateStreamEvent } from './protocol';
 
@@ -73,9 +75,6 @@ function sseStream(
             continue;
           }
           controller.enqueue(encoder.encode(encodeSseFrame(message)));
-          if (message.type === 'done') {
-            break;
-          }
         }
       } catch (e) {
         controller.enqueue(
@@ -155,10 +154,10 @@ export function serveOpenUi(
       );
     }
 
-    if (typeof body.prompt !== 'string') {
+    if (typeof body.prompt !== 'string' || isEmptyMessage(body.prompt)) {
       return jsonResponse(
         {
-          error: 'expected { prompt } or { event }',
+          error: 'expected { prompt } with some text, or { event }',
         },
         400,
       );
@@ -173,8 +172,7 @@ export function serveOpenUi(
           vars: {},
           version: 0,
         };
-    await harness.execute(body.prompt, scope);
-    return sseStream(agentName, first, harness.getFullStream(scope));
+    return sseStream(agentName, first, await executeAndFollow(harness, body.prompt, scope));
   };
 }
 

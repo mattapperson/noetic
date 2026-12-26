@@ -35,8 +35,8 @@ import type {
 import { ownValue } from '../connections/values';
 import { ContextImpl } from '../runtime/context-impl';
 import { StepIntent } from '../runtime/durable/step-intent';
-import type { StepLedger } from '../runtime/durable/step-ledger';
-import { REPLAY_KEY_PREFIX } from '../runtime/durable/step-ledger';
+import type { Namesakes, StepLedger } from '../runtime/durable/step-ledger';
+import { isBeside, REPLAY_KEY_PREFIX } from '../runtime/durable/step-ledger';
 import { harnessInternal } from '../util/harness-internals';
 import { someStep } from './step-walk';
 
@@ -94,6 +94,8 @@ const PendingEntrySchema = z.object({
   failed: z.literal(true).optional(),
   /** Where the step sits, on an entry whose key is the step's `replayKey`. */
   position: z.string().optional(),
+  /** Of a step that code started: which others its run had come to (`StepLedger.besideOf`). */
+  beside: z.array(z.string()).optional(),
   leaseId: z.string().optional(),
   cursor: z.string().nullish(),
   deadline: z.number().optional(),
@@ -111,7 +113,7 @@ const PendingEntrySchema = z.object({
       id: z.string(),
       type: z.string(),
       time: z.string(),
-      payload: z.unknown(),
+      payload: z.unknown().default(undefined),
       cursor: z.string().nullable(),
       connection: z.string(),
       actionId: z.string().optional(),
@@ -546,7 +548,16 @@ export function refuseWitnessAct(ctx: Context, resolved: ResolvedConnection, op:
  */
 export class PendingEntries {
   private readonly intent: StepIntent;
+  /** Whether an earlier attempt left what does not read as an entry, and which may have acted. */
   unreadable = false;
+  /** The entry of another step that may have acted, whose place this one takes with another input. */
+  replaced:
+    | {
+        readonly entry: PendingEntry;
+        readonly place: string;
+      }
+    | undefined;
+  private beside: ReadonlyArray<string> = [];
 
   private readonly storage: StorageAdapter;
 
@@ -555,6 +566,14 @@ export class PendingEntries {
     private readonly key: string,
     ledger?: StepLedger,
     private readonly position?: string,
+    /** Where the step sits among those that code starts, which are named by their input. */
+    private readonly among?: {
+      readonly ledger: StepLedger;
+      readonly path: string;
+      /** What the keys of the execution begin with, before the path. */
+      readonly root: string;
+      readonly namesakes: ReadonlyArray<Namesakes>;
+    },
   ) {
     this.storage = ledger?.over(storage) ?? storage;
     this.intent = new StepIntent(storage, key, ledger);
@@ -565,27 +584,75 @@ export class PendingEntries {
     const raw = await this.intent.read();
     this.unreadable = false;
     if (raw === null) {
+      this.replaced = await this.replacedAction();
       return undefined;
     }
     await keepPosition(this.intent, raw, this.position);
     const parsed = PendingEntrySchema.safeParse(raw);
     this.unreadable = !parsed.success;
+    this.beside = parsed.data?.beside ?? [];
     return parsed.success ? parsed.data : undefined;
   }
 
-  write(entry: PendingEntry): Promise<void> {
-    const placed =
-      this.position === undefined
-        ? entry
-        : {
-            ...entry,
-            position: this.position,
+  /**
+   * What the step comes in place of: one with another input that was cut off and may have acted. Its
+   * code gives it something else now, and doing that could have the effect twice. A step that both
+   * this run and the one that was cut off came to, or only the latter before it acted, is another.
+   */
+  private async replacedAction(): Promise<PendingEntries['replaced']> {
+    if (!this.among?.ledger.mayHavePending) {
+      return undefined;
+    }
+    const { ledger, root, namesakes } = this.among;
+    for (const { prefix, path } of namesakes) {
+      for (const key of await this.storage.list(`${root}${prefix}`)) {
+        const place = key.slice(root.length);
+        if (ledger.hasReached(place, prefix) || ledger.actions.isClaimedAt(place)) {
+          continue;
+        }
+        const { data } = PendingEntrySchema.safeParse(
+          await new StepIntent(this.storage, key).read(),
+        );
+        const mayHaveActed = data && !data.failed && (data.effect || data.around);
+        if (mayHaveActed && !isBeside(data, path)) {
+          return {
+            entry: data,
+            place,
           };
-    return this.intent.write(placed, entry.matched !== undefined);
+        }
+      }
+    }
+    return undefined;
+  }
+
+  write(entry: PendingEntry): Promise<void> {
+    this.beside = [
+      ...new Set([
+        ...this.beside,
+        ...(this.among?.ledger.besideOf(this.among.path) ?? []),
+      ]),
+    ];
+    const placed = {
+      ...entry,
+      ...(this.position !== undefined && {
+        position: this.position,
+      }),
+      ...(this.beside.length > 0 && {
+        beside: this.beside,
+      }),
+    };
+    // What these say is so already: it is written also after a write that landed and seemed to fail.
+    const isNews = entry.matched !== undefined || entry.taskId !== undefined;
+    return this.intent.write(placed, isNews);
   }
 
   clear(): Promise<void> {
     return this.intent.clear();
+  }
+
+  /** What was to happen after the last write did not begin: see `StepIntent.takeBack`. */
+  takeBack(): Promise<void> {
+    return this.intent.takeBack();
   }
 
   /** Legacy wait records did not say whether they ran any actions. */
@@ -690,6 +757,11 @@ export function pendingEntryKey(executionId: string, ledgerKey: string): string 
   return `execution:${executionId}:pending:${ledgerKey}`;
 }
 
+/** Where storage keeps what the steps of an execution wait on. */
+export function pendingEntryKeys(storage: StorageAdapter, executionId: string): Promise<string[]> {
+  return storage.list(`execution:${executionId}:pending:`);
+}
+
 /**
  * Deletes every pending entry a completed run left behind (an entry is normally
  * cleared when its step gets a result; this catches steps a run never resumed).
@@ -698,7 +770,7 @@ export async function clearPendingEntries(
   storage: StorageAdapter,
   executionId: string,
 ): Promise<void> {
-  const keys = await storage.list(`execution:${executionId}:pending:`);
+  const keys = await pendingEntryKeys(storage, executionId);
   await Promise.all(keys.map((key) => storage.delete(key)));
 }
 
@@ -739,12 +811,19 @@ function pendingEntriesFor(
   if (!storage || !durable || ledgerKey === undefined) {
     return undefined;
   }
-  const ledger = ctx.ledger;
+  const { ledger } = ctx;
+  const root = pendingEntryKey(runRootOf(ctx).id, '');
   return new PendingEntries(
     storage,
-    pendingEntryKey(runRootOf(ctx).id, ledgerKey),
+    `${root}${ledgerKey}`,
     ledger,
     positionOfKeyed(ctx, ledgerKey),
+    ledger && {
+      ledger,
+      path: ctx.currentPath(),
+      root,
+      namesakes: ctx.namesakes(),
+    },
   );
 }
 

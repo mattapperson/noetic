@@ -6,10 +6,11 @@
  * import cycle.
  */
 
-import type { ContextData, ContextLayer } from '@noetic-tools/context';
 import type {
   AcpAgent,
   Context,
+  ContextData,
+  ContextLayer,
   CustomItemMap,
   CustomItemsBrand,
   DeepReadonly,

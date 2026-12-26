@@ -1,5 +1,4 @@
-import type { ContextData } from '@noetic-tools/context';
-import type { AgentHooks, Context, Step } from '@noetic-tools/types';
+import type { AgentHooks, Context, ContextData, Step } from '@noetic-tools/types';
 import {
   frameworkCast,
   isNoeticConfigError,
@@ -25,7 +24,8 @@ import { drainsOf } from '../runtime/drain';
 import { REPLAY_KEY_PREFIX } from '../runtime/durable/step-ledger';
 import { allowCustomItems, beginEmitItems, emitStepItems } from './emit-items';
 import { assertNamedRunning, primeNamedHistory, stageNamedStep } from './named-context';
-import { dispatchStepKind, executeLocally } from './step-kind-dispatch';
+import { keepStepAnswers } from './step-answers';
+import { callOf, dispatchStepKind, executeLocally } from './step-kind-dispatch';
 import type { ReplayedStep } from './step-recording';
 import {
   openStepRecord,
@@ -317,7 +317,8 @@ export function execute<TContext = ContextData, I = unknown, O = unknown>(
   // Only the outermost call on a root is marked; every step under it passes
   // straight through, adding no frame to deep recursion.
   if (ctx.parent !== null || runningRoots.has(ctx.id)) {
-    return executeStep(step, input, ctx);
+    const run = (): Promise<O> => executeStep(step, input, ctx);
+    return ctx instanceof ContextImpl ? ctx.noteIfCut(run) : run();
   }
   if (ctx instanceof ContextImpl) {
     primeNamedHistory(ctx);
@@ -367,6 +368,39 @@ async function executeStep<TContext, I, O>(
   return impl.writeNamespace(context, () => runStep(step, input, ctx, context));
 }
 
+/**
+ * The lane that `step` runs on. If an earlier release numbered some with its id, only its arguments
+ * tell which of the calls there is this one, and it takes a while to have them.
+ */
+function enterLane<TContext, I, O>(
+  step: Step<TContext, I, O>,
+  input: I,
+  {
+    impl,
+    frame,
+    namespace,
+  }: {
+    impl: ContextImpl | null;
+    frame: Parameters<ContextImpl['number']>[0];
+    namespace: string | undefined;
+  },
+): ContextImpl | Promise<ContextImpl> | null {
+  if (!impl || step.id.length === 0) {
+    return null;
+  }
+  const dispatch = impl.number(frame);
+  const enter = (call?: string): ContextImpl =>
+    impl.enterStep(frame, step.kind, namespace, dispatch, call);
+  const isCall = step.kind === 'invokeTool' || step.kind === 'call';
+  if (!isCall || !impl.findsOlder(step.id, dispatch)) {
+    return enter();
+  }
+  return callOf(step, input, impl.ledger).then((call) => {
+    assertCanStart(step.id, impl);
+    return enter(call);
+  });
+}
+
 async function runStep<TContext, I, O>(
   step: Step<TContext, I, O>,
   input: I,
@@ -393,7 +427,12 @@ async function runStep<TContext, I, O>(
     stepId: step.id,
     input,
   };
-  const lane = impl && step.id.length > 0 ? impl.enterStep(frame, step.kind, namespace) : null;
+  const entered = enterLane(step, input, {
+    impl,
+    frame,
+    namespace,
+  });
+  const lane = entered instanceof Promise ? await entered : entered;
   const stepCtx = lane ? frameworkCast<Context<TContext>>(lane) : ctx;
 
   /* Resume: a previous run that completed this exact step replays its recorded
@@ -442,6 +481,7 @@ async function runStep<TContext, I, O>(
     const hookCtx = frameworkCast<Context>(stepCtx);
     let result: O;
     const cleanups = new RecordedCleanups();
+    keepStepAnswers(lane, cleanups.add);
     let undo: (() => Promise<void>) | undefined;
     try {
       if (namespace !== undefined) {
@@ -468,6 +508,7 @@ async function runStep<TContext, I, O>(
         dispatch,
         release: cleanups.releaseFailed,
       });
+      lane?.assertNotParked();
       // Inside the try, so an item the schemas refuse fails the dispatch like any other
       // error; before the ledger record, so the entry holds the items and replays them.
       await emitStepItems(step, result, stepCtx);
@@ -482,7 +523,8 @@ async function runStep<TContext, I, O>(
         publishStepOutput(step, baseCtx, result);
       }
     } catch (error) {
-      await cleanups.run(false, true);
+      lane?.endAttempt();
+      await cleanups.run(false, true, error);
       await undo?.();
       throw error;
     } finally {

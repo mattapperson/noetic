@@ -944,7 +944,7 @@ Given a `ProjectionPolicy`, `assembleView` holds the assembled view to a hard bu
 4. **The tail is always kept.** It carries steering guidance — the correction a retry exists to deliver — so the budget never drops it.
 5. **Supersedes are never dropped, and claim ahead of history.** Each one corrects a pinned block that is already in the view, so dropping it would leave the model reading content the runtime knows is stale — silent corruption, and worse than losing a turn of history. History absorbs the cost; `deltaBudgetFraction` keeps the supersedes from growing large enough for that to matter.
 6. **History takes the remainder, keeping the most recent turns.** Older items are dropped first; an optional `windowSize` caps item count before the token pass (sliding-window overflow).
-7. **Orphan tool calls are stripped** at the slice boundary — any dangling `function_call` / `function_call_output` left after trimming history is removed.
+7. **Orphan tool calls are stripped** at the slice boundary — any dangling `function_call` / `function_call_output` left after trimming history is removed. A call that has to stay with the rest of its reasoning group gets a result instead (`08-runtime` § Valid history). That result counts toward the budget and `windowSize`: when it does not fit, older history goes until it does. The view is then already what is sent, with nothing left to add.
 
 An item is priced by its serialized length, about 4 characters a token. An image, file, audio or video part costs 4,096 tokens at most: inline media is base64 the model never reads as text, and priced by its length one recording would push the whole history out.
 

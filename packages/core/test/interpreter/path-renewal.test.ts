@@ -87,10 +87,12 @@ async function heldWith(harness: AgentHarness): Promise<string | undefined> {
 }
 
 async function allow(harness: AgentHarness, callId: string): Promise<void> {
+  const held = await harness.pending(THREAD);
   await harness.execute(
     {
       type: 'noetic:decision',
       callId,
+      questionId: held.find(({ name, callId: id }) => name === callId || id === callId)?.questionId,
       action: 'allow',
     },
     THREAD,

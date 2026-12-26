@@ -39,7 +39,7 @@ export const FrontierFrameSchema = z.object({
   /** Stable id of the step this frame represents. */
   stepId: z.string(),
   /** Serialisable input delivered to the step when it started. */
-  input: z.unknown(),
+  input: z.unknown().default(undefined),
   /** Optional per-frame state snapshot. */
   state: z.unknown().optional(),
 });
@@ -69,7 +69,7 @@ export type CwdSnapshot = z.infer<typeof CwdSnapshotSchema>;
  */
 export const PendingAskUserSnapshotSchema = z.object({
   id: z.string(),
-  input: z.unknown(),
+  input: z.unknown().default(undefined),
   createdAt: z.number(),
 });
 
@@ -199,6 +199,11 @@ export const CheckpointSnapshotSchema = z.object({
    * channel state).
    */
   channels: z.array(ChannelSnapshotSchema).optional(),
+  /**
+   * Set since the calls that code makes of a connection's tools go out under keys made from their
+   * places. Without it an earlier release may have sent some under other keys.
+   */
+  keysByPlace: z.boolean().optional(),
   /** ISO-8601 timestamp of when the snapshot was taken. */
   capturedAt: z.string(),
 });

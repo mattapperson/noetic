@@ -10,6 +10,7 @@ import type { ContextImpl } from '../runtime/context-impl';
 import { isBeneath } from '../runtime/durable/parking';
 import { StepIntent } from '../runtime/durable/step-intent';
 import type { StepLedger } from '../runtime/durable/step-ledger';
+import { operationHash } from '../runtime/durable/step-ledger';
 import type { PendingEntry } from './connection-steps';
 import { pendingEntryKey, pendingEntryOf, resumesFromCursor, runRootOf } from './connection-steps';
 
@@ -136,6 +137,14 @@ async function renewEntry(renewal: Renewal, { raw, place, entry, intent }: Store
   if (entry?.kind === 'wait') {
     await forgetAround(renewal, entry.position ?? place);
   }
+  if (entry?.kind === 'call') {
+    // It is known now, and holds no other call up.
+    await renewal.ledger.giveUp({
+      place,
+      call: operationHash(entry),
+      key: entry.key,
+    });
+  }
   // Last, so that a process that dies in between leaves the rest to the next.
   await intent.clear();
 }
@@ -247,6 +256,20 @@ async function noteAnswer(
   );
 }
 
+/**
+ * The call that `key` was sent with may be one of a step elsewhere, such as in the graph of an earlier
+ * run that had another input: it holds up no call of the path any more.
+ */
+async function settleElsewhere(
+  { ledger }: Renewal,
+  within: ReadonlyArray<Stored>,
+  key: string,
+): Promise<void> {
+  if (!within.some(({ entry }) => entry?.key === key)) {
+    await ledger.settleSent(key);
+  }
+}
+
 //#endregion
 
 //#region Public API
@@ -286,6 +309,9 @@ export async function renewPath(
   const within = (await storedEntries(renewal)).filter((stored) =>
     isBeneath(placeOf(stored), ctx.currentPath()),
   );
+  if (answered?.kind === 'connection_outcome_unknown') {
+    await settleElsewhere(renewal, within, answered.key);
+  }
   const noted = await noteAnswer(renewal, within, answered);
   for (const stored of noted) {
     const question = openQuestion(renewal, stored);
@@ -293,7 +319,11 @@ export async function renewPath(
       return question;
     }
   }
-  for (const stored of noted) {
+  // A session clears what is beneath it, so that comes first: it was read before.
+  for (const stored of [
+    ...noted.filter(({ place }) => !place.endsWith(SESSION_SUFFIX)),
+    ...noted.filter(({ place }) => place.endsWith(SESSION_SUFFIX)),
+  ]) {
     await renewEntry(renewal, stored);
   }
   return undefined;

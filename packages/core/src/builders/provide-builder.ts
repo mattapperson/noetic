@@ -1,5 +1,12 @@
-import type { ContextConfig, ContextData, ContextLayer } from '@noetic-tools/context';
-import type { StepEmitItems, StepReplay, Steps, StepWithContext } from '@noetic-tools/types';
+import type {
+  ContextConfig,
+  ContextData,
+  ContextLayer,
+  StepEmitItems,
+  StepReplay,
+  Steps,
+  StepWithContext,
+} from '@noetic-tools/types';
 import { NoeticConfigError } from '@noetic-tools/types';
 import { getDefaultRegistrar } from '../types/step-registrar';
 import { toStep } from './sequence';

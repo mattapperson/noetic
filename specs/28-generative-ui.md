@@ -299,9 +299,18 @@ serveOpenUi(harness, { library: lib, port: 3111 });
 - Wraps `harness.execute()` in an HTTP/SSE endpoint speaking the message format
   OpenUI's `<AgentInterface>` expects — the package exports the matching
   client-side `noeticStreamAdapter()` / `noeticMessageFormat` for `fetchLLM`.
+  A prompt with only blank text answers 400 and starts no turn.
 - Translates the harness's `source: 'sdk'` `response.*` events and the
   `openui.*` framework events into OpenUI's stream protocol (progressive
   line delivery, fragment patches).
+- The stream of a prompt has the events of the turn that answers it, and none of
+  the turns before it. It ends as that turn does: with `done`, or with `error` when
+  the turn fails or is aborted, the message being the reason. A prompt that was
+  dropped before a turn took it ends with an `error` too. Of a turn that another
+  harness finished, only the `done` comes: what it streamed and rendered came to
+  that harness. A turn that is only
+  parked or cut has not ended, so its stream stays open for the turn that goes on
+  with it. An `error` that a model call streams does not end it either.
 - Ingests client events (`@Set`, action runs, submits, `@ToAssistant`) and
   appends them as `ui-event` items into the running execution, carrying the
   document `version` they were rendered against — the layer detects stale

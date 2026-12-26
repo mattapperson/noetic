@@ -224,6 +224,8 @@ const delegateTool = tool({
 });
 ```
 
+When the sub-agent waits for an approval the turn parks. It then goes on with the tool's code from its start (same `idempotencyKey`) and the sub-agent where it was. Put the tool's own effects after the child, or pass them `toolCtx.idempotencyKey`. Leave `durable: true` off a tool whose only effect is its child: a person would be asked about the outer call too.
+
 ## Pattern: Async Background Agents
 
 Launch sub-agents in the background, receive results via inbox channel:
@@ -917,7 +919,7 @@ Properties of the projection:
 
 - **Storage isolation.** `itemLog`, `accumulatedItems`, session JSON, `getAgentResponse`, and any UI reading the log all see the full transcript. Only the value handed to `assembleView` is narrowed.
 - **Minimum-exchange guarantee.** The projected window always contains at least one user `message` and one assistant `message`. If a small `maxItems` value would otherwise truncate one role away, the layer expands backward until both are present (the cap may be temporarily exceeded).
-- **Pair integrity.** After slicing, `stripUnresolvedToolCalls` runs on the window so no `function_call` is ever sent to the LLM without its matching `function_call_output` (or vice-versa) — the API rejects unpaired tool items.
+- **Pair integrity.** After slicing, `stripUnresolvedToolCalls` runs on the window so no `function_call` is ever sent to the LLM without its matching `function_call_output` (or vice-versa), and no reasoning item without what it led to — the API rejects both. It can also **add** a result: when reasoning led to several things and only one call has no result, the call stays and is answered with `"No result is on record. It may have taken effect."`. So never store what it returns, and measure again if you trimmed to a size first.
 - **Mid-round flow uncapped.** Within a single `callModel` invocation's tool loop, that round's own `function_call` / `function_call_output` items keep accumulating in the wire payload. The cap fires at turn boundaries, not mid-call.
 - **Opt-in for the CLI.** When `AgentConfig.history.maxItems` is unset, the layer is not installed and history is uncapped. Set the value via `noetic.config.ts` or the `/config` editor's Memory tab to enable capping.
 
@@ -1069,9 +1071,19 @@ const tasks = inParallel<ContextData, string, string>({
 
 ```typescript
 const paths = (await harness.getStoredThread(threadId))?.paths ?? []; // d: { status: 'blocked', blockedBy: 'c' }
-await harness.execute({ type: 'noetic:decision', callId: 'c', action: 'allow' }, { threadId });    // run c again
-await harness.execute({ type: 'noetic:decision', callId: 'c', output: 'fixed' }, { threadId });    // or complete it by hand
-await harness.execute({ type: 'noetic:decision', callId: 'd', action: 'deny' }, { threadId });     // d will never start
+for (const { name, reason, callId, questionId } of await harness.pending({ threadId })) {
+  if (reason !== 'path') {
+    continue; // a tool call that waits for approval, not a failed path
+  }
+  const answer = name === 'c' ? { output: 'fixed' } : { action: 'allow' as const }; // complete it by hand, or run it again
+  await harness.execute({ type: 'noetic:decision', callId, questionId, ...answer }, { threadId });
+}
+```
+
+  Or, while `c` still waits, say that `d` shall never start. A blocked path is not in `pending()`, so name it by its id. Once `c` is completed, `d` runs, and a denial is refused:
+
+```typescript
+await harness.execute({ type: 'noetic:decision', callId: 'd', action: 'deny' }, { threadId });
 ```
 
   Give such a graph its own thread: a `next-turn` message waits until it ends.
@@ -1726,7 +1738,7 @@ const harness = new AgentHarness({
   ],
 });
 
-await harness.start();                       // a trigger-only harness must start itself
+await harness.start();                       // a trigger-only harness must start itself; call it again if it rejects
 await deploys.emit({ type: 'deploy.failed', id: 'run-42', payload: { service: 'api' } });  // push from host code
 ```
 

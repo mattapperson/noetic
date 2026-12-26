@@ -103,7 +103,8 @@ The order is what makes the answer honest:
 6. **Judge.** Each claim is judged by OVP's `adjudicate()` against only the
    evidence, gaps and anomalies on its own senses (§ Judging).
 7. **Record.** The run document is stored as a blob, attached to the trace,
-   and emitted as a `noetic:verification_run` item.
+   and emitted as a `noetic:verification_run` item, which every harness reads back
+   from a thread's history, also when its graph does not show the step.
 
 ```ts
 interface VerifyOutput {

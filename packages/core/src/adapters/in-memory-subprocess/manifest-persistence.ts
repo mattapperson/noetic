@@ -1,5 +1,4 @@
-import type { StorageAdapter } from '@noetic-tools/context';
-import type { StepSubprocessRequest, SubprocessHandle } from '@noetic-tools/types';
+import type { StepSubprocessRequest, StorageAdapter, SubprocessHandle } from '@noetic-tools/types';
 import { isRecord } from './metadata';
 import type { InMemoryStepManifest } from './types';
 

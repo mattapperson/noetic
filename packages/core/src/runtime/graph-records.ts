@@ -10,15 +10,15 @@
  * does so first: every part of that can be done twice.
  */
 
-import type { StorageAdapter } from '@noetic-tools/context';
-import type { PathsReceipt, PathsRefusal } from '@noetic-tools/types';
+import type { PathsReceipt, PathsRefusal, StorageAdapter } from '@noetic-tools/types';
 import { pathDependencyProblem } from '@noetic-tools/types';
 import { z } from 'zod';
 import { jsonDigest } from '../util/json';
 import { KeyedQueue } from './keyed-queue';
-import type { PathRecord, PathRecords } from './path-records';
-import { describePaths, pathSegment } from './path-records';
-import { changeStored } from './stored-record';
+import type { AcceptedDecision, OnTaking, PathRecord, PathRecords } from './path-records';
+import { describePaths, pathPrefix, pathSegment } from './path-records';
+import type { MayWrite } from './stored-record';
+import { always, changeStored, clearStored, isNoRecord } from './stored-record';
 
 //#region Types
 
@@ -60,6 +60,8 @@ type Operation = z.infer<typeof OperationSchema>;
 const GraphRecordShape = z.object({
   /** The graph's place in the execution. */
   graph: z.string(),
+  /** Tells this record from an earlier one of the graph, before its turn started over. */
+  nonce: z.string().optional(),
   parallel: z.string(),
   inputHash: z.string().optional(),
   /** The position of the next path to be added. */
@@ -71,8 +73,16 @@ const GraphRecordShape = z.object({
   pending: OperationSchema.optional(),
   /** Set by a change until the graph has acted on it: a parked turn has to be woken. */
   isNews: z.literal(true).optional(),
+  /** The last `revision` that a run has acted on. */
+  heard: z.number().optional(),
+  /** Revisions since then that are no decision of their own: a drop, and the one that closed it. */
+  unnamed: z.array(z.number()).optional(),
   /** Paths that were dropped, by `callId`, whose results the turn has yet to delete. */
   leftovers: z.array(z.string()).optional(),
+  /** The lease term of the run that last opened or wrote it: an earlier holder leaves it alone. */
+  term: z.number().optional(),
+  /** The thread whose turn runs the graph, which the paths added to it take over. */
+  threadId: z.string().optional(),
 });
 
 /** @internal An open graph that takes additions, as stored. */
@@ -83,10 +93,19 @@ const GraphRecordSchema: z.ZodType<GraphRecord> = GraphRecordShape.loose();
 
 const AdditionSchema = z.object({
   hash: z.string(),
+  /** The graph's `revision` that it made. */
+  revision: z.number().optional(),
+  graphNonce: z.string().optional(),
 });
 
 const DroppedSchema = z.object({
   isDone: z.boolean(),
+  graphNonce: z.string().optional(),
+});
+
+/** What a change made says which record of the graph it was made to; one of an earlier release does not. */
+const MadeSchema = z.object({
+  graphNonce: z.string().optional(),
 });
 
 /** @internal A path that was dropped, and whether it had completed. */
@@ -132,8 +151,22 @@ interface StoredGraph {
   readonly record: GraphRecord;
 }
 
-/** A graph within an execution. */
-interface GraphPlace {
+/** @internal A change that was made, now or before. */
+export interface AppliedChange {
+  readonly receipt: PathsReceipt;
+  /** Unset for one that gives a run nothing to do. */
+  readonly decision?: AcceptedDecision;
+}
+
+/** What a change makes of a graph's record. */
+interface PlannedChange {
+  /** Unset when the change was made before. */
+  readonly next?: GraphRecord;
+  readonly of?: string;
+}
+
+/** @internal A graph within an execution. */
+export interface GraphPlace {
   readonly executionId: string;
   readonly graph: string;
 }
@@ -151,12 +184,66 @@ const additionPrefix = ({ executionId, graph }: GraphPlace): string =>
 const additionKey = async (place: GraphPlace, key: string): Promise<string> =>
   `${additionPrefix(place)}${await jsonDigest(key)}]`;
 
+/**
+ * Where earlier releases keep that a path was dropped, and look for it: they go by the key alone.
+ * It is written for them, and what they wrote there counts here.
+ */
 const droppedKey = (executionId: string, callId: string): string =>
   `execution:${executionId}:dropped:${callId}`;
 
+const goneKey = (executionId: string, graph: Pick<GraphRecord, 'nonce'>): string =>
+  `execution:${executionId}:gone:${graph.nonce}:`;
+
+/**
+ * Where it says that a path was dropped. The key names the record of the graph, so nothing has to
+ * be cleared there for the graph of a turn that starts over, and no late delete can take it away.
+ */
+const droppedKeys = (
+  executionId: string,
+  graph: Pick<GraphRecord, 'nonce'>,
+  callId: string,
+): string[] => [
+  ...(graph.nonce === undefined
+    ? []
+    : [
+        `${goneKey(executionId, graph)}${callId}`,
+      ]),
+  droppedKey(executionId, callId),
+];
+
+/** What is stored of the graphs of an execution, but for their paths. */
+const graphPrefixes = (executionId: string): string[] => [
+  graphPrefix(executionId),
+  `execution:${executionId}:addition:`,
+  droppedKey(executionId, ''),
+  `execution:${executionId}:gone:`,
+];
+
+/** The name of the change that made `revision` of the graph, or that closed it. */
+const changeName = ({ graph, nonce }: GraphRecord, revision: number | 'closed'): string =>
+  `graph:${nonce ?? graph}@${revision}`;
+
+/**
+ * @internal Whether `made`, by a change to the graph, is of an earlier record of it. The turn
+ * started over since, as another process was still making the change: it does not count.
+ */
+export function isOfEarlier(
+  { nonce }: Pick<GraphRecord, 'nonce'>,
+  { graphNonce }: z.infer<typeof MadeSchema>,
+): boolean {
+  return graphNonce !== undefined && graphNonce !== nonce;
+}
+
+const madeTo = ({ nonce }: GraphRecord): z.infer<typeof MadeSchema> =>
+  nonce === undefined
+    ? {}
+    : {
+        graphNonce: nonce,
+      };
+
 /** As long as any key that has a `callId` in it. */
 const trialKey = (executionId: string, callId: string): string =>
-  `execution:${executionId}:storable:${callId}`;
+  `execution:${executionId}:storable:${'0'.repeat(36)}:${callId}`;
 
 //#endregion
 
@@ -193,14 +280,40 @@ function checkTogether(nodes: ReadonlyArray<NodeToAdd>): void {
 function pathRecordOf(graph: GraphRecord, path: AddedPath): PathRecord {
   return {
     ...path,
+    ...madeTo(graph),
     graph: graph.graph,
     parallel: graph.parallel,
     ...(graph.inputHash !== undefined && {
       inputHash: graph.inputHash,
     }),
+    ...(graph.threadId !== undefined && {
+      threadId: graph.threadId,
+    }),
     attempt: 1,
     state: 'pending',
   };
+}
+
+/** The names of the changes that no run has acted on. */
+function untakenOf(record: GraphRecord): string[] {
+  const { revision, heard = 0, isNews, closed, pending, unnamed = [] } = record;
+  const last = pending ? revision + 1 : revision;
+  const since = isNews ? heard : revision;
+  return [
+    ...Array.from(
+      {
+        length: last - since,
+      },
+      (_, i) => since + 1 + i,
+    )
+      .filter((made) => !unnamed.includes(made) && !(pending?.drop && made > revision))
+      .map((made) => changeName(record, made)),
+    ...(isNews && closed
+      ? [
+          changeName(record, 'closed'),
+        ]
+      : []),
+  ];
 }
 
 /** `record` once `pending` has been carried out. */
@@ -216,10 +329,27 @@ function carriedOut({ pending, ...record }: GraphRecord): GraphRecord {
         ...dropped,
       ],
     }),
-    ...(pending?.add && {
-      isNews: true,
-    }),
+    ...(pending?.add
+      ? {
+          isNews: true,
+        }
+      : {
+          unnamed: [
+            ...(record.unnamed ?? []),
+            record.revision + 1,
+          ],
+        }),
   };
+}
+
+/** `record` of a graph that is over, or undefined for one that says so already. */
+function ended({ pending, isNews, ...record }: GraphRecord): GraphRecord | undefined {
+  return record.closed && !pending && !isNews
+    ? undefined
+    : {
+        ...record,
+        closed: true,
+      };
 }
 
 //#endregion
@@ -233,12 +363,14 @@ export class GraphRecords {
   constructor(
     private readonly storage: StorageAdapter,
     private readonly paths: PathRecords,
+    private readonly onTaking: OnTaking,
   ) {}
 
   /** The graph starts, or goes on: its record as an earlier run left it, or a new one. */
   open(
     executionId: string,
-    start: Pick<GraphRecord, 'graph' | 'parallel' | 'inputHash' | 'next'>,
+    start: Pick<GraphRecord, 'graph' | 'parallel' | 'inputHash' | 'next' | 'term' | 'threadId'>,
+    mayWrite: MayWrite = always,
   ): Promise<GraphRecord> {
     const place = {
       executionId,
@@ -246,20 +378,30 @@ export class GraphRecords {
     };
     return this.exclusive(executionId, async () => {
       await this.change(place, (record) => {
+        if (!mayWrite(record)) {
+          return undefined;
+        }
         if (!record) {
           return {
             ...start,
+            nonce: crypto.randomUUID(),
             revision: 0,
           };
         }
         // A later release may declare more paths, and give one that was added a place among them.
         const next = Math.max(record.next, start.next);
-        return record.inputHash === start.inputHash && record.next === next
+        const { inputHash, term = record.term, threadId = record.threadId } = start;
+        return record.inputHash === inputHash &&
+          record.next === next &&
+          record.term === term &&
+          record.threadId === threadId
           ? undefined
           : {
               ...record,
-              inputHash: start.inputHash,
+              inputHash,
               next,
+              term,
+              threadId,
             };
       });
       const record = await this.carryOut(place);
@@ -294,6 +436,7 @@ export class GraphRecords {
   async acknowledge(
     executionId: string,
     { graph, revision, leftovers }: GraphRecord,
+    mayWrite: MayWrite = always,
   ): Promise<void> {
     const place = {
       executionId,
@@ -301,13 +444,15 @@ export class GraphRecords {
     };
     await this.exclusive(executionId, () =>
       this.change(place, (record) => {
-        if (!record || (!record.isNews && !record.leftovers)) {
+        if (!record || !mayWrite(record) || (!record.isNews && !record.leftovers)) {
           return undefined;
         }
-        const { isNews, leftovers: left, ...rest } = record;
+        const { isNews, heard = 0, leftovers: left, unnamed = [], ...rest } = record;
         const remaining = left?.filter((callId) => !leftovers?.includes(callId)) ?? [];
         return {
           ...rest,
+          heard: isNews ? Math.max(heard, revision) : heard,
+          unnamed: unnamed.filter((made) => made > (isNews ? revision : heard)),
           ...(isNews &&
             record.revision !== revision && {
               isNews,
@@ -321,14 +466,18 @@ export class GraphRecords {
   }
 
   /** Note that a run took the execution up: it goes by the records as they are. */
-  async acknowledgeAll(executionId: string): Promise<void> {
+  async acknowledgeAll(executionId: string, mayWrite: MayWrite): Promise<void> {
     for (const { record: stored } of await this.list(executionId)) {
       const record = await this.current(executionId, stored.graph);
       if (record?.isNews) {
-        await this.acknowledge(executionId, {
-          ...record,
-          leftovers: undefined,
-        });
+        await this.acknowledge(
+          executionId,
+          {
+            ...record,
+            leftovers: undefined,
+          },
+          mayWrite,
+        );
       }
     }
   }
@@ -340,17 +489,38 @@ export class GraphRecords {
     );
   }
 
+  /** The names of the changes that no run has acted on. A drop, which wakes nothing, can be among them. */
+  async untaken(executionId: string): Promise<string[]> {
+    return (await this.list(executionId)).flatMap(({ record }) => untakenOf(record));
+  }
+
   /** What the dropped path at `callId` was, or `undefined` for one that was not dropped. */
-  async dropped(executionId: string, callId: string): Promise<DroppedPath | undefined> {
-    const raw = await this.storage.get<unknown>(droppedKey(executionId, callId));
-    return DroppedSchema.safeParse(raw).data;
+  async dropped(place: GraphPlace, callId: string): Promise<DroppedPath | undefined> {
+    const current = await this.read(place);
+    return current && this.droppedFrom(place.executionId, current.record, callId);
   }
 
   /** The `callId` of every path of the graph that was dropped. */
   async droppedOf(executionId: string, graph: string): Promise<ReadonlySet<string>> {
-    const prefix = droppedKey(executionId, '');
-    const keys = await this.storage.list(`${prefix}${graph}[`);
-    return new Set(keys.map((key) => key.slice(prefix.length)));
+    const current = await this.read({
+      executionId,
+      graph,
+    });
+    if (!current) {
+      return new Set();
+    }
+    const listed = await Promise.all(
+      droppedKeys(executionId, current.record, '').map(async (prefix) =>
+        (await this.storage.list(`${prefix}${graph}[`)).map((key) => key.slice(prefix.length)),
+      ),
+    );
+    const callIds = [
+      ...new Set(listed.flat()),
+    ];
+    const found = await Promise.all(
+      callIds.map((callId) => this.droppedFrom(executionId, current.record, callId)),
+    );
+    return new Set(callIds.filter((_callId, index) => found[index]));
   }
 
   /**
@@ -359,7 +529,7 @@ export class GraphRecords {
    *
    * @throws GraphRefusal when it cannot be made.
    */
-  apply(executionId: string, parallel: string, change: GraphChange): Promise<PathsReceipt> {
+  apply(executionId: string, parallel: string, change: GraphChange): Promise<AppliedChange> {
     return this.exclusive(executionId, async () => {
       for (let tries = 0; tries < MAX_TRIES; tries += 1) {
         const stored = await this.find(executionId, parallel);
@@ -371,7 +541,7 @@ export class GraphRecords {
           await this.carryOut(place);
           continue;
         }
-        const next = await this.plan(executionId, stored.record, change).catch(
+        const planned = await this.plan(executionId, stored.record, change).catch(
           async (error: unknown) => {
             // Refused on records that another process was changing: it may have made this change.
             if (await this.isUnchanged(place, stored)) {
@@ -380,45 +550,176 @@ export class GraphRecords {
             return 'changed' as const;
           },
         );
-        if (next === 'changed') {
+        if (planned === 'changed') {
           continue;
         }
-        if (!next) {
-          return {
-            status: 'duplicate',
-          };
-        }
-        if (!(await this.replace(place, stored.raw, next))) {
+        const { next, of } = planned;
+        if (next && !(await this.replace(place, stored.raw, next))) {
           continue;
         }
-        await this.carryOut(place);
+        if (next) {
+          await this.carryOut(place);
+        }
         return {
-          status: 'applied',
+          receipt: {
+            status: next ? 'applied' : 'duplicate',
+          },
+          ...(of !== undefined && {
+            decision: {
+              of,
+              isAgain: !next,
+            },
+          }),
         };
       }
       throw new Error(`Graph '${parallel}' kept changing.`);
     });
   }
 
-  /** Forgets the graphs that `isOver` accepts by their place, and what their changes left. */
-  async forget(executionId: string, isOver: (graph: string) => boolean): Promise<void> {
+  /** Where storage keeps the graphs of an execution, but for their paths. */
+  async keysOf(executionId: string): Promise<string[]> {
+    const found = await Promise.all(
+      graphPrefixes(executionId).map((prefix) => this.storage.list(prefix)),
+    );
+    return found.flat();
+  }
+
+  /** Forgets every graph of the execution, which is over. */
+  async clear(executionId: string): Promise<void> {
     await this.exclusive(executionId, async () => {
-      const over = (await this.list(executionId))
-        .map(({ record }) => record.graph)
-        .filter((graph) => isOver(graph));
-      for (const graph of over) {
-        // First, so that a process still carrying out a change of it finds it gone.
-        await this.storage.delete(`${graphPrefix(executionId)}${graph}`);
-        const place = {
-          executionId,
-          graph,
-        };
-        await this.deleteAll([
-          ...(await this.storage.list(additionPrefix(place))),
-          ...(await this.storage.list(`${droppedKey(executionId, graph)}[`)),
-        ]);
+      // First, and before the rest is listed: a process that carries out a change after that finds
+      // the graph gone, and deletes what it made itself.
+      await this.deleteAll(await this.storage.list(graphPrefix(executionId)));
+      await this.deleteAll(await this.keysOf(executionId));
+    });
+  }
+
+  /**
+   * Forgets every graph of the execution and all paths, for its turn to run from the top. `verify`
+   * throws once another harness may have the turn: it is asked after each read of what is to go.
+   */
+  async restart(executionId: string, verify: () => Promise<void>): Promise<void> {
+    const isOurs = async (): Promise<boolean> => {
+      await verify();
+      return true;
+    };
+    await this.exclusive(executionId, async () => {
+      // Again until nothing is left: a change to a graph can land until its record is gone.
+      for (let tries = 0; tries < MAX_TRIES; tries += 1) {
+        const cleared: boolean[] = [];
+        // First, so that a process still carrying out a change finds the graph gone.
+        for (const key of await this.keysOf(executionId)) {
+          cleared.push(await this.clearKey(executionId, key, isOurs));
+        }
+        for (const { callId } of await this.paths.list(executionId)) {
+          cleared.push(await this.paths.clearIf(executionId, callId, isOurs));
+        }
+        if (!cleared.includes(true)) {
+          return;
+        }
+      }
+      throw new Error(`The graphs of execution '${executionId}' kept changing.`);
+    });
+  }
+
+  /**
+   * Forgets paths that were dropped from the graph in `record`, unless it is not the current one
+   * any more: the new graph of a turn that started over may have paths at the same places.
+   */
+  async clearPaths(
+    executionId: string,
+    record: GraphRecord,
+    callIds: ReadonlyArray<string>,
+  ): Promise<void> {
+    const place = {
+      executionId,
+      graph: record.graph,
+    };
+    for (const callId of callIds) {
+      await this.paths.clearIf(executionId, callId, () => this.isCurrent(place, record));
+    }
+  }
+
+  /** The execution's graphs that `accepts` says yes to by their place. */
+  async recordsOf(
+    executionId: string,
+    accepts: (graph: string) => boolean,
+  ): Promise<GraphRecord[]> {
+    return (await this.list(executionId))
+      .map(({ record }) => record)
+      .filter(({ graph }) => accepts(graph));
+  }
+
+  /**
+   * Forgets graphs that are over, and what their changes left, but not what a turn that started
+   * over since has at the same places.
+   */
+  async forget(
+    executionId: string,
+    over: ReadonlyArray<GraphRecord>,
+    mayWrite: MayWrite,
+  ): Promise<void> {
+    await this.exclusive(executionId, async () => {
+      for (const record of over) {
+        await this.forgetOne(executionId, record, mayWrite);
       }
     });
+  }
+
+  private async forgetOne(
+    executionId: string,
+    over: GraphRecord,
+    mayWrite: MayWrite,
+  ): Promise<void> {
+    const { graph, nonce } = over;
+    const place = {
+      executionId,
+      graph,
+    };
+    const isOurs = (record: GraphRecord | undefined): record is GraphRecord =>
+      record?.nonce === nonce && mayWrite(record);
+    // It takes no more changes, and those that no run acted on are noted.
+    await this.change(place, (record) => (isOurs(record) ? ended(record) : undefined));
+    // First, so that a process still carrying out a change of it finds it gone.
+    await clearStored(this.storage, `${graphPrefix(executionId)}${graph}`, (raw) =>
+      isOurs(GraphRecordSchema.safeParse(raw).data),
+    );
+    if (await this.isCurrent(place, over)) {
+      // Another run has opened it since.
+      return;
+    }
+    for (const key of [
+      ...(await this.storage.list(additionPrefix(place))),
+      ...(
+        await Promise.all(
+          droppedKeys(executionId, over, graph).map((key) => this.storage.list(`${key}[`)),
+        )
+      ).flat(),
+    ]) {
+      await this.clearKey(executionId, key, (raw) => {
+        const made = MadeSchema.safeParse(raw).data;
+        return made !== undefined && !isOfEarlier(over, made);
+      });
+    }
+  }
+
+  /**
+   * `clearStored`, but nothing stays where an earlier release looks for dropped paths: it would take
+   * the mark for one. A late delete there costs nothing here, where `droppedKeys` has another key.
+   */
+  private async clearKey(
+    executionId: string,
+    key: string,
+    isOurs: (raw: unknown) => boolean | Promise<boolean>,
+  ): Promise<boolean> {
+    if (!key.startsWith(droppedKey(executionId, ''))) {
+      return clearStored(this.storage, key, isOurs);
+    }
+    if (!(await isOurs(await this.storage.get<unknown>(key)))) {
+      return false;
+    }
+    await this.storage.delete(key);
+    return true;
   }
 
   //#region Making a change
@@ -447,28 +748,33 @@ export class GraphRecords {
     );
   }
 
-  /** The graph's record with `change` in it, or `undefined` when there is nothing to change. */
+  /** The graph's record with `change` in it, if that changes anything. */
   private plan(
     executionId: string,
     record: GraphRecord,
     change: GraphChange,
-  ): Promise<GraphRecord | undefined> {
+  ): Promise<PlannedChange> {
     if ('add' in change) {
       return this.planAddition(executionId, record, change.add);
     }
     if ('drop' in change) {
       return this.planDrop(executionId, record, change.drop);
     }
-    return Promise.resolve(
-      record.closed
-        ? undefined
-        : {
-            ...record,
-            revision: record.revision + 1,
-            closed: true,
-            isNews: true,
-          },
-    );
+    return Promise.resolve({
+      of: changeName(record, 'closed'),
+      ...(!record.closed && {
+        next: {
+          ...record,
+          revision: record.revision + 1,
+          unnamed: [
+            ...(record.unnamed ?? []),
+            record.revision + 1,
+          ],
+          closed: true,
+          isNews: true,
+        },
+      }),
+    });
   }
 
   private async planAddition(
@@ -484,33 +790,36 @@ export class GraphRecords {
         add: unknown;
       }
     >['add'],
-  ): Promise<GraphRecord | undefined> {
-    const earlier = AdditionSchema.safeParse(
-      await this.storage.get<unknown>(
-        await additionKey(
-          {
-            executionId,
-            graph: record.graph,
-          },
-          key,
-        ),
-      ),
+  ): Promise<PlannedChange> {
+    const place = {
+      executionId,
+      graph: record.graph,
+    };
+    const stored = AdditionSchema.safeParse(
+      await this.storage.get<unknown>(await additionKey(place, key)),
     ).data;
+    const earlier = stored && !isOfEarlier(record, stored) ? stored : undefined;
     if (earlier && earlier.hash !== hash) {
       throw new GraphRefusal('key_reused', `the key '${key}' was used for another addition`);
     }
     if (earlier) {
-      return undefined;
+      // One that an earlier release made does not say.
+      return earlier.revision === undefined
+        ? {}
+        : {
+            of: changeName(record, earlier.revision),
+          };
     }
     if (record.closed) {
       throw new GraphRefusal('closed', 'the graph was closed');
     }
     const added = nodes();
     checkTogether(added);
+    const id = crypto.randomUUID();
     const paths: AddedPath[] = [];
     for (const [offset, node] of added.entries()) {
       const callId = `${record.graph}${pathSegment(node.id)}`;
-      await this.assertFree(executionId, callId, node.id);
+      await this.assertFree(executionId, record, callId, node.id);
       const gone = await this.goneAmong(executionId, record, node, added);
       paths.push({
         callId,
@@ -522,7 +831,7 @@ export class GraphRecords {
           gone,
         }),
         index: record.next + offset,
-        nonce: crypto.randomUUID(),
+        nonce: id,
         node,
       });
     }
@@ -532,14 +841,17 @@ export class GraphRecords {
       `${record.graph}[${'0'.repeat(64)}]`,
     ]);
     return {
-      ...record,
-      next: record.next + paths.length,
-      pending: {
-        id: crypto.randomUUID(),
-        add: {
-          key,
-          hash,
-          paths,
+      of: changeName(record, record.revision + 1),
+      next: {
+        ...record,
+        next: record.next + paths.length,
+        pending: {
+          id,
+          add: {
+            key,
+            hash,
+            paths,
+          },
         },
       },
     };
@@ -582,19 +894,49 @@ export class GraphRecords {
     await this.storage.delete(key);
   }
 
-  private async assertFree(executionId: string, callId: string, id: string): Promise<void> {
-    if (await this.dropped(executionId, callId)) {
+  private async assertFree(
+    executionId: string,
+    record: GraphRecord,
+    callId: string,
+    id: string,
+  ): Promise<void> {
+    if (await this.droppedFrom(executionId, record, callId)) {
       throw new GraphRefusal('id_used', `the path '${id}' has run and was dropped`);
     }
-    if (await this.paths.load(executionId, callId)) {
+    if (await this.pathOf(executionId, record, callId)) {
       throw new GraphRefusal('id_used', `the graph has a path '${id}'`);
     }
+  }
+
+  /** What is stored of the dropped path, if it was dropped from this record of the graph. */
+  private async droppedFrom(
+    executionId: string,
+    record: GraphRecord,
+    callId: string,
+  ): Promise<DroppedPath | undefined> {
+    for (const key of droppedKeys(executionId, record, callId)) {
+      const dropped = DroppedSchema.safeParse(await this.storage.get<unknown>(key)).data;
+      if (dropped && !isOfEarlier(record, dropped)) {
+        return dropped;
+      }
+    }
+    return undefined;
+  }
+
+  /** The path, if this record of the graph has it. */
+  private async pathOf(
+    executionId: string,
+    record: GraphRecord,
+    callId: string,
+  ): Promise<PathRecord | undefined> {
+    const path = await this.paths.load(executionId, callId);
+    return path && !isOfEarlier(record, path) ? path : undefined;
   }
 
   /** Those paths `node` depends on that completed and were dropped: they count as satisfied. */
   private async goneAmong(
     executionId: string,
-    { graph }: GraphRecord,
+    record: GraphRecord,
     { id, dependsOn }: NodeToAdd,
     added: ReadonlyArray<NodeToAdd>,
   ): Promise<string[]> {
@@ -603,8 +945,8 @@ export class GraphRecords {
       if (added.some((other) => other.id === dependency)) {
         continue;
       }
-      const callId = `${graph}${pathSegment(dependency)}`;
-      const dropped = await this.dropped(executionId, callId);
+      const callId = `${record.graph}${pathSegment(dependency)}`;
+      const dropped = await this.droppedFrom(executionId, record, callId);
       if (dropped?.isDone) {
         gone.push(dependency);
         continue;
@@ -615,7 +957,7 @@ export class GraphRecords {
           `path '${id}' depends on '${dependency}', which never completed and was dropped`,
         );
       }
-      if (!(await this.paths.load(executionId, callId))) {
+      if (!(await this.pathOf(executionId, record, callId))) {
         throw new GraphRefusal(
           'invalid',
           `path '${id}' depends on '${dependency}', which the graph does not have`,
@@ -629,14 +971,16 @@ export class GraphRecords {
     executionId: string,
     record: GraphRecord,
     ids: ReadonlyArray<string>,
-  ): Promise<GraphRecord | undefined> {
+  ): Promise<PlannedChange> {
     const siblings = describePaths(
-      (await this.paths.list(executionId)).filter(({ graph }) => graph === record.graph),
+      (await this.paths.list(executionId)).filter(
+        (path) => path.graph === record.graph && !isOfEarlier(record, path),
+      ),
     );
     const drop: NonNullable<Operation['drop']> = [];
     for (const id of new Set(ids)) {
       const callId = `${record.graph}${pathSegment(id)}`;
-      if (await this.dropped(executionId, callId)) {
+      if (await this.droppedFrom(executionId, record, callId)) {
         continue;
       }
       const path = siblings.find((sibling) => sibling.callId === callId);
@@ -659,12 +1003,14 @@ export class GraphRecords {
       });
     }
     return drop.length === 0
-      ? undefined
+      ? {}
       : {
-          ...record,
-          pending: {
-            id: crypto.randomUUID(),
-            drop,
+          next: {
+            ...record,
+            pending: {
+              id: crypto.randomUUID(),
+              drop,
+            },
           },
         };
   }
@@ -681,13 +1027,13 @@ export class GraphRecords {
         return stored?.record;
       }
       const { pending } = stored.record;
-      await this.addPaths(place, stored.record, pending.add);
-      await this.dropPaths(place.executionId, pending.drop ?? []);
+      await this.addPaths(place, stored.record, pending);
+      await this.dropPaths(place, stored.record, pending);
       const next = carriedOut(stored.record);
       if (await this.replace(place, stored.raw, next)) {
         return next;
       }
-      await this.removeStrays(place, pending);
+      await this.removeStrays(place, stored.record);
     }
     throw new Error(`Graph '${place.graph}' kept changing.`);
   }
@@ -695,66 +1041,122 @@ export class GraphRecords {
   private async addPaths(
     place: GraphPlace,
     record: GraphRecord,
-    add: Operation['add'],
+    { add }: Operation,
   ): Promise<void> {
     if (!add) {
       return;
     }
     for (const path of add.paths) {
-      await this.paths.change(place.executionId, path.callId, (existing) =>
-        existing ? undefined : pathRecordOf(record, path),
+      await this.make(
+        place,
+        record,
+        `${pathPrefix(place.executionId)}${path.callId}`,
+        pathRecordOf(record, path),
       );
     }
-    await this.storage.set(await additionKey(place, add.key), {
+    await this.make(place, record, await additionKey(place, add.key), {
       hash: add.hash,
+      revision: record.revision + 1,
+      ...madeTo(record),
     });
   }
 
-  private async dropPaths(
-    executionId: string,
-    drop: NonNullable<Operation['drop']>,
+  /**
+   * Writes a part of the change in `record`, unless it is there. One of an earlier record of the
+   * graph is written over, but only while `record` is the current one: a process that was slow
+   * must not undo what was made since.
+   */
+  private async make(
+    place: GraphPlace,
+    record: GraphRecord,
+    key: string,
+    value: unknown,
   ): Promise<void> {
+    for (let tries = 0; tries < MAX_TRIES; tries += 1) {
+      const raw = await this.storage.get<unknown>(key);
+      const made = isNoRecord(raw) ? undefined : MadeSchema.safeParse(raw).data;
+      if (made && !isOfEarlier(record, made)) {
+        return;
+      }
+      if (made && !(await this.isCurrent(place, record))) {
+        return;
+      }
+      if (!this.storage.swap) {
+        await this.storage.set(key, value);
+        return;
+      }
+      if (await this.storage.swap(key, raw, value)) {
+        return;
+      }
+    }
+    throw new Error(`The record '${key}' kept changing.`);
+  }
+
+  private async dropPaths(
+    place: GraphPlace,
+    record: GraphRecord,
+    { drop = [] }: Operation,
+  ): Promise<void> {
+    const { executionId } = place;
     for (const { callId, isDone } of drop) {
       // First, so that the path's id is never free.
-      await this.storage.set(droppedKey(executionId, callId), {
-        isDone,
-      });
+      for (const key of droppedKeys(executionId, record, callId)) {
+        await this.make(place, record, key, {
+          isDone,
+          ...madeTo(record),
+        });
+      }
     }
-    await this.paths.clear(
+    await this.clearPaths(
       executionId,
+      record,
       drop.map(({ callId }) => callId),
     );
   }
 
   /**
-   * Another process carried `operation` out as this one did. If it was long ago, the paths
-   * may have run and been dropped since, or the graph may be over: what this one then made is
-   * deleted again.
+   * Another process carried the change in `record` out as this one did. If it was long ago, the
+   * paths may have run and been dropped since, or the graph may be over: what this one then made
+   * is cleared again.
    */
-  private async removeStrays(place: GraphPlace, operation: Operation): Promise<void> {
+  private async removeStrays(place: GraphPlace, record: GraphRecord): Promise<void> {
     const { executionId } = place;
-    const current = await this.read(place);
-    if (current?.record.pending?.id === operation.id) {
+    const current = (await this.read(place))?.record;
+    if (current?.pending && current.pending.id === record.pending?.id) {
       return;
     }
-    const { add, drop } = operation;
-    if (!current) {
-      await this.deleteAll([
-        ...(add
-          ? [
-              await additionKey(place, add.key),
-            ]
-          : []),
-        ...(drop ?? []).map(({ callId }) => droppedKey(executionId, callId)),
-      ]);
-    }
-    for (const { callId } of add?.paths ?? []) {
-      if (!current || (await this.dropped(executionId, callId))) {
-        await this.paths.clear(executionId, [
-          callId,
-        ]);
+    const isOver = current?.nonce !== record.nonce || current === undefined;
+    const { add, drop } = record.pending ?? {};
+    const paths = add?.paths ?? [];
+    for (const { callId, nonce } of paths) {
+      if (isOver || (await this.droppedFrom(executionId, current, callId))) {
+        // The path that this change made, and no other that is there by now.
+        await this.paths.clearIf(executionId, callId, (path) => path?.nonce === nonce);
       }
     }
+    // A key or a mark of a graph that is over does not count, and goes with its execution. After
+    // that nothing else deletes it, and nothing new is written there.
+    if (!isOver || (await this.hasKey(place))) {
+      return;
+    }
+    await this.deleteAll([
+      ...paths.map(({ callId }) => `${pathPrefix(executionId)}${callId}`),
+      ...(add
+        ? [
+            await additionKey(place, add.key),
+          ]
+        : []),
+      ...(drop ?? []).flatMap(({ callId }) => droppedKeys(executionId, record, callId)),
+    ]);
+  }
+
+  /**
+   * Whether anything is at the graph's key. A record that is cleared leaves its key there, so that
+   * it is there until the execution is over, and is then the first to go.
+   */
+  private async hasKey({ executionId, graph }: GraphPlace): Promise<boolean> {
+    const raw = await this.storage.get<unknown>(`${graphPrefix(executionId)}${graph}`);
+    return raw !== null && raw !== undefined;
   }
 
   //#endregion
@@ -785,6 +1187,12 @@ export class GraphRecords {
     );
   }
 
+  /** Whether the graph still has this record, however it changed: the turn did not start over since. */
+  private async isCurrent(place: GraphPlace, { nonce }: GraphRecord): Promise<boolean> {
+    const current = await this.read(place);
+    return current !== undefined && current.record.nonce === nonce;
+  }
+
   private async isUnchanged(place: GraphPlace, { raw }: StoredGraph): Promise<boolean> {
     return JSON.stringify((await this.read(place))?.raw) === JSON.stringify(raw);
   }
@@ -798,6 +1206,13 @@ export class GraphRecords {
       `${graphPrefix(executionId)}${graph}`,
       GraphRecordSchema,
       next,
+      async (record, changed) => {
+        const left = new Set(untakenOf(changed));
+        const taking = record ? untakenOf(record).filter((name) => !left.has(name)) : [];
+        if (taking.length > 0) {
+          await this.onTaking(executionId, taking);
+        }
+      },
     );
   }
 

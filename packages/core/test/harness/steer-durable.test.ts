@@ -13,7 +13,7 @@ import { AgentHarness } from '../../src/harness/agent-harness';
 import { createSessionStore } from '../../src/runtime/durable/session-store';
 import { createInMemoryStorage } from '../../src/runtime/in-memory-storage';
 import type { FakeOpenRouter } from '../_helpers';
-import { startFakeOpenRouter } from '../_helpers';
+import { messagesThat, startFakeOpenRouter } from '../_helpers';
 
 //#region Fixtures
 
@@ -70,12 +70,13 @@ afterEach(() => {
 
 /**
  * A harness on `storage`. With `sendSteer`, its `lookup` tool sends a steer into the
- * turn on its first run — the way a user types while the agent works.
+ * turn on its first run — the way a user types while the agent works. With `next-turn` it
+ * sends the same message as one for the next turn.
  */
 function harnessOver(
   storage: StorageAdapter,
   server: FakeOpenRouter,
-  sendSteer: boolean,
+  sendSteer: boolean | 'next-turn',
 ): AgentHarness {
   let steered = !sendSteer;
   const lookup = tool({
@@ -93,7 +94,7 @@ function harnessOver(
         await harness.execute(STEER, {
           threadId: 't',
           messageId: 'steer-1',
-          deliveryMode: 'between-rounds',
+          deliveryMode: sendSteer === true ? 'between-rounds' : 'next-turn',
         });
       }
       return {
@@ -124,6 +125,17 @@ function harnessOver(
   });
   return harness;
 }
+
+const send = (
+  harness: AgentHarness,
+  messageId: string,
+  deliveryMode?: ExecuteOptions['deliveryMode'],
+): Promise<void> =>
+  harness.execute('go', {
+    threadId: 't',
+    messageId,
+    deliveryMode,
+  });
 
 function startServer(): FakeOpenRouter {
   const server = startFakeOpenRouter(lookingModel);
@@ -254,6 +266,76 @@ describe('durable steers', () => {
     ).toBe('done');
     expect(steerCount(server, 1)).toBe(1);
     expect((await createSessionStore(storage).load('t'))?.steers ?? []).toEqual([]);
+  });
+
+  it('a steer of a finished turn is answered from the record when it comes again', async () => {
+    const server = startServer();
+    const storage = createInMemoryStorage();
+    const harness = harnessOver(storage, server, true);
+    await send(harness, 'm-1');
+    await harness.waitForIdle();
+    const rounds = server.rounds.length;
+    expect(await messagesThat(harness, 'answered')).toEqual([
+      'm-1',
+      'steer-1',
+    ]);
+    const next = harnessOver(storage, server, false);
+    await send(next, 'steer-1');
+    expect(
+      await next.getAgentResponse({
+        threadId: 't',
+      }),
+    ).toMatchObject({
+      text: 'done',
+      replayed: true,
+    });
+    expect(server.rounds).toHaveLength(rounds);
+  });
+
+  it.each([
+    'aborted',
+    'interrupted',
+  ])('gets no answer when the turn that took it is %s', async (how) => {
+    let ended: Promise<unknown> | undefined;
+    const end = () =>
+      how === 'aborted'
+        ? harness.abort({
+            threadId: 't',
+          })
+        : send(harness, 'm-2', 'interrupt');
+    const server = startFakeOpenRouter((input) => {
+      ended ??= JSON.stringify(input).includes(STEER) ? end() : undefined;
+      return lookingModel(input);
+    });
+    servers.push(server);
+    const harness = harnessOver(createInMemoryStorage(), server, true);
+    await send(harness, 'm-1');
+    await harness.waitForIdle();
+    await ended;
+    expect(await messagesThat(harness, 'dropped')).toEqual([
+      'm-1',
+      'steer-1',
+    ]);
+  });
+
+  it('does not run a taken steer again that comes again as a message while its turn runs', async () => {
+    const server = startServer();
+    // Round 1 applies the steer and is recorded; round 2 drops.
+    server.dropAt.add(3);
+    const storage = createInMemoryStorage();
+    await runCutOff(storage, server);
+
+    // While the resumed turn runs, the same message comes again, as one for the next turn.
+    const next = harnessOver(storage, server, 'next-turn');
+    await send(next, 'm-1');
+    await next.waitForIdle();
+    const { done = [] } = (await createSessionStore(storage).load('t')) ?? {};
+    expect(done.map(({ messageIds }) => messageIds.join())).toEqual([
+      'm-1',
+    ]);
+    expect(done[0]?.steers).toEqual([
+      'steer-1',
+    ]);
   });
 
   it("a turn resumed with keptSteers: 'drop' drops the kept steer and says so", async () => {
@@ -387,9 +469,19 @@ describe('getStoredThread', () => {
       threadId: 't',
     });
 
+    const response = await harness.getAgentResponse({
+      threadId: 't',
+    });
     expect(await harness.getStoredThread('t')).toEqual({
       threadId: 't',
       hasHistory: true,
+      messages: [
+        {
+          id: 'm-1',
+          status: 'answered',
+          text: response.text,
+        },
+      ],
     });
   });
 

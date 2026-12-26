@@ -28,19 +28,25 @@ import {
   defaultItemSchemaRegistry,
   frameworkCast,
   ItemSchema,
+  isNoeticError,
   NoeticConfigError,
+  NoeticErrorImpl,
 } from '@noetic-tools/types';
 import type { CheckpointSnapshot, FrontierFrame } from '../types/checkpoint';
 import { rootOf } from '../util/root-context';
 import type { ChannelStore } from './channel-store';
+import { CALL_SEGMENT } from './durable/carried-calls';
 import type { CassetteToolCollector, CassetteTurnSession } from './durable/cassette-policy';
-import type { StepLedger, StepLedgerEntry } from './durable/step-ledger';
+import { isBeneath } from './durable/parking';
+import type { Namesakes, StepLedger, StepLedgerEntry } from './durable/step-ledger';
 import { hashStepInput } from './durable/step-ledger';
 import { leaseKey } from './durable/turn-lease';
 import type { EventBroadcaster } from './event-broadcaster';
 import { completeItemId, markDeferredItem } from './event-broadcaster';
 import { customItemGates } from './item-gates';
 import { ItemLogImpl } from './item-log-impl';
+import { isPastTool } from './past-tool';
+import type { PlaceOfAsk } from './tool-call-result';
 
 export interface NamespaceCommit {
   seq: number;
@@ -87,6 +93,11 @@ class NoopSpan implements Span {
   end(): void {}
 }
 
+/** @internal Ids of the steers the turn on `ctx` applied or dropped. */
+export function takenSteersOf(ctx: Context): string[] {
+  return ctx instanceof ContextImpl ? (ctx.ledger?.takenSteers() ?? []) : [];
+}
+
 /**
  * @internal
  * Id of the root execution `ctx` runs under — the id `run()` opens and
@@ -119,8 +130,125 @@ export function collectContextTree(ctx: Context): Context[] {
   return tree;
 }
 
+/** @internal The step id of a model call that a tool makes itself. No path in a document has it. */
+export const MODEL_CALL_STEP = '!model';
+
+/** @internal The step id, and the kind, of an approval that the code of a tool or a step asks for. */
+export const APPROVAL_STEP = '!approve';
+
+/** @internal What the place ends with that the approver of a call asks a person at. */
+export const APPROVER_PLACE = '/!approver';
+
+/** @internal The same for the layers that are asked before the call. */
+export const LAYERS_PLACE = '/!layers';
+
+/** @internal The same for the handler that a step has for an agent's permission requests. */
+export const HANDLER_PLACE = '/!handler';
+
+/**
+ * @internal
+ * @throws NoeticError `cancelled` once the run in `ctx` stopped. The code of a tool or a step can
+ * outlive it, and what that code starts then is for the run that goes on.
+ */
+export function assertRunning(ctx: Context): void {
+  if (ctx.aborted) {
+    throw new NoeticErrorImpl({
+      kind: 'cancelled',
+      reason: ctx.abortReason ?? 'context aborted',
+    });
+  }
+}
+
+/**
+ * @internal
+ * For what must not take place without a record that it began: a run that writes no more, as its turn
+ * parked or goes on elsewhere, would skip the record, and the run that goes on would do it again.
+ *
+ * @throws NoeticError What `StepLedger.assertHeld` does.
+ */
+export function assertRecording(ctx: Context): void {
+  ledgerAround(ctx)?.assertHeld();
+}
+
+/** @internal The same, after reading the lease back: before the record, so that no other run can miss it. */
+export async function verifyRecording(ctx: Context): Promise<void> {
+  assertRecording(ctx);
+  await ledgerAround(ctx)?.verifyHeld();
+}
+
+/** The ledger that the run of `ctx` records in. */
+function ledgerAround(ctx: Context): StepLedger | undefined {
+  const root = rootOf(ctx);
+  return (
+    (ctx instanceof ContextImpl ? ctx.ledger : undefined) ??
+    (root instanceof ContextImpl ? root.ledger : undefined)
+  );
+}
+
+/** Run `work` on `ctx`, unless its run stopped. */
+async function whileRunning<T>(
+  ctx: ContextImpl,
+  work: (ctx: ContextImpl) => Promise<T>,
+): Promise<T> {
+  assertRunning(ctx);
+  return work(ctx);
+}
+
+/** @internal The part of a ledger entry that says where in the flow the step on `ctx` is, if its path does not. */
+export function flowPathOf(ctx: ContextImpl): Pick<StepLedgerEntry, 'flowPath'> {
+  const flowPath = ctx.flowPath();
+  return flowPath === ctx.currentPath()
+    ? {}
+    : {
+        flowPath,
+      };
+}
+
+/** @internal What the place of a step's tool call is named by, before the call's id. */
+export const callPlace = (round: number | undefined): string =>
+  `${round === undefined ? '' : `/round#${round}`}${CALL_SEGMENT}`;
+
+/** @internal Why what an attempt or a run left behind gets no answer. */
+export const LEFT_BEHIND = 'the attempt or run that asked is over';
+
+/** How long the code beside a call may be silent before what it did before is not waited for (`outwait`). */
+const QUIET_MS = 1e3;
+/** How long that is waited for in all: longer work beside it cannot be told from code that waits for the call. */
+const OUTWAIT_MS = 3e4;
+const OUTWAIT_LOOK_MS = 20;
+
+/** @internal Where a question was asked: its place, and the spot of the code that asked it. */
+export interface AskedAt {
+  readonly place?: string;
+  readonly spot?: string;
+}
+
 export class ContextImpl implements Context<ContextData> {
   readonly id: string;
+  /**
+   * @internal Of a root: whether what its code sent went out under keys made from the places of the
+   * calls. An earlier release may have begun the run otherwise, whose keys went by order.
+   */
+  keysByPlace = true;
+  /** @internal Of a root: where this process has come to in the execution (`noteCameTo`). */
+  readonly cameTo = new Map<string, readonly Attempt[]>();
+  /** @internal Of a root: what the calls that this run came to are held under. */
+  readonly reachedHolds = new Set<string>();
+  /** @internal Of a root: the questions that this run warned of, as they come back (`REPEATED_AT`). */
+  readonly warnedAsks = new Set<string>();
+  /** @internal Of a root: the questions that no run had asked before this one. */
+  readonly openedHolds = new Set<string>();
+  /** @internal Of a root: where this run went on with an earlier run's answer that none had used. */
+  readonly answeredAt: AskedAt[] = [];
+  /** @internal Of a root: where the approvals were asked that code asked for itself, by hold id. */
+  readonly ownApprovals = new Map<
+    string,
+    {
+      readonly place: string;
+      /** Aborts once the code that asked is done, and the question withdrawn. */
+      readonly done: AbortController;
+    }
+  >();
   stepCount = 0;
   tokens: TokenUsage = {
     input: 0,
@@ -167,6 +295,8 @@ export class ContextImpl implements Context<ContextData> {
   private _completed = false;
   private _aborted = false;
   private _abortReason?: string;
+  /** What the root run on this context threw once it was aborted, unless that says how the turn ended. */
+  thrownOnceAborted?: unknown;
   /**
    * Per-context abort fan-out. `abort()` fires it so operations blocked on
    * this context (channel `recv` waiters, parked back-pressure senders)
@@ -343,7 +473,8 @@ export class ContextImpl implements Context<ContextData> {
     this.ledger = opts.ledger;
     this.layers = opts.layers;
     this.unifiedTools = opts.unifiedTools;
-    this.itemSchemas = opts.itemSchemas ?? defaultItemSchemaRegistry;
+    // The items that a parent knows are in what it hands on, and in what its steps have on record.
+    this.itemSchemas = opts.itemSchemas ?? this.parent?.itemSchemas ?? defaultItemSchemaRegistry;
     this.cwdState = opts.cwdState ?? {
       cwd: process.cwd(),
     };
@@ -464,7 +595,8 @@ export class ContextImpl implements Context<ContextData> {
       return Promise.reject(new Error('No channel store configured'));
     }
     this.channelStore.claim(ch, rootIdOf(this));
-    return this.channelStore.recv(ch, opts?.timeout, this._abortController.signal);
+    const store = this.channelStore;
+    return this.noteIfCut(() => store.recv(ch, opts?.timeout, this._abortController.signal));
   }
 
   send<T>(ch: Channel<T>, value: NoInfer<T>): Promise<void> {
@@ -552,11 +684,99 @@ export class ContextImpl implements Context<ContextData> {
    * step dispatches hang under its path no matter how other dispatches on this context
    * interleave. The occurrence ordinal is taken here, at dispatch, never at settle.
    */
-  enterStep(frame: FrontierFrame, kind?: string, namespace?: string): ContextImpl {
-    const parent = this._node;
-    parent.noteChild();
-    const occurrence = parent.counts.get(frame.stepId) ?? this.takeRestored(parent, frame.stepId);
-    parent.counts.set(frame.stepId, occurrence + 1);
+  enterStep(
+    frame: FrontierFrame,
+    kind?: string,
+    namespace?: string,
+    dispatch = this.number(frame),
+    call?: string,
+  ): ContextImpl {
+    this.childrenNode().noteChild();
+    return this.enterLane(frame, {
+      kind,
+      namespace,
+      dispatch,
+      call,
+    });
+  }
+
+  /** @internal Counts the step in `frame`, for `enterStep`, and gives what tells it from the others. */
+  number(frame: FrontierFrame, name = this.nameOf(frame)): Dispatch {
+    const parent = this.childrenNode();
+    const ordinals = new Map<string, number>();
+    for (const key of new Set([
+      frame.stepId,
+      name,
+    ])) {
+      ordinals.set(key, this.nextOrdinal(parent, key));
+    }
+    return {
+      name,
+      ordinals,
+      slot: parent.nextSlot++,
+    };
+  }
+
+  /**
+   * @internal
+   * Whether earlier steps with this id are where code starts one now: then the call of a step that is
+   * one of a tool has to be known by `enterStep`. Meanwhile its number is kept for it.
+   */
+  findsOlder(stepId: string, { name, ordinals }: Dispatch): boolean {
+    const parent = this.childrenNode();
+    const { ledger } = this;
+    if (!this.isOwnCode || !ledger) {
+      return false;
+    }
+    const isFound =
+      ledger.hasCallAt(`${parent.path}/${name}#${ordinals.get(name)}`) ||
+      [
+        stepId,
+        name,
+      ].some((named) => ledger.hasOlder(`${parent.path}/${named}#`));
+    if (!isFound) {
+      return false;
+    }
+    parent.expected.add(`${stepId}#${ordinals.get(stepId)}`);
+    return true;
+  }
+
+  /** The lane of the work in `frame`, which a retry of this one may do again. */
+  private enterLane(
+    frame: FrontierFrame,
+    {
+      kind,
+      namespace,
+      dispatch: { name, ordinals, slot } = this.number(frame, frame.stepId),
+      call,
+    }: {
+      kind: string | undefined;
+      namespace?: string;
+      dispatch?: Dispatch;
+      /** What tells its call, if it is one of a tool (`callHash`). */
+      call?: string;
+    },
+  ): ContextImpl {
+    const parent = this.childrenNode();
+    // Its code may start any number of steps at once.
+    parent.isShared ||= this._lane?.kind === 'runCode';
+    const inputHash = this.ledger ? hashStepInput(frame.input) : undefined;
+    parent.expected.delete(`${frame.stepId}#${ordinals.get(frame.stepId)}`);
+    const own = `${name}#${ordinals.get(name)}`;
+    const older =
+      name === frame.stepId
+        ? undefined
+        : this.olderSegment(own, {
+            parent,
+            stepId: frame.stepId,
+            at: ordinals.get(frame.stepId) ?? 0,
+            inputHash,
+            call,
+            kind,
+          });
+    if (name !== frame.stepId && this.ledger) {
+      parent.taken.add(older ?? own);
+    }
     this._counted.add(parent);
     this._inFlight.add(frame);
     const outer =
@@ -564,16 +784,33 @@ export class ContextImpl implements Context<ContextData> {
         ? this.parent
         : undefined;
     const enclosing = outer?._lane?.appended;
-    return laneOf(this, {
-      node: new PathNode(parent, `/${frame.stepId}#${occurrence}`, namespace !== undefined),
+    const node = new PathNode(
       parent,
-      occurrence,
-      slot: parent.nextSlot++,
+      `/${this.laterSegment(parent, older ?? own)}`,
+      namespace !== undefined,
+      false,
+      kind,
+      `/${frame.stepId}#${ordinals.get(frame.stepId)}`,
+    );
+    node.within = this._lane?.attempt ?? node.within;
+    node.attempt = new Attempt(node);
+    if (name !== frame.stepId) {
+      this.ledger?.actions.noteStarted(node.path, inputHash);
+    }
+    if (name !== frame.stepId && (older ?? own).startsWith(`${name}#`)) {
+      node.namesakes = `${parent.path}/${frame.stepId}:`;
+    }
+    return laneOf(this, {
+      node,
+      parent,
+      ordinals,
+      slot,
       stepId: frame.stepId,
       kind,
       namespace,
-      inputHash: this.ledger ? hashStepInput(frame.input) : undefined,
+      inputHash,
       recorded: true,
+      attempt: node.attempt,
       ...(this._lane?.propagateHarnessFacade && {
         harnessFacade: this._lane.harnessFacade,
         propagateHarnessFacade: true,
@@ -590,12 +827,132 @@ export class ContextImpl implements Context<ContextData> {
     });
   }
 
+  /**
+   * What the path of a step names it by. Code that runs again from its start can start its steps in
+   * another order, as one waited for an answer that is there by now: they are told apart by what
+   * they are given.
+   */
+  private nameOf({ stepId, input }: FrontierFrame): string {
+    return this.ledger && this.isOwnCode
+      ? `${stepId}:${hashStepInput(input) ?? 'unknown'}`
+      : stepId;
+  }
+
+  /** `own`, or where the result is of the step that comes there once others failed. */
+  private laterSegment(parent: PathNode, own: string): string {
+    const above = `${parent.path}/`;
+    return this.ledger?.laterPlaceOf(above + own)?.slice(above.length) ?? own;
+  }
+
+  /**
+   * What the path of a step that code starts ends with instead of `own`, if it goes on where an
+   * earlier run left it.
+   */
+  private olderSegment(
+    own: string,
+    {
+      parent,
+      stepId,
+      at,
+      inputHash,
+      call,
+      kind,
+    }: {
+      parent: PathNode;
+      stepId: string;
+      at: number;
+      inputHash: string | undefined;
+      call: string | undefined;
+      kind: string | undefined;
+    },
+  ): string | undefined {
+    const above = `${parent.path}/`;
+    return this.ledger
+      ?.olderPlaceOf(above + own, {
+        start: `${above}${stepId}#`,
+        at,
+        inputHash,
+        call,
+        kind,
+        isTaken: (place) => parent.taken.has(place.slice(above.length)),
+        isExpected: (place) => parent.expected.has(place.slice(above.length)),
+      })
+      ?.slice(above.length);
+  }
+
+  /**
+   * @internal
+   * The run has come to the work on this lane, which has its result on record if it `isReplayed`.
+   * @throws NoeticError `turn_stuck` when it takes the place of work that is not to be done again.
+   */
+  noteReached(isReplayed: boolean): void {
+    const { path, namesakes: prefix } = this._node;
+    if (prefix !== undefined) {
+      this.ledger?.noteReached(
+        {
+          prefix,
+          path,
+        },
+        isReplayed,
+      );
+    }
+  }
+
+  /** @internal The step on this lane has the result that is on record, with what its code sent. */
+  noteReplayed(): void {
+    this.noteCameTo(this.attempts().filter((attempt) => attempt !== this._lane?.attempt));
+  }
+
+  /** This lane is come to by what is part of the attempts `by`. */
+  private noteCameTo(by: readonly Attempt[]): void {
+    const root = liveRootOf(this);
+    if (root instanceof ContextImpl) {
+      root.cameTo.set(this.currentPath(), by);
+    }
+  }
+
+  /**
+   * @internal
+   * Whether what the attempts `by` did still counts for this lane. Once one of them is over, it does
+   * not for what the same step does next. It does for the steps beside that one: they did not start over.
+   */
+  countsFor(by: readonly Attempt[]): boolean {
+    return !by.some((attempt) => attempt.isOverFor(this._node));
+  }
+
+  /**
+   * @internal
+   * The work on this lane, if code starts it, and that which it is part of (`PathNode.namesakes`).
+   */
+  namesakes(): Namesakes[] {
+    return this._node.namesakesAbove();
+  }
+
+  /** Counts a dispatch of `name` beneath `parent`, and gives how many there were before it. */
+  private nextOrdinal(parent: PathNode, name: string): number {
+    const ordinal = parent.counts.get(name) ?? this.takeRestored(parent, name);
+    parent.counts.set(name, ordinal + 1);
+    return ordinal;
+  }
+
   /** @internal Reset per-attempt boundary ordinals before a step retry (spec 39). */
   resetBoundaryOrdinals(): void {
     if (this._lane) {
       this._lane.boundaryOrdinals?.clear();
     } else {
       this._rootBoundaryOrdinals.clear();
+    }
+  }
+
+  /** @internal The code on this lane starts over: what it asks a person again has the answer it had. */
+  restartApprovals(): void {
+    const { counts } = this.childrenNode();
+    for (const name of [
+      ...counts.keys(),
+    ]) {
+      if (name.startsWith(`${APPROVAL_STEP}:`)) {
+        counts.delete(name);
+      }
     }
   }
 
@@ -625,38 +982,392 @@ export class ContextImpl implements Context<ContextData> {
    * fields to the underlying round lane.
    */
   enterToolView(facade: AgentHarnessContract, collector: CassetteToolCollector): ContextImpl {
-    const baseLane = this._lane;
-    const forwardingLane: Lane = baseLane
-      ? new Proxy(baseLane, {
-          get(target, prop, receiver) {
-            if (prop === 'harnessFacade') {
-              return facade;
-            }
-            if (prop === 'propagateHarnessFacade') {
-              return undefined;
-            }
-            if (prop === 'cassetteCollector') {
-              return collector;
-            }
-            return Reflect.get(target, prop, receiver);
-          },
-          set(target, prop, value, receiver) {
-            return Reflect.set(target, prop, value, receiver);
-          },
-        })
-      : {
-          node: this._node,
-          parent: this._node,
-          occurrence: 0,
-          slot: 0,
-          stepId: '',
-          inputHash: undefined,
-          recorded: true,
-          harnessFacade: facade,
-          cassetteCollector: collector,
-          appended: new AppendRecord(),
-        };
-    return laneOf(this, forwardingLane);
+    return this.viewWith({
+      harnessFacade: facade,
+      propagateHarnessFacade: undefined,
+      cassetteCollector: collector,
+    });
+  }
+
+  /**
+   * @internal
+   * What the approver of the call on this lane is given, or its layers: this context, with a place of
+   * its own for what they ask a person. It is an attempt that is over once they are done.
+   */
+  enterDecider(name: string): ContextImpl {
+    const node = new PathNode(this.childrenNode(), name);
+    // It can ask several things at once.
+    node.isShared = true;
+    node.cassetteCode = this.cassettePath();
+    node.isCassetteCode = true;
+    node.within = this._lane?.attempt ?? node.within;
+    node.attempt = new Attempt(node);
+    return this.viewWith({
+      node,
+      callNode: undefined,
+      attempt: node.attempt,
+      isDecider: true,
+    });
+  }
+
+  /** A view of this lane with `own` in place of what the lane has. Other reads and writes reach it. */
+  private viewWith(own: Partial<Lane>): ContextImpl {
+    const lane = this._lane;
+    if (!lane) {
+      return laneOf(this, {
+        node: this._node,
+        parent: this._node,
+        ordinals: new Map(),
+        slot: 0,
+        stepId: '',
+        inputHash: undefined,
+        recorded: true,
+        appended: new AppendRecord(),
+        ...own,
+      });
+    }
+    return laneOf(
+      this,
+      new Proxy(lane, {
+        get: (target, prop, receiver) => Reflect.get(prop in own ? own : target, prop, receiver),
+        set(target, prop, value, receiver) {
+          return Reflect.set(target, prop, value, receiver);
+        },
+      }),
+    );
+  }
+
+  /**
+   * @internal
+   * What the place of a call with this `id` ends with. An agent's call is recorded under an id that
+   * names its step, which the place names already.
+   */
+  callSegment(id: string): string {
+    return id.replace(`${this.currentPath()}/`, '');
+  }
+
+  /**
+   * @internal
+   * The lane a tool runs on: this one, with every step the tool runs placed under the call `id` of
+   * the step, made in its `round`. A step's place in its call does not depend on the calls before
+   * it, which a resumed run does not make again. Without an `id` the step is itself the call.
+   */
+  enterCall(id?: string, round?: number): ContextImpl {
+    const lane = this._lane;
+    if (!lane) {
+      return this;
+    }
+    const place = callPlace(round);
+    const callNode = new PathNode(this._node, id === undefined ? '' : place + id);
+    callNode.isShared = true;
+    callNode.codeSpot = this._node.path + (id === undefined ? '' : place);
+    return laneOf(
+      this,
+      new Proxy(lane, {
+        get: (target, prop, receiver) =>
+          prop === 'callNode' ? callNode : Reflect.get(target, prop, receiver),
+      }),
+    );
+  }
+
+  /**
+   * @internal
+   * The tool on this lane is done, so a run baseline has no need of its step counts. They stay
+   * for a step that the tool left running, which may start more.
+   */
+  leaveCall(): void {
+    if (this._lane?.callNode) {
+      this._counted.delete(this._lane.callNode);
+    }
+  }
+
+  /**
+   * @internal
+   * Starts `work` for a tool or a step on its lane (`act`), and notes it while it runs and when an
+   * abort of the run stops it. Code may catch that, and its result then stands for work that is still
+   * to be done.
+   */
+  async noteIfCut<T>(work: () => Promise<T>): Promise<T> {
+    const node = this.childrenNode();
+    node.running += 1;
+    try {
+      return await this.act(work);
+    } catch (error) {
+      node.isCut ||= this.aborted;
+      throw error;
+    } finally {
+      node.running -= 1;
+    }
+  }
+
+  /**
+   * @internal
+   * The one door for all that code does through the harness: steps, calls of a model or a connection,
+   * questions and waits. What ends the turn in `work` is not for the code to catch: it is noted, and
+   * from then on nothing more is started here or in what this code started.
+   *
+   * @throws What ended the turn before.
+   */
+  async act<T>(work: () => Promise<T>): Promise<T> {
+    this.assertNotEnded();
+    try {
+      return await work();
+    } catch (error) {
+      if (this.isOwnCode && this.endsTurn(error)) {
+        this.childrenNode().ending ??= error;
+      }
+      throw error;
+    }
+  }
+
+  /** @internal @throws What ended the turn in the code on this lane, or in code that it is part of. */
+  assertNotEnded(): void {
+    const ending = this.childrenNode().endingAbove();
+    if (ending) {
+      throw ending;
+    }
+  }
+
+  /**
+   * @internal
+   * Whether an abort of the run stopped work that the call on this lane started, or is about to.
+   */
+  get isCallCut(): boolean {
+    const callNode = this._lane?.callNode;
+    return callNode !== undefined && (callNode.isCut || callNode.running > 0);
+  }
+
+  /**
+   * @internal
+   * Waits for code beside this to come to what an earlier run did at `place`: `isBack` says when it has.
+   * It ends once all that this and `place` are both part of only waits here too, or is silent: code may
+   * be busy with something that is not seen here. It ends after a while in any case, for that code may
+   * wait for this. Whether it came back is for the caller to look at again.
+   *
+   * @throws NoeticError `cancelled` when the run stops, or starts over, meanwhile.
+   */
+  async outwait(place: string, isBack: () => boolean): Promise<void> {
+    const root = liveRootOf(this);
+    const seen = (): number => (root instanceof ContextImpl ? root.cameTo.size : 0);
+    const stop = this._node.waitBelow(place);
+    const end = Date.now() + OUTWAIT_MS;
+    let last = seen();
+    let quietFrom = Date.now();
+    try {
+      while (!isBack() && Date.now() < end && Date.now() - quietFrom < QUIET_MS) {
+        await new Promise((resolve) => setTimeout(resolve, OUTWAIT_LOOK_MS));
+        assertRunning(this);
+        this.assertNotLeft();
+        if (seen() !== last || this._node.isBusyBelow(place)) {
+          last = seen();
+          quietFrom = Date.now();
+        }
+      }
+    } finally {
+      stop();
+    }
+  }
+
+  /**
+   * @internal
+   * What the step on this lane made of a run that parked and stopped its work is no result, also when
+   * its code caught that: it runs again (spec 23 § Parked turns).
+   *
+   * @throws NoeticError `cancelled`.
+   */
+  assertNotParked(): void {
+    if (this.childrenNode().isCut && this.ledger?.parking.parkedUntil !== undefined) {
+      throw new NoeticErrorImpl({
+        kind: 'cancelled',
+        reason: this.abortReason ?? 'context aborted',
+      });
+    }
+  }
+
+  /** @internal What the code of the step on this lane gives, or what ended the turn in it: it may have caught that. */
+  async unlessEnded<T>(code: Promise<T>): Promise<T> {
+    const [end] = await Promise.allSettled([
+      code,
+    ]);
+    const { ending } = this.childrenNode();
+    if (ending) {
+      throw ending;
+    }
+    if (end.status === 'rejected') {
+      throw end.reason;
+    }
+    return end.value;
+  }
+
+  /** @internal What ended the turn in work of the call on this lane: its tool may have caught it. */
+  get callEnding(): unknown {
+    return this._lane?.callNode?.ending;
+  }
+
+  /** @internal Whether `error` ends the turn of this run: see `isPastTool`. */
+  endsTurn(error: unknown): boolean {
+    return isPastTool(error, {
+      harness: this.harness,
+      isOnRecord: ledgerAround(this)?.isOnRecord === true,
+      executionIds: [
+        rootIdOf(this),
+        this.ledger?.executionId,
+      ],
+    });
+  }
+
+  /**
+   * @internal
+   * Whether work beside this one may run at the same time in the execution, whose model may give its
+   * calls the same ids: in a parallel path, or in what a tool's or a step's own code started.
+   */
+  get mayOverlap(): boolean {
+    return this._node.isWithinShared;
+  }
+
+  /**
+   * @internal
+   * Whether a `harness.callModel` on this lane is made by a tool's or a step's own code, or by the
+   * approver of what such code asks.
+   */
+  get isOwnCode(): boolean {
+    return this.isToolLane || this._lane?.kind === 'runCode' || this._lane?.kind === APPROVAL_STEP;
+  }
+
+  /** @internal Whether code asks for this approval itself. */
+  get isApproval(): boolean {
+    return this._lane?.kind === APPROVAL_STEP;
+  }
+
+  /** @internal Whether this lane is the code of a tool. */
+  get isToolLane(): boolean {
+    return this._lane?.callNode !== undefined;
+  }
+
+  /** @internal Has the answers that the step on this lane goes on with kept by `keep`. */
+  keepAnswersWith(keep: KeepAnswer): void {
+    if (this._lane) {
+      this._lane.keepAnswer = keep;
+    }
+  }
+
+  /**
+   * @internal
+   * How an answer given on this lane is kept for a run that comes back, and the place it is used
+   * at. Undefined where no run comes back, or no step is running.
+   */
+  get answerKeeper():
+    | {
+        readonly place: string;
+        readonly keep: KeepAnswer;
+      }
+    | undefined {
+    const keep = this._lane?.keepAnswer;
+    return (
+      keep && {
+        place: this.childrenNode().path,
+        keep,
+      }
+    );
+  }
+
+  /** The node that steps run on this lane hang under. */
+  private childrenNode(): PathNode {
+    return this._lane?.callNode ?? this._node;
+  }
+
+  /**
+   * @internal
+   * Run a model call that the code of a tool or a step makes itself, on a lane of its own as a step
+   * has: its rounds and its held calls go there, apart from those of the step it is in and of the
+   * calls beside it. Named by what it asks, a call keeps its place whichever of them starts first.
+   */
+  async asModelCall<T>(request: unknown, call: (ctx: ContextImpl) => Promise<T>): Promise<T> {
+    const input = hashStepInput(request);
+    const frame = {
+      stepId: `${MODEL_CALL_STEP}:${input}`,
+      input,
+    };
+    // A step that makes one such call has it at its own path in the cassettes there are.
+    const isFirst = !this.isToolLane && this.nextBoundaryOrdinal(MODEL_CALL_STEP) === 0;
+    const lane = this.enterLane(frame, {
+      kind: 'callModel',
+    });
+    if (!this.isToolLane) {
+      lane._node.cassetteCode = this.cassettePath();
+      lane._node.isCassetteCode = isFirst;
+    }
+    lane._node.namesakes = `${this.childrenNode().path}/${MODEL_CALL_STEP}:`;
+    const leaveParking = this.ledger?.parking.enter(lane.currentPath());
+    try {
+      lane.noteReached(false);
+      return await this.noteIfCut(() => whileRunning(lane, call));
+    } finally {
+      leaveParking?.();
+      lane.leaveStep(frame);
+    }
+  }
+
+  /**
+   * @internal
+   * Run `ask` for what a person is to decide about `request`. When the code of a tool or a step asks, or an approver,
+   * it is given a lane of its own, whose path is where the question is kept: that code runs again
+   * from its start whenever the turn goes on, and finds the answer there each time, until it is done.
+   */
+  async asApproval<T>(request: unknown, ask: (own?: ContextImpl) => Promise<T>): Promise<T> {
+    const place = this.placeOfAsk(request);
+    if (!place) {
+      return this.noteIfCut(() => whileRunning(this, () => ask()));
+    }
+    try {
+      return await place.ask(ask);
+    } finally {
+      place.leave();
+    }
+  }
+
+  /**
+   * @internal
+   * The place of what the code of a tool or a step, or an approver, asks or does about `request`, told
+   * by that and its order among equal ones: also when the code runs again and other work is done first.
+   * Undefined for any other work. `leave` it once that is over.
+   */
+  placeOfAsk(request: unknown): PlaceOfAsk<ContextImpl> | undefined {
+    if (!this.isOwnCode && !this._lane?.isDecider) {
+      return undefined;
+    }
+    // Another attempt may be at this place by now: it does not take that one's question.
+    this.assertNotLeft();
+    const input = hashStepInput(request);
+    const frame = {
+      stepId: `${APPROVAL_STEP}:${input}`,
+      input,
+    };
+    const lane = this.enterLane(frame, {
+      kind: APPROVAL_STEP,
+    });
+    if (lane._lane && this._lane) {
+      this._lane.boundaryOrdinals ??= new Map();
+      lane._lane.boundaryOrdinals = this._lane.boundaryOrdinals;
+    }
+    lane._node.cassetteCode = this.cassettePath();
+    lane._node.isCassetteCode = true;
+    const path = lane.currentPath();
+    lane.noteCameTo(this.attempts());
+    return {
+      id: String(hashStepInput(path)),
+      path,
+      ctx: lane,
+      ask: async (work) => {
+        const leaveParking = this.ledger?.parking.enter(path);
+        try {
+          return await this.noteIfCut(() => whileRunning(lane, work));
+        } finally {
+          leaveParking?.();
+        }
+      },
+      leave: () => lane.leaveStep(frame),
+    };
   }
 
   /** @internal Forwarding lane carrying `collector` (and optional layer-capture facade) for suppressed nested calls. */
@@ -687,7 +1398,7 @@ export class ContextImpl implements Context<ContextData> {
       : {
           node: this._node,
           parent: this._node,
-          occurrence: 0,
+          ordinals: new Map(),
           slot: 0,
           stepId: '',
           inputHash: undefined,
@@ -753,6 +1464,180 @@ export class ContextImpl implements Context<ContextData> {
    */
   currentPath(): string {
     return this._node.path;
+  }
+
+  /** @internal What a cassette records the work on this lane under (spec 39). */
+  cassettePath(): string {
+    return this._node.cassettePath;
+  }
+
+  /**
+   * @internal
+   * Where an older cassette can have the model call on this lane as well: it kept every such call of
+   * a step's code at the path of the step.
+   */
+  olderCassettePath(): string | undefined {
+    return this._node.isCassetteCode ? undefined : this._node.cassetteCode;
+  }
+
+  /** @internal This lane's path with the steps that code started numbered in the order it did. */
+  flowPath(): string {
+    return this._node.flowPath;
+  }
+
+  /** @internal Where the outermost code that this lane is within runs, else the path of its step. */
+  currentSpot(): string {
+    return this._node.spot;
+  }
+
+  /**
+   * Whether another turn that runs the same flow has the same step at this path. A step that a
+   * model's tool call started has its place by the order of the calls.
+   */
+  isPlacedByFlow(): boolean {
+    return !this._node.isChosenByModel();
+  }
+
+  /** The finished calls that the model step on this lane is to go on from, once. */
+  carriedCalls(): ReadonlyArray<unknown> {
+    const calls = this.ledger?.carriedTo(this.currentPath(), this.flowPath()) ?? [];
+    if (calls.length === 0 || !this.isPlacedByFlow()) {
+      return [];
+    }
+    return calls;
+  }
+
+  /**
+   * @internal
+   * Each aborts when what this is part of is over without it: an attempt of a step that failed, or
+   * the outermost run. What is left of that asks nobody any more, and has no use for an answer.
+   */
+  attemptSignals(): AbortSignal[] {
+    return this.attempts().map(({ signal }) => signal);
+  }
+
+  /** @internal Those that this is part of. */
+  attempts(): Attempt[] {
+    const own = this._lane?.attempt;
+    return [
+      ...(own
+        ? [
+            own,
+          ]
+        : []),
+      ...this.childrenNode().attempts(),
+    ];
+  }
+
+  /**
+   * @internal
+   * `work` as code on this lane is given it, which may await it only later. When what the code is part
+   * of is over by then, nobody does, and when the turn parks or stops, or a person refuses what `work`
+   * asked, it fails before the code gets there: none is an unhandled failure that would end the process.
+   */
+  handOut<T>(work: Promise<T>): Promise<T> {
+    if (!this.isOwnCode) {
+      return work;
+    }
+    const attempts = this.attempts();
+    const given = work.finally(() => {
+      for (const attempt of attempts) {
+        attempt.handedOut.delete(given);
+      }
+    });
+    work.catch((error: unknown) => {
+      const isRefused = isNoeticError(error) && error.noeticError.kind === 'steering_denied';
+      if (this.aborted || isRefused) {
+        given.catch(() => undefined);
+      }
+    });
+    for (const attempt of attempts) {
+      attempt.handedOut.add(given);
+    }
+    return given;
+  }
+
+  /** @internal On a root: note the calls held under `ids`, which `ctx` came to. */
+  noteHolds(ctx: Context, ids: ReadonlyArray<string>): void {
+    const run = this._node.attempt;
+    const isOfRun = run && ctx instanceof ContextImpl && ctx.attempts().includes(run);
+    for (const id of ids) {
+      this.reachedHolds.add(id);
+      if (isOfRun) {
+        run.holds.add(id);
+      }
+    }
+  }
+
+  /** @internal On a root: what the outermost run came to is held under these. Not what detached work asks. */
+  holdsOfRun(): string[] {
+    return [
+      ...(this._node.attempt?.holds ?? []),
+    ];
+  }
+
+  /** @internal Whether this is what an attempt or a run left behind that is over. */
+  get isLeftBehind(): boolean {
+    return this.attemptSignals().some(({ aborted }) => aborted);
+  }
+
+  /** @internal @throws NoeticError `cancelled` when it is. */
+  assertNotLeft(): void {
+    if (this.isLeftBehind) {
+      throw new NoeticErrorImpl({
+        kind: 'cancelled',
+        reason: LEFT_BEHIND,
+      });
+    }
+  }
+
+  /** @internal The outermost run on this root begins. What it starts knows it by its place. */
+  beginAttempt(): void {
+    this._node.attempt = new Attempt();
+  }
+
+  /** @internal The attempt of the step on this lane failed, or the outermost run on this root is over. */
+  endAttempt(): void {
+    this._node.attempt?.end();
+    this._lane?.attempt?.end();
+    if (!this._lane) {
+      // What a host starts on the root from here on is part of nothing that is over.
+      this._node.attempt = undefined;
+    }
+  }
+
+  /** @internal The step on this lane is tried again. */
+  retryAttempt(): void {
+    if (this._lane) {
+      this._node.attempt = new Attempt(this._node);
+      this._lane.attempt = this._node.attempt;
+    }
+  }
+
+  /**
+   * @internal
+   * This lane for one attempt of its step's code, by which what is left of it is told apart. The lane
+   * itself is for what follows the last one: the step's hooks, and the items that it emits.
+   */
+  forAttempt(): ContextImpl {
+    const lane = this._lane;
+    if (!lane) {
+      return this;
+    }
+    const attempt = new Attempt(this._node);
+    this._node.attempt = attempt;
+    return laneOf(
+      this,
+      new Proxy(lane, {
+        get: (target, prop, receiver) =>
+          prop === 'attempt' ? attempt : Reflect.get(target, prop, receiver),
+      }),
+    );
+  }
+
+  /** @internal The model step on this lane is known not to have started the call `callId`. */
+  noteNotRun(callId: string): void {
+    this.ledger?.notRun.add(`${this.currentPath()}${CALL_SEGMENT}${callId}`);
   }
 
   /** Keep step IDs with path punctuation distinct from actual branch boundaries. */
@@ -841,7 +1726,9 @@ export class ContextImpl implements Context<ContextData> {
    * its steps under. The child's path string is built only if something reads it.
    */
   branchPath(segment: string, namespaceBoundary = false): PathNode {
-    return new PathNode(this._node, segment, false, namespaceBoundary);
+    const node = new PathNode(this.childrenNode(), segment, false, namespaceBoundary);
+    node.isShared = segment !== '';
+    return node;
   }
 
   /**
@@ -1400,10 +2287,19 @@ export class ContextImpl implements Context<ContextData> {
    */
   releaseDispatch(): void {
     const lane = this._lane;
-    if (!lane || lane.parent.counts.get(lane.stepId) !== lane.occurrence + 1) {
+    if (lane) {
+      lane.parent.taken.delete(lane.node.path.slice(lane.parent.path.length + 1));
+      this.ledger?.actions.end(lane.node.path);
+    }
+    const last = [
+      ...(lane?.ordinals ?? []),
+    ].filter(([name, ordinal]) => lane?.parent.counts.get(name) === ordinal + 1);
+    if (!lane || last.length === 0) {
       return;
     }
-    lane.parent.counts.set(lane.stepId, lane.occurrence);
+    for (const [name, ordinal] of last) {
+      lane.parent.counts.set(name, ordinal);
+    }
     lane.node.counts.clear();
     this._counted.delete(lane.node);
     if (this._restored.size === 0) {
@@ -1483,6 +2379,10 @@ export class ContextImpl implements Context<ContextData> {
     }
     this._counted.clear();
     this._restored.clear();
+    this.reachedHolds.clear();
+    this.openedHolds.clear();
+    this.answeredAt.length = 0;
+    this.ownApprovals.clear();
     this.restoreOccurrences(baseline.occurrences);
   }
 
@@ -1551,6 +2451,40 @@ export interface RunBaseline {
   occurrences: Record<string, number>;
 }
 
+/** One try of a step, which is over once it failed, or a run on a root context, until it ends. */
+export class Attempt {
+  /** Of a run: what the calls that it came to are held under. */
+  readonly holds = new Set<string>();
+  /** What its code was given to await, and has not settled. */
+  readonly handedOut = new Set<Promise<unknown>>();
+  readonly #over = new AbortController();
+
+  /** Private: a context that is written out as JSON must not have a cycle in it. */
+  readonly #node: PathNode | undefined;
+
+  /** `node`: where its step is. None for a run, which all of the execution is in. */
+  constructor(node?: PathNode) {
+    this.#node = node;
+  }
+
+  /** Whether it is over, and `node` is part of what starts over with it. */
+  isOverFor(node: PathNode): boolean {
+    return this.signal.aborted && node.isWithin(this.#node);
+  }
+
+  /** Aborts once it is over, and what it left behind with it. */
+  get signal(): AbortSignal {
+    return this.#over.signal;
+  }
+
+  end(): void {
+    for (const work of this.handedOut) {
+      work.catch(() => undefined);
+    }
+    this.#over.abort();
+  }
+}
+
 /**
  * @internal
  * One point in the execution path tree: a context's root, or one dispatch. It
@@ -1560,10 +2494,36 @@ export interface RunBaseline {
  * dispatch's path eagerly cost time cubic in depth even when no ledger read it.
  */
 export class PathNode {
+  /** The attempt that runs here now: what is started beneath is part of it. */
+  attempt?: Attempt;
+  /** The attempt above that started it. */
+  within?: Attempt;
   /** Dispatches beneath this path, by step id; the count is the next ordinal. */
   readonly counts = new Map<string, number>();
+  /** The numbers of steps that have not told their place yet (`ContextImpl.findsOlder`), by what a path has. */
+  readonly expected = new Set<string>();
+  /** What the paths of the steps that a resumed run's code started have here. */
+  readonly taken = new Set<string>();
   private text?: string;
+  /** Of what code started, named by its input: how the paths of the same with any input begin. */
+  namesakes?: string;
+  /** Of a tool's code: where its call is made, whichever call of its model round it is. */
+  codeSpot?: string;
+  /** Of what a step's own code asks a model or a person: where cassettes have that step. */
+  cassetteCode?: string;
+  /** Cassettes have it there, and not at a path of its own. */
+  isCassetteCode = false;
   hasChild = false;
+  /** What hangs beneath this node may run at the same time as other work of the execution. */
+  isShared = false;
+  /** Of a tool's or a step's code: how much of the work it started still runs. */
+  running = 0;
+  /** What it started and is only waited in (`ContextImpl.outwait`), once for each wait. */
+  private readonly waiting: PathNode[] = [];
+  /** Of a tool's code: an abort of the run stopped work that it had started. */
+  isCut = false;
+  /** Of a tool's code: the error of its work that ends the turn. */
+  ending?: unknown;
   nextSlot = 0;
   layerScope?: LayerScope;
 
@@ -1572,7 +2532,105 @@ export class PathNode {
     private readonly segment: string,
     private readonly named = false,
     private readonly namespaceBoundary = false,
-  ) {}
+    private readonly kind?: string,
+    /** `segment`, but numbered in the order that the code above it started its steps in. */
+    private readonly flowSegment = segment,
+  ) {
+    this.within = parent?.attempt;
+  }
+
+  /** This node and those above it that code starts. */
+  namesakesAbove(): Namesakes[] {
+    const found: Namesakes[] = [];
+    for (let node: PathNode | undefined = this; node; node = node.parent) {
+      if (node.namesakes !== undefined) {
+        found.push({
+          prefix: node.namesakes,
+          path: node.path,
+        });
+      }
+    }
+    return found;
+  }
+
+  /** The attempts that it is part of. Detached work has places of its own. */
+  attempts(): Attempt[] {
+    const found: Attempt[] = [];
+    for (let node: PathNode | undefined = this; node; node = node.parent) {
+      if (node.within) {
+        found.push(node.within);
+      }
+    }
+    return found;
+  }
+
+  /** This with those above it, up to the nearest that `place` is in too. */
+  private upTo(place: string): PathNode[] {
+    const found: PathNode[] = [];
+    for (let node: PathNode | undefined = this; node; node = node.parent) {
+      found.push(node);
+      if (isBeneath(place, node.path)) {
+        break;
+      }
+    }
+    return found;
+  }
+
+  /** This waits for what is at `place`, until the function that it gives is called. */
+  waitBelow(place: string): () => void {
+    const path = this.upTo(place);
+    for (const [at, node] of path.entries()) {
+      path[at + 1]?.waiting.push(node);
+    }
+    return () => {
+      for (const [at, node] of path.entries()) {
+        const { waiting } = path[at + 1] ?? {};
+        waiting?.splice(waiting.indexOf(node), 1);
+      }
+    };
+  }
+
+  /** Whether code that this and `place` are both part of has started something that does not wait so. */
+  isBusyBelow(place: string): boolean {
+    return this.upTo(place).some(({ running, waiting }) => running > new Set(waiting).size);
+  }
+
+  /** What ended the turn in this code, or in code above it. */
+  endingAbove(): unknown {
+    let node: PathNode | undefined = this;
+    while (node && !node.ending) {
+      node = node.parent;
+    }
+    return node?.ending;
+  }
+
+  /** Whether this is `other` or beneath it. */
+  isWithin(other: PathNode | undefined): boolean {
+    let node: PathNode | undefined = this;
+    while (node && node !== other) {
+      node = node.parent;
+    }
+    return node === other;
+  }
+
+  get isWithinShared(): boolean {
+    for (let node: PathNode | undefined = this; node; node = node.parent) {
+      if (node.isShared) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** Whether a model chose to have this run: a step above it is one that asks for tools. */
+  isChosenByModel(): boolean {
+    for (let node = this.parent; node; node = node.parent) {
+      if (node.kind === 'callModel' || node.kind === 'acp-agent') {
+        return true;
+      }
+    }
+    return false;
+  }
 
   insideNamespace(): boolean {
     for (
@@ -1613,6 +2671,26 @@ export class PathNode {
     return this.text;
   }
 
+  get flowPath(): string {
+    return (this.parent?.flowPath ?? '') + this.flowSegment;
+  }
+
+  get cassettePath(): string {
+    if (this.isCassetteCode && this.cassetteCode !== undefined) {
+      return this.cassetteCode;
+    }
+    return (this.parent?.cassettePath ?? '') + this.flowSegment;
+  }
+
+  /** See `ContextImpl.currentSpot`. */
+  get spot(): string {
+    let spot: string | undefined;
+    for (let node: PathNode | undefined = this; node; node = node.parent) {
+      spot = node.codeSpot ?? (node.kind === 'runCode' ? node.path : spot);
+    }
+    return spot ?? this.path;
+  }
+
   segments(): string[] {
     const segments: string[] = [];
     for (let node: PathNode | undefined = this; node; node = node.parent) {
@@ -1638,13 +2716,30 @@ function scopedLayerKey(name: string, id: string): string {
   ]);
 }
 
+/** Has `drop` called for the answered hold `holdId` once the step can no longer need it. */
+export type KeepAnswer = (holdId: string, drop: () => Promise<unknown>) => void;
+
+/** What tells a step from the others that were started where it was. */
+export interface Dispatch {
+  /** What its path names it by. */
+  readonly name: string;
+  /** Its numbers, by what they count. */
+  readonly ordinals: Map<string, number>;
+  readonly slot: number;
+}
+
 /** One dispatch's view data. */
 interface Lane {
   /** Execution path node: `<parent path>/<step id>#<ordinal>`. */
   node: PathNode;
-  /** The node whose count this dispatch took its ordinal from. */
+  /** The tool call this lane runs, which the steps it runs hang under. */
+  callNode?: PathNode;
+  /** Set by the interpreter for a step that a later run may make again. */
+  keepAnswer?: KeepAnswer;
+  /** The node whose counts this dispatch took its ordinals from. */
   parent: PathNode;
-  occurrence: number;
+  /** The ordinals, by what they count. */
+  ordinals: ReadonlyMap<string, number>;
   slot: number;
   stepId: string;
   kind?: string;
@@ -1658,6 +2753,8 @@ interface Lane {
   layers?: ContextLayer[];
   /** `hashStepInput` of the step's input, taken only when the context has a ledger. */
   inputHash: string | undefined;
+  /** The attempt of the step that runs on it. */
+  attempt?: Attempt;
   /** False once the interpreter keeps this step out of the ledger — see `skipLedger`. */
   recorded: boolean;
   /** Per-call facade (non-inherited for tool views; inherited when `propagateHarnessFacade` is true). */
@@ -1666,6 +2763,8 @@ interface Lane {
   propagateHarnessFacade?: true;
   /** Per-call collector inherited across suppressed nested runs inside `tool.execute`. */
   cassetteCollector?: CassetteToolCollector;
+  /** Set on what an approver or a layer is given: what it asks a person has a lane of its own. */
+  isDecider?: true;
   /** Per-attempt synchronous ordinal counters for `decide#` / `layer:...#`. */
   boundaryOrdinals?: Map<string, number>;
   appended: AppendRecord;
@@ -1795,6 +2894,12 @@ class AppendRecord {
       this.displayParent.addDisplay(item.id, item);
     }
   }
+}
+
+/** @internal See `ContextImpl.keysByPlace`. */
+export function keysByPlaceIn(ctx: Context): boolean {
+  const root = liveRootOf(ctx);
+  return !(root instanceof ContextImpl) || root.keysByPlace;
 }
 
 /** The context each lane views, so `laneOf` never stacks a proxy on a proxy. */

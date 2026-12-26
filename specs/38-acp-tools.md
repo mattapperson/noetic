@@ -200,7 +200,8 @@ dropped.
 A bridged call that is held, for approval with no approver, by a tool that
 returned `hold()`, or as a durable tool's unknown outcome, waits inside the
 bridge until a decision passed to `harness.execute()` answers it, then goes on with the answer. The wait also ends when the agent gives up on the call (its request is cancelled): the hold is dropped and the agent is told the call was cancelled. The
-turn does not park: the agent's process is waiting on the call. Event:
+turn does not park: the agent's process is waiting on the call, also when what
+waits is a step that the call's tool runs. Event:
 `tool_call_held`. The record is under the call's replay key, so an answer given
 while the host was down is found when the resumed agent makes the call again.
 

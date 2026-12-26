@@ -1,5 +1,4 @@
-import type { StorageAdapter } from '@noetic-tools/context';
-import type { StorageGuard } from '@noetic-tools/types';
+import type { StorageAdapter, StorageGuard } from '@noetic-tools/types';
 import { NoeticConfigError } from '@noetic-tools/types';
 import type { CheckpointSnapshot } from '../../types/checkpoint';
 import { CheckpointSnapshotSchema } from '../../types/checkpoint';
