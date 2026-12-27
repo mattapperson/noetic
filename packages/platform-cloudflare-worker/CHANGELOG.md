@@ -1,3 +1,7 @@
+## @noetic-tools/platform-cloudflare-worker-v1.0.0-next.5 (2026-12-27)
+
+* fix(core): tell each sender once what became of a message that hosts share (#227) ([a2b6dfa](https://github.com/mattapperson/noetic/commit/a2b6dfa)), closes [#227](https://github.com/mattapperson/noetic/issues/227)
+
 ## @noetic-tools/platform-cloudflare-worker-v1.0.0-next.4 (2026-12-27)
 
 * fix: remove raw error console warnings from library packages (#222) ([d59e738](https://github.com/mattapperson/noetic/commit/d59e738)), closes [#222](https://github.com/mattapperson/noetic/issues/222)
