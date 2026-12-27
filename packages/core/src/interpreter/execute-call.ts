@@ -14,6 +14,7 @@ import type {
 } from '@noetic-tools/types';
 import { frameworkCast, isNoeticError, NoeticErrorImpl } from '@noetic-tools/types';
 import { sameInstance } from '../connections/durability';
+import { isDeclaredLasting } from '../connections/gates';
 import type { ConnectionCaller, GatedCallOptions } from '../connections/registry-types';
 import { ownValue } from '../connections/values';
 import { assertRecording, assertRunning, ContextImpl } from '../runtime/context-impl';
@@ -141,10 +142,8 @@ const requestHash = ({ connection, op, argsHash }: CallRequest): string =>
     argsHash,
   });
 
-/** True for an operation that must not run twice unasked. */
-function hasLastingEffect(info: ConnectionOperationInfo | undefined): boolean {
-  return info?.once === true || info?.effects === true;
-}
+/** True for an operation that must not run twice unasked (`once`, `effects`, or `destructiveHint`). */
+const hasLastingEffect = isDeclaredLasting;
 
 /**
  * An operation with a lasting effect marks its step: a turn resumed under another

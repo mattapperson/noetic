@@ -182,6 +182,49 @@ To sandbox some agents and not others, name the wrapped adapter beside a plain o
 
 The wrapped command runs with exactly the `args`, `env` and `cwd` you return, with the same process-group shutdown, and with or without the keeper.
 
+To recover even if your host dies during launch, save each keeper handle in private storage. The handle includes the secret needed to take over the agent. Both `openLocalLink` and `createLocalSubprocessAdapter` accept these options.
+
+```ts
+import { forgetKeeper, openLocalLink, stopKeeper, type KeeperHandle } from '@noetic-tools/acp/stdio';
+
+declare function saveHandle(handle: KeeperHandle): Promise<void>;
+declare function loadHandle(): Promise<KeeperHandle>;
+declare function deleteHandle(handle: KeeperHandle): Promise<void>;
+
+const link = await openLocalLink({
+  keeperDirectory: './private/keepers',
+  beforeKeeperStart: saveHandle,
+  logDetachedStderr: false,
+});
+
+// After a crash, to stop the job whose handle you saved
+const saved = await loadHandle();
+const result = await stopKeeper(saved);
+if (result === 'unknown') {
+  throw new Error('Keep the handle and investigate before starting another agent.');
+}
+await deleteHandle(saved);
+forgetKeeper(saved);
+```
+
+The first bridge or agent launch waits for `beforeKeeperStart`. If saving fails, nothing starts. This hook requires a keeper and does not run for `keeper: false`. To resume instead, use `link.attach(handle)` on a fresh link. An attachment error with `gone: true` means the session is unavailable through that link. An agent could still be running if its socket was deleted.
+
+Choose a short, stable folder outside system temporary storage if cleanup could remove the socket. The default remains temporary storage. The keeper resolves `keeperDirectory` at launch. Attach and stop use the saved handle even from another working directory. On POSIX the folder must belong to you, with no group or other access. A missing folder is created with mode `0700`. The full socket path must fit in 103 bytes on macOS or 107 bytes on Linux. On Windows the socket is a named pipe. Protect the folder with your own ACLs.
+
+`stopKeeper(handle)` returns a `KeeperStopResult` string. It never signals a saved PID.
+
+| Result | Meaning |
+| --- | --- |
+| `stopped` | The keeper confirmed the agent, its process group and all known descendants are gone. |
+| `not_running` | Stop canceled a pending launch or found an earlier shutdown receipt. |
+| `unknown` | There is no proof of shutdown. Keep the handle. A request may still take effect after the five-second socket deadline. |
+
+A recorded launch reserves a file before saving. If the save rejects, the next launch tries again with a fresh handle. Closing the link or aborting during a save cancels the launch without waiting for the callback. The callback itself can still finish later. Each cancellation or confirmed shutdown leaves a receipt bound to the handle's token. After removing the saved handle, call `forgetKeeper(handle)` to remove that receipt. It returns `false` without a matching receipt. Keep the folder and its parents private and stable. Never restore old markers over a live folder.
+
+The keeper lists descendants before signaling the agent. On natural exit it also stops the remaining group and any descendants it can identify. A process that detached and was reparented before discovery may escape detection. POSIX uses `ps` and process groups. Windows uses PowerShell process information and `taskkill /T /F`. Missing evidence, including a previous-version handle, produces `unknown`. A killed keeper can leave its child running.
+
+By default the keeper logs agent stderr while detached. Set `logDetachedStderr: false` to discard that output. The keeper still logs lifecycle events and sends attached stderr to the host as usual.
+
 `onLaunch` tells you of each agent the adapter starts as its own child: `{ pid, exited }`, where `exited` settles once the process has exited. `pid` leads the agent's process group, so signal `-pid` to reach what it started; those processes may outlive `exited`. It needs `keeper: false`: a kept agent is its keeper's child and is not reported. The launch waits for a promise `onLaunch` returns; if it throws or rejects, the agent is stopped and the launch fails.
 
 ## Filesystem confinement
@@ -1070,7 +1113,7 @@ Everything `@noetic-tools/acp` exports. It exports no subprocess adapter: those 
 |---|---|
 | `loopbackTransport(toAgent)` | Stands an in-process agent on the far end of a real protocol connection. The recommended way to test an ACP step. |
 | `loopbackLink(toAgent)` | The same agent as a subprocess adapter's `open`, so a test step can give it tools: `createInMemorySubprocessAdapter({ open: loopbackLink(toAgent) })`. |
-| `openLocalLink(options?, openOptions?)` | Opens a link to this machine: what `createLocalSubprocessAdapter()` opens its links with. `LocalLinkOptions` are `keeper`, `detachedTimeoutMs`, `wrap`, `onStderr`, `onLaunch` and `agentId`; `KeeperEntry` is the `{ args }` form of `keeper`. Lives at `@noetic-tools/acp/stdio`. |
+| `openLocalLink(options?, openOptions?)` | Opens a link to this machine: what `createLocalSubprocessAdapter()` opens its links with. `LocalLinkOptions` are `keeper`, `keeperDirectory`, `beforeKeeperStart`, `logDetachedStderr`, `detachedTimeoutMs`, `wrap`, `onStderr`, `onLaunch` and `agentId`; `KeeperEntry` is the `{ args }` form of `keeper`. Lives at `@noetic-tools/acp/stdio`. |
 | `spawnOn(adapter)` | A `Spawn` that starts a process through `adapter` and returns its stdio; a command agent's `agent.spawn`. |
 | `SubprocessAdapter.open(options)` | Opens a `SubprocessLink` (`reach`, `launch`, `spawn`, `attach?`, `close`): start a process and hold its stdio. On `environment.subprocess`, where an agent that names no `subprocess` adapter runs and reattaches. An adapter of your own reads its `signal` with `letsGoOfAgent(signal.reason)`: true means the next host needs the agents that can be reattached to, so leave those running and the link open for its holder to detach from or close. If an `attach` is still waiting, let go of its agent at once, fail the attach and close the link. Otherwise stop everything and close the link. |
 | `SubprocessChoice` | `{ adapters, name? }`: the harness's subprocess adapters and the one a step names. What `AcpConnectOptions.subprocess`, `SpawnOptions.subprocess` and `ConnectOptions.subprocess` carry. |

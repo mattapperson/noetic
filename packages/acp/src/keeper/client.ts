@@ -5,11 +5,19 @@
  */
 
 import { spawn } from 'node:child_process';
-import { randomBytes, randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import * as net from 'node:net';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type {
   AcpReattachHandle,
@@ -20,7 +28,7 @@ import type {
 import { AcpConnectError } from '@noetic-tools/types';
 import { z } from 'zod';
 import type { KeeperConfig, KeeperHostLine, KeeperLine } from './protocol';
-import { isControlLine, KeeperLineSchema, LineSplitter } from './protocol';
+import { isControlLine, KeeperLineSchema, keeperReceipt, LineSplitter } from './protocol';
 
 //#region Types
 
@@ -40,6 +48,12 @@ export interface KeeperEntry {
 export interface KeeperStartOptions {
   /** Run this in place of the keeper script beside this module. */
   entry?: KeeperEntry;
+  keeperDirectory?: string;
+  signal?: AbortSignal;
+  /** Persist the complete handle before spawning the keeper. Rejection cancels launch. */
+  beforeKeeperStart?: (handle: KeeperHandle) => void | Promise<void>;
+  /** Write detached agent stderr to the keeper log. Default true. */
+  logDetachedStderr?: boolean;
   whenHostExits: AcpWhenHostExits;
   /**
    * How long the agent may run with no host attached; 0 = no limit. Left out, it is
@@ -63,6 +77,8 @@ const KeeperHandleSchema = z.object({
   kind: z.literal('noetic-acp-keeper'),
   version: z.literal(1),
   address: z.string(),
+  /** Named pipes have no filesystem parent. */
+  directory: z.string().optional(),
   token: z.string(),
 });
 
@@ -158,28 +174,40 @@ export function isKeeperAddress(address: string): boolean {
 }
 
 /** A fresh private address for a keeper, and its log file. */
-function newAddress(): {
+function keeperPaths(
+  token: string,
+  dir: string,
+): {
   address: string;
   log: string;
 } {
-  const id = randomBytes(6).toString('hex');
+  // Bind cleanup to the secret. Never unlink a path supplied by a caller.
+  const id = createHash('sha256')
+    .update(token)
+    .update('\0')
+    .update(dir)
+    .digest('base64url')
+    .slice(0, 12);
   if (process.platform === 'win32') {
     return {
-      address: `${PIPE_PREFIX}${id}-${randomUUID()}`,
-      log: join(tmpdir(), `noetic-acp-${id}.log`),
+      address: `${PIPE_PREFIX}${id}`,
+      log: join(dir, `noetic-acp-${id}.log`),
     };
   }
-  // Only this user may open the directory, so only this user reaches the socket.
-  const dir = keeperDirectory();
-  mkdirSync(dir, {
-    recursive: true,
-    mode: 0o700,
-  });
-  chmodSync(dir, 0o700);
   return {
     address: join(dir, `${id}.sock`),
     log: join(dir, `${id}.log`),
   };
+}
+
+function requirePrivateDirectory(dir: string): void {
+  const info = lstatSync(dir);
+  if (
+    !info.isDirectory() ||
+    (process.platform !== 'win32' && (info.uid !== process.getuid?.() || (info.mode & 0o077) !== 0))
+  ) {
+    throw new Error(`The keeper needs a private directory owned by this user (0700): ${dir}`);
+  }
 }
 
 async function readFirstLine(stream: NodeJS.ReadableStream, ms: number): Promise<string> {
@@ -499,16 +527,84 @@ export async function startKeeper(
 ): Promise<KeeperLink | undefined> {
   const args = opts.entry?.args ?? scriptArgs();
   if (!args) {
+    if (opts.beforeKeeperStart) {
+      throw new AcpConnectError({
+        agentId,
+        message: 'Cannot record a keeper without a keeper entry.',
+      });
+    }
     return undefined;
   }
-  const { address, log } = newAddress();
+  const token = `${randomUUID()}${randomUUID()}`;
+  const dir = resolve(
+    opts.keeperDirectory ?? (process.platform === 'win32' ? tmpdir() : keeperDirectory()),
+  );
+  const { address, log } = keeperPaths(token, dir);
+  const limit = process.platform === 'linux' ? 107 : 103;
+  if (process.platform !== 'win32' && Buffer.byteLength(address) > limit) {
+    throw new Error(`Keeper socket path exceeds ${limit} bytes. Choose a shorter keeperDirectory.`);
+  }
+  mkdirSync(dir, {
+    recursive: true,
+    mode: 0o700,
+  });
+  requirePrivateDirectory(dir);
   const handle: KeeperHandle = {
     kind: 'noetic-acp-keeper',
     version: 1,
     address,
-    token: `${randomUUID()}${randomUUID()}`,
+    ...(process.platform === 'win32'
+      ? {
+          directory: dir,
+        }
+      : {}),
+    token,
   };
+  if (opts.beforeKeeperStart) {
+    const { signal } = opts;
+    signal?.throwIfAborted();
+    // Exactly one of launch (unlink) and cancellation (rename) can claim this file.
+    const pending = `${log}.pending`;
+    writeFileSync(pending, keeperReceipt(token), {
+      flag: 'wx',
+      mode: 0o600,
+    });
+    const cancelled = Promise.withResolvers<never>();
+    const abort = (): void => cancelled.reject(signal?.reason);
+    signal?.addEventListener('abort', abort, {
+      once: true,
+    });
+    try {
+      await Promise.race([
+        cancelled.promise,
+        Promise.resolve().then(() => {
+          signal?.throwIfAborted();
+          return opts.beforeKeeperStart?.({
+            ...handle,
+          });
+        }),
+      ]);
+      signal?.throwIfAborted();
+    } catch (error) {
+      if (existsSync(pending)) {
+        renameSync(pending, `${log}.done`);
+      }
+      throw error;
+    } finally {
+      signal?.removeEventListener('abort', abort);
+    }
+    requirePrivateDirectory(dir);
+    if (!existsSync(pending)) {
+      throw new AcpConnectError({
+        agentId,
+        message: 'Keeper launch was canceled before spawn.',
+        gone: true,
+      });
+    }
+  }
   const config: KeeperConfig = {
+    recorded: !!opts.beforeKeeperStart,
+    logDetachedStderr: opts.logDetachedStderr,
     address,
     token: handle.token,
     log,
@@ -537,7 +633,9 @@ export async function startKeeper(
       child.once('spawn', resolve);
       child.once('error', reject);
     });
-    child.stdin?.end(`${JSON.stringify(config)}\n`);
+    // Keep stdin open until hello succeeds. EOF before then means the host died.
+    child.stdin?.on('error', () => undefined);
+    child.stdin?.write(`${JSON.stringify(config)}\n`);
     const ready = child.stdout ? await readFirstLine(child.stdout, START_TIMEOUT_MS) : '';
     if (!ready.includes('"ready"')) {
       throw new Error('The keeper did not say it was ready.');
@@ -552,9 +650,13 @@ export async function startKeeper(
   }
   child.stdout?.destroy();
   child.unref();
-  const link = new KeeperLink(await connectSocket(address), handle, agentId);
-  await link.hello(opts.whenHostExits);
-  return link;
+  try {
+    const link = new KeeperLink(await connectSocket(address), handle, agentId);
+    await link.hello(opts.whenHostExits);
+    return link;
+  } finally {
+    child.stdin?.end();
+  }
 }
 
 /** Whether a failed connect means no keeper is there: its socket is missing or refuses. */
@@ -608,6 +710,101 @@ export async function attachKeeper(
     });
   }
   return link;
+}
+
+/**
+ * @public `stopped` confirms the agent, its process group and known descendants
+ * are gone. Detached children already reparented before discovery can escape.
+ * `not_running` means canceled before launch or previously confirmed stopped.
+ * `unknown` means the host lacks proof and must retain the handle.
+ */
+export type KeeperStopResult = 'stopped' | 'not_running' | 'unknown';
+
+function recordedLog(named: KeeperHandle): string | undefined {
+  const dir = named.directory ?? dirname(named.address);
+  const { address, log } = keeperPaths(named.token, dir);
+  if (!isAbsolute(dir) || named.address !== address) {
+    return undefined;
+  }
+  try {
+    requirePrivateDirectory(dir);
+    return log;
+  } catch {
+    return undefined;
+  }
+}
+
+function matches(path: string, token: string): boolean {
+  try {
+    const info = lstatSync(path);
+    return info.isFile() && info.size === 64 && readFileSync(path, 'utf8') === keeperReceipt(token);
+  } catch {
+    return false;
+  }
+}
+
+/** @public Retire a confirmed shutdown receipt after discarding its handle. */
+export function forgetKeeper(handle: AcpReattachHandle): boolean {
+  const named = keeperHandleOf(handle);
+  const log = named && recordedLog(named);
+  if (!named || !log || !matches(`${log}.done`, named.token)) {
+    return false;
+  }
+  rmSync(log, {
+    force: true,
+  });
+  rmSync(`${log}.done`, {
+    force: true,
+  });
+  return true;
+}
+
+/** @public Stop by authenticated socket. Only a canceled launch or a shutdown receipt proves absence. */
+export async function stopKeeper(handle: AcpReattachHandle): Promise<KeeperStopResult> {
+  const named = keeperHandleOf(handle);
+  const log = named && recordedLog(named);
+  if (!named || !log) {
+    return 'unknown';
+  }
+  const { address } = named;
+  const done = `${log}.done`;
+  try {
+    if (matches(`${log}.pending`, named.token)) {
+      renameSync(`${log}.pending`, done);
+    }
+    if (matches(done, named.token)) {
+      rmSync(log, {
+        force: true,
+      });
+      return 'not_running';
+    }
+  } catch {
+    return 'unknown';
+  }
+  // Bound connect and shutdown together. In particular, a frozen keeper can
+  // accept a connection in the kernel without ever reading our request.
+  return new Promise((resolve) => {
+    const socket = net.createConnection(address);
+    const timer = setTimeout(() => {
+      resolve('unknown');
+      socket.destroy();
+    }, STOP_WAIT_MS);
+    socket.once('connect', () => {
+      socket.write(
+        `${JSON.stringify({
+          keeper: 'hello',
+          token: named.token,
+          whenHostExits: 'stop',
+          stop: true,
+        })}\n`,
+      );
+    });
+    socket.on('error', () => undefined);
+    socket.once('close', () => {
+      clearTimeout(timer);
+      resolve(matches(done, named.token) ? 'stopped' : 'unknown');
+    });
+  });
 }
 
 //#endregion

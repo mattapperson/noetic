@@ -19,7 +19,7 @@
 import type { ChildProcess } from 'node:child_process';
 import { spawn } from 'node:child_process';
 import { timingSafeEqual } from 'node:crypto';
-import { appendFileSync, rmSync } from 'node:fs';
+import { appendFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import type { ClientRequest, IncomingMessage, Server, ServerResponse } from 'node:http';
 import * as http from 'node:http';
 import type { Socket } from 'node:net';
@@ -27,9 +27,9 @@ import * as net from 'node:net';
 import { frameworkCast } from '@noetic-tools/types';
 import { z } from 'zod';
 import { AnswerStream, REDELIVERED_HEADER } from '../redelivery';
-import { stopProcessTree } from '../stdio-process';
+import { stopAgentTree } from './descendants';
 import type { KeeperConfig, KeeperHostLine, KeeperLine } from './protocol';
-import { isControlLine, KeeperHostLineSchema, LineSplitter } from './protocol';
+import { isControlLine, KeeperHostLineSchema, keeperReceipt, LineSplitter } from './protocol';
 import { AcpRelay } from './relay';
 
 //#region Types
@@ -197,6 +197,8 @@ function isEventStream(response: IncomingMessage): boolean {
 class Keeper {
   private host?: Socket;
   private agent?: ChildProcess;
+  /** Windows retains parent PIDs after exit, including across PID reuse. */
+  private launched = 0;
   /** Set while the agent starts. */
   private launching?: Promise<void>;
   private whenHostExits: 'keep' | 'stop' = 'keep';
@@ -218,9 +220,16 @@ class Keeper {
     this.control = {
       hello: () => undefined,
       reach: (line) => this.reach(line),
-      launch: (line) => {
+      launch: async (line) => {
+        if (this.launching) {
+          throw new Error('The keeper is already starting an agent.');
+        }
         this.launching = this.launch(line);
-        return this.launching;
+        try {
+          await this.launching;
+        } finally {
+          this.launching = undefined;
+        }
       },
       stop: () => {
         // A host that closes its agent leaves nothing to look into later.
@@ -277,6 +286,13 @@ class Keeper {
       this.log('refused a connection with the wrong token');
       return false;
     }
+    if (parsed.data.stop) {
+      // No takeover or replay. The socket closes when this process exits.
+      this.config.recorded = true;
+      this.keepLog = false;
+      void this.stop();
+      return true;
+    }
     // A host that reattaches while its old connection still looks open takes over.
     const previous = this.host;
     if (previous) {
@@ -327,6 +343,9 @@ class Keeper {
       port.target = undefined;
     }
     if (!this.agent || this.whenHostExits === 'stop') {
+      if (!this.agent && this.config.recorded) {
+        this.keepLog = false;
+      }
       this.log('host gone; stopping');
       void this.stop();
       return;
@@ -390,6 +409,7 @@ class Keeper {
     if (this.stopping) {
       throw new Error('The keeper is stopping.');
     }
+    this.launched = Date.now();
     const agent = spawn(line.command, line.args, {
       cwd: line.cwd,
       env: line.env,
@@ -418,7 +438,6 @@ class Keeper {
     agent.stderr?.on('data', (chunk: Buffer) => this.stderr(chunk));
     agent.once('exit', (code, signal) => {
       this.log(`agent exited (${code ?? signal})`);
-      this.agent = undefined;
       void this.stop();
     });
     this.send({
@@ -435,7 +454,17 @@ class Keeper {
       });
       return;
     }
-    this.log(`agent stderr: ${chunk.toString('utf8').trimEnd()}`);
+    if (this.config.logDetachedStderr !== false) {
+      this.log(`agent stderr: ${chunk.toString('utf8').trimEnd()}`);
+    }
+  }
+
+  /** The launching host dropped its config pipe before handing off to a socket. */
+  startupEnded(): void {
+    if (!this.host && !this.agent) {
+      this.keepLog = false;
+      void this.stop();
+    }
   }
 
   /** Stop the agent's tree, release everything, and exit. Shared by every caller. */
@@ -450,9 +479,11 @@ class Keeper {
     await this.launching?.catch(() => undefined);
     const agent = this.agent;
     this.agent = undefined;
+    let confirmed = !agent;
     if (agent) {
-      await stopProcessTree(agent).catch((error: unknown) => {
+      confirmed = await stopAgentTree(agent, this.launched).catch((error: unknown) => {
         this.log(`could not stop the agent: ${String(error)}`);
+        return false;
       });
     }
     for (const port of this.ports.values()) {
@@ -466,13 +497,25 @@ class Keeper {
       port.server.close();
       port.server.closeAllConnections();
     }
-    this.host?.end();
     if (!this.keepLog) {
       rmSync(this.config.log, {
         force: true,
       });
     }
     this.onStopped();
+    if (this.config.recorded && confirmed) {
+      // SIGKILL cannot produce this receipt. If storage fails, leave the
+      // outcome unknown rather than falling back to socket or PID absence.
+      try {
+        writeFileSync(`${this.config.log}.done`, keeperReceipt(this.config.token), {
+          flag: 'wx',
+          mode: 0o600,
+        });
+      } catch {
+        // The host treats a missing receipt as unknown.
+      }
+    }
+    this.host?.end();
   }
 
   /** Set by {@link runKeeper}: release the socket and exit. */
@@ -766,7 +809,12 @@ class Keeper {
  */
 export async function runKeeper(config: KeeperConfig): Promise<{
   stopped: Promise<void>;
+  startupEnded(): void;
 }> {
+  if (config.recorded) {
+    // If stop renamed the reservation, even a late child cannot start listening.
+    unlinkSync(`${config.log}.pending`);
+  }
   const keeper = new Keeper(config);
   const server = net.createServer((socket) => keeper.accept(socket));
   if (process.platform !== 'win32') {
@@ -795,6 +843,7 @@ export async function runKeeper(config: KeeperConfig): Promise<{
   keeper.log(`listening on ${config.address}`);
   return {
     stopped,
+    startupEnded: () => keeper.startupEnded(),
   };
 }
 

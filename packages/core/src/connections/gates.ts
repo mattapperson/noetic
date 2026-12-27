@@ -172,11 +172,14 @@ async function approve(gc: GateContext, request: GateRequest): Promise<void> {
 }
 
 /**
- * Whether the operation is declared to have a lasting effect, so that code is never to do it again
- * unasked. The one rule for that: whoever declares nothing is not protected from arguments that change.
+ * @internal Whether the operation is declared to have a lasting effect, so it is not repeated
+ * unasked: `once: true`, `effects: true`, or an MCP server's `annotations.destructiveHint: true`
+ * (spec 35 § Gates). Whoever declares nothing is not protected.
  */
-function isDeclaredLasting({ once, effects, annotations }: ConnectionOperationInfo): boolean {
-  return once === true || effects === true || annotations?.destructiveHint === true;
+export function isDeclaredLasting(info: ConnectionOperationInfo | undefined): boolean {
+  return (
+    info?.once === true || info?.effects === true || info?.annotations?.destructiveHint === true
+  );
 }
 
 /** Resolves true when the call was approved, false when it needed no approval. */
@@ -382,7 +385,7 @@ async function outputOf(
   if (outcome.status === 'error') {
     throw failedError(gc.name, op, gc.scrubber.scrub(outcome.error));
   }
-  if (info?.effects || info?.once) {
+  if (isDeclaredLasting(info)) {
     gc.onEffect?.();
   }
   return admitIncoming(gc, outcome.output, stepId);

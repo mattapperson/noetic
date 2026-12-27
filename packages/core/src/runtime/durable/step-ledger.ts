@@ -237,8 +237,8 @@ export const StepLedgerEntrySchema = z.object({
   version: z.string().optional(),
   /**
    * The step, or one beneath it, had a lasting effect: a `durable` tool, or a
-   * connection operation marked `once` or `effects`. A turn resumed under another
-   * version stops rather than discard such an entry.
+   * connection operation marked `once`, `effects`, or `annotations.destructiveHint: true`.
+   * A turn resumed under another version stops rather than discard such an entry.
    */
   effect: z.boolean().optional(),
 });

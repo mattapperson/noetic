@@ -490,7 +490,7 @@ class World {
   private woken = 0;
   private readonly calls = new Set<Promise<void>>();
   private rounds = 0;
-  /** How many requests to the model are being read. */
+  /** Requests and response bodies still being read on the real clock. */
   private serving = 0;
   private restarts = 0;
   private isHealing = false;
@@ -1500,15 +1500,20 @@ class World {
     }
     const host = this.hostAt(0);
     let refusal: unknown = 'it never settled';
+    let pending = false;
+    const settle = (error?: unknown): void => {
+      pending = false;
+      refusal = error;
+    };
     // A host can still be closing out, or a dead one hold the lease.
     for (let i = 0; i < 20 && refusal !== undefined; i++) {
-      let isSettled = false;
-      const settle = (error?: unknown): void => {
-        isSettled = true;
-        refusal = error;
-      };
-      host.harness.forget(THREAD).then(() => settle(), settle);
-      for (let at = 0; at < 400 && !isSettled; at++) {
+      // A step budget is not a rejection. Keep driving the same call until it settles.
+      if (!pending) {
+        pending = true;
+        refusal = 'it never settled';
+        host.harness.forget(THREAD).then(() => settle(), settle);
+      }
+      for (let at = 0; at < 400 && pending; at++) {
         await this.step();
       }
       for (let at = 0; at < 20 && refusal !== undefined; at++) {
@@ -2525,7 +2530,7 @@ class World {
     if (this.pending.length === 0) {
       await this.breathe(3);
     }
-    // Reading a request takes real time, however long: none may pass on the clock meanwhile.
+    // Reading either body takes real time. Don't advance leases or spend step budgets on it.
     while (this.serving > 0) {
       await this.breathe(1);
     }
@@ -2683,13 +2688,15 @@ class World {
     this.serving += 1;
     try {
       const response = await this.serve(input, init);
-      if (response) {
-        return response;
+      if (!response) {
+        return never();
       }
+      // Serve the complete simulated response before handing it to the SDK. In
+      // particular a generation lookup can return headers long before its 404 body.
+      return new Response(await response.arrayBuffer(), response);
     } finally {
       this.serving -= 1;
     }
-    return never();
   };
 
   /** Resolves to nothing for the request that gets no answer (`Script.hangsAt`). */

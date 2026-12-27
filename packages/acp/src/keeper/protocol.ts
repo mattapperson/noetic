@@ -4,7 +4,13 @@
  * JSON-RPC message has.
  */
 
+import { createHash } from 'node:crypto';
 import { z } from 'zod';
+
+/** A receipt must match the saved secret without exposing it on disk. */
+export function keeperReceipt(token: string): string {
+  return createHash('sha256').update('keeper stopped\0').update(token).digest('hex');
+}
 
 //#region Schemas
 
@@ -13,6 +19,8 @@ export const KeeperHostLineSchema = z.discriminatedUnion('keeper', [
   /** The first line on every connection. */
   z.object({
     keeper: z.literal('hello'),
+    /** Stop without taking over the ACP stream. */
+    stop: z.boolean().optional(),
     token: z.string(),
     whenHostExits: z.enum([
       'keep',
@@ -88,6 +96,8 @@ export const KeeperConfigSchema = z.object({
   token: z.string().min(16),
   /** Where the keeper logs, and the agent's stderr goes while no host is attached. */
   log: z.string(),
+  recorded: z.boolean().optional(),
+  logDetachedStderr: z.boolean().optional(),
   /**
    * How long the agent may run with no host attached; 0 = no limit. Left out, only an
    * agent nobody is likely to come back for is stopped: see `abandonedAfter`.
