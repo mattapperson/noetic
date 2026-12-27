@@ -12,24 +12,22 @@ import { stdin, stdout } from 'node:process';
 import { runKeeper } from './process';
 import { KeeperConfigSchema, LineSplitter } from './protocol';
 
-async function readConfig(): Promise<unknown> {
+async function main(): Promise<void> {
   const splitter = new LineSplitter();
+  let running: Awaited<ReturnType<typeof runKeeper>> | undefined;
   for await (const chunk of stdin) {
     const [first] = splitter.push(chunk);
-    if (first !== undefined) {
-      return JSON.parse(first);
+    if (first !== undefined && !running) {
+      running = await runKeeper(KeeperConfigSchema.parse(JSON.parse(first)));
+      stdout.on('error', () => undefined);
+      stdout.end('{"ready":true}\n');
     }
   }
-  throw new Error('The keeper got no config.');
-}
-
-async function main(): Promise<void> {
-  const config = KeeperConfigSchema.parse(await readConfig());
-  const { stopped } = await runKeeper(config);
-  stdout.write('{"ready":true}\n');
-  stdin.destroy();
-  stdout.end();
-  await stopped;
+  if (!running) {
+    throw new Error('The keeper got no config.');
+  }
+  running.startupEnded();
+  await running.stopped;
   process.exit(0);
 }
 

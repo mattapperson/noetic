@@ -18,12 +18,13 @@ import type {
   ToolBridgeAddress,
 } from '@noetic-tools/types';
 import { AcpConnectError, frameworkCast, letsGoOfAgent } from '@noetic-tools/types';
-import type { KeeperEntry, KeeperLink } from './keeper/client';
+import type { KeeperEntry, KeeperLink, KeeperStartOptions } from './keeper/client';
 import { attachKeeper, keeperHandleOf, startKeeper } from './keeper/client';
 import { serverEnv } from './server-env';
 import { stopProcessTree, stopWithHost } from './stdio-process';
 
-export type { KeeperEntry } from './keeper/client';
+export type { KeeperEntry, KeeperHandle } from './keeper/client';
+export { stopKeeper } from './keeper/client';
 export type { StopProcessTreeOptions } from './stdio-process';
 export { stopProcessTree, TERM_GRACE_MS } from './stdio-process';
 
@@ -83,6 +84,10 @@ export interface LocalLinkOptions {
    * replace the keeper script, so pass them only in the compiled build.
    */
   keeper?: boolean | KeeperEntry;
+  /** Save the handle before the keeper starts. Rejection prevents launch. */
+  beforeKeeperStart?: KeeperStartOptions['beforeKeeperStart'];
+  /** Set false to discard detached agent stderr. Attached stderr is unchanged. */
+  logDetachedStderr?: boolean;
   /**
    * How long a kept agent may run with no host attached before its keeper
    * stops it; `0` for no limit. By default only an abandoned agent is stopped: one that
@@ -176,6 +181,8 @@ export async function openLocalLink(
     whenHostExits,
     entry: typeof options.keeper === 'object' ? options.keeper : undefined,
     detachedTimeoutMs: options.detachedTimeoutMs,
+    beforeKeeperStart: options.beforeKeeperStart,
+    logDetachedStderr: options.logDetachedStderr,
   };
   const withStderr = (link: KeeperLink | undefined): KeeperLink | undefined => {
     if (link && options.onStderr) {
