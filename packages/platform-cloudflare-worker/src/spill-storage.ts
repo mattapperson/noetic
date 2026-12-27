@@ -115,8 +115,8 @@ function cutToBytes(text: string, bytes: number): string {
 async function dropObject(blobs: BlobStoreLike, object: string): Promise<void> {
   try {
     await blobs.delete(object);
-  } catch (error) {
-    console.warn(`[noetic] spillStorage: could not delete ${object}; it is orphaned.`, error);
+  } catch {
+    // Best-effort cleanup; an orphaned object never affects reads.
   }
 }
 

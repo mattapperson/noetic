@@ -34,7 +34,7 @@ const StoredItemsSchema = z.array(ItemSchema);
  * History store over a KV seam. Append is read-modify-write: atomic within a
  * process, and safe across workers because chat-sdk's distributed locking
  * serializes handlers per thread. Corrupt stored state reads as an empty
- * history (with a warning) rather than throwing — a poisoned key must not
+ * history rather than throwing — a poisoned key must not
  * take the thread down with it.
  */
 export function createChatHistoryStore(state: ChatStateLike): NoeticChatHistoryStore {
@@ -47,7 +47,6 @@ export function createChatHistoryStore(state: ChatStateLike): NoeticChatHistoryS
     }
     const parsed = parseStored(raw);
     if (!parsed) {
-      console.warn(`[noetic-chat-sdk] corrupt history for thread '${threadId}'; starting fresh.`);
       return [];
     }
     return parsed;

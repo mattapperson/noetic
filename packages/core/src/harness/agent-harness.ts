@@ -712,7 +712,7 @@ export class AgentHarness<
    *
    * The harness waits for the listener before a parking turn answers, and a
    * listener that throws there fails that turn's response: a turn nothing will
-   * wake must not look safely parked. Anywhere else a throw is logged.
+   * wake must not look safely parked. Anywhere else a throw is ignored.
    *
    * It does not replace the harness's own timer (`park.autoWake`).
    *
@@ -749,8 +749,8 @@ export class AgentHarness<
   private async announceWakeTimeQuietly(): Promise<void> {
     try {
       await this.announceWakeTime();
-    } catch (error) {
-      console.warn('[noetic] onWakeTimeChange listener error:', error);
+    } catch {
+      // Listener errors outside a parking turn are non-fatal.
     }
   }
 
@@ -960,7 +960,7 @@ export class AgentHarness<
     } finally {
       // Waking can wait for a turn: only now that no other message waits for this one.
       for (const resume of resumes) {
-        await (message === undefined ? resume() : this.resumeQuietly(threadId, resume));
+        await (message === undefined ? resume() : this.resumeQuietly(resume));
       }
     }
   }
@@ -970,11 +970,11 @@ export class AgentHarness<
    * the turn is marked due, so a failure is not the sender's: sent again, the message
    * would run twice. The next `wake()` finds the turn.
    */
-  private async resumeQuietly(threadId: string, resume: ResumeTurn): Promise<void> {
+  private async resumeQuietly(resume: ResumeTurn): Promise<void> {
     try {
       await resume();
-    } catch (error) {
-      console.warn(`[noetic] could not wake the decided turn of thread '${threadId}':`, error);
+    } catch {
+      // The next wake() finds the turn.
     }
   }
 
@@ -1623,7 +1623,7 @@ export class AgentHarness<
             message,
           ],
         );
-      await (message.decidedFor === undefined ? wake() : this.resumeQuietly(threadId, wake));
+      await (message.decidedFor === undefined ? wake() : this.resumeQuietly(wake));
     });
   }
 
@@ -2291,9 +2291,7 @@ export class AgentHarness<
       record
         .usage()
         .then((usage) => session.runner.seedUsage(usage))
-        .catch((error: unknown) => {
-          console.warn(`[noetic] could not read what thread '${threadId}' has spent:`, error);
-        });
+        .catch(() => undefined);
     }
     return session;
   }
@@ -3607,14 +3605,14 @@ export class AgentHarness<
 
   /**
    * Wait for what a run streamed to be saved. Display output never decides a run:
-   * a save that failed is logged, stays queued for the next flush, and the run's
+   * a save that failed is ignored, stays queued for the next flush, and the run's
    * own result or error stands.
    */
   private async saveOutputOfRun(threadId: string): Promise<void> {
     try {
       await this.outputs.get(threadId)?.flush();
-    } catch (error) {
-      console.warn('[noetic] could not save the display output of a run:', error);
+    } catch {
+      // Display output stays queued for the next flush.
     }
   }
 

@@ -677,9 +677,7 @@ export class ThreadRecord {
    * still listed for `forget()`, and what waited behind it goes on.
    */
   private async clearExecution(executionId: string, fence: LedgerFence | undefined): Promise<void> {
-    await this.host.dropExecution(executionId, fence).catch((error: unknown) => {
-      console.warn(`[noetic] could not clear the turn '${executionId}', which has ended:`, error);
-    });
+    await this.host.dropExecution(executionId, fence).catch(() => undefined);
   }
 
   /**
@@ -1596,7 +1594,7 @@ export class ThreadRecord {
       }
     }
     if (ctx instanceof ContextImpl) {
-      await afterOutcome('drop its ledger', () => ctx.ledger?.dropPaths());
+      await afterOutcome(() => ctx.ledger?.dropPaths());
     }
     // History and the receipt are already committed. A failed cleanup cannot
     // turn that answer into a cut.
@@ -1849,7 +1847,7 @@ export class ThreadRecord {
    * A write the turn itself makes. Under a lease it carries the lease's term and is
    * refused when the record already holds a higher one — another harness took the
    * turn, whatever this one's clock says — and a write that fails throws instead of
-   * being logged (spec 23 § One writer per turn, § Fail-stop). A caller that
+   * being ignored (spec 23 § One writer per turn, § Fail-stop). A caller that
    * reports a removal also needs the write to succeed without a lease. Resolves whether it landed.
    */
   private updateHeld(
@@ -1911,10 +1909,7 @@ export class ThreadRecord {
       mustWrite: true,
     }).then(
       () => true,
-      (error: unknown) => {
-        console.warn(`[noetic] could not mark turn '${ctx.id}':`, error);
-        return false;
-      },
+      () => false,
     );
   }
 
@@ -1928,12 +1923,8 @@ export class ThreadRecord {
   ): Promise<boolean> {
     try {
       return await this.commit(change, opts);
-    } catch (error) {
+    } catch {
       // Same rule as checkpoints: losing the record costs resumability, not the turn.
-      console.warn(
-        `AgentHarness: failed to persist session "${this.threadId}":`,
-        error instanceof Error ? error.message : String(error),
-      );
       return false;
     }
   }

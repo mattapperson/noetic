@@ -685,21 +685,18 @@ describe('a decided turn that cannot be woken', () => {
     const wake = spyOn(SessionStoreOps.prototype, 'wake').mockRejectedValue(
       new Error('storage is away'),
     );
-    const warned = spyOn(console, 'warn').mockImplementation(() => {});
     return {
       fixture,
       harness,
-      warned,
       mend: () => {
         wake.mockRestore();
-        warned.mockRestore();
       },
     };
   }
 
   for (const deliveryMode of MODES) {
     it(`does not refuse the message that has its place, ${deliveryMode}`, async () => {
-      const { fixture, harness, warned, mend } = await unwakeable();
+      const { fixture, harness, mend } = await unwakeable();
       await harness.execute(
         [
           allow('a'),
@@ -711,7 +708,6 @@ describe('a decided turn that cannot be woken', () => {
           deliveryMode,
         },
       );
-      expect(warned).toHaveBeenCalled();
       mend();
       // The routine wake, which names no thread.
       expect(await harness.wake()).toEqual([

@@ -1559,9 +1559,8 @@ describe('onHeld', () => {
     expect(asked).toBe(2);
   });
 
-  it('that throws, with no onHeldFailed, is logged, and the call stays held', async () => {
+  it('that throws, with no onHeldFailed, leaves the call held', async () => {
     const { harness } = setup(LOOKUP_THEN_REFUND);
-    const warn = spyOn(console, 'warn').mockImplementation(() => {});
     const h = harness({
       approveToolCall: holdIt,
       onHeld: () => {
@@ -1570,11 +1569,6 @@ describe('onHeld', () => {
     });
     await h.execute('refund A1', THREAD);
     const held = await heldCall(h);
-    await until(
-      () => warn.mock.calls.some((args) => String(args[0]).includes('no socket')),
-      'the warning',
-    );
-    warn.mockRestore();
     expect(await h.pending(THREAD)).toHaveLength(1);
     await decide(h, THREAD, {
       callId: held.callId,

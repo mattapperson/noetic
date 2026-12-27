@@ -309,7 +309,7 @@ describe('an interactive harness', () => {
     ]);
   });
 
-  it('logs a failed save, and the run and its history stand', async () => {
+  it('ignores a failed save, and the run and its history stand', async () => {
     const { server, harness } = setup();
     const storage = createInMemoryStorage();
     const how = {
@@ -319,18 +319,8 @@ describe('an interactive harness', () => {
       storage: outputWrites(storage, how),
       interactive: true,
     });
-    const warn = console.warn;
-    const warned: unknown[] = [];
-    console.warn = (...args: unknown[]) => {
-      warned.push(args[1]);
-    };
-    try {
-      await h.execute('first', THREAD);
-      expect((await h.getAgentResponse(THREAD)).text).toBe('hello there');
-    } finally {
-      console.warn = warn;
-    }
-    expect(warned.some((error) => error instanceof OutputStoreError)).toBe(true);
+    await h.execute('first', THREAD);
+    expect((await h.getAgentResponse(THREAD)).text).toBe('hello there');
 
     // The next turn's model call carries the first turn.
     how.fail = false;

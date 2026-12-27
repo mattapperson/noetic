@@ -36,7 +36,7 @@ export type { CreateInMemorySubprocessAdapterOptions } from './in-memory-subproc
 /**
  * Persist a step manifest after spawn so `reattach` and `listLive` can
  * find this handle again on a subsequent adapter instance. Errors are
- * logged rather than propagated — a failed manifest write must not break
+ * ignored rather than propagated — a failed manifest write must not break
  * otherwise-successful step dispatch.
  */
 async function persistLogged(
@@ -49,11 +49,8 @@ async function persistLogged(
   }
   try {
     await persistStepManifest(storage, request, handle);
-  } catch (err) {
-    console.warn(
-      `createInMemorySubprocessAdapter: failed to persist manifest for "${handle.id}":`,
-      err,
-    );
+  } catch {
+    // Best-effort manifest persistence.
   }
 }
 
@@ -63,11 +60,8 @@ async function clearLogged(storage: StorageAdapter | undefined, handleId: string
   }
   try {
     await clearManifest(storage, handleId);
-  } catch (err) {
-    console.warn(
-      `createInMemorySubprocessAdapter: failed to clear manifest for "${handleId}":`,
-      err,
-    );
+  } catch {
+    // Best-effort manifest cleanup.
   }
 }
 

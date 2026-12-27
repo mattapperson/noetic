@@ -229,10 +229,7 @@ async function keepQueuedMessages(
       behind: {
         executionId,
       },
-    }).catch((error: unknown) => {
-      console.warn(`[noetic] could not keep the message '${waiting.id}' for later:`, error);
-      return false;
-    });
+    }).catch(() => false);
     if (!isKept) {
       return;
     }
@@ -438,15 +435,15 @@ export function createSession(
         } finally {
           // When this fails, the mark of the cancellation stands, and whoever opens the thread next
           // clears the turn.
-          await afterOutcome('clear a cancelled turn', () =>
+          await afterOutcome(() =>
             isCancelled ? closeCancelledTurn(host, session, ctx) : undefined,
           );
-          await afterOutcome('dispose its named contexts', () => host.disposeNamespaces(ctx));
+          await afterOutcome(() => host.disposeNamespaces(ctx));
           if (ctx instanceof ContextImpl) {
             // Without a lease nothing else keeps late work of this run off the record of the next.
             ctx.ledger?.retire();
           }
-          await afterOutcome('release its lease', () => releaseLease(host, session));
+          await afterOutcome(() => releaseLease(host, session));
           // An answer that landed while this harness still held the lease could not
           // wake the turn. Now that it is free, do that.
           if (parkedUntil(ctx) !== undefined) {
@@ -476,9 +473,7 @@ export async function addSpent(
     ...(session?.owedUsage.splice(0) ?? []),
     spent,
   ];
-  const usage = await afterOutcome('add what was spent to the stored totals', () =>
-    record.addUsage(owed),
-  );
+  const usage = await afterOutcome(() => record.addUsage(owed));
   if (usage) {
     session?.runner.seedUsage(usage);
     return;
@@ -1233,7 +1228,6 @@ async function afterStorageFailed(
   if (!isOnRecord || (!cameFromRecord && delivered.some((message) => openedAgain.has(message)))) {
     throw error;
   }
-  console.warn(`[noetic] storage failed as a turn of thread '${runner.threadId}' opened:`, error);
   if (!cameFromRecord) {
     for (const message of delivered) {
       openedAgain.add(message);
@@ -2659,7 +2653,7 @@ async function closeOutPark(host: SessionHost, session: Session, ctx: Context): 
     session.runner.owed.set(message.id, message.options);
   }
   host.cuts?.forget(threadId);
-  await afterOutcome('release its connections', () => host.connections.release(ctx.id));
+  await afterOutcome(() => host.connections.release(ctx.id));
   if (!host.isClosing()) {
     host.parkWatchers?.watch(
       threadId,
@@ -2886,7 +2880,7 @@ async function runTurn({
 /** What was sent again since the turn on `ending` was given up has waited on record for its end. */
 async function wakeSentAgain(session: Session, ending: Context): Promise<void> {
   if (session.record?.sentSince.length) {
-    await afterOutcome('run what was sent again', () =>
+    await afterOutcome(() =>
       wakeKept(session, {
         ending,
       }),
@@ -2932,8 +2926,8 @@ async function closeCancelledTurn(
  * What `read` gives of what an interrupted turn had done, tried twice. When storage does not answer
  * then, it costs the history just that: the rest of it is kept all the same.
  */
-function lookUp<T>(what: string, read: () => Promise<T> | undefined): Promise<T | undefined> {
-  return afterOutcome(`look up what ${what}`, async () => {
+function lookUp<T>(read: () => Promise<T> | undefined): Promise<T | undefined> {
+  return afterOutcome(async () => {
     try {
       return await read();
     } catch {
@@ -2958,7 +2952,7 @@ async function failTurn({
   // An interrupted turn restarts from what it finished, so the
   // interrupting message lands after the work it interrupted.
   if (ctx.abortReason === INTERRUPT_REASON) {
-    const left = await lookUp('it had finished before', () => record?.notReplayed(ctx));
+    const left = await lookUp(() => record?.notReplayed(ctx));
     for (const item of left?.items ?? []) {
       ctx.itemLog.append(item);
     }
@@ -2969,7 +2963,7 @@ async function failTurn({
       host,
       session,
       ctx,
-      carriedCalls: await lookUp('its children had finished', () => record?.finishedApart(ctx)),
+      carriedCalls: await lookUp(() => record?.finishedApart(ctx)),
     });
   }
   // A parked turn is not a failed one: its record stays, marked with when
@@ -3015,7 +3009,7 @@ async function failTurn({
   // Its questions go once it is off the record, which is when an `interrupt` clears them. Until
   // then the record says that nobody is offered them, and another host can take the turn up.
   if (ctx.aborted && !replaced) {
-    await afterOutcome('clear its held calls', async () => {
+    await afterOutcome(async () => {
       await (record ? host.holds.settleWatches(ctx.id) : host.holds.clear(ctx.id));
     });
   }

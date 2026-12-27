@@ -378,9 +378,6 @@ export function createSessionStore(storage: StorageAdapter): SessionStore {
       }
       const parsed = SessionRecordSchema.safeParse(raw);
       if (!parsed.success) {
-        console.warn(
-          `SessionStore: discarding unreadable session "${threadId}": ${parsed.error.message}`,
-        );
         return undefined;
       }
       return parsed.data;

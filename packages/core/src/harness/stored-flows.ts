@@ -103,11 +103,7 @@ export class StoredFlows {
     try {
       await this.storage?.set<StoredFlow>(flowKey(executionId), flow);
       return this.storage !== undefined;
-    } catch (error) {
-      console.warn(
-        `AgentHarness: failed to store flow "${flow.version}" for execution "${executionId}":`,
-        error instanceof Error ? error.message : String(error),
-      );
+    } catch {
       return false;
     }
   }

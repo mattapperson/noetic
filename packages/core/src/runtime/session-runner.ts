@@ -1299,8 +1299,8 @@ export class SessionRunner {
     if (wakeAt === undefined) {
       return response;
     }
-    const held = (await afterOutcome('read what it waits for', () => this.heldCalls?.(ctx))) ?? [];
-    const saved = await afterOutcome('see whether it went on', () => this.parkEnd?.(ctx));
+    const held = (await afterOutcome(() => this.heldCalls?.(ctx))) ?? [];
+    const saved = await afterOutcome(() => this.parkEnd?.(ctx));
     if (saved instanceof Error) {
       throw saved;
     }
@@ -1346,7 +1346,7 @@ export class SessionRunner {
     }
     this.totalCost += spent.cost;
     this.totalBilledCost += spent.billedCost;
-    await afterOutcome('say what it spent', () => this.onTurnUsage?.(spent));
+    await afterOutcome(() => this.onTurnUsage?.(spent));
   }
 
   /**
@@ -1487,17 +1487,13 @@ function parkedUntilOf(ctx: Context): number | undefined {
 /**
  * @internal
  * The one rule for what follows a turn that has come to rest (spec 23a § Sessions). Do `work` once the record says what became of the turn, or that could not be written and the turn
- * failed for it. Whatever `work` throws is logged and changes nothing that whoever waits for the
+ * failed for it. Whatever `work` throws is ignored and changes nothing that whoever waits for the
  * turn, or follows its events, is told. Resolves undefined then.
  */
-export async function afterOutcome<T>(
-  what: string,
-  work: () => Promise<T> | undefined,
-): Promise<T | undefined> {
+export async function afterOutcome<T>(work: () => Promise<T> | undefined): Promise<T | undefined> {
   try {
     return await work();
-  } catch (error) {
-    console.warn(`[noetic] a turn is over, but could not ${what}:`, error);
+  } catch {
     return undefined;
   }
 }

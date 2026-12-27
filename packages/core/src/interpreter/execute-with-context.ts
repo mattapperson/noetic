@@ -250,9 +250,7 @@ async function disposeNamedLayers({
     });
   });
   if (entry.view?.aborted) {
-    void dispose.catch((error: unknown) => {
-      console.warn(`[noetic] context '${name}' scope cleanup failed:`, error);
-    });
+    void dispose.catch(() => undefined);
   } else {
     await dispose;
   }

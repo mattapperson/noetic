@@ -1286,11 +1286,6 @@ describe('step replay controls', () => {
   it('skips the ledger, without failing the step, when replayKey throws', async () => {
     const storage = createInMemoryStorage();
     const harness = durableHarness(storage);
-    const warnings: unknown[][] = [];
-    const originalWarn = console.warn;
-    console.warn = (...args: unknown[]): void => {
-      warnings.push(args);
-    };
     let runs = 0;
     const tree = runCode<ContextData, string, string>({
       id: 'bad-key',
@@ -1303,17 +1298,12 @@ describe('step replay controls', () => {
       },
     });
 
-    try {
-      const ctx = harness.createContext();
-      expect(await harness.run(tree, 'go', ctx)).toBe('run-1');
-      expect(await ledgerPaths(storage, ctx.id)).toEqual([]);
-      expect(warnings.some((w) => String(w[0]).includes('bad-key'))).toBe(true);
+    const ctx = harness.createContext();
+    expect(await harness.run(tree, 'go', ctx)).toBe('run-1');
+    expect(await ledgerPaths(storage, ctx.id)).toEqual([]);
 
-      const resumed = mustRestore(await harness.restore(ctx.id));
-      expect(await harness.run(tree, 'go', resumed)).toBe('run-2');
-    } finally {
-      console.warn = originalWarn;
-    }
+    const resumed = mustRestore(await harness.restore(ctx.id));
+    expect(await harness.run(tree, 'go', resumed)).toBe('run-2');
   });
 
   it('applies execution settings on a conditional and prefers them over legacy keys', async () => {

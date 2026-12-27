@@ -213,9 +213,7 @@ export class LayerNamespaces {
       };
       if (writer) {
         // A losing branch can finish its hook after the winner releases the turn lease.
-        void dispose().catch((error: unknown) => {
-          console.warn(`[noetic] context '${contextNamespace}' cleanup failed:`, error);
-        });
+        void dispose().catch(() => undefined);
       } else {
         await dispose();
       }

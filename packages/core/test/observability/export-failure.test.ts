@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test';
+import { describe, expect, it } from 'bun:test';
 import type { ContextData, ContextLayer } from '@noetic-tools/context';
 import {
   beforeToolCallLayers,
@@ -88,26 +88,10 @@ function layer(
   };
 }
 
-let warn: ReturnType<typeof spyOn>;
-
-/** Warnings that report a failed trace export. */
-function exportWarnings(): unknown[][] {
-  return warn.mock.calls.filter((args: unknown[]) =>
-    String(args[0]).includes('trace export failed'),
-  );
-}
-
 //#endregion
 
 describe('trace export failures', () => {
-  beforeEach(() => {
-    warn = spyOn(console, 'warn').mockImplementation(() => {});
-  });
-  afterEach(() => {
-    warn.mockRestore();
-  });
-
-  it('exportSpans reports a rejection once and resolves', async () => {
+  it('exportSpans swallows a rejection and resolves', async () => {
     const exporter = rejectingExporter();
 
     await exportSpans(exporter, [
@@ -115,7 +99,6 @@ describe('trace export failures', () => {
     ]);
 
     expect(exporter.attempts).toBe(1);
-    expect(exportWarnings()).toHaveLength(1);
   });
 
   it('exportSpans swallows an exporter that throws synchronously', async () => {
@@ -127,8 +110,6 @@ describe('trace export failures', () => {
       },
       [],
     );
-
-    expect(exportWarnings()).toHaveLength(1);
   });
 
   it('does not fail a layer hook', async () => {
@@ -152,7 +133,6 @@ describe('trace export failures', () => {
     expect(store.get(ctx.id, 'notes')).toBe('ready');
     expect(store.isDisabled?.(ctx.id, 'notes') ?? false).toBe(false);
     expect(diagnostics).toEqual([]);
-    expect(exportWarnings()).toHaveLength(1);
   });
 
   it('keeps a gating beforeToolCall that allowed the call allowing it', async () => {
@@ -181,7 +161,6 @@ describe('trace export failures', () => {
     });
 
     expect(decision.action).toBe(SteeringAction.Allow);
-    expect(exportWarnings()).toHaveLength(1);
   });
 
   it('does not fail a spawn', async () => {
@@ -194,7 +173,6 @@ describe('trace export failures', () => {
 
     expect(await executeSpawn(step, 0, ctx, execute)).toBe(7);
     expect(exporter.attempts).toBe(1);
-    expect(exportWarnings()).toHaveLength(1);
   });
 
   it('does not fail an inParallel path', async () => {
@@ -212,7 +190,6 @@ describe('trace export failures', () => {
 
     expect(await executeInParallel(step, 0, ctx, execute)).toBe(3);
     expect(exporter.attempts).toBe(2);
-    expect(exportWarnings()).toHaveLength(2);
   });
 
   it('does not fail an invokeTool call', async () => {
@@ -247,7 +224,6 @@ describe('trace export failures', () => {
       ),
     ).toBe('hi');
     expect(exporter.attempts).toBe(1);
-    expect(exportWarnings()).toHaveLength(1);
   });
 
   it('does not fail a model call', async () => {
@@ -268,6 +244,5 @@ describe('trace export failures', () => {
 
     expect(response.items.length).toBeGreaterThan(0);
     expect(exporter.attempts).toBeGreaterThan(0);
-    expect(exportWarnings()).toHaveLength(exporter.attempts);
   });
 });

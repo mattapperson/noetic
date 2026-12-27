@@ -111,18 +111,14 @@ export class OutputStore {
 
   /**
    * Fold one stream event into the output. Never throws: an event that cannot be
-   * read as display output is left out, with a warning, and the run goes on.
+   * read as display output is left out and the run goes on.
    */
   record(event: StreamEvent): void {
     try {
       for (const item of this.stream.push(event)) {
         this.queue(OutputSnapshotSchema.parse(item));
       }
-    } catch (cause) {
-      console.warn(
-        `[noetic] left a stream event out of the display output of "${this.scope}":`,
-        cause,
-      );
+    } catch {
       return;
     }
     this.start();
