@@ -2990,23 +2990,17 @@ async function recordAnswer(opts: AskOptions, answer: HeldResolution): Promise<v
 
 function reportFailure(opts: AskOptions, failure: HeldCallFailure): void {
   const { harness, held, signal } = opts;
-  const { stage, error } = failure;
   if (signal.aborted) {
     return;
   }
   const onFailed = harness.config.onHeldFailed;
   if (!onFailed) {
-    console.warn(
-      `[noetic] ${harness.config.name}: ${stage === 'handler' ? 'the onHeld handler failed' : 'the onHeld answer was not recorded'} for '${held.name}' (${held.callId}); the call stays held: ${messageOf(error)}`,
-    );
     return;
   }
   try {
     onFailed(held, failure, contextOf(opts));
-  } catch (e) {
-    console.warn(
-      `[noetic] ${harness.config.name}: onHeldFailed threw for '${held.name}' (${held.callId}): ${messageOf(e)}`,
-    );
+  } catch {
+    // A throwing onHeldFailed handler must not break the held call.
   }
 }
 
@@ -3035,10 +3029,6 @@ export function sleep(ms: number, signal: AbortSignal): Promise<void> {
       resolve();
     }
   });
-}
-
-function messageOf(e: unknown): string {
-  return e instanceof Error ? e.message : String(e);
 }
 
 /** What settled a hold: an answer, or its deadline when nobody gave one. */

@@ -177,7 +177,7 @@ export class Spend {
     };
     const dispatch = new Dispatch(this, this.host.log, record, root);
     this.live.set(record.id, dispatch);
-    await quietly('write', () => this.host.log.put(record));
+    await quietly(() => this.host.log.put(record));
     return dispatch;
   }
 
@@ -215,7 +215,7 @@ export class Spend {
     await Promise.all(records.map((record) => this.hold(record, root)));
     void this.reconcile({
       executionId: ctx.id,
-    }).catch((error: unknown) => warn('reconcile', error));
+    }).catch(() => undefined);
   }
 
   /**
@@ -351,7 +351,7 @@ export class Spend {
   leave(record: DispatchRecord, root: ContextImpl | undefined): void {
     void this.hold(record, root)
       .then(() => this.lookup(record, DEFAULT_PATIENCE_MS))
-      .catch((error: unknown) => warn('reconcile', error));
+      .catch(() => undefined);
   }
 
   /**
@@ -598,8 +598,7 @@ export class Spend {
       }
       await this.host.log.remove(id);
       return 'taken';
-    } catch (error) {
-      warn('delete', error);
+    } catch {
       return 'failed';
     }
   }
@@ -649,7 +648,7 @@ export class Dispatch {
       return this.writes;
     }
     this.record.generationId = generationId;
-    return this.queue('write', () => this.log.put(this.record));
+    return this.queue(() => this.log.put(this.record));
   }
 
   /** The provider refused the call before generating anything, so nothing was billed. */
@@ -664,7 +663,7 @@ export class Dispatch {
     }
     this.ended = true;
     this.spend.release(this.record.id);
-    return this.queue('delete', () => this.log.remove(this.record.id));
+    return this.queue(() => this.log.remove(this.record.id));
   }
 
   /** The call is over. Without a settled bill its record stays, pending. */
@@ -677,8 +676,8 @@ export class Dispatch {
     void this.writes.then(() => this.spend.leave(this.record, this.root));
   }
 
-  private queue(what: string, write: () => Promise<void>): Promise<void> {
-    this.writes = this.writes.then(() => quietly(what, write));
+  private queue(write: () => Promise<void>): Promise<void> {
+    this.writes = this.writes.then(() => quietly(write));
     return this.writes;
   }
 }
@@ -745,19 +744,12 @@ async function fetchBill(
 }
 
 /** Storage is best-effort here, as for checkpoints: a failed write never fails the call. */
-async function quietly(what: string, write: () => Promise<void>): Promise<void> {
+async function quietly(write: () => Promise<void>): Promise<void> {
   try {
     await write();
-  } catch (error) {
-    warn(what, error);
+  } catch {
+    // Best-effort spend dispatch storage.
   }
-}
-
-function warn(what: string, error: unknown): void {
-  console.warn(
-    `Spend: dispatch ${what} failed:`,
-    error instanceof Error ? error.message : String(error),
-  );
 }
 
 /** A wait that does not keep the host process alive. */

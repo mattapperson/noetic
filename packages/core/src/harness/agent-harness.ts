@@ -749,8 +749,8 @@ export class AgentHarness<
   private async announceWakeTimeQuietly(): Promise<void> {
     try {
       await this.announceWakeTime();
-    } catch (error) {
-      console.warn('[noetic] onWakeTimeChange listener error:', error);
+    } catch {
+      // Listener errors outside a parking turn are non-fatal.
     }
   }
 
@@ -960,7 +960,7 @@ export class AgentHarness<
     } finally {
       // Waking can wait for a turn: only now that no other message waits for this one.
       for (const resume of resumes) {
-        await (message === undefined ? resume() : this.resumeQuietly(threadId, resume));
+        await (message === undefined ? resume() : this.resumeQuietly(resume));
       }
     }
   }
@@ -970,11 +970,11 @@ export class AgentHarness<
    * the turn is marked due, so a failure is not the sender's: sent again, the message
    * would run twice. The next `wake()` finds the turn.
    */
-  private async resumeQuietly(threadId: string, resume: ResumeTurn): Promise<void> {
+  private async resumeQuietly(resume: ResumeTurn): Promise<void> {
     try {
       await resume();
-    } catch (error) {
-      console.warn(`[noetic] could not wake the decided turn of thread '${threadId}':`, error);
+    } catch {
+      // The next wake() finds the turn.
     }
   }
 
@@ -1623,7 +1623,7 @@ export class AgentHarness<
             message,
           ],
         );
-      await (message.decidedFor === undefined ? wake() : this.resumeQuietly(threadId, wake));
+      await (message.decidedFor === undefined ? wake() : this.resumeQuietly(wake));
     });
   }
 
@@ -2291,9 +2291,7 @@ export class AgentHarness<
       record
         .usage()
         .then((usage) => session.runner.seedUsage(usage))
-        .catch((error: unknown) => {
-          console.warn(`[noetic] could not read what thread '${threadId}' has spent:`, error);
-        });
+        .catch(() => undefined);
     }
     return session;
   }
@@ -3613,8 +3611,8 @@ export class AgentHarness<
   private async saveOutputOfRun(threadId: string): Promise<void> {
     try {
       await this.outputs.get(threadId)?.flush();
-    } catch (error) {
-      console.warn('[noetic] could not save the display output of a run:', error);
+    } catch {
+      // Display output stays queued for the next flush.
     }
   }
 

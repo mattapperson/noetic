@@ -196,11 +196,7 @@ export async function captureCheckpoint(
     }
     await store.save(snapshot);
     return true;
-  } catch (err) {
-    console.warn(
-      `AgentHarness.checkpoint: failed to persist snapshot for execution "${ctx.id}":`,
-      err,
-    );
+  } catch {
     return false;
   }
 }

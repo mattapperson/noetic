@@ -8,7 +8,7 @@ import type { Span, TraceExporter } from '@noetic-tools/types';
 export async function exportSpans(exporter: TraceExporter, spans: Span[]): Promise<void> {
   try {
     await exporter.export(spans);
-  } catch (error) {
-    console.warn('[noetic] trace export failed; the traced work is unaffected:', error);
+  } catch {
+    // Tracing never changes what the traced work returns.
   }
 }

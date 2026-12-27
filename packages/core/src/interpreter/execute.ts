@@ -226,11 +226,7 @@ export function resolveLedgerKey<TContext, I, O>(
   }
   try {
     return `${REPLAY_KEY_PREFIX}${replay.replayKey(input, ctx)}`;
-  } catch (error) {
-    console.warn(
-      `execute: replayKey for step "${step.id}" threw; running it without replay or recording:`,
-      error instanceof Error ? error.message : String(error),
-    );
+  } catch {
     return undefined;
   }
 }

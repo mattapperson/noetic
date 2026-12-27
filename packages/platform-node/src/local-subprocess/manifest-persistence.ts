@@ -118,19 +118,16 @@ async function persistLocalManifest(
 ): Promise<void> {
   try {
     await storage.set(localManifestKey(manifest.handleId), manifest);
-  } catch (err) {
-    console.warn(
-      `createLocalSubprocessAdapter: failed to persist manifest for "${manifest.handleId}":`,
-      err,
-    );
+  } catch {
+    // Best-effort manifest persistence.
   }
 }
 
 async function clearLocalManifest(storage: StorageAdapter, handleId: string): Promise<void> {
   try {
     await storage.delete(localManifestKey(handleId));
-  } catch (err) {
-    console.warn(`createLocalSubprocessAdapter: failed to clear manifest for "${handleId}":`, err);
+  } catch {
+    // Best-effort manifest cleanup.
   }
 }
 

@@ -173,11 +173,6 @@ async function ensureSeeded(params: {
   } catch (error) {
     if (session.options.onError) {
       await session.options.onError(error, thread);
-    } else {
-      console.warn(
-        `[noetic-chat-sdk] seeding thread '${threadId}' failed; continuing unseeded:`,
-        error,
-      );
     }
   }
 }

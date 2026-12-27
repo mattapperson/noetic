@@ -442,13 +442,7 @@ export function harnessLayerStore(
 } {
   const plans = new LayerPlanReporter();
   const tracked = reportingLayerPlans(
-    noteDurableLayers(
-      store ??
-        createLayerStateStore((layerId, hook, error) => {
-          console.warn(`[noetic] context layer '${layerId}' ${hook} error:`, error);
-        }),
-      durableLayerIds,
-    ),
+    noteDurableLayers(store ?? createLayerStateStore(), durableLayerIds),
     plans,
   );
   setHarnessInternals(harness, {

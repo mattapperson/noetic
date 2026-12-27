@@ -47,7 +47,6 @@ export function createChatHistoryStore(state: ChatStateLike): NoeticChatHistoryS
     }
     const parsed = parseStored(raw);
     if (!parsed) {
-      console.warn(`[noetic-chat-sdk] corrupt history for thread '${threadId}'; starting fresh.`);
       return [];
     }
     return parsed;

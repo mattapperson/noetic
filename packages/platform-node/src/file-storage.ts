@@ -79,8 +79,7 @@ function readEntry<T>(root: string, key: string): T | null {
     }
     const parsed = JSON.parse(raw);
     return typedCast<T>(parsed);
-  } catch (err) {
-    console.warn(`createFileStorage: failed to read "${key}":`, err);
+  } catch {
     return null;
   }
 }
@@ -328,8 +327,8 @@ export function createFileStorage(options: CreateFileStorageOptions = {}): Stora
       }
       try {
         unlinkSync(file);
-      } catch (err) {
-        console.warn(`createFileStorage: failed to delete "${key}":`, err);
+      } catch {
+        // Best-effort delete.
       }
     },
     async list(prefix: string): Promise<string[]> {

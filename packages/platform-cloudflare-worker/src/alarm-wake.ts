@@ -361,7 +361,6 @@ export function sharedAlarm(
         if (!failure) {
           throw error;
         }
-        console.warn('[noetic] sharedAlarm could not set the alarm:', error);
       }
       if (failure) {
         throw failure.error;

@@ -905,7 +905,6 @@ async function loadLedgerWindow(
     if (!parsed.success) {
       /* A row we cannot read is a step we cannot replay — it simply re-runs.
        * Dropping it is safe; failing the resume over it would not be. */
-      console.warn(`StepLedger: discarding unreadable entry "${key}": ${parsed.error.message}`);
       continue;
     }
     const term = parsed.data.term;
@@ -1135,7 +1134,6 @@ export interface StepLedgerStats {
 interface Refusal {
   readonly reason: 'droppedOversize' | 'droppedUnserialisable' | 'droppedFull';
   readonly message: string;
-  readonly path: string;
 }
 
 /** What a recorded step leaves for replay: the step's identity and input hash. */
@@ -3241,7 +3239,7 @@ export class StepLedger {
       return this.lose(entry, place, refusal.message);
     }
     if (refusal) {
-      this.noteDrop(refusal);
+      this.counts[refusal.reason] += 1;
       return false;
     }
     if (!this.isElsewhere(entry, position)) {
@@ -3263,10 +3261,6 @@ export class StepLedger {
       if (this.held) {
         throw ledgerWriteFailed(this.executionId, entry.path, error);
       }
-      console.warn(
-        `StepLedger: failed to record "${entry.path}":`,
-        error instanceof Error ? error.message : String(error),
-      );
       return false;
     }
     if (place !== undefined) {
@@ -3865,11 +3859,8 @@ export class StepLedger {
     }
     try {
       await this.store.mark(this.executionId, seq, stubOf(entry));
-    } catch (error) {
-      console.warn(
-        `StepLedger: failed to keep the trail mark of "${path}":`,
-        error instanceof Error ? error.message : String(error),
-      );
+    } catch {
+      // Best-effort trail mark.
     }
   }
 
@@ -3880,11 +3871,8 @@ export class StepLedger {
     }
     try {
       await this.store?.delete(this.executionId, seq);
-    } catch (error) {
-      console.warn(
-        `StepLedger: failed to delete entry ${seq} of "${this.executionId}":`,
-        error instanceof Error ? error.message : String(error),
-      );
+    } catch {
+      // Best-effort entry cleanup.
     }
   }
 
@@ -3910,7 +3898,6 @@ export class StepLedger {
       return {
         reason: 'droppedFull',
         message: `${this.retention.maxEntries} entries (maxEntries) are already live`,
-        path: entry.path,
       };
     }
     const bytes = countedJsonOf(entry);
@@ -3918,7 +3905,6 @@ export class StepLedger {
       return {
         reason: 'droppedUnserialisable',
         message: 'its output does not survive JSON encoding',
-        path: entry.path,
       };
     }
     return isKept || fitsByteCap(bytes, this.retention.maxEntryBytes)
@@ -3926,7 +3912,6 @@ export class StepLedger {
       : {
           reason: 'droppedOversize',
           message: `step data exceeds maxEntryBytes (${this.retention.maxEntryBytes})`,
-          path: entry.path,
         };
   }
 
@@ -3947,17 +3932,6 @@ export class StepLedger {
     return (
       counted -
       this.live.beneath(path).filter((child) => !this.hasUncarriedHistory(child, entry)).length
-    );
-  }
-
-  /** Counts a drop. One warning per reason per execution — a long run would otherwise flood the log. */
-  private noteDrop({ reason, message, path }: Refusal): void {
-    this.counts[reason] += 1;
-    if (this.counts[reason] > 1) {
-      return;
-    }
-    console.warn(
-      `StepLedger: not recording "${path}" — ${message}. The step will re-run on resume; further drops are silent.`,
     );
   }
 }

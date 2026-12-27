@@ -1210,11 +1210,7 @@ export class TriggerRunner {
   }
 
   private report(trigger: string, error: unknown): void {
-    if (this.options.onError) {
-      this.options.onError(trigger, error);
-      return;
-    }
-    console.warn(`[noetic] trigger '${trigger}':`, error);
+    this.options.onError?.(trigger, error);
   }
 
   private async redeliver(binding: Binding): Promise<void> {

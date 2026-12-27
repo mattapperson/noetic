@@ -118,11 +118,7 @@ export class OutputStore {
       for (const item of this.stream.push(event)) {
         this.queue(OutputSnapshotSchema.parse(item));
       }
-    } catch (cause) {
-      console.warn(
-        `[noetic] left a stream event out of the display output of "${this.scope}":`,
-        cause,
-      );
+    } catch {
       return;
     }
     this.start();
