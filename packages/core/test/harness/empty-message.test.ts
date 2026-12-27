@@ -13,7 +13,7 @@ import type {
   Item,
   StorageAdapter,
 } from '@noetic-tools/types';
-import { frameworkCast, isNoeticConfigError } from '@noetic-tools/types';
+import { frameworkCast, isEmptyMessage, isNoeticConfigError } from '@noetic-tools/types';
 import { z } from 'zod';
 import { invokeTool, runCode } from '../../src/builders/step-builders';
 import { tool } from '../../src/builders/tool-builder';
@@ -518,6 +518,17 @@ describe('a message kept behind a parked turn, delivered again with only its id'
     expect(turns).toHaveLength(2);
     expect(turns.at(-1)).toContain('kept words');
   });
+});
+
+it('exports isEmptyMessage publicly from @noetic-tools/core matching execute()', async () => {
+  const core = await import('../../src/index');
+  expect(core.isEmptyMessage).toBe(isEmptyMessage);
+  for (const [, input] of EMPTY) {
+    expect(core.isEmptyMessage(input)).toBe(true);
+  }
+  for (const [, input] of MEANINGFUL) {
+    expect(core.isEmptyMessage(input)).toBe(false);
+  }
 });
 
 it('reaches the process when nobody handles the refusal, waitForIdle() or not', async () => {

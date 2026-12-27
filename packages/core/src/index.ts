@@ -253,7 +253,7 @@ export {
 //#region Message Utilities
 
 /** @public */
-export { createMessage, estimateTokens, recordUsage } from '@noetic-tools/types';
+export { createMessage, estimateTokens, isEmptyMessage, recordUsage } from '@noetic-tools/types';
 
 //#endregion
 

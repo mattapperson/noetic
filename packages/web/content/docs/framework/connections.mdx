@@ -653,7 +653,7 @@ Your code cannot catch that stop. A tool or a step that catches it and returns s
 
 **Declare `once` on every operation that must not happen twice**, such as a payment. A payment through a tool that declares nothing can be made twice when its arguments change.
 
-**Payments that a model or an agent makes.** `once` and `effects` do not protect an operation that you give to a model or an ACP agent as a tool. If your code tries the step around it again, or the agent starts over after a crash, it makes a new call with a new key, and the payment can be made twice. Give it a tool of your own that runs the operation as a `step.call` instead:
+**Payments that a model or an agent makes.** `once`, `effects`, and `destructiveHint` do not protect an operation that you give to a model or an ACP agent as a tool. If your code tries the step around it again, or the agent starts over after a crash, it makes a new call with a new key, and the payment can be made twice. Give it a tool of your own that runs the operation as a `step.call` instead:
 
 ```ts
 import { step, tool } from '@noetic-tools/core';
@@ -671,7 +671,7 @@ const pay = tool({
 });
 ```
 
-A payment declared `once` then goes on under its first key. One that only declares `effects` is not sent again: the model or agent gets an error that its outcome is unknown. Leave `durable: true` off this tool: the `step.call` already keeps the payment from being made twice. With it, a person is asked about an earlier call also when a `once` payment could go on by itself, and for a payment that only declares `effects` an `allow` does not help: the step still refuses to send it again.
+A payment declared `once` then goes on under its first key. One that only declares `effects` or `destructiveHint: true` is not sent again: the model or agent gets an error that its outcome is unknown. Leave `durable: true` off this tool: the `step.call` already keeps the payment from being made twice. With it, a person is asked about an earlier call also when a `once` payment could go on by itself, and for a payment that only declares `effects` or `destructiveHint: true` an `allow` does not help: the step still refuses to send it again.
 
 **Make what changes in a [recorded step](/docs/framework/durability#the-side-effect-boundary)**: times, ids, and also a list that your code goes through. Take `for (const invoice of await unpaid())`. When the code runs again, the invoice it paid is gone from the list, and the next one looks like the call that was sent. The turn stops there. With the list from a recorded step, each payment is made once:
 
@@ -805,7 +805,7 @@ A connection's identity `instance` changes whenever the thing it drives is repla
 
 `ConnectOptions.redact(value)` registers a credential the provider holds (a bearer token, an OAuth token); the harness then scrubs it everywhere it scrubs resolved secrets. `mcp()` calls it for its `auth` credentials, every configured header value, the URL's userinfo and query values, and every stdio `env` value — skipping values under 8 characters and absolute paths, which are flags and locations rather than credentials.
 
-Each operation in a manifest may carry `annotations` — the server's hints `title`, `readOnlyHint`, `destructiveHint`, `idempotentHint` and `openWorldHint`. `mcp()` copies them from the MCP tool's `annotations`. A host can read them from `connection.manifest.operations` to choose a default `policy` (allow read-only operations, approve destructive ones); the gates never trust them in place of a `policy` or a profile's `guarded`.
+Each operation in a manifest may carry `annotations` — the server's hints `title`, `readOnlyHint`, `destructiveHint`, `idempotentHint` and `openWorldHint`. `mcp()` copies them from the MCP tool's `annotations`. A host can read them from `connection.manifest.operations` to choose a default `policy` (allow read-only operations, approve destructive ones); the gates never trust them in place of a `policy` or a profile's `guarded`. A `destructiveHint: true` also counts as a lasting effect for `step.call` (pending entries, unknown-outcome holds, and flow-version checks) and code calls; omitting annotations or `readOnlyHint` does not.
 
 `createInMemoryConnection()` implements the whole contract as scripted operations, events, and tasks for tests; given `provision`, it also backs pools:
 

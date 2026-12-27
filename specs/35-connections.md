@@ -1116,7 +1116,7 @@ the MCP tool's `annotations` (a malformed hint is dropped, not the tool). They
 are claims, not guarantees: a host may use them to choose a default `policy`
 (a read-only operation allowed, a destructive one approved), but the gates
 never trust them in place of a `policy` or a profile's `guarded`. A `destructiveHint: true`
-only adds care: the turn stops before code does the operation again with other arguments (§ Gates).
+only adds care: it counts as a lasting effect for both `step.call` (pending entries, unknown-outcome holds, flow-version checks) and code calls (stopping before repeating the operation with other arguments, § Gates). Omitting annotations (or `readOnlyHint`) does not mark an operation as having lasting effects.
 
 An operation may also carry `ui`: the server's own interface for it.
 `resourceUri` names the page that shows its result, and `visibility` who may

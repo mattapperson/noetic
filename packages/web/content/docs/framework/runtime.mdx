@@ -243,7 +243,7 @@ Rejects with `NoeticConfigError` code `NO_STEP_CONFIGURED` if no `agentGraph` wa
 
 Messages on one thread are taken in the order you call `execute()`, whether you await each call or not. A message that is refused rejects its own call only. A message stored behind a waiting turn stays ahead of later ones, even when that turn is abandoned. A message sent together with a decision keeps its place too. The turn you decided about is resumed first, so an allowed call always runs; the message then follows as its `deliveryMode` says. If that turn is not running at the moment, an `interrupt` sent with the decision is taken as `next-item` instead of replacing it. When waking the turn fails, `execute()` still resolves, because the message is already queued: the failure is logged, and the next `wake()` or message brings the turn back.
 
-A message with nothing in it (blank text, an empty list, or a user item with no other content) rejects with [`EMPTY_MESSAGE`](/docs/framework/errors#empty_message). Text of only whitespace counts as blank. Images, files, tool results and custom items need no text.
+A message with nothing in it (blank text, an empty list, or a user item with no other content) rejects with [`EMPTY_MESSAGE`](/docs/framework/errors#empty_message). Text of only whitespace counts as blank. Images, files, tool results and custom items need no text. Use `isEmptyMessage(input)` (from `@noetic-tools/core` or `@noetic-tools/types`) to check input up front with the same rule before persisting a turn or calling `execute()`.
 
 ## Context namespaces
 

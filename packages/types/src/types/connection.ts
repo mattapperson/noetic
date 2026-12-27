@@ -177,6 +177,8 @@ export interface ConnectionPartOrigin {
  * are the server's claims, not guarantees: a host may use them to pick a
  * default policy (`readOnlyHint` → allow, `destructiveHint` → approve), but
  * the gates never trust them in place of a `policy` or a profile's `guarded`.
+ * `destructiveHint: true` only adds care: it counts as a lasting effect for
+ * `step.call` and code calls (spec 35 § Gates).
  */
 export interface ConnectionOperationAnnotations {
   /** A human-readable name for the operation. */

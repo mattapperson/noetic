@@ -289,7 +289,7 @@ const charge = tool({
 
 A tool with a lasting effect passes the key to whatever it writes to, and the write lands once. [Connection](/docs/framework/connections) tools send it for you.
 
-When your own code runs a connection's operation, its key is made from the arguments too. Code that runs again with a new time or a random id makes a call that matches none on record. If the operation is declared `once` or with `effects`, and one was sent before that your code has not come to again, the turn [stops](/docs/framework/connections#gates) instead of sending it. An operation that declares nothing is sent again. Make such values in a step, whose output is recorded, and pass them on:
+When your own code runs a connection's operation, its key is made from the arguments too. Code that runs again with a new time or a random id makes a call that matches none on record. If the operation is declared `once`, `effects`, or `annotations.destructiveHint: true`, and one was sent before that your code has not come to again, the turn [stops](/docs/framework/connections#gates) instead of sending it. An operation that declares nothing is sent again. Make such values in a step, whose output is recorded, and pass them on:
 
 ```ts validate=none
 const at = await ctx.harness.run(step.runCode({ id: 'paid-at', execute: async () => Date.now() }), null, ctx);
@@ -353,11 +353,11 @@ const refundCustomer = tool({
 
 When a turn goes on, the code of a tool or of a `runCode` step runs again from its start. It can come to its steps in another order this time, or give them another input, such as the current time. What it did before is then on record where no step looks for it.
 
-It is not done again unasked. The harness knows a `durable: true` tool call, and a `step.call` of an operation that is `once` or has `effects`, by its tool, or its connection and operation, and its arguments. What happens next depends on the call that your code makes now, when an earlier one is left that no step came back to:
+It is not done again unasked. The harness knows a `durable: true` tool call, and a `step.call` of an operation declared `once`, `effects`, or `annotations.destructiveHint: true`, by its tool, or its connection and operation, and its arguments. What happens next depends on the call that your code makes now, when an earlier one is left that no step came back to:
 
 | Your code makes | After a resume | After a step that failed once it had acted, in the same run |
 |---|---|---|
-| the same call | Goes on with its own record | A tool asks a person how the first call ended (`reason: 'outcome'`), `effects` stops, and `once` sends the first key again |
+| the same call | Goes on with its own record | A tool asks a person how the first call ended (`reason: 'outcome'`), `effects` or `destructiveHint: true` stops, and `once` sends the first key again |
 | a call with other arguments, and the earlier one does not come back | The turn stops | Runs: it is another action |
 
 Two steps that make the same call do two actions, and each has its own result. If your code comes to them in the other order, each still gets one, and neither is lost or done twice.
@@ -600,7 +600,7 @@ const harness = new AgentHarness({
 ```
 
 - **What still matches is kept.** A step replays when its id, kind and input are what the new flow asks for. The turn runs live from the first difference.
-- **A recorded effect is never redone unasked.** If the first difference is a step that already had a lasting effect (a connection operation declared `once` or `effects`, or a `durable: true` tool), the turn stops with `turn_stuck` instead of running it again. `harness.wake()` leaves a stuck turn alone.
+- **A recorded effect is never redone unasked.** If the first difference is a step that already had a lasting effect (a connection operation declared `once`, `effects`, or `annotations.destructiveHint: true`, or a `durable: true` tool), the turn stops with `turn_stuck` instead of running it again. `harness.wake()` leaves a stuck turn alone.
 
 You settle a stuck turn yourself:
 
@@ -813,7 +813,7 @@ Two rules:
 
 A step whose side effect landed but whose ledger entry did not runs again on resume. The framework cannot make arbitrary `runCode` bodies idempotent — write bodies that are safe to re-execute where durability matters, or gate with an external idempotency key.
 
-Arguments of a connection's operation that differ each time your code runs, such as a time or a random id, make a call that matches none on record. The turn [stops](/docs/framework/connections#gates) if the operation is declared `once` or with `effects`, and the call is sent if it is not. Make them in a [recorded step](#the-side-effect-boundary).
+Arguments of a connection's operation that differ each time your code runs, such as a time or a random id, make a call that matches none on record. The turn [stops](/docs/framework/connections#gates) if the operation is declared `once`, `effects`, or `annotations.destructiveHint: true`, and the call is sent if it is not. Make them in a [recorded step](#the-side-effect-boundary).
 
 An answer to a run you keep yourself (`createContext()` or `restore()`) names the run on the decision, not in the options: `harness.execute({ type: 'noetic:decision', executionId, callId, questionId, action: 'allow' })`.
 
