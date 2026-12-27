@@ -434,7 +434,7 @@ with (`openLocalLink`, `loopbackLink`) and the runner's server.
 
 | Subprocess adapter | Package | `step` | `process` | `open` |
 |---|---|---|---|---|
-| `createLocalSubprocessAdapter({ keeper?, detachedTimeoutMs?, wrap?, onStderr?, onLaunch?, agentId?, … })` | `@noetic-tools/platform-node` | yes | yes | yes — this machine. `launch` starts the agent through its keeper (§ A local agent outlives its host), `reach` serves the bridge on the keeper's own loopback port, `attach` reaches a kept agent again; `spawn` starts a child process. `keeper: false` (or no keeper script on disk, as in a single-file bundle) starts the agent as a child process and `reach` returns the bridge's own address. |
+| `createLocalSubprocessAdapter({ keeper?, beforeKeeperStart?, logDetachedStderr?, detachedTimeoutMs?, wrap?, onStderr?, onLaunch?, agentId?, … })` | `@noetic-tools/platform-node` | yes | yes | yes — this machine. `launch` starts the agent through its keeper (§ A local agent outlives its host), `reach` serves the bridge on the keeper's own loopback port, `attach` reaches a kept agent again; `spawn` starts a child process. `keeper: false` (or no keeper script on disk, as in a single-file bundle) starts the agent as a child process and `reach` returns the bridge's own address. |
 | `createWebSocketSubprocessAdapter({ url, token, ca? })` | `@noetic-tools/platform-node` | refused | without `stdin` | yes — a remote runner over WebSocket. Every upgrade carries the runner's bearer token; `ws://` is refused except to a loopback host, so a hop off the host is TLS. |
 | `createCommandSubprocessAdapter({ command, args, env? })` | `@noetic-tools/platform-node` | refused | without `stdin` | yes — a remote runner started by a local command and spoken to over its stdio: `ssh host npx -y @noetic-tools/acp serve --stdio`, `docker exec -i ctr noetic-acp serve --stdio`. The command's own channel carries everything. |
 | `createSocketSubprocessAdapter(accepted)` | `@noetic-tools/platform-cloudflare-worker` | refused | without `stdin` | yes — a runner at the far end of a WebSocket a Durable Object accepted (the runner's host dialled in). `accepted` returns one accepted socket per link. |
@@ -518,7 +518,16 @@ or a named pipe on Windows — which every connection must open with the keeper'
 token. It also owns the loopback port the agent reaches the tool bridge on
 (spec 38), so the bridge address and token the agent was configured with stay
 valid when a later host serves the bridge. The agent's stderr reaches the
-attached host's stderr, and the keeper's log while none is attached.
+attached host's stderr, and the keeper's log while none is attached. With
+`logDetachedStderr: false` it is discarded while detached.
+
+`beforeKeeperStart(handle)` may persist the socket address and token before the
+host starts the keeper, even when a bridge needs it before agent launch.
+Rejection prevents spawn. The host keeps the configuration pipe open until
+the keeper welcomes it. EOF before that handoff stops the empty keeper.
+`stopKeeper(handle)` uses the authenticated socket and removes private files
+even if the keeper never started or already exited. A missing keeper or one
+without an agent rejects reattachment with `AcpConnectError.gone`.
 
 A host built into a single-file executable has no `keeper/main` on disk to run.
 It is its own keeper instead: `keeper: { args }` names the arguments that make

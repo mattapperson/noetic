@@ -182,6 +182,27 @@ To sandbox some agents and not others, name the wrapped adapter beside a plain o
 
 The wrapped command runs with exactly the `args`, `env` and `cwd` you return, with the same process-group shutdown, and with or without the keeper.
 
+To recover even if your host dies during launch, save each keeper handle in private storage. The handle includes the secret needed to take over the agent. Both `openLocalLink` and `createLocalSubprocessAdapter` accept these options.
+
+```ts
+import { openLocalLink, stopKeeper, type KeeperHandle } from '@noetic-tools/acp/stdio';
+
+declare function saveHandle(handle: KeeperHandle): Promise<void>;
+declare function loadHandle(): Promise<KeeperHandle>;
+
+const link = await openLocalLink({
+  beforeKeeperStart: saveHandle,
+  logDetachedStderr: false,
+});
+
+// After a crash, to stop the job whose handle you saved
+await stopKeeper(await loadHandle());
+```
+
+The first bridge or agent launch waits for `beforeKeeperStart`. If saving fails, nothing starts. This hook requires a keeper and does not run for `keeper: false`. To resume instead, use `link.attach(handle)` on a fresh link. If the keeper never started, has no agent, or already exited, attachment fails with `AcpConnectError.gone === true`. You can call `stopKeeper` repeatedly in all these cases to remove the socket and log. It never needs a saved PID.
+
+By default the keeper logs agent stderr while detached. Set `logDetachedStderr: false` to discard that output. The keeper still logs lifecycle events and sends attached stderr to the host as usual.
+
 `onLaunch` tells you of each agent the adapter starts as its own child: `{ pid, exited }`, where `exited` settles once the process has exited. `pid` leads the agent's process group, so signal `-pid` to reach what it started; those processes may outlive `exited`. It needs `keeper: false`: a kept agent is its keeper's child and is not reported. The launch waits for a promise `onLaunch` returns; if it throws or rejects, the agent is stopped and the launch fails.
 
 ## Filesystem confinement
@@ -1070,7 +1091,7 @@ Everything `@noetic-tools/acp` exports. It exports no subprocess adapter: those 
 |---|---|
 | `loopbackTransport(toAgent)` | Stands an in-process agent on the far end of a real protocol connection. The recommended way to test an ACP step. |
 | `loopbackLink(toAgent)` | The same agent as a subprocess adapter's `open`, so a test step can give it tools: `createInMemorySubprocessAdapter({ open: loopbackLink(toAgent) })`. |
-| `openLocalLink(options?, openOptions?)` | Opens a link to this machine: what `createLocalSubprocessAdapter()` opens its links with. `LocalLinkOptions` are `keeper`, `detachedTimeoutMs`, `wrap`, `onStderr`, `onLaunch` and `agentId`; `KeeperEntry` is the `{ args }` form of `keeper`. Lives at `@noetic-tools/acp/stdio`. |
+| `openLocalLink(options?, openOptions?)` | Opens a link to this machine: what `createLocalSubprocessAdapter()` opens its links with. `LocalLinkOptions` are `keeper`, `beforeKeeperStart`, `logDetachedStderr`, `detachedTimeoutMs`, `wrap`, `onStderr`, `onLaunch` and `agentId`; `KeeperEntry` is the `{ args }` form of `keeper`. Lives at `@noetic-tools/acp/stdio`. |
 | `spawnOn(adapter)` | A `Spawn` that starts a process through `adapter` and returns its stdio; a command agent's `agent.spawn`. |
 | `SubprocessAdapter.open(options)` | Opens a `SubprocessLink` (`reach`, `launch`, `spawn`, `attach?`, `close`): start a process and hold its stdio. On `environment.subprocess`, where an agent that names no `subprocess` adapter runs and reattaches. An adapter of your own reads its `signal` with `letsGoOfAgent(signal.reason)`: true means the next host needs the agents that can be reattached to, so leave those running and the link open for its holder to detach from or close. If an `attach` is still waiting, let go of its agent at once, fail the attach and close the link. Otherwise stop everything and close the link. |
 | `SubprocessChoice` | `{ adapters, name? }`: the harness's subprocess adapters and the one a step names. What `AcpConnectOptions.subprocess`, `SpawnOptions.subprocess` and `ConnectOptions.subprocess` carry. |

@@ -435,7 +435,17 @@ class Keeper {
       });
       return;
     }
-    this.log(`agent stderr: ${chunk.toString('utf8').trimEnd()}`);
+    if (this.config.logDetachedStderr !== false) {
+      this.log(`agent stderr: ${chunk.toString('utf8').trimEnd()}`);
+    }
+  }
+
+  /** The launching host dropped its config pipe before handing off to a socket. */
+  startupEnded(): void {
+    if (!this.host && !this.agent) {
+      this.keepLog = false;
+      void this.stop();
+    }
   }
 
   /** Stop the agent's tree, release everything, and exit. Shared by every caller. */
@@ -466,13 +476,13 @@ class Keeper {
       port.server.close();
       port.server.closeAllConnections();
     }
-    this.host?.end();
     if (!this.keepLog) {
       rmSync(this.config.log, {
         force: true,
       });
     }
     this.onStopped();
+    this.host?.end();
   }
 
   /** Set by {@link runKeeper}: release the socket and exit. */
@@ -766,6 +776,7 @@ class Keeper {
  */
 export async function runKeeper(config: KeeperConfig): Promise<{
   stopped: Promise<void>;
+  startupEnded(): void;
 }> {
   const keeper = new Keeper(config);
   const server = net.createServer((socket) => keeper.accept(socket));
@@ -795,6 +806,7 @@ export async function runKeeper(config: KeeperConfig): Promise<{
   keeper.log(`listening on ${config.address}`);
   return {
     stopped,
+    startupEnded: () => keeper.startupEnded(),
   };
 }
 
