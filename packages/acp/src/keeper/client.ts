@@ -6,7 +6,15 @@
 
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import * as net from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
@@ -20,7 +28,7 @@ import type {
 import { AcpConnectError } from '@noetic-tools/types';
 import { z } from 'zod';
 import type { KeeperConfig, KeeperHostLine, KeeperLine } from './protocol';
-import { isControlLine, KeeperLineSchema, LineSplitter } from './protocol';
+import { isControlLine, KeeperLineSchema, keeperReceipt, LineSplitter } from './protocol';
 
 //#region Types
 
@@ -41,6 +49,7 @@ export interface KeeperStartOptions {
   /** Run this in place of the keeper script beside this module. */
   entry?: KeeperEntry;
   keeperDirectory?: string;
+  signal?: AbortSignal;
   /** Persist the complete handle before spawning the keeper. Rejection cancels launch. */
   beforeKeeperStart?: (handle: KeeperHandle) => void | Promise<void>;
   /** Write detached agent stderr to the keeper log. Default true. */
@@ -173,7 +182,12 @@ function keeperPaths(
   log: string;
 } {
   // Bind cleanup to the secret. Never unlink a path supplied by a caller.
-  const id = createHash('sha256').update(token).update('\0').update(dir).digest('hex').slice(0, 20);
+  const id = createHash('sha256')
+    .update(token)
+    .update('\0')
+    .update(dir)
+    .digest('base64url')
+    .slice(0, 12);
   if (process.platform === 'win32') {
     return {
       address: `${PIPE_PREFIX}${id}`,
@@ -547,21 +561,37 @@ export async function startKeeper(
     token,
   };
   if (opts.beforeKeeperStart) {
+    const { signal } = opts;
+    signal?.throwIfAborted();
     // Exactly one of launch (unlink) and cancellation (rename) can claim this file.
     const pending = `${log}.pending`;
-    writeFileSync(pending, '', {
+    writeFileSync(pending, keeperReceipt(token), {
       flag: 'wx',
       mode: 0o600,
     });
+    const cancelled = Promise.withResolvers<never>();
+    const abort = (): void => cancelled.reject(signal?.reason);
+    signal?.addEventListener('abort', abort, {
+      once: true,
+    });
     try {
-      await opts.beforeKeeperStart({
-        ...handle,
-      });
+      await Promise.race([
+        cancelled.promise,
+        Promise.resolve().then(() => {
+          signal?.throwIfAborted();
+          return opts.beforeKeeperStart?.({
+            ...handle,
+          });
+        }),
+      ]);
+      signal?.throwIfAborted();
     } catch (error) {
-      rmSync(pending, {
-        force: true,
-      });
+      if (existsSync(pending)) {
+        renameSync(pending, `${log}.done`);
+      }
       throw error;
+    } finally {
+      signal?.removeEventListener('abort', abort);
     }
     requirePrivateDirectory(dir);
     if (!existsSync(pending)) {
@@ -682,24 +712,67 @@ export async function attachKeeper(
   return link;
 }
 
-/** @public A missing socket alone does not prove that an agent has stopped. */
+/**
+ * @public `stopped` confirms the agent, its process group and known descendants
+ * are gone. Detached children already reparented before discovery can escape.
+ * `not_running` means canceled before launch or previously confirmed stopped.
+ * `unknown` means the host lacks proof and must retain the handle.
+ */
 export type KeeperStopResult = 'stopped' | 'not_running' | 'unknown';
 
-/** @public Stop by authenticated socket. Only a canceled launch or a shutdown receipt proves absence. */
-export async function stopKeeper(handle: AcpReattachHandle): Promise<KeeperStopResult> {
-  const named = KeeperHandleSchema.parse(handle);
+function recordedLog(named: KeeperHandle): string | undefined {
   const dir = named.directory ?? dirname(named.address);
   const { address, log } = keeperPaths(named.token, dir);
   if (!isAbsolute(dir) || named.address !== address) {
-    throw new Error('Invalid recorded keeper address.');
+    return undefined;
   }
-  const done = `${log}.done`;
   try {
     requirePrivateDirectory(dir);
-    if (existsSync(`${log}.pending`)) {
+    return log;
+  } catch {
+    return undefined;
+  }
+}
+
+function matches(path: string, token: string): boolean {
+  try {
+    const info = lstatSync(path);
+    return info.isFile() && info.size === 64 && readFileSync(path, 'utf8') === keeperReceipt(token);
+  } catch {
+    return false;
+  }
+}
+
+/** @public Retire a confirmed shutdown receipt after discarding its handle. */
+export function forgetKeeper(handle: AcpReattachHandle): boolean {
+  const named = keeperHandleOf(handle);
+  const log = named && recordedLog(named);
+  if (!named || !log || !matches(`${log}.done`, named.token)) {
+    return false;
+  }
+  rmSync(log, {
+    force: true,
+  });
+  rmSync(`${log}.done`, {
+    force: true,
+  });
+  return true;
+}
+
+/** @public Stop by authenticated socket. Only a canceled launch or a shutdown receipt proves absence. */
+export async function stopKeeper(handle: AcpReattachHandle): Promise<KeeperStopResult> {
+  const named = keeperHandleOf(handle);
+  const log = named && recordedLog(named);
+  if (!named || !log) {
+    return 'unknown';
+  }
+  const { address } = named;
+  const done = `${log}.done`;
+  try {
+    if (matches(`${log}.pending`, named.token)) {
       renameSync(`${log}.pending`, done);
     }
-    if (existsSync(done)) {
+    if (matches(done, named.token)) {
       rmSync(log, {
         force: true,
       });
@@ -729,7 +802,7 @@ export async function stopKeeper(handle: AcpReattachHandle): Promise<KeeperStopR
     socket.on('error', () => undefined);
     socket.once('close', () => {
       clearTimeout(timer);
-      resolve(existsSync(done) ? 'stopped' : 'unknown');
+      resolve(matches(done, named.token) ? 'stopped' : 'unknown');
     });
   });
 }

@@ -150,7 +150,7 @@ it.skipIf(process.platform === 'win32')(
           ...saved,
           token: 'wrong',
         }),
-      ).rejects.toThrow();
+      ).resolves.toBe('unknown');
       expect(existsSync(saved.address)).toBe(true);
       await stdio.stopKeeper(saved);
       expect(existsSync(saved.address)).toBe(false);

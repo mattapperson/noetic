@@ -114,7 +114,7 @@ function signalChild(child: ChildProcess, signal: NodeJS.Signals): boolean {
   return child.kill(signal);
 }
 
-function killWindowsTree(pid: number): Promise<void> {
+export function killWindowsTree(pid: number): Promise<void> {
   return new Promise((resolve, reject) => {
     const killer = spawn(
       'taskkill',
@@ -236,9 +236,10 @@ async function signalTree(child: ChildProcess, graceMs: number): Promise<void> {
     return;
   }
   if (process.platform === 'win32') {
-    // Even when the child itself exited, its descendants may not have:
-    // taskkill answers 128 when there is nothing left.
-    await killWindowsTree(pid);
+    // taskkill cannot address a dead leader's descendants through its old PID.
+    if (!exited(child)) {
+      await killWindowsTree(pid);
+    }
     return;
   }
   if (!(await signalLiveGroup(child, pid, 'SIGTERM'))) {

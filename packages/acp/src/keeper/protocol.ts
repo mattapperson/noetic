@@ -4,7 +4,13 @@
  * JSON-RPC message has.
  */
 
+import { createHash } from 'node:crypto';
 import { z } from 'zod';
+
+/** A receipt must match the saved secret without exposing it on disk. */
+export function keeperReceipt(token: string): string {
+  return createHash('sha256').update('keeper stopped\0').update(token).digest('hex');
+}
 
 //#region Schemas
 

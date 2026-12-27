@@ -262,6 +262,31 @@ const agent = loop({
 });
 ```
 
+## Pattern: Record a local ACP agent before launch
+
+Save each handle in private storage under the job that owns it. When recovering a discarded job, retain its handle until shutdown is confirmed.
+
+```ts
+import { forgetKeeper, openLocalLink, stopKeeper, type KeeperHandle } from '@noetic-tools/acp/stdio';
+
+declare function save(handle: KeeperHandle): Promise<void>;
+declare function remove(handle: KeeperHandle): Promise<void>;
+
+const link = await openLocalLink({
+  keeperDirectory: './private/keepers',
+  beforeKeeperStart: save,
+  logDetachedStderr: false,
+});
+
+async function discard(handle: KeeperHandle) {
+  const result = await stopKeeper(handle);
+  if (result === 'unknown') return result;
+  await remove(handle);
+  forgetKeeper(handle);
+  return result;
+}
+```
+
 ## Pattern: Verify-and-Retry (Ralph Wiggum)
 
 Outer loop with verification wrapping an inner ReAct loop. Spawning the attempt gives each iteration a fresh context.

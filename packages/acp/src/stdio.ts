@@ -24,7 +24,7 @@ import { serverEnv } from './server-env';
 import { stopProcessTree, stopWithHost } from './stdio-process';
 
 export type { KeeperEntry, KeeperHandle, KeeperStopResult } from './keeper/client';
-export { stopKeeper } from './keeper/client';
+export { forgetKeeper, stopKeeper } from './keeper/client';
 export type { StopProcessTreeOptions } from './stdio-process';
 export { stopProcessTree, TERM_GRACE_MS } from './stdio-process';
 
@@ -179,7 +179,9 @@ export async function openLocalLink(
   const bridges: ToolBridgeAddress[] = [];
   const useKeeper = options.keeper !== false;
   let keeper: Promise<KeeperLink | undefined> | undefined;
+  const starting = new AbortController();
   const keeperOptions = {
+    signal: starting.signal,
     whenHostExits,
     entry: typeof options.keeper === 'object' ? options.keeper : undefined,
     keeperDirectory: options.keeperDirectory,
@@ -194,9 +196,16 @@ export async function openLocalLink(
     return link;
   };
   const openKeeper = (): Promise<KeeperLink | undefined> => {
-    keeper ??= useKeeper
-      ? startKeeper(agentId, keeperOptions).then(withStderr)
-      : Promise.resolve(undefined);
+    if (!keeper && useKeeper) {
+      const opening = startKeeper(agentId, keeperOptions).then(withStderr);
+      keeper = opening;
+      opening.catch(() => {
+        if (keeper === opening) {
+          keeper = undefined;
+        }
+      });
+    }
+    keeper ??= Promise.resolve(undefined);
     return keeper;
   };
   /** The command as it will run: the host's wrapper applied, env complete. */
@@ -238,6 +247,7 @@ export async function openLocalLink(
     });
   };
   onAbort(() => {
+    starting.abort(signal?.reason);
     // Let go of, a running agent is the next host's: the connection detaches from
     // it, or closes it when no host can reach it again.
     if (!letsGoOfAgent(signal?.reason)) {
@@ -323,6 +333,7 @@ export async function openLocalLink(
     },
     spawn: (command) => start(command, serverEnv(command.env)),
     async close() {
+      starting.abort();
       // In parallel: each stop may take its whole grace period.
       const closing = [
         ...started,

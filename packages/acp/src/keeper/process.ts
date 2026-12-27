@@ -27,9 +27,9 @@ import * as net from 'node:net';
 import { frameworkCast } from '@noetic-tools/types';
 import { z } from 'zod';
 import { AnswerStream, REDELIVERED_HEADER } from '../redelivery';
-import { stopProcessTree } from '../stdio-process';
+import { stopAgentTree } from './descendants';
 import type { KeeperConfig, KeeperHostLine, KeeperLine } from './protocol';
-import { isControlLine, KeeperHostLineSchema, LineSplitter } from './protocol';
+import { isControlLine, KeeperHostLineSchema, keeperReceipt, LineSplitter } from './protocol';
 import { AcpRelay } from './relay';
 
 //#region Types
@@ -197,8 +197,8 @@ function isEventStream(response: IncomingMessage): boolean {
 class Keeper {
   private host?: Socket;
   private agent?: ChildProcess;
-  private agentPid?: number;
-  private agentExited = false;
+  /** Windows retains parent PIDs after exit, including across PID reuse. */
+  private launched = 0;
   /** Set while the agent starts. */
   private launching?: Promise<void>;
   private whenHostExits: 'keep' | 'stop' = 'keep';
@@ -409,6 +409,7 @@ class Keeper {
     if (this.stopping) {
       throw new Error('The keeper is stopping.');
     }
+    this.launched = Date.now();
     const agent = spawn(line.command, line.args, {
       cwd: line.cwd,
       env: line.env,
@@ -427,7 +428,6 @@ class Keeper {
     agent.on('error', () => undefined);
     agent.stdin?.on('error', () => undefined);
     this.agent = agent;
-    this.agentPid = agent.pid;
     const out = new LineSplitter();
     agent.stdout?.on('data', (chunk: Buffer) => {
       this.heardFromAgent();
@@ -437,9 +437,7 @@ class Keeper {
     });
     agent.stderr?.on('data', (chunk: Buffer) => this.stderr(chunk));
     agent.once('exit', (code, signal) => {
-      this.agentExited = true;
       this.log(`agent exited (${code ?? signal})`);
-      this.agent = undefined;
       void this.stop();
     });
     this.send({
@@ -475,31 +473,17 @@ class Keeper {
     return this.stopping;
   }
 
-  private agentGone(): boolean {
-    if (this.agentPid === undefined) {
-      return true;
-    }
-    if (!this.agentExited || process.platform === 'win32') {
-      return this.agentExited;
-    }
-    try {
-      // Probe only. A remaining descendant or a reused group means no proof.
-      process.kill(-this.agentPid, 0);
-      return false;
-    } catch (error) {
-      return errorCode(error) === 'ESRCH';
-    }
-  }
-
   private async shutdown(): Promise<void> {
     clearTimeout(this.detachedTimer);
     // An agent still starting is a process already: it is stopped once it can be.
     await this.launching?.catch(() => undefined);
     const agent = this.agent;
     this.agent = undefined;
+    let confirmed = !agent;
     if (agent) {
-      await stopProcessTree(agent).catch((error: unknown) => {
+      confirmed = await stopAgentTree(agent, this.launched).catch((error: unknown) => {
         this.log(`could not stop the agent: ${String(error)}`);
+        return false;
       });
     }
     for (const port of this.ports.values()) {
@@ -519,11 +503,11 @@ class Keeper {
       });
     }
     this.onStopped();
-    if (this.config.recorded && this.agentGone()) {
+    if (this.config.recorded && confirmed) {
       // SIGKILL cannot produce this receipt. If storage fails, leave the
       // outcome unknown rather than falling back to socket or PID absence.
       try {
-        writeFileSync(`${this.config.log}.done`, '', {
+        writeFileSync(`${this.config.log}.done`, keeperReceipt(this.config.token), {
           flag: 'wx',
           mode: 0o600,
         });

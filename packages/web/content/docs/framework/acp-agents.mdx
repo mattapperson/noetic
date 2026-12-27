@@ -185,10 +185,11 @@ The wrapped command runs with exactly the `args`, `env` and `cwd` you return, wi
 To recover even if your host dies during launch, save each keeper handle in private storage. The handle includes the secret needed to take over the agent. Both `openLocalLink` and `createLocalSubprocessAdapter` accept these options.
 
 ```ts
-import { openLocalLink, stopKeeper, type KeeperHandle } from '@noetic-tools/acp/stdio';
+import { forgetKeeper, openLocalLink, stopKeeper, type KeeperHandle } from '@noetic-tools/acp/stdio';
 
 declare function saveHandle(handle: KeeperHandle): Promise<void>;
 declare function loadHandle(): Promise<KeeperHandle>;
+declare function deleteHandle(handle: KeeperHandle): Promise<void>;
 
 const link = await openLocalLink({
   keeperDirectory: './private/keepers',
@@ -197,10 +198,13 @@ const link = await openLocalLink({
 });
 
 // After a crash, to stop the job whose handle you saved
-const result = await stopKeeper(await loadHandle());
+const saved = await loadHandle();
+const result = await stopKeeper(saved);
 if (result === 'unknown') {
   throw new Error('Keep the handle and investigate before starting another agent.');
 }
+await deleteHandle(saved);
+forgetKeeper(saved);
 ```
 
 The first bridge or agent launch waits for `beforeKeeperStart`. If saving fails, nothing starts. This hook requires a keeper and does not run for `keeper: false`. To resume instead, use `link.attach(handle)` on a fresh link. An attachment error with `gone: true` means the session is unavailable through that link. An agent could still be running if its socket was deleted.
@@ -211,11 +215,13 @@ Choose a short, stable folder outside system temporary storage if cleanup could 
 
 | Result | Meaning |
 | --- | --- |
-| `stopped` | The keeper completed shutdown and recorded that the agent exited. |
+| `stopped` | The keeper confirmed the agent, its process group and all known descendants are gone. |
 | `not_running` | Stop canceled a pending launch or found an earlier shutdown receipt. |
 | `unknown` | There is no proof of shutdown. Keep the handle. A request may still take effect after the five-second socket deadline. |
 
-A recorded launch reserves a `.log.pending` file. Canceling it prevents a delayed keeper from starting. A completed stop leaves a zero-byte `.log.done` receipt for repeat calls. Keep the folder and its parents private and stable. Never restore old markers over a live folder. Remove the receipt only when retiring the corresponding handle. Without evidence, a missing socket, deleted folder, killed keeper or unresponsive agent can leave the result unknown. A killed keeper can leave its child running. On POSIX the keeper also checks that the agent's process group is gone. Processes that leave that group manage their own lifetime.
+A recorded launch reserves a file before saving. If the save rejects, the next launch tries again with a fresh handle. Closing the link or aborting during a save cancels the launch without waiting for the callback. The callback itself can still finish later. Each cancellation or confirmed shutdown leaves a receipt bound to the handle's token. After removing the saved handle, call `forgetKeeper(handle)` to remove that receipt. It returns `false` without a matching receipt. Keep the folder and its parents private and stable. Never restore old markers over a live folder.
+
+The keeper lists descendants before signaling the agent. On natural exit it also stops the remaining group and any descendants it can identify. A process that detached and was reparented before discovery may escape detection. POSIX uses `ps` and process groups. Windows uses PowerShell process information and `taskkill /T /F`. Missing evidence, including a previous-version handle, produces `unknown`. A killed keeper can leave its child running.
 
 By default the keeper logs agent stderr while detached. Set `logDetachedStderr: false` to discard that output. The keeper still logs lifecycle events and sends attached stderr to the host as usual.
 
