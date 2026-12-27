@@ -19,6 +19,7 @@ async function main(): Promise<void> {
     const [first] = splitter.push(chunk);
     if (first !== undefined && !running) {
       running = await runKeeper(KeeperConfigSchema.parse(JSON.parse(first)));
+      void running.stopped.then(() => process.exit(0));
       stdout.on('error', () => undefined);
       stdout.end('{"ready":true}\n');
     }
@@ -27,8 +28,6 @@ async function main(): Promise<void> {
     throw new Error('The keeper got no config.');
   }
   running.startupEnded();
-  await running.stopped;
-  process.exit(0);
 }
 
 main().catch((error: unknown) => {

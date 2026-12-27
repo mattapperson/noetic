@@ -23,7 +23,7 @@ import { attachKeeper, keeperHandleOf, startKeeper } from './keeper/client';
 import { serverEnv } from './server-env';
 import { stopProcessTree, stopWithHost } from './stdio-process';
 
-export type { KeeperEntry, KeeperHandle } from './keeper/client';
+export type { KeeperEntry, KeeperHandle, KeeperStopResult } from './keeper/client';
 export { stopKeeper } from './keeper/client';
 export type { StopProcessTreeOptions } from './stdio-process';
 export { stopProcessTree, TERM_GRACE_MS } from './stdio-process';
@@ -84,6 +84,8 @@ export interface LocalLinkOptions {
    * replace the keeper script, so pass them only in the compiled build.
    */
   keeper?: boolean | KeeperEntry;
+  /** Private folder for the keeper socket and files. Defaults to per-user temporary storage. */
+  keeperDirectory?: string;
   /** Save the handle before the keeper starts. Rejection prevents launch. */
   beforeKeeperStart?: KeeperStartOptions['beforeKeeperStart'];
   /** Set false to discard detached agent stderr. Attached stderr is unchanged. */
@@ -180,6 +182,7 @@ export async function openLocalLink(
   const keeperOptions = {
     whenHostExits,
     entry: typeof options.keeper === 'object' ? options.keeper : undefined,
+    keeperDirectory: options.keeperDirectory,
     detachedTimeoutMs: options.detachedTimeoutMs,
     beforeKeeperStart: options.beforeKeeperStart,
     logDetachedStderr: options.logDetachedStderr,
