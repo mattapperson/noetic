@@ -8,7 +8,7 @@
  * `TWO_HOSTS_RUNS=10000 TWO_HOSTS_FROM=1 bun test test/harness/two-hosts.test.ts`.
  */
 
-import { describe, expect, it } from 'bun:test';
+import { describe, expect, it, onTestFinished } from 'bun:test';
 import { isOpen } from './_stored-thread';
 import type { Outcome } from './_two-hosts';
 import { play, shrink } from './_two-hosts';
@@ -468,8 +468,6 @@ const PAST_FAILING = {
     64100002695,
   ],
 } as const satisfies Record<StorageKind, ReadonlyArray<number>>;
-/** A thousand runs take about four seconds. */
-const TIMEOUT_MS = 2e4 + RUNS * 20;
 
 /**
  * Everything needed to look into a failure: the shortest script that still fails, and its trace.
@@ -784,57 +782,41 @@ function sentAgainAfter(gap: number, seed: number): Script {
   };
 }
 
-/** The scripts of the `past` seeds, and those of the new ones. */
-function scriptsOf(
-  from: (seed: number, storage: StorageKind) => Script,
-  storage: StorageKind,
-  past: Record<StorageKind, ReadonlyArray<number>>,
-): Script[] {
-  const seeds = Array.from(
-    {
-      length: RUNS,
-    },
-    (_, i) => FROM + i,
-  );
-  return [
-    ...past[storage].map((seed) => from(seed, storage)),
-    ...seeds.map((seed) => reasoning(from(seed, storage))),
-  ];
+// A runner timeout leaves play() using global virtual timers while the next test
+// starts. Give bounded groups their own deadlines, including the regression seeds.
+const BATCH_SIZE = 50;
+
+async function runBatch(
+  start: number,
+  end: number,
+  scriptAt: (index: number) => Script,
+): Promise<void> {
+  // Bun can finish a timed-out test while play() still owns the clock. Let the
+  // current script restore it, and don't start another script after timeout.
+  let stopped = false;
+  let current: Promise<Outcome> | Promise<string> | undefined;
+  onTestFinished(async () => {
+    stopped = true;
+    await current;
+  });
+  for (let i = start; i < end && !stopped; i++) {
+    const script = scriptAt(i);
+    current = play(script);
+    const outcome = await current;
+    if (!stopped && outcome.problems.length > 0) {
+      current = report(script, outcome);
+      expect(await current).toBe('');
+    }
+  }
 }
 
 describe('a thread that hosts share', () => {
-  for (const storage of [
-    'none',
-    'swap',
-    'swapGuarded',
-  ] satisfies StorageKind[]) {
-    it(
-      `keeps every message and every decided turn (storage: ${storage})`,
-      async () => {
-        const failed: [
-          Script,
-          Outcome,
-        ][] = [];
-        for (const script of scriptsOf(scriptOf, storage, PAST)) {
-          const outcome = await play(script);
-          if (outcome.problems.length > 0) {
-            failed.push([
-              script,
-              outcome,
-            ]);
-          }
-        }
-        if (process.env.TWO_HOSTS_RUNS !== undefined) {
-          console.log(`${storage}: ${RUNS} runs from seed ${FROM}, ${failed.length} failed`);
-        }
-        const [first] = failed;
-        expect(first ? await report(...first) : '').toBe('');
-      },
-      TIMEOUT_MS,
-    );
-  }
-
   for (const { what, past, from } of [
+    {
+      what: 'keeps every message and every decided turn',
+      past: PAST,
+      from: scriptOf,
+    },
     {
       what: 'runs each turn with the options of its own messages',
       past: PAST_VARIED,
@@ -856,23 +838,18 @@ describe('a thread that hosts share', () => {
       'swap',
       'swapGuarded',
     ] satisfies StorageKind[]) {
-      it(
-        `${what} (storage: ${storage})`,
-        async () => {
-          for (const script of scriptsOf(from, storage, past)) {
-            const { problems, trace } = await play(script);
-            expect(
-              problems.length > 0
-                ? await report(script, {
-                    problems,
-                    trace,
-                  })
-                : '',
-            ).toBe('');
-          }
-        },
-        TIMEOUT_MS,
-      );
+      const seeds = past[storage];
+      for (let start = 0; start < seeds.length + RUNS; start += BATCH_SIZE) {
+        const end = Math.min(start + BATCH_SIZE, seeds.length + RUNS);
+        it(`${what} (storage: ${storage}, scripts ${start + 1}–${end})`, async () => {
+          await runBatch(start, end, (i) => {
+            const seed = seeds[i];
+            return seed === undefined
+              ? reasoning(from(FROM + i - seeds.length, storage))
+              : from(seed, storage);
+          });
+        }, 2e4);
+      }
     }
   }
 
@@ -977,27 +954,15 @@ describe('a thread that hosts share', () => {
     ).toBe('');
   });
 
-  it.each([
-    'swap',
-    'swapGuarded',
-  ] as const)(
-    'goes on with what a cut turn had finished, on %s',
-    async (storage) => {
-      for (let seed = FROM; seed < FROM + RUNS; seed += 1) {
-        const script = reasoning(cutScriptOf(seed, storage));
-        const { problems, trace } = await play(script);
-        expect(
-          problems.length > 0
-            ? await report(script, {
-                problems,
-                trace,
-              })
-            : '',
-        ).toBe('');
-      }
-    },
-    TIMEOUT_MS,
-  );
+  for (let start = FROM; start < FROM + RUNS; start += BATCH_SIZE) {
+    const end = Math.min(start + BATCH_SIZE, FROM + RUNS);
+    it.each([
+      'swap',
+      'swapGuarded',
+    ] as const)(`goes on with what a cut turn had finished, on %s, seeds ${start}–${end - 1}`, async (storage) => {
+      await runBatch(start, end, (seed) => reasoning(cutScriptOf(seed, storage)));
+    }, 2e4);
+  }
 
   it.each([
     'swap',
