@@ -19,7 +19,7 @@
 import type { ChildProcess } from 'node:child_process';
 import { spawn } from 'node:child_process';
 import { timingSafeEqual } from 'node:crypto';
-import { appendFileSync, rmSync } from 'node:fs';
+import { appendFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import type { ClientRequest, IncomingMessage, Server, ServerResponse } from 'node:http';
 import * as http from 'node:http';
 import type { Socket } from 'node:net';
@@ -197,6 +197,8 @@ function isEventStream(response: IncomingMessage): boolean {
 class Keeper {
   private host?: Socket;
   private agent?: ChildProcess;
+  private agentPid?: number;
+  private agentExited = false;
   /** Set while the agent starts. */
   private launching?: Promise<void>;
   private whenHostExits: 'keep' | 'stop' = 'keep';
@@ -218,9 +220,16 @@ class Keeper {
     this.control = {
       hello: () => undefined,
       reach: (line) => this.reach(line),
-      launch: (line) => {
+      launch: async (line) => {
+        if (this.launching) {
+          throw new Error('The keeper is already starting an agent.');
+        }
         this.launching = this.launch(line);
-        return this.launching;
+        try {
+          await this.launching;
+        } finally {
+          this.launching = undefined;
+        }
       },
       stop: () => {
         // A host that closes its agent leaves nothing to look into later.
@@ -277,6 +286,13 @@ class Keeper {
       this.log('refused a connection with the wrong token');
       return false;
     }
+    if (parsed.data.stop) {
+      // No takeover or replay. The socket closes when this process exits.
+      this.config.recorded = true;
+      this.keepLog = false;
+      void this.stop();
+      return true;
+    }
     // A host that reattaches while its old connection still looks open takes over.
     const previous = this.host;
     if (previous) {
@@ -327,6 +343,9 @@ class Keeper {
       port.target = undefined;
     }
     if (!this.agent || this.whenHostExits === 'stop') {
+      if (!this.agent && this.config.recorded) {
+        this.keepLog = false;
+      }
       this.log('host gone; stopping');
       void this.stop();
       return;
@@ -408,6 +427,7 @@ class Keeper {
     agent.on('error', () => undefined);
     agent.stdin?.on('error', () => undefined);
     this.agent = agent;
+    this.agentPid = agent.pid;
     const out = new LineSplitter();
     agent.stdout?.on('data', (chunk: Buffer) => {
       this.heardFromAgent();
@@ -417,6 +437,7 @@ class Keeper {
     });
     agent.stderr?.on('data', (chunk: Buffer) => this.stderr(chunk));
     agent.once('exit', (code, signal) => {
+      this.agentExited = true;
       this.log(`agent exited (${code ?? signal})`);
       this.agent = undefined;
       void this.stop();
@@ -454,6 +475,22 @@ class Keeper {
     return this.stopping;
   }
 
+  private agentGone(): boolean {
+    if (this.agentPid === undefined) {
+      return true;
+    }
+    if (!this.agentExited || process.platform === 'win32') {
+      return this.agentExited;
+    }
+    try {
+      // Probe only. A remaining descendant or a reused group means no proof.
+      process.kill(-this.agentPid, 0);
+      return false;
+    } catch (error) {
+      return errorCode(error) === 'ESRCH';
+    }
+  }
+
   private async shutdown(): Promise<void> {
     clearTimeout(this.detachedTimer);
     // An agent still starting is a process already: it is stopped once it can be.
@@ -482,6 +519,18 @@ class Keeper {
       });
     }
     this.onStopped();
+    if (this.config.recorded && this.agentGone()) {
+      // SIGKILL cannot produce this receipt. If storage fails, leave the
+      // outcome unknown rather than falling back to socket or PID absence.
+      try {
+        writeFileSync(`${this.config.log}.done`, '', {
+          flag: 'wx',
+          mode: 0o600,
+        });
+      } catch {
+        // The host treats a missing receipt as unknown.
+      }
+    }
     this.host?.end();
   }
 
@@ -778,6 +827,10 @@ export async function runKeeper(config: KeeperConfig): Promise<{
   stopped: Promise<void>;
   startupEnded(): void;
 }> {
+  if (config.recorded) {
+    // If stop renamed the reservation, even a late child cannot start listening.
+    unlinkSync(`${config.log}.pending`);
+  }
   const keeper = new Keeper(config);
   const server = net.createServer((socket) => keeper.accept(socket));
   if (process.platform !== 'win32') {

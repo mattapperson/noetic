@@ -94,7 +94,7 @@ export { runStepBootstrap } from './step-bootstrap';
 
 Peer dependencies: none. Runtime imports: Node built-ins (`node:fs/promises`, `node:child_process`, `node:net`, `node:path`, `node:os`, `node:crypto`), `ws` for the WebSocket runner adapter, and `@noetic-tools/acp/stdio`, whose `openLocalLink` opens the local adapter's links (`27-acp-agent-steps` § A local agent outlives its host).
 
-`createLocalSubprocessAdapter(options?)` does all three jobs of a subprocess adapter on this machine: it runs `step` requests, runs `process` requests, and has `open`. Its `keeper`, `beforeKeeperStart`, `logDetachedStderr`, `detachedTimeoutMs`, `wrap`, `onStderr`, `onLaunch` and `agentId` options shape what `open` holds. It is the adapter a Node harness names to run ACP agents: `environment: { subprocess: createLocalSubprocessAdapter() }`.
+`createLocalSubprocessAdapter(options?)` does all three jobs of a subprocess adapter on this machine: it runs `step` requests, runs `process` requests, and has `open`. Its `keeper`, `keeperDirectory`, `beforeKeeperStart`, `logDetachedStderr`, `detachedTimeoutMs`, `wrap`, `onStderr`, `onLaunch` and `agentId` options shape what `open` holds. It is the adapter a Node harness names to run ACP agents: `environment: { subprocess: createLocalSubprocessAdapter() }`.
 
 The local adapter accepts `activity: createLiveHandles()` for run-owned ACP activity (spec 27). Native `spawn` events use the adapter's `subscribe` independently. The runner factories do not take `activity`.
 

@@ -64,7 +64,10 @@ it.skipIf(process.platform === 'win32').each([
     await host.exited;
     expect(host.signalCode).toBe('SIGKILL');
     const handle: KeeperHandle = JSON.parse(readFileSync(record, 'utf8'));
-    await stdio.stopKeeper(handle);
+    const result = await stdio.stopKeeper(handle);
+    if (phase === 'recorded' || phase === 'before spawn' || phase === 'spawned') {
+      expect(result).toBe('not_running');
+    }
     if (existsSync(`${record}.pid`)) {
       const pid = Number(readFileSync(`${record}.pid`, 'utf8'));
       // The keeper may still be reading config when stop finds no socket.
@@ -81,7 +84,7 @@ it.skipIf(process.platform === 'win32').each([
     }
     expect(existsSync(handle.address)).toBe(false);
     expect(existsSync(log(handle))).toBe(false);
-    await stdio.stopKeeper(handle);
+    expect(await stdio.stopKeeper(handle)).toBe('not_running');
   } finally {
     rmSync(dir, {
       recursive: true,
@@ -181,10 +184,11 @@ it.skipIf(process.platform === 'win32')(
       });
       await transport.readable.getReader().read();
       assert(saved);
-      await stdio.stopKeeper({
+      const result = await stdio.stopKeeper({
         ...saved,
         pid: unrelated.pid,
       });
+      expect(result).toBe('not_running');
       expect(existsSync(saved.address)).toBe(false);
       expect(existsSync(log(saved))).toBe(false);
       expect(unrelated.exitCode).toBeNull();
