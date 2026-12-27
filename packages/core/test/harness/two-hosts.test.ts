@@ -787,9 +787,15 @@ function sentAgainAfter(gap: number, seed: number): Script {
 const BATCH_SIZE = 50;
 
 async function runBatch(
-  start: number,
-  end: number,
+  {
+    start,
+    end,
+  }: {
+    start: number;
+    end: number;
+  },
   scriptAt: (index: number) => Script,
+  observe?: (outcome: Outcome) => void,
 ): Promise<void> {
   // Bun can finish a timed-out test while play() still owns the clock. Let the
   // current script restore it, and don't start another script after timeout.
@@ -803,6 +809,7 @@ async function runBatch(
     const script = scriptAt(i);
     current = play(script);
     const outcome = await current;
+    observe?.(outcome);
     if (!stopped && outcome.problems.length > 0) {
       current = report(script, outcome);
       expect(await current).toBe('');
@@ -842,12 +849,18 @@ describe('a thread that hosts share', () => {
       for (let start = 0; start < seeds.length + RUNS; start += BATCH_SIZE) {
         const end = Math.min(start + BATCH_SIZE, seeds.length + RUNS);
         it(`${what} (storage: ${storage}, scripts ${start + 1}–${end})`, async () => {
-          await runBatch(start, end, (i) => {
-            const seed = seeds[i];
-            return seed === undefined
-              ? reasoning(from(FROM + i - seeds.length, storage))
-              : from(seed, storage);
-          });
+          await runBatch(
+            {
+              start,
+              end,
+            },
+            (i) => {
+              const seed = seeds[i];
+              return seed === undefined
+                ? reasoning(from(FROM + i - seeds.length, storage))
+                : from(seed, storage);
+            },
+          );
         }, 2e4);
       }
     }
@@ -960,140 +973,130 @@ describe('a thread that hosts share', () => {
       'swap',
       'swapGuarded',
     ] as const)(`goes on with what a cut turn had finished, on %s, seeds ${start}–${end - 1}`, async (storage) => {
-      await runBatch(start, end, (seed) => reasoning(cutScriptOf(seed, storage)));
+      await runBatch(
+        {
+          start,
+          end,
+        },
+        (seed) => reasoning(cutScriptOf(seed, storage)),
+      );
     }, 2e4);
   }
 
-  it.each([
-    'swap',
-    'swapGuarded',
-  ] as const)('has a kept message that comes again go ahead of an interrupt, on %s', async (storage) => {
-    const seeds = Array.from(
+  const keptSeeds = [
+    // The first one kept comes again just after the interrupt.
+    98800436,
+    98811499,
+    // An interrupt ends the opening of another one, with what that had ended.
+    118200000234,
+    // A steer waited here as a turn began, which heard it, got stuck and was restarted.
+    150000032002,
+    ...Array.from(
       {
         length: 200,
       },
       (_, at) => at + 1,
-    );
-    for (const seed of [
-      // The first one kept comes again just after the interrupt.
-      98800436,
-      98811499,
-      // An interrupt ends the opening of another one, with what that had ended.
-      118200000234,
-      // A steer waited here as a turn began, which heard it, got stuck and was restarted.
-      150000032002,
-      ...seeds,
-    ]) {
-      const script = keptAgainScriptOf(seed, storage);
-      const { problems, trace } = await play(script);
-      expect(
-        problems.length > 0
-          ? await report(script, {
-              problems,
-              trace,
-            })
-          : '',
-      ).toBe('');
-    }
-  }, 6e4);
+    ),
+  ];
+  for (let start = 0; start < keptSeeds.length; start += BATCH_SIZE) {
+    const end = Math.min(start + BATCH_SIZE, keptSeeds.length);
+    it.each([
+      'swap',
+      'swapGuarded',
+    ] as const)(`has a kept message that comes again go ahead of an interrupt, on %s, scripts ${start + 1}–${end}`, async (storage) => {
+      await runBatch(
+        {
+          start,
+          end,
+        },
+        (i) => keptAgainScriptOf(keptSeeds[i]!, storage),
+      );
+    }, 2e4);
+  }
 
-  it.each([
-    'none',
-    'swap',
-    'swapGuarded',
-  ] satisfies StorageKind[])('keeps each result with its call when all calls have one id, on %s', async (storage) => {
-    for (let seed = 1; seed <= 300; seed += 1) {
-      const script = {
-        ...scriptOf(seed, storage),
-        repeatsIds: true,
-      } as const;
-      const { problems, trace } = await play(script);
-      expect(
-        problems.length > 0
-          ? await report(script, {
-              problems,
-              trace,
-            })
-          : '',
-      ).toBe('');
-    }
-  }, 6e4);
+  for (let start = 1; start <= 300; start += BATCH_SIZE) {
+    const end = Math.min(start + BATCH_SIZE, 301);
+    const range = `seeds ${start}–${end - 1}`;
+    const stores = [
+      'none',
+      'swap',
+      'swapGuarded',
+    ] satisfies StorageKind[];
+    it.each(
+      stores,
+    )(`keeps each result with its call when all calls have one id, on %s, ${range}`, async (storage) => {
+      await runBatch(
+        {
+          start,
+          end,
+        },
+        (seed) => ({
+          ...scriptOf(seed, storage),
+          repeatsIds: true,
+        }),
+      );
+    }, 2e4);
 
-  it.each([
-    'none',
-    'swap',
-    'swapGuarded',
-  ] satisfies StorageKind[])('loses nothing when a model request times out, on %s', async (storage) => {
-    let failed = 0;
-    for (let seed = 1; seed <= 300; seed += 1) {
-      const script = {
-        ...scriptOf(seed, storage),
-        hangsAt: 1 + (seed % 5),
-      };
-      const { problems, trace } = await play(script);
-      failed += trace.some((line) => line.includes(' stopped)')) ? 1 : 0;
-      expect(
-        problems.length > 0
-          ? await report(script, {
-              problems,
-              trace,
-            })
-          : '',
-      ).toBe('');
-    }
-    // The others were interrupted, or their host died, before the request could time out.
-    expect(failed).toBeGreaterThan(100);
-  }, 3e4);
+    it.each(
+      stores,
+    )(`loses nothing when a model request times out, on %s, ${range}`, async (storage) => {
+      let failed = 0;
+      await runBatch(
+        {
+          start,
+          end,
+        },
+        (seed) => ({
+          ...scriptOf(seed, storage),
+          hangsAt: 1 + (seed % 5),
+        }),
+        ({ trace }) => {
+          failed += trace.some((line) => line.includes(' stopped)')) ? 1 : 0;
+        },
+      );
+      // The others were interrupted, or their host died, before the request could time out.
+      expect(failed).toBeGreaterThan((end - start) / 3);
+    }, 2e4);
+  }
 
-  it('leaves no message behind that comes just before another host abandons its turn', async () => {
-    for (let seed = 1; seed <= 200; seed += 1) {
-      const script = abandonedAfter(seed % 20, seed);
-      const { problems, trace } = await play(script);
-      expect(
-        problems.length > 0
-          ? await report(script, {
-              problems,
-              trace,
-            })
-          : '',
-      ).toBe('');
-    }
-  }, 2e4);
+  for (let start = 1; start <= 200; start += BATCH_SIZE) {
+    const end = Math.min(start + BATCH_SIZE, 201);
+    const range = `seeds ${start}–${end - 1}`;
+    it(`leaves no message behind that comes just before another host abandons its turn, ${range}`, async () => {
+      await runBatch(
+        {
+          start,
+          end,
+        },
+        (seed) => abandonedAfter(seed % 20, seed),
+      );
+    }, 2e4);
 
-  it('takes a kept steer once when it comes again before its turn is on record', async () => {
-    for (let seed = 1; seed <= 200; seed += 1) {
-      const script = sentAgainAfter(seed % 41, seed);
-      const { problems, trace } = await play(script);
-      expect(
-        problems.length > 0
-          ? await report(script, {
-              problems,
-              trace,
-            })
-          : '',
-      ).toBe('');
-    }
-  }, 2e4);
+    it(`takes a kept steer once when it comes again before its turn is on record, ${range}`, async () => {
+      await runBatch(
+        {
+          start,
+          end,
+        },
+        (seed) => sentAgainAfter(seed % 41, seed),
+      );
+    }, 2e4);
 
-  it('runs a message that comes again while the copy a host starts of another one runs nothing', async () => {
-    // In the seed's own order the message is safe by luck: it is lost in others only.
-    const script = scriptOf(9800002557, 'swapGuarded');
-    for (let seed = 1; seed <= 200; seed += 1) {
-      const order = {
-        ...script,
-        seed,
-      };
-      const { problems, trace } = await play(order);
-      expect(
-        problems.length > 0
-          ? await report(order, {
-              problems,
-              trace,
-            })
-          : '',
-      ).toBe('');
-    }
-  }, 2e4);
+    it(`runs a message that comes again while the copy a host starts of another one runs nothing, ${range}`, async () => {
+      // In the seed's own order the message is safe by luck: it is lost in others only.
+      const script = scriptOf(9800002557, 'swapGuarded');
+      await runBatch(
+        {
+          start,
+          end,
+        },
+        (seed) => ({
+          ...script,
+          seed,
+        }),
+      );
+    }, 2e4);
+  }
 
   it.each([
     'swap',
