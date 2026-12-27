@@ -912,7 +912,7 @@ export interface FakeOpenRouterRound {
  * number of output items and then end before the response completes, rounds in
  * `incompleteAt` end `incomplete` as a response cut at its token limit does, and
  * rounds in `hangAt` send their headers and first event and then nothing, as a host
- * killed mid-stream sees. Every
+ * killed mid-stream sees. Rounds in `refuseAt` get status 400, which is not tried again. Every
  * response carries the generation id `gen-<round>` in its `x-generation-id` header.
  *
  * A native decide call (`POST …/api/alpha/decisions`, under `origin` or under
@@ -928,6 +928,7 @@ export interface FakeOpenRouter {
   readonly cutAt: Map<number, number>;
   readonly incompleteAt: Set<number>;
   readonly hangAt: Set<number>;
+  readonly refuseAt: Set<number>;
   /** Rounds that stop after so many finished items, and send the rest once `until` resolves. */
   readonly pauseAt: Map<
     number,
@@ -951,6 +952,7 @@ export function startFakeOpenRouter(
   const cutAt = new Map<number, number>();
   const incompleteAt = new Set<number>();
   const hangAt = new Set<number>();
+  const refuseAt = new Set<number>();
   const pauseAt: FakeOpenRouter['pauseAt'] = new Map();
   const decisionPaths: string[] = [];
   // A port is soon given out again, and a harness of an earlier test can still ask for its model there.
@@ -1017,6 +1019,11 @@ export function startFakeOpenRouter(
         instructions: body.instructions ?? undefined,
       });
       const round = rounds.length;
+      if (refuseAt.has(round)) {
+        return new Response('{}', {
+          status: 400,
+        });
+      }
       const stream = fakeResponseStream({
         round,
         model: body.model,
@@ -1085,6 +1092,7 @@ export function startFakeOpenRouter(
     cutAt,
     incompleteAt,
     hangAt,
+    refuseAt,
     pauseAt,
     stop: () => server.stop(true),
   };

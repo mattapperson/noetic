@@ -43,7 +43,7 @@ import { DEFAULT_TASK_POLL_MS, DEFAULT_WAKE_DEBOUNCE_MS, ParkWatchers } from './
 import type { GivenUpTurn, QueuedOptions, Session } from './session';
 import { isTurnOf, resumeMessages, starterOf, wakeKept } from './session';
 import type { StoredTurnRecord, ThreadRecordHost } from './thread-record';
-import { messagesOf, ThreadRecord } from './thread-record';
+import { isAborted, isDropped, messagesOf, ThreadRecord } from './thread-record';
 import { TurnCuts } from './turn-cuts';
 
 //#region Wake types
@@ -277,6 +277,9 @@ export class SessionStoreOps {
         call: scope?.options,
       });
     }
+    if (this.isLeftAborted(row)) {
+      return false;
+    }
     if (turn) {
       return this.wakeTurn({
         id,
@@ -320,6 +323,22 @@ export class SessionStoreOps {
       (!scope?.threadId &&
         isFailedRun(turn) &&
         kept.some(({ id }) => !turn.takenSteers?.includes(id)))
+    );
+  }
+
+  /**
+   * Whether the turn on record was aborted with all its messages, and stays on record as storage cannot take a
+   * cancellation. Its messages were told as it ended, and only one that is sent again brings it back.
+   */
+  private isLeftAborted(row: Parameters<typeof isDropped>[0]): boolean {
+    const turn = row?.turn;
+    return (
+      turn !== undefined &&
+      !isPeer(row) &&
+      this.store?.swapGuarded === undefined &&
+      isAborted(turn) &&
+      !isResting(turn) &&
+      turn.messageIds.every((id) => isDropped(row, id))
     );
   }
 
@@ -491,6 +510,25 @@ export class SessionStoreOps {
    */
   async isAnswered(turn: StoredTurnRecord): Promise<boolean> {
     return turn.answerReady === true || (await this.#host.hasAnswer(turn.executionId));
+  }
+
+  /**
+   * `turn` as a host sees it (`turnOptions`, `getStoredThread`). One that was aborted acts on no
+   * decision, and a stuck one on no answer to a call: the host has to settle it first.
+   */
+  async storedTurn(
+    threadId: string,
+    turn: StoredTurnRecord,
+    cut: StoredTurn['cut'],
+  ): Promise<StoredTurn> {
+    // One that runs hears of an answer by itself.
+    const isDecided = turn.parked ? await this.isAnswered(turn) : turn.answerReady === true;
+    return storedTurnOf({
+      threadId,
+      turn,
+      cut,
+      isDecided: isDecided && !turn.stuck && !isAborted(turn),
+    });
   }
 
   private async waitToWake(
@@ -670,43 +708,41 @@ export function hasGivenUp(
   );
 }
 
-/** A stored turn as a host sees it (`turnOptions`, `getStoredThread`). */
-export function storedTurnOf(
-  threadId: string,
-  turn: StoredTurnRecord,
-  cut: StoredTurn['cut'],
-): StoredTurn {
+function storedTurnOf({
+  threadId,
+  turn,
+  cut,
+  isDecided,
+}: {
+  threadId: string;
+  turn: StoredTurnRecord;
+  cut: StoredTurn['cut'];
+  isDecided: boolean;
+}): StoredTurn {
   return {
     threadId,
     executionId: turn.executionId,
     messageIds: turn.messageIds,
     // Every turn delivers a message.
     startedBy: starterOf(turn) ?? '',
-    ...(turn.resourceId === undefined
-      ? {}
-      : {
-          resourceId: turn.resourceId,
-        }),
-    ...(turn.version === undefined
-      ? {}
-      : {
-          version: turn.version,
-        }),
-    ...(turn.parked
-      ? {
-          parked: turn.parked,
-        }
-      : {}),
-    ...(turn.stopped
-      ? {
-          stopped: true,
-        }
-      : {}),
-    ...(cut
-      ? {
-          cut,
-        }
-      : {}),
+    ...(turn.resourceId !== undefined && {
+      resourceId: turn.resourceId,
+    }),
+    ...(turn.version !== undefined && {
+      version: turn.version,
+    }),
+    ...(turn.parked && {
+      parked: turn.parked,
+    }),
+    ...(isDecided && {
+      decided: true,
+    }),
+    ...(turn.stopped && {
+      stopped: true,
+    }),
+    ...(cut && {
+      cut,
+    }),
   };
 }
 

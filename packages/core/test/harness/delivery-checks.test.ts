@@ -432,6 +432,120 @@ describe('the check of the order that kept messages run in', () => {
     ).toEqual([]);
   });
 
+  // A turn began with `between`, and was replaced: `B1` keeps it as it comes there again.
+  const ranAfterTurn = (
+    ...sent: ReadonlyArray<
+      [
+        host: string,
+        text: string,
+      ]
+    >
+  ): string[] => {
+    const problems: string[] = [];
+    const checks = new DeliveryChecks((problem) => problems.push(problem));
+    const send = (host: string, text: string): void =>
+      checks.send(
+        {
+          text,
+          host,
+          mode: 'next-turn',
+        },
+        undefined,
+      );
+    const turnOf = (executionId: string, messageIds: string[]) => ({
+      executionId,
+      messageIds,
+    });
+    send('A0', 'between');
+    const first = turnOf('first', [
+      'between',
+    ]);
+    const second = turnOf('second', [
+      'stop',
+    ]);
+    checks.observe({
+      host: 'A0',
+      before: undefined,
+      after: RecordSchema.parse({
+        turn: first,
+      }),
+    });
+    for (const [host, text] of sent) {
+      send(host, text);
+    }
+    checks.observe({
+      host: 'B1',
+      before: RecordSchema.parse({
+        turn: first,
+      }),
+      after: RecordSchema.parse({
+        turn: second,
+      }),
+    });
+    checks.observe({
+      host: 'A0',
+      before: RecordSchema.parse({
+        turn: second,
+        steers: KEPT.map((id) => ({
+          id,
+        })),
+      }),
+      after: RecordSchema.parse({
+        turn: turnOf('third', [
+          'moved',
+          'later',
+          'between',
+        ]),
+      }),
+    });
+    return problems.filter((problem) => problem.includes('what was kept as'));
+  };
+
+  it('counts what a turn had begun with from when it was sent again', () => {
+    expect(
+      ranAfterTurn(
+        [
+          'A0',
+          'moved',
+        ],
+        [
+          'A0',
+          'later',
+        ],
+        [
+          'B1',
+          'between',
+        ],
+        [
+          'B1',
+          'moved',
+        ],
+      ),
+    ).toEqual([]);
+    expect(
+      ranAfterTurn(
+        [
+          'B1',
+          'between',
+        ],
+        [
+          'A0',
+          'moved',
+        ],
+        [
+          'A0',
+          'later',
+        ],
+        [
+          'B1',
+          'moved',
+        ],
+      ),
+    ).toEqual([
+      'A0 ran what was kept as later,between,moved in the order moved,later,between',
+    ]);
+  });
+
   it('reports one that goes ahead of what another host was sent before it', () => {
     expect(
       ranKept(

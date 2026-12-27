@@ -110,10 +110,12 @@ interface Waiting {
   undelivered?: {
     executionId?: string;
   };
-  /** The turn ahead, when it was neither parked nor over, and when that was first seen. */
+  /** The turn ahead, when it was to go on by itself, and when that was first seen. */
   ahead?: {
     executionId: string;
     since: number;
+    /** It was parked, with a decision that no Worker had acted on. */
+    isDecided?: true;
   };
 }
 
@@ -127,6 +129,8 @@ interface TurnAt {
   /** Set while the turn is parked, with its deadline if it has one. */
   parked?: {
     until?: number;
+    /** What it waits for was decided, and no Worker has acted on that yet. */
+    isDecided?: true;
   };
   /** The turn failed, or was given up. */
   isStopped: boolean;
@@ -263,7 +267,15 @@ async function placeOf(options: RunTurnOptions): Promise<Place> {
   return {
     kind: isOwn ? 'own' : 'behind',
     executionId: turn.executionId,
-    parked: turn.parked,
+    // One that was aborted waits for nothing, though a host that died can have left its park on record.
+    parked: turn.stopped
+      ? undefined
+      : turn.parked && {
+          until: turn.parked.until,
+          ...(turn.decided && {
+            isDecided: true,
+          }),
+        },
     isStopped: turn.stopped === true,
     isShared: isInTurn && !isOwn,
   };
@@ -303,22 +315,41 @@ function lookAgain(
   };
 }
 
-/** Wait behind the turn at `place`, noting since when it has been neither parked nor over. */
-function waitBehind(options: StepOptions, { executionId, parked }: TurnAt): TurnRun {
-  if (parked) {
+/** Whether the turn is parked, and waits for a deadline or a decision that is still to come. */
+function isWaiting({ parked }: TurnAt): boolean {
+  return parked !== undefined && !parked.isDecided;
+}
+
+/** Since when the turn at `place` is as it is now, if this instance noted it. Never of one that waits. */
+function seenAs({ waiting }: StepOptions, place: TurnAt): Waiting['ahead'] | undefined {
+  const seen = waiting?.ahead;
+  return !isWaiting(place) &&
+    seen?.executionId === place.executionId &&
+    seen.isDecided === place.parked?.isDecided
+    ? seen
+    : undefined;
+}
+
+/**
+ * Wait behind the turn at `place`, noting since when it has been neither parked nor over, or
+ * parked with a decision to act on.
+ */
+function waitBehind(options: StepOptions, place: TurnAt): TurnRun {
+  const { executionId, parked } = place;
+  if (isWaiting(place)) {
     return lookAgain(options, {
-      deadline: parked.until,
+      deadline: parked?.until,
     });
   }
-  const seen = options.waiting?.ahead;
   return lookAgain(options, {
-    ahead:
-      seen?.executionId === executionId
-        ? seen
-        : {
-            executionId,
-            since: nowOf(options),
-          },
+    deadline: parked?.until,
+    ahead: seenAs(options, place) ?? {
+      executionId,
+      since: nowOf(options),
+      ...(parked && {
+        isDecided: true,
+      }),
+    },
   });
 }
 
@@ -493,11 +524,15 @@ async function wakeAt(
     : runAt(options, await placeOf(options));
 }
 
-/** Whether the turn ahead had its time: past its deadline, or seen neither parked nor over. */
-function isLeft(options: StepOptions, { executionId, parked }: TurnAt): boolean {
-  const seen = options.waiting?.ahead;
-  const since = parked ? parked.until : seen?.executionId === executionId ? seen.since : undefined;
-  return since !== undefined && since + GRACE_MS <= nowOf(options);
+/**
+ * Whether the turn ahead had its time: past its deadline, or seen neither parked nor over, or with
+ * a decision that nobody acts on.
+ */
+function isLeft(options: StepOptions, place: TurnAt): boolean {
+  return [
+    place.parked?.until,
+    seenAs(options, place)?.since,
+  ].some((since) => since !== undefined && since + GRACE_MS <= nowOf(options));
 }
 
 /** The message waits behind the turn at `place`, whose own instance may be gone. */

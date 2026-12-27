@@ -42,6 +42,8 @@ interface QueuedBase {
    * before the message, whichever host runs it and whatever became of its mark.
    */
   readonly decidedFor?: string;
+  /** The decision sent with it had been taken before: it replaces no turn that is to go on, though a newer one. */
+  readonly goesBehind?: true;
   /**
    * Set on a message of a turn that came again with others: those sent after it, which the
    * record keeps meanwhile. Should it start a turn after all, it goes in before them.

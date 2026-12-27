@@ -78,7 +78,6 @@ export {
   LEASE_WAIT_MARGIN_MS,
   SessionStoreOps,
   storedMessagesOf,
-  storedTurnOf,
 } from '../session-store-ops';
 export { isRebuildFailure, StoredFlows } from '../stored-flows';
 export type { GivenUpMark, StoredTurnRecord } from '../thread-record';

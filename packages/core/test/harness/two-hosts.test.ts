@@ -9,6 +9,7 @@
  */
 
 import { describe, expect, it, onTestFinished } from 'bun:test';
+import assert from 'node:assert';
 import { isOpen } from './_stored-thread';
 import type { Outcome } from './_two-hosts';
 import { play, shrink } from './_two-hosts';
@@ -525,6 +526,47 @@ function abandonedAfter(gap: number, seed: number): Script {
   };
 }
 
+/** An interrupt comes `gap` after a stuck turn is abandoned, as the messages kept behind that open. */
+function interruptedAfter(gap: number, seed: number, storage: StorageKind): Script {
+  const from = {
+    host: 1,
+    mode: 'next-turn',
+    asks: false,
+  } as const;
+  const { steps, ...script } = abandonedAfter(31, seed);
+  const [asked, stick, waiting, settle] = steps;
+  assert(asked && stick && waiting && settle);
+  const kept = {
+    ...waiting,
+    ...from,
+  };
+  return {
+    ...script,
+    storage,
+    slowHost: undefined,
+    steps: [
+      asked,
+      stick,
+      kept,
+      kept,
+      kept,
+      settle,
+      {
+        ...from,
+        kind: 'send',
+        mode: 'interrupt',
+        after: gap,
+      },
+      {
+        ...from,
+        kind: 'send',
+        host: 0,
+        after: 60,
+      },
+    ],
+  };
+}
+
 /** What the trace of `lostAfter` shows of its interrupt. */
 const INTERRUPTS = {
   runs: /A0: turn none -> \w+\(say-0\).*A0: turn \w+\(say-0\) -> none.*none -> \w+\(ask-1\)/s,
@@ -943,6 +985,37 @@ describe('a thread that hosts share', () => {
       storage: 'swap',
       seed: 130323000190,
     },
+    // A wake takes the turn off the record that an interrupt gave up, and the copy waits here.
+    {
+      what: 'tells nobody that a message has no answer which was sent again and still runs',
+      from: scriptOf,
+      storage: 'swapGuarded',
+      seed: 772086,
+    },
+    // Another host ran it once more, as the thread had kept it: this one has its own copy.
+    ...(
+      [
+        'swap',
+        'swapGuarded',
+      ] as const
+    ).map((storage) => ({
+      what: `runs a steer that is sent again elsewhere once more, and not on each host (${storage})`,
+      from: variedScriptOf,
+      storage,
+      seed: 130310000009,
+    })),
+    // The turn that had `ask-0` is replaced: as it is kept again, it was sent after `ask-3`.
+    ...(
+      [
+        'swap',
+        'swapGuarded',
+      ] as const
+    ).map((storage) => ({
+      what: `leaves what was sent again after its turn behind a message sent before that (${storage})`,
+      from: graphScriptOf,
+      storage,
+      seed: 810343,
+    })),
     // Another host's turn has all that was about to open here as the interrupt came.
     {
       what: 'has an interrupt replace the turn whose opening it stopped here, on another host too',
@@ -1069,6 +1142,19 @@ describe('a thread that hosts share', () => {
           end,
         },
         (seed) => abandonedAfter(seed % 20, seed),
+      );
+    }, 2e4);
+
+    it.each([
+      'swap',
+      'swapGuarded',
+    ] as const)(`puts what the thread kept ahead of the interrupt that ends its opening, on %s, ${range}`, async (storage) => {
+      await runBatch(
+        {
+          start,
+          end,
+        },
+        (seed) => interruptedAfter(seed % 20, seed, storage),
       );
     }, 2e4);
 

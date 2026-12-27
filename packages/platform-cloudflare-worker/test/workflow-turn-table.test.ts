@@ -601,25 +601,118 @@ for (const [storageName, storage] of Object.entries(storages)) {
       expect(after).toBeLessThanOrEqual(LONGEST_LOOK + MINUTE);
     });
 
-    it('that failed: delivers its own message once the failed turn had its retries', async () => {
-      const { w, bob, wakes } = await bobBehindAlice();
-      await patchTurn(w, {
-        parked: undefined,
-        stopped: {
-          at: w.clock.t,
-          reason: 'failed for alice',
-        },
+    for (const parked of [
+      {},
+      {
+        until: Date.UTC(2100, 0),
+      },
+    ]) {
+      it(`that is parked and was answered by a Worker that died, ${parked.until ? 'long before its deadline' : 'with no deadline'}: wakes it after ten minutes`, async () => {
+        const { w, bob, wakes } = await bobBehindAlice();
+        await patchTurn(w, {
+          parked,
+        });
+        await lookFor(w, bob, DAY);
+        expect(wakes).not.toHaveBeenCalled();
+        // Alice's own instance is gone too: nothing else brings her turn back.
+        w.approvals.add('alice');
+        await patchTurn(w, {
+          answerReady: true,
+        });
+        expect(await wake(bob)).toBe('asleep');
+        w.clock.t += GRACE - MINUTE;
+        // The Worker that has the answer may still be at it.
+        expect(await wake(bob)).toBe('asleep');
+        expect(wakes).not.toHaveBeenCalled();
+        const { last, after } = await lookFor(w, bob, DAY);
+        expect(last).toEqual(answer('bob'));
+        expect(after).toBeLessThanOrEqual(2 * LONGEST_LOOK);
+        expect(wakes.mock.calls[0]?.[0]?.options).toBeUndefined();
+        expect(runsOf(w, 'alice')).toBe(2);
+        expect(runsOf(w, 'bob')).toBe(1);
+        expectOwnOptions(w.seen);
       });
-      const { last, after } = await lookFor(w, bob, DAY);
-      expect(last).toEqual(answer('bob'));
-      expect(after).toBeGreaterThanOrEqual(GRACE);
-      expect(after).toBeLessThanOrEqual(HOUR);
-      // Alice's turn is not run again, least of all with Bob's options.
+    }
+
+    for (const parked of [
+      {},
+      {
+        until: Date.UTC(2100, 0),
+      },
+    ]) {
+      it(`that ran as it looked and parks since, ${parked.until ? 'long before its deadline' : 'with no deadline'}: does not wake it`, async () => {
+        const { w, bob, wakes } = await bobBehindAlice();
+        await patchTurn(w, CUT);
+        await holdLease(w, HOUR);
+        await lookFor(w, bob, 5 * MINUTE);
+        await patchTurn(w, {
+          parked,
+        });
+        await w.storage().delete('turn-lease:t');
+        await lookFor(w, bob, DAY);
+        expect(wakes).not.toHaveBeenCalled();
+        expect(runsOf(w, 'alice')).toBe(1);
+      });
+    }
+
+    it('that ran as it looked, then parked and was answered: gives that its own ten minutes', async () => {
+      const { w, bob, wakes } = await bobBehindAlice();
+      await patchTurn(w, CUT);
+      expect(await wake(bob)).toBe('asleep');
+      w.approvals.add('alice');
+      await patchTurn(w, {
+        parked: {},
+        answerReady: true,
+      });
+      w.clock.t += GRACE + MINUTE;
+      expect(await wake(bob)).toBe('asleep');
+      w.clock.t += GRACE - MINUTE;
+      expect(await wake(bob)).toBe('asleep');
       expect(wakes).not.toHaveBeenCalled();
-      expect(runsOf(w, 'alice')).toBe(1);
-      expect(runsOf(w, 'bob')).toBe(1);
-      expectOwnOptions(w.seen);
+      expect((await lookFor(w, bob, DAY)).last).toEqual(answer('bob'));
+      expect(wakes).toHaveBeenCalledTimes(1);
     });
+
+    for (const { what, parked, reason } of [
+      {
+        what: 'that failed',
+        parked: undefined,
+        reason: 'failed for alice',
+      },
+      // The host that aborted it died before it took the turn off the record.
+      {
+        what: 'that was aborted as it was parked with no deadline',
+        parked: {},
+        reason: 'aborted',
+      },
+      {
+        what: 'that was aborted as it was parked long before its deadline',
+        parked: {
+          until: Date.UTC(2100, 0),
+        },
+        reason: 'aborted',
+      },
+    ]) {
+      it(`${what}: delivers its own message once that turn had its ten minutes`, async () => {
+        const { w, bob, wakes } = await bobBehindAlice();
+        await patchTurn(w, {
+          parked,
+          stopped: {
+            at: w.clock.t,
+            reason,
+          },
+        });
+        const { last, after } = await lookFor(w, bob, DAY);
+        expect(last).toEqual(answer('bob'));
+        expect(after).toBeGreaterThanOrEqual(GRACE);
+        expect(after).toBeLessThanOrEqual(HOUR);
+        // Alice's turn is not run again, least of all with Bob's options.
+        expect(wakes).not.toHaveBeenCalled();
+        expect(runsOf(w, 'alice')).toBe(1);
+        expect(runsOf(w, 'bob')).toBe(1);
+        expectOwnOptions(w.seen);
+      });
+    }
 
     it('that a crash cut mid-run after a wake: wakes it, with none of its own options', async () => {
       const { w, two, alice, bob, wakes } = await bobBehindAlice();

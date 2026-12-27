@@ -6,7 +6,7 @@
 
 import { afterEach, describe, expect, it } from 'bun:test';
 import assert from 'node:assert';
-import type { ContextData, DecisionItem, StorageAdapter } from '@noetic-tools/types';
+import type { ContextData, DecisionItem, Item, StorageAdapter } from '@noetic-tools/types';
 import { isNoeticError } from '@noetic-tools/types';
 import { z } from 'zod';
 import { invokeTool, runCode, step } from '../../src/builders/step-builders';
@@ -62,6 +62,7 @@ interface StoredThread {
     readonly takenSteers?: ReadonlyArray<string>;
     readonly cut?: unknown;
     readonly stopped?: unknown;
+    readonly stuck?: unknown;
   };
 }
 
@@ -80,6 +81,8 @@ class Paying {
   asks = false;
   /** Payments do not come back. */
   private hangs = true;
+  /** Payments wait for this. */
+  holds: Promise<void> | undefined;
   /** A decision makes two writes at most, for its call and its thread. The one that fails, counted from when a decision is sent, and whether it is stored all the same. */
   private failing:
     | {
@@ -152,7 +155,9 @@ class Paying {
     const id = this.ids.size + 1;
     const send = async (to: string): Promise<string> => {
       this.paid.push(to);
-      return this.hangs ? new Promise(() => undefined) : `paid ${to}`;
+      const result = this.hangs ? new Promise<string>(() => undefined) : `paid ${to}`;
+      await this.holds;
+      return result;
     };
     const pay = tool({
       name: 'pay',
@@ -338,6 +343,18 @@ function decisionOf(
 
 const kindOf = (error: unknown): string =>
   isNoeticError(error) ? error.noeticError.kind : String(error);
+const said = (text: string): Item => ({
+  type: 'message',
+  id: 'item',
+  role: 'user',
+  status: 'completed',
+  content: [
+    {
+      type: 'input_text',
+      text,
+    },
+  ],
+});
 const send = (host: AgentHarness, item: DecisionItem): Promise<string> =>
   host.execute(item, THREAD).then(() => 'taken', kindOf);
 
@@ -538,6 +555,12 @@ const PLACES: Record<
       (await host.pending(THREAD)).some(({ name }) => name === 'ask'),
     );
   },
+  'it is over, and a host died in a newer one': async (paying, host, decision) => {
+    await send(host, decision);
+    await until('its end', () => paying.isOver(host));
+    await host.waitForIdle();
+    await paying.diesIn((next) => next.execute('again', THREAD), host);
+  },
 };
 
 describe('a message sent with a decision that is sent again', () => {
@@ -585,22 +608,11 @@ describe('a message sent with a decision that is sent again', () => {
     }
     const { executionId } = (await paying.record()).turn ?? assert.fail();
     const next = paying.host();
-    const said = await next
+    const outcome = await next
       .execute(
         [
           decision,
-          {
-            type: 'message',
-            id: 'item',
-            role: 'user',
-            status: 'completed',
-            content: [
-              {
-                type: 'input_text',
-                text: 'and this',
-              },
-            ],
-          },
+          said('and this'),
         ],
         {
           ...THREAD,
@@ -624,10 +636,105 @@ describe('a message sent with a decision that is sent again', () => {
       ]),
     ].includes('extra');
     // One that is refused is not sent, and its sender knows.
-    expect(has).toBe(said === 'taken');
+    expect(has).toBe(outcome === 'taken');
     if (action !== 'allow') {
-      expect(said).toBe('taken');
+      expect(outcome).toBe('taken');
     }
+  });
+});
+
+describe('a message sent with such a decision, beside a newer turn that another host runs', () => {
+  /** A newer turn runs at one host, and the message waits for it at another. */
+  async function besideNewer(kind: 'swap' | 'guarded', action: 'continue' | 'abandon') {
+    const paying = new Paying(kind, true);
+    const host = await paying.takenOver();
+    const decision = decisionOf(action, (await paying.waiting(host)) ?? assert.fail());
+    await send(host, decision);
+    await until('its end', () => paying.isOver(host));
+    await host.waitForIdle();
+    const next = paying.host();
+    const hold = Promise.withResolvers<void>();
+    paying.holds = hold.promise;
+    const paid = paying.paid.length;
+    await host.execute('newer', {
+      ...THREAD,
+      messageId: 'newer',
+    });
+    await until('a payment', () => paying.paid.length > paid);
+    await next.execute(
+      [
+        decision,
+        said('and this'),
+      ],
+      {
+        ...THREAD,
+        messageId: 'extra',
+      },
+    );
+    const { executionId } = (await paying.record()).turn ?? assert.fail();
+    return {
+      paying,
+      host,
+      next,
+      executionId,
+      letGo: hold.resolve,
+    };
+  }
+  const cells = (
+    [
+      'swap',
+      'guarded',
+    ] as const
+  ).flatMap((kind) =>
+    (
+      [
+        'continue',
+        'abandon',
+      ] as const
+    ).map((action) => ({
+      kind,
+      action,
+    })),
+  );
+
+  it.each(cells)('leaves that turn alone when it is aborted: %j', async ({ kind, action }) => {
+    const { paying, host, next, executionId, letGo } = await besideNewer(kind, action);
+    await next.abort(THREAD);
+    expect((await paying.record()).turn?.stopped).toBeUndefined();
+    letGo();
+    await host.waitForIdle();
+    const { done = [] } = await paying.record();
+    expect(done.find((one) => one.executionId === executionId)?.messageIds).toEqual([
+      'newer',
+    ]);
+  });
+
+  it.each(cells)('goes behind the turn after that one too, which its host dies in: %j', async ({
+    kind,
+    action,
+  }) => {
+    const { paying, host, letGo } = await besideNewer(kind, action);
+    const paid = paying.paid.length;
+    await host.execute('last', {
+      ...THREAD,
+      messageId: 'last',
+    });
+    // The first one ends, and the next one begins at the same host.
+    paying.holds = undefined;
+    await paying.diesIn(async () => letGo(), host);
+    expect(paying.paid).toHaveLength(paid + 1);
+    const ids = async (): Promise<string[]> => {
+      const { turn, done = [] } = await paying.record();
+      return [
+        ...done.flatMap(({ messageIds }) => messageIds),
+        ...(turn?.messageIds ?? []),
+      ];
+    };
+    await until('the last turn to go on', async () => {
+      const { turn } = await paying.record();
+      return turn?.stuck !== undefined || (await ids()).includes('extra');
+    });
+    expect(await ids()).toContain('last');
   });
 });
 

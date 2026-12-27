@@ -219,7 +219,6 @@ import {
   setHarnessInternals,
   stopNestedAgent,
   storedMessagesOf,
-  storedTurnOf,
   takeCopies,
   tellEnded,
   tellGivenUp,
@@ -323,6 +322,8 @@ type ResumeTurn = () => Promise<void>;
 interface TakenDecisions {
   /** The thread's turn that a decision was about. Unset when it gave the turn up: nothing goes on. */
   readonly executionId?: string;
+  /** The decision had settled a stuck turn before, and was sent again. */
+  readonly isAgain?: true;
   /** What became of the last change to an open graph. */
   readonly receipt?: PathsReceipt;
 }
@@ -1005,7 +1006,7 @@ export class AgentHarness<
       await this.forgetting.get(threadId);
       const known = await this.findEmpty(threadId, message, options?.messageId);
       await this.refuseResultsForHeldCalls(threadId, message);
-      const { executionId: decidedFor } = await this.takeDecisions(decisions, options, resumes);
+      const decided = await this.takeDecisions(decisions, options, resumes);
       if (known === 'in-hand') {
         return;
       }
@@ -1022,7 +1023,7 @@ export class AgentHarness<
         await this.forgetting.get(threadId);
       }
       // In line once this returns, so the next message need not wait for the delivery.
-      return this.deliverInput(message, sent, decidedFor);
+      return this.deliverInput(message, sent, decided);
     } finally {
       prepared.resolve();
       if (this.preparing.get(threadId) === prepared.promise) {
@@ -1364,11 +1365,11 @@ export class AgentHarness<
       : unreachableGraph(parallel, "it is not in the workflow of a thread's turn");
   }
 
-  /** `decidedFor`: the execution that a decision sent with the message was about. */
+  /** `decided`: what came of the decisions sent with the message. */
   private deliverInput(
     input: ExecuteInput,
     options?: ExecuteOptions,
-    decidedFor?: string,
+    { executionId: decidedFor, isAgain: goesBehind }: TakenDecisions = {},
   ): Promise<void> {
     if (!this.#agentGraph) {
       return Promise.reject(
@@ -1414,6 +1415,7 @@ export class AgentHarness<
       options: options ?? {},
       enqueuedAt: Date.now(),
       decidedFor,
+      goesBehind,
       sentAs: countSent(session, id),
     };
     const message = this.noteSent(session, sent, deliveryMode);
@@ -1938,6 +1940,7 @@ export class AgentHarness<
         ...(givenUp.get(signal) ?? {
           ...delivery,
           sent,
+          mark,
           resumeId: context?.id ?? delivery.executionId ?? delivery.resumeId,
         }),
       };
@@ -2415,7 +2418,7 @@ export class AgentHarness<
       hasHistory: record.items.length > 0,
       ...(turn
         ? {
-            turn: storedTurnOf(threadId, turn, cut),
+            turn: await this.storedSessions.storedTurn(threadId, turn, cut),
           }
         : {}),
       ...(paths.length > 0
@@ -2441,7 +2444,7 @@ export class AgentHarness<
       return {};
     }
     const optionsFor = this.#turnOptionsFor;
-    return await optionsFor(storedTurnOf(threadId, turn, cut));
+    return await optionsFor(await this.storedSessions.storedTurn(threadId, turn, cut));
   }
 
   /**
@@ -2978,13 +2981,14 @@ export class AgentHarness<
         settling.then(({ of }) => of),
       );
     }
-    const { dropped, executionId, isDue } = await settling;
+    const { dropped, executionId, isDue, isAgain } = await settling;
     if (dropped !== undefined) {
       await this.stored.drop(dropped, () => this.storedSessions.isOurs(threadId));
       await this.runKept(threadId, options);
     }
     return {
       executionId,
+      isAgain,
       ...(isDue &&
         executionId !== undefined && {
           resume: () => this.wakeAnswered(threadId, executionId),
