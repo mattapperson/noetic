@@ -36,7 +36,7 @@ export type { CreateInMemorySubprocessAdapterOptions } from './in-memory-subproc
 /**
  * Persist a step manifest after spawn so `reattach` and `listLive` can
  * find this handle again on a subsequent adapter instance. Errors are
- * logged rather than propagated — a failed manifest write must not break
+ * ignored rather than propagated — a failed manifest write must not break
  * otherwise-successful step dispatch.
  */
 async function persistLogged(

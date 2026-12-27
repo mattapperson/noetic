@@ -92,7 +92,7 @@ export interface StorageEnvironmentConfig {
    * The turn lease (spec 23 § One writer per turn). Used only when `adapter`
    * implements `swap`: each session turn then takes its thread's lease, so two
    * harnesses on one storage cannot both drive a turn, and a failed durable write
-   * stops the turn instead of being logged.
+   * stops the turn instead of being ignored.
    */
   lease?: TurnLeaseConfig;
   /**
@@ -332,7 +332,7 @@ export interface AgentHarnessOpts<
    * Told when a held call could not be answered: the `onHeld` handler threw, or the
    * answer it returned was still not recorded after a few tries. The call stays held;
    * the failure carries a `retry()` for when the host or a person wants another go.
-   * Without one, the failure is only logged.
+   * Without one, the failure is ignored.
    */
   onHeldFailed?: HeldFailureHandler;
   /**

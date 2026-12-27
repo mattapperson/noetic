@@ -90,7 +90,7 @@ export interface CheckpointHarnessHandle {
 /**
  * Snapshot the execution state at a checkpoint boundary. No-op when no
  * `CheckpointStore` is configured — zero-config harnesses preserve
- * ephemeral semantics. Save failures are logged rather than thrown,
+ * ephemeral semantics. Save failures are ignored rather than thrown,
  * because a checkpoint failing must never abort an otherwise-successful
  * step. Resolves true when a snapshot landed.
  *

@@ -111,7 +111,7 @@ export class OutputStore {
 
   /**
    * Fold one stream event into the output. Never throws: an event that cannot be
-   * read as display output is left out, with a warning, and the run goes on.
+   * read as display output is left out and the run goes on.
    */
   record(event: StreamEvent): void {
     try {

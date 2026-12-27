@@ -309,7 +309,7 @@ describe('an interactive harness', () => {
     ]);
   });
 
-  it('logs a failed save, and the run and its history stand', async () => {
+  it('ignores a failed save, and the run and its history stand', async () => {
     const { server, harness } = setup();
     const storage = createInMemoryStorage();
     const how = {

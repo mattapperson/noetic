@@ -67,7 +67,7 @@ export interface TriggerRunnerOptions {
   readonly storage: StorageAdapter;
   /** Starts the turn; resolves when it completes (then the event is recorded as done). */
   readonly deliver: (delivery: TriggerDelivery) => Promise<void>;
-  /** A delivery or listen failure. Default: a console warning. */
+  /** A delivery or listen failure. Ignored when omitted. */
   readonly onError?: (trigger: string, error: unknown) => void;
   /** Delay before re-listening after a stream ended, by attempt. Default: 1 s doubling to 30 s. */
   readonly relistenDelayMs?: (attempt: number) => number;

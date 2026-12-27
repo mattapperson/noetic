@@ -1487,7 +1487,7 @@ function parkedUntilOf(ctx: Context): number | undefined {
 /**
  * @internal
  * The one rule for what follows a turn that has come to rest (spec 23a § Sessions). Do `work` once the record says what became of the turn, or that could not be written and the turn
- * failed for it. Whatever `work` throws is logged and changes nothing that whoever waits for the
+ * failed for it. Whatever `work` throws is ignored and changes nothing that whoever waits for the
  * turn, or follows its events, is told. Resolves undefined then.
  */
 export async function afterOutcome<T>(work: () => Promise<T> | undefined): Promise<T | undefined> {

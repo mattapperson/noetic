@@ -1847,7 +1847,7 @@ export class ThreadRecord {
    * A write the turn itself makes. Under a lease it carries the lease's term and is
    * refused when the record already holds a higher one — another harness took the
    * turn, whatever this one's clock says — and a write that fails throws instead of
-   * being logged (spec 23 § One writer per turn, § Fail-stop). A caller that
+   * being ignored (spec 23 § One writer per turn, § Fail-stop). A caller that
    * reports a removal also needs the write to succeed without a lease. Resolves whether it landed.
    */
   private updateHeld(

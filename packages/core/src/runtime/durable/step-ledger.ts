@@ -2445,7 +2445,7 @@ export class StepLedger {
   /**
    * Write under `fence` from here on: entries carry its term, a sequence number is
    * claimed rather than set, and a write that fails stops the turn instead of being
-   * logged (spec 23 § One writer per turn, § Fail-stop).
+   * ignored (spec 23 § One writer per turn, § Fail-stop).
    */
   fence(fence: LedgerFence): void {
     this.held = fence;

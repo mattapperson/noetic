@@ -712,7 +712,7 @@ export class AgentHarness<
    *
    * The harness waits for the listener before a parking turn answers, and a
    * listener that throws there fails that turn's response: a turn nothing will
-   * wake must not look safely parked. Anywhere else a throw is logged.
+   * wake must not look safely parked. Anywhere else a throw is ignored.
    *
    * It does not replace the harness's own timer (`park.autoWake`).
    *
@@ -3605,7 +3605,7 @@ export class AgentHarness<
 
   /**
    * Wait for what a run streamed to be saved. Display output never decides a run:
-   * a save that failed is logged, stays queued for the next flush, and the run's
+   * a save that failed is ignored, stays queued for the next flush, and the run's
    * own result or error stands.
    */
   private async saveOutputOfRun(threadId: string): Promise<void> {
