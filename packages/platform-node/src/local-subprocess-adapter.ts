@@ -37,8 +37,9 @@ export type { ProcessSignaller, SubprocessSignal } from './local-subprocess/type
 
 /**
  * Options for {@link createLocalSubprocessAdapter}. Those of
- * `LocalLinkOptions` (`keeper`, `detachedTimeoutMs`, `wrap`, `onStderr`,
- * `onLaunch`, `agentId`) shape the processes `open` holds.
+ * `LocalLinkOptions` (`keeper`, `keeperDirectory`, `beforeKeeperStart`,
+ * `logDetachedStderr`, `detachedTimeoutMs`, `wrap`, `onStderr`, `onLaunch`,
+ * `agentId`) shape the processes `open` holds.
  */
 export interface CreateLocalSubprocessAdapterOptions extends LocalLinkOptions {
   /** Track agent work through this adapter and limit its connection to the owning run. */

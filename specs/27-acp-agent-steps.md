@@ -523,7 +523,8 @@ attached host's stderr, and the keeper's log while none is attached. With
 
 `beforeKeeperStart(handle)` may persist the socket address and token before the
 host starts the keeper, even when a bridge needs it before agent launch.
-Rejection prevents spawn. The host keeps the configuration pipe open until
+Rejection prevents spawn and permits a fresh save on retry. Abort and close
+cancel a pending save without waiting for the callback to settle. The host keeps the configuration pipe open until
 the keeper welcomes it. EOF before that handoff stops the empty keeper.
 `keeperDirectory` overrides temporary storage. The handle names the absolute
 socket and file location. On POSIX the host enforces an owner-only directory
@@ -532,10 +533,13 @@ file that the keeper must unlink before listening. `stopKeeper(handle)` can
 atomically rename that reservation to a receipt, preventing a late start.
 Otherwise it asks the keeper to stop over its authenticated socket with a
 five-second deadline. A recorded keeper or one asked to stop this way leaves
-a receipt after closing its listener and confirming agent exit (including
-process-group absence on POSIX). The result is `stopped` after confirmation,
+a token-bound receipt after closing its listener and confirming the agent,
+its process group and known descendants are gone. The keeper lists descendants
+before signaling and cleans up survivors on natural agent exit too. Detached
+processes reparented before discovery may be missed. The result is `stopped` after confirmation,
 `not_running` on cancellation or a prior receipt, and `unknown` without proof.
-Retire the receipt with the handle. Missing sockets alone cannot establish
+`forgetKeeper(handle)` retires a matching receipt after the handle is discarded.
+Missing sockets alone cannot establish
 exit, even when reattachment reports `AcpConnectError.gone`.
 
 A host built into a single-file executable has no `keeper/main` on disk to run.
