@@ -1,3 +1,7 @@
+## @noetic-tools/types-v3.19.0-next.40 (2026-12-27)
+
+* fix(core): tell each sender once what became of a message that hosts share (#227) ([a2b6dfa](https://github.com/mattapperson/noetic/commit/a2b6dfa)), closes [#227](https://github.com/mattapperson/noetic/issues/227)
+
 ## @noetic-tools/types-v3.19.0-next.39 (2026-12-27)
 
 * feat: persist ACP keeper handles before launch and guard interrupted connection calls (#226) ([8aecc1c](https://github.com/mattapperson/noetic/commit/8aecc1c)), closes [#226](https://github.com/mattapperson/noetic/issues/226) [#223](https://github.com/mattapperson/noetic/issues/223) [#225](https://github.com/mattapperson/noetic/issues/225) [#224](https://github.com/mattapperson/noetic/issues/224)
