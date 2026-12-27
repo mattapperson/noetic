@@ -1,3 +1,7 @@
+## @noetic-tools/context-v2.0.0-next.12 (2026-12-27)
+
+* fix: remove raw error console warnings from library packages (#222) ([d59e738](https://github.com/mattapperson/noetic/commit/d59e738)), closes [#222](https://github.com/mattapperson/noetic/issues/222)
+
 ## @noetic-tools/context-v2.0.0-next.11 (2026-12-26)
 
 * feat(core)!: keep messages in order and make each action once (#220) ([9b3c901](https://github.com/mattapperson/noetic/commit/9b3c901)), closes [#220](https://github.com/mattapperson/noetic/issues/220)
