@@ -1,3 +1,7 @@
+## @noetic-tools/platform-cloudflare-worker-v1.0.0-next.4 (2026-12-27)
+
+* fix: remove raw error console warnings from library packages (#222) ([d59e738](https://github.com/mattapperson/noetic/commit/d59e738)), closes [#222](https://github.com/mattapperson/noetic/issues/222)
+
 ## @noetic-tools/platform-cloudflare-worker-v1.0.0-next.3 (2026-12-27)
 
 * feat(core)!: keep messages in order and make each action once (#220) ([9b3c901](https://github.com/mattapperson/noetic/commit/9b3c901)), closes [#220](https://github.com/mattapperson/noetic/issues/220)
