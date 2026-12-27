@@ -1420,6 +1420,70 @@ results.
 
 ## Future Considerations
 
+### Proposal for durable tool identity and outcomes
+
+An unanswered call needs a durable identity and evidence of when it could
+have left the host. Three paths handle recovery differently today.
+
+- A `step.call` writes a pending entry and records its result in the step ledger.
+- Code calling a connection tool tracks calls by place and arguments. It
+  checks changed arguments but allows the same place to run again.
+- Direct model and ACP tools use a tool-call id that can change on restart.
+
+Record the invocation id, provider instance, operation, arguments and key.
+Distinguish waiting for approval, authorized but unsent, possibly sent, and
+settled. Save the dispatch intent as late as possible. A crash between that
+write and the network send is still ambiguous. Reuse a recorded result,
+await a known task, and recover a matching `once` operation under its original
+key. Keep the decision to retry separate from how completed effects, flow
+versions, cassettes and ordinary code steps are replayed.
+
+#### Proposed retry rule and 108 test cases
+
+With no provider guarantee, stop on an unknown outcome unless the operation
+explicitly declares `effects: false`, `readOnlyHint: true` or
+`idempotentHint: true`. Either `effects: true` or `destructiveHint: true`
+vetoes this retry. A payment may be additive and still charge twice.
+
+Test all 27 hint combinations against four first attempts. Each cell lists
+the expected behavior in order for a **proven interruption before send**,
+**interruption after send**, **timeout with no reply**, and **definite refusal**.
+R permits another attempt. U requires an outcome question where supported
+or `connection_outcome_unknown`. The table assumes no explicit profile setting.
+
+| readOnlyHint | idempotentHint | destructiveHint missing | destructiveHint false | destructiveHint true |
+| --- | --- | --- | --- | --- |
+| missing | missing | R U U R | R U U R | R U U R |
+| missing | false | R U U R | R U U R | R U U R |
+| missing | true | R R R R | R R R R | R U U R |
+| false | missing | R U U R | R U U R | R U U R |
+| false | false | R U U R | R U U R | R U U R |
+| false | true | R R R R | R R R R | R U U R |
+| true | missing | R R R R | R R R R | R U U R |
+| true | false | R R R R | R R R R | R U U R |
+| true | true | R R R R | R R R R | R U U R |
+
+Exercise these restart cases before adopting the rule.
+
+- **Approver still deciding.** Restore the open question and continue asking
+  for outstanding decisions. An approved payment that provably never left can
+  proceed once. A second delivery of the approval cannot authorize a second
+  payment. Cut at every storage operation and during the provider call, as in
+  `approver-asks.test.ts` and `approved-cut.test.ts`.
+- **Call moved.** Restore a payment under another step or input in the same
+  code after dispatch. Find the unresolved invocation by its durable identity,
+  including when a model supplies a new call id. Apply the same retry rule as
+  at the original place. Test intentional equal payments separately and count
+  both requests and effects.
+
+### Portable keeper cleanup
+
+The POSIX keeper uses `/bin/ps` to discover detached descendants. Some slim
+Linux images omit it. Read the process tree from `/proc` on Linux before
+supporting those hosts.
+
+### Other considerations
+
 - Explicit `acquire`/`release` steps for connections whose lifetime does not
   match a run or a path.
 - Starting work and waiting for it in separate steps.

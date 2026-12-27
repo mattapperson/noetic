@@ -651,9 +651,7 @@ In a step's code, use the `ctx` that the step is given. Several steps that pay t
 
 Your code cannot catch that stop. A tool or a step that catches it and returns something still ends with it, starts nothing more through the harness, and the turn waits for a decision. Calls that were already running beside it may have gone through. A `continue` goes past those too, so check them first: `calls` in `harness.listStuckRuns()` has them all.
 
-**Declare `once` on every operation that must not happen twice**, such as a payment. A payment through a tool that declares nothing can be made twice when its arguments change.
-
-**Payments that a model or an agent makes.** `once`, `effects`, and `destructiveHint` do not protect an operation that you give to a model or an ACP agent as a tool. If your code tries the step around it again, or the agent starts over after a crash, it makes a new call with a new key, and the payment can be made twice. Give it a tool of your own that runs the operation as a `step.call` instead:
+**Protect calls with real-world effects.** An undeclared operation may run again after an interruption, even if a person already approved it. Declare `effects: true` for a payment or email, or `once: true` when the provider guarantees the same key returns the original outcome. Connection tools exposed directly to a model or through ACP have no `step.call` pending record and may repeat after a restart. Give the model or agent a tool that runs the operation through a durable `step.call` instead.
 
 ```ts
 import { step, tool } from '@noetic-tools/core';
