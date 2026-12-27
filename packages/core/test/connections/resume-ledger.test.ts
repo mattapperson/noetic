@@ -635,3 +635,201 @@ test('a guarded refusal leaves no unresolved write when approval is denied', asy
     await second.close();
   }
 });
+
+describe('step.call lasting-effect protection from annotations.destructiveHint', () => {
+  test('treats destructiveHint: true as lasting: pending call refuses resume with connection_outcome_unknown', async () => {
+    const storage = createInMemoryStorage({
+      swap: true,
+    });
+    let calls = 0;
+    const provider = createInMemoryConnection({
+      instance: 'mcp-1',
+      operations: {
+        delete_record: {
+          annotations: {
+            destructiveHint: true,
+          },
+          run() {
+            calls++;
+            if (calls === 1) {
+              throw inMemoryRefusal('unavailable', 'Connection dropped after sending.');
+            }
+            return 'deleted';
+          },
+        },
+      },
+    });
+    const call = step.call({
+      id: 'del',
+      connection: 'app',
+      op: 'delete_record',
+    });
+    const first = harnessFor(storage, provider);
+    const ctx = first.createContext();
+    const firstErr = await first.run(call, '', ctx).then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+    expect(isNoeticError(firstErr) && firstErr.noeticError.kind).toBe('connection_outcome_unknown');
+    expect(calls).toBe(1);
+    await first.close();
+
+    const second = harnessFor(storage, provider);
+    const restored = await second.restore(ctx.id);
+    assert(restored);
+    const resumeErr = await second.run(call, '', restored).then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+    expect(isNoeticError(resumeErr) && resumeErr.noeticError.kind).toBe(
+      'connection_outcome_unknown',
+    );
+    expect(calls).toBe(1);
+    await second.close();
+  });
+
+  test.each([
+    {
+      label: 'destructiveHint: false',
+      annotations: {
+        destructiveHint: false,
+      },
+    },
+    {
+      label: 'readOnlyHint: true',
+      annotations: {
+        readOnlyHint: true,
+      },
+    },
+    {
+      label: 'no annotations',
+      annotations: undefined,
+    },
+  ])('does not treat $label as lasting on step.call', async ({ annotations }) => {
+    const storage = createInMemoryStorage({
+      swap: true,
+    });
+    let calls = 0;
+    const provider = createInMemoryConnection({
+      instance: 'mcp-2',
+      operations: {
+        fetch_item: {
+          ...(annotations
+            ? {
+                annotations,
+              }
+            : {}),
+          run() {
+            calls++;
+            if (calls === 1) {
+              throw inMemoryRefusal('unavailable', 'Transient error.');
+            }
+            return 'ok';
+          },
+        },
+      },
+    });
+    const call = step.call({
+      id: 'fetch',
+      connection: 'app',
+      op: 'fetch_item',
+    });
+    const first = harnessFor(storage, provider);
+    const ctx = first.createContext();
+    const firstErr = await first.run(call, '', ctx).then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+    expect(isNoeticError(firstErr) && firstErr.noeticError.kind).toBe('connection_failed');
+    expect(calls).toBe(1);
+    await first.close();
+
+    const second = harnessFor(storage, provider);
+    const restored = await second.restore(ctx.id);
+    assert(restored);
+    expect(await second.run(call, '', restored)).toBe('ok');
+    expect(calls).toBe(2);
+    await second.close();
+  });
+
+  test('marks a completed destructiveHint: true step.call as lasting across flow version changes', async () => {
+    const storage = createInMemoryStorage({
+      swap: true,
+    });
+    let calls = 0;
+    const provider = createInMemoryConnection({
+      instance: 'mcp-3',
+      operations: {
+        purge: {
+          annotations: {
+            destructiveHint: true,
+          },
+          run() {
+            calls++;
+            return 'purged';
+          },
+        },
+      },
+    });
+    const makeHarness = (version: string, failAfter: boolean, arg: string) =>
+      new AgentHarness({
+        name: 'ver',
+        version,
+        params: {},
+        connections: {
+          app: provider,
+        },
+        environment: {
+          storage: {
+            adapter: storage,
+            checkpointStore: createCheckpointStore({
+              storage,
+            }),
+          },
+        },
+        agentGraph: runCode<ContextData, string, string>({
+          id: 'flow',
+          execute: async (_input, ctx) => {
+            await ctx.harness.run(
+              step.call({
+                id: 'purge',
+                connection: 'app',
+                op: 'purge',
+                args: {
+                  target: arg,
+                },
+              }),
+              arg,
+              ctx,
+            );
+            if (failAfter) {
+              throw new Error('crash after purge');
+            }
+            return 'done';
+          },
+        }),
+      });
+    const delivery = {
+      threadId: 't-ver',
+      messageId: 'm-ver',
+    };
+    const v1 = makeHarness('v1', true, 'old');
+    await v1.execute('go', delivery);
+    await expect(v1.getAgentResponse(delivery)).rejects.toThrow('crash after purge');
+    expect(calls).toBe(1);
+    await v1.close();
+
+    const v2 = makeHarness('v2', false, 'new');
+    await v2.execute('go', delivery);
+    const err = await v2.getAgentResponse(delivery).then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+    assert(isNoeticError(err) && err.noeticError.kind === 'turn_stuck');
+    expect(err.noeticError.from).toBe('v1');
+    expect(err.noeticError.to).toBe('v2');
+    expect(err.noeticError.reason).toBeUndefined();
+    expect(calls).toBe(1);
+    await v2.close();
+  });
+});

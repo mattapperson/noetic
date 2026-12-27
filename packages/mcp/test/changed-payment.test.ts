@@ -5,7 +5,7 @@
 
 import { afterEach, expect, it } from 'bun:test';
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
-import { AgentHarness, createInMemoryStorage, runCode } from '@noetic-tools/core';
+import { AgentHarness, createInMemoryStorage, runCode, step } from '@noetic-tools/core';
 import { isNoeticError } from '@noetic-tools/types';
 import { mcp } from '../src/provider';
 import { TestServer, textResult } from './_helpers';
@@ -107,6 +107,109 @@ it.each([
   await expect(host.getAgentResponse(THREAD)).rejects.toThrow('it broke');
   await host.waitForIdle();
   // Sent again: the turn goes on.
+  await host.execute('go', THREAD);
+  const ended = await host.getAgentResponse(THREAD).then(
+    ({ text }) => text,
+    (error: unknown) => (isNoeticError(error) ? error.noeticError.kind : String(error)),
+  );
+  expect(ended).toBe(end);
+  expect(paid).toHaveLength(calls);
+});
+
+it.each([
+  {
+    destructiveHint: true,
+    end: 'turn_stuck',
+    calls: 1,
+  },
+  {
+    destructiveHint: false,
+    end: 'done',
+    calls: 2,
+  },
+])('step.call respects destructiveHint from a real MCP server: %j', async ({
+  destructiveHint,
+  end,
+  calls,
+}) => {
+  const paid: unknown[] = [];
+  const http = Bun.serve({
+    hostname: '127.0.0.1',
+    port: 0,
+    async fetch(request) {
+      const transport = new WebStandardStreamableHTTPServerTransport({
+        sessionIdGenerator: undefined,
+        enableJsonResponse: true,
+      });
+      const server = new TestServer({
+        tools: [
+          {
+            name: 'pay',
+            annotations: {
+              destructiveHint,
+            },
+            handler: (args) => {
+              paid.push(args);
+              return textResult('done');
+            },
+          },
+        ],
+      });
+      await server.build().connect(transport);
+      return transport.handleRequest(request);
+    },
+  });
+  cleanups.push(() => http.stop(true));
+
+  let runs = 0;
+  const host = new AgentHarness({
+    name: 'shop-step',
+    params: {},
+    agentGraph: runCode({
+      id: 'a',
+      execute: async (_input: string, ctx) => {
+        runs += 1;
+        await ctx.harness.run(
+          step.call({
+            id: 'pay',
+            connection: 'bank',
+            op: 'pay',
+            args: {
+              to: 'ann',
+              at: runs,
+            },
+          }),
+          {
+            to: 'ann',
+            at: runs,
+          },
+          ctx,
+        );
+        if (runs === 1) {
+          throw new Error('it broke');
+        }
+        return 'done';
+      },
+    }),
+    connections: {
+      bank: mcp({
+        name: 'bank',
+        type: 'http',
+        url: `http://127.0.0.1:${http.port}/mcp`,
+        headers: [],
+      }),
+    },
+    environment: {
+      storage: {
+        adapter: createInMemoryStorage(),
+      },
+    },
+  });
+  cleanups.push(() => host.close());
+
+  await host.execute('go', THREAD);
+  await expect(host.getAgentResponse(THREAD)).rejects.toThrow('it broke');
+  await host.waitForIdle();
   await host.execute('go', THREAD);
   const ended = await host.getAgentResponse(THREAD).then(
     ({ text }) => text,

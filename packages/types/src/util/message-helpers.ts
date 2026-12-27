@@ -41,7 +41,7 @@ export function isUserMessage(item: unknown): item is UserMessageItem {
 }
 
 /**
- * @internal Whether a message says nothing: its text is blank and it holds no other
+ * @public Whether a message says nothing: its text is blank and it holds no other
  * content. Only user messages can be empty; a tool result or a custom item says
  * something by being there. Whitespace is blank, since Anthropic refuses a request
  * whose text is only that, and the thread's history would carry it into every later one.
