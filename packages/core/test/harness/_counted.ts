@@ -3,11 +3,13 @@
 import type {
   ContextData,
   ExecuteOptions,
+  Step,
   StorageAdapter,
   ToolExecutionContext,
 } from '@noetic-tools/types';
 import { z } from 'zod';
-import { callModel } from '../../src/builders/step-builders';
+import { loop } from '../../src/builders/loop-builder';
+import { callModel, runCode } from '../../src/builders/step-builders';
 import { tool } from '../../src/builders/tool-builder';
 import { AgentHarness } from '../../src/harness/agent-harness';
 import type { ParkConfig } from '../../src/harness/harness-options';
@@ -115,6 +117,32 @@ const TurnSchema = z.looseObject({
 
 const resultOf = (text: string): string => `did ${text}`;
 
+/** `agent`, with `before` run ahead of it each time, also when the turn goes on. */
+function withBefore(
+  agent: Step<ContextData, string, string>,
+  before: () => void,
+): Step<ContextData, string, string> {
+  return loop<ContextData, string, string>({
+    id: 'before-then-agent',
+    steps: [
+      runCode<ContextData, string, string>({
+        id: 'before',
+        execution: {
+          durable: false,
+        },
+        execute: async (input) => {
+          before();
+          return input;
+        },
+      }),
+      agent,
+    ],
+    until: () => ({
+      stop: true,
+    }),
+  });
+}
+
 export class CountedThread {
   readonly storage: StorageAdapter;
   readonly #effects: Effect[] = [];
@@ -132,12 +160,15 @@ export class CountedThread {
     storage = this.storage,
     {
       park,
+      before,
       ...options
     }: Pick<
       ConstructorParameters<typeof AgentHarness>[0],
       'approveToolCall' | 'connections' | 'steerWhileHeld' | 'triggerTurnOn'
     > & {
       park?: ParkConfig;
+      /** Runs ahead of the model in each run of a turn. When it throws, the turn fails. */
+      before?: () => void;
     } = {},
   ): AgentHarness {
     const input = z.object({
@@ -161,26 +192,27 @@ export class CountedThread {
         return resultOf(id);
       },
     };
+    const agent = callModel<ContextData, string, string>({
+      id: 'agent',
+      model: 'test/model',
+      tools: [
+        tool({
+          ...shape,
+          name: 'act',
+        }),
+        tool({
+          ...shape,
+          name: 'ask',
+          needsApproval: true,
+        }),
+      ],
+    });
     return new AgentHarness({
       ...options,
       name: 'counted',
       params: {},
       now: () => Date.now() + this.ahead,
-      agentGraph: callModel<ContextData, string, string>({
-        id: 'agent',
-        model: 'test/model',
-        tools: [
-          tool({
-            ...shape,
-            name: 'act',
-          }),
-          tool({
-            ...shape,
-            name: 'ask',
-            needsApproval: true,
-          }),
-        ],
-      }),
+      agentGraph: before ? withBefore(agent, before) : agent,
       callModelDefaults: {
         provider: 'openrouter',
         apiKey: 'sk-test',
@@ -211,6 +243,11 @@ export class CountedThread {
         this.#held.delete(held);
       }
     }
+  }
+
+  /** Has the model refuse what it is asked next, which fails the turn. */
+  refuseNext(): void {
+    this.#server.refuseAt.add(this.#server.rounds.length + 1);
   }
 
   /** How often `text` had its effect. */

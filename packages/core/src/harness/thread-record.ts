@@ -37,7 +37,7 @@ import { withLateResultsTold, withResultsInPlace } from '../runtime/late-results
 import type { AcceptedDecision } from '../runtime/path-records';
 import type { Outcome, TurnUsage } from '../runtime/session-runner';
 import { afterOutcome, isOfTurn, WAITING } from '../runtime/session-runner';
-import { steerInConversation, steerItems } from '../runtime/steer-inbox';
+import { appliedSteersOf, steerInConversation, steerItems } from '../runtime/steer-inbox';
 import type { QueuedMessage, QueuedPlain, TurnRestoreOptions } from './deps/runtime';
 import { isInterrupt, isSteer, itemsOf } from './deps/runtime';
 import type { AllFinishedWork, FinishedOptions, FinishedWork } from './finished-items';
@@ -111,6 +111,11 @@ export interface GivenUpMark {
   readonly isMarked: boolean;
   /** The thread keeps the `interrupt`, which was too late for its turn (`QueuedMessage.missed`). */
   readonly isMissed: boolean;
+  /**
+   * Those of the opening messages that are not given up: they go with the turn on record, or have
+   * their answer.
+   */
+  readonly left: ReadonlyArray<string>;
 }
 
 /** What `ThreadRecord.giveUp` is asked to give up. */
@@ -139,6 +144,8 @@ interface SettledTurn {
   readonly of?: string;
   /** The execution that was abandoned: what it stored goes. */
   readonly dropped?: string;
+  /** The decision had been taken before: it is one that was sent again. */
+  readonly isAgain?: true;
 }
 
 /** What becomes of the messages of a turn that ends with no answer. */
@@ -240,11 +247,20 @@ export class ThreadRecord {
    * new one: if this host dies before that, it is still there.
    */
   private replaced: Replaced | undefined;
+  /** The execution that began here last, until its run is over: it gets the steers that are kept here. */
+  began: string | undefined;
+  /** The last turn that ended here without finishing, and when: its record names the last such end of it. */
+  private stoppedHere?: {
+    readonly executionId: string;
+    readonly at: number;
+  };
   /**
    * The messages of the turn that last began here, and the steers it had, that were sent again after
    * the thread gave it up: each is to have a turn of its own.
    */
   sentSince: ReadonlyArray<string> = [];
+  /** The steers that the turn which ended here last had taken, and that were given up before it answered. */
+  droppedSteers: ReadonlyArray<string> = [];
   /** The `sentAs` of the messages that this harness put on record to wait there, by their id. */
   readonly keptAs = new Map<string, number>();
   /** The record's `keptCount` as each message was sent here, by id. A copy has that of the first one. */
@@ -268,6 +284,7 @@ export class ThreadRecord {
     this.fence = fence;
     // An earlier start that did not come to its write replaced nothing.
     this.replaced = undefined;
+    this.began = undefined;
   }
 
   /** The lease term the stored record was last written at, when it was written under one. */
@@ -924,9 +941,14 @@ export class ThreadRecord {
         const sentSince = turn.sentAgain ?? [];
         this.sentSince = sentSince;
         // One of its own that was sent again since the turn was given up waits for a turn after it.
-        left = record.steers?.filter(
-          ({ id }) => (!messageIds.includes(id) || sentSince.includes(id)) && !gone.includes(id),
-        );
+        left = record.steers
+          ?.filter(
+            ({ id }) => (!messageIds.includes(id) || sentSince.includes(id)) && !gone.includes(id),
+          )
+          .map((steer) => ({
+            ...steer,
+            inTurn: ctx.id,
+          }));
         if (ctx instanceof ContextImpl) {
           ctx.ledger?.carry(
             carriedIn({
@@ -935,8 +957,17 @@ export class ThreadRecord {
             }),
           );
         }
+        // A steer that the turn had, given up and sent again since, is new: it is not the turn's now.
+        const isNew = (id: string): boolean =>
+          record.turn?.sentAgain?.includes(id) === true &&
+          !turn.takenSteers?.includes(id) &&
+          !left?.some((steer) => steer.id === id);
         return {
-          ...withStatus(record, 'dropped', unanswered),
+          ...withStatus(
+            withStatus(record, 'dropped', unanswered),
+            'retry',
+            record.turn?.takenSteers?.filter(isNew) ?? [],
+          ),
           steers: left,
           executions: withExecution(record.executions, ctx.id),
           ...this.withLayers(record),
@@ -960,6 +991,7 @@ export class ThreadRecord {
       return true;
     });
     this.replaced = isBegun ? replaced : undefined;
+    this.began = isBegun ? ctx.id : undefined;
     // One sent again since the turn was given up waits for a turn after it, on record.
     return this.parseSteers(left?.filter(({ id }) => !this.sentSince.includes(id)));
   }
@@ -1049,7 +1081,10 @@ export class ThreadRecord {
           });
         }
         if (!turn?.stuck || !isStopOf(turn.stuck, settling)) {
-          settled = settledBefore(record);
+          settled = {
+            ...settledBefore(record),
+            isAgain: true,
+          };
           return undefined;
         }
         const next = this.settledRecord(record, turn, settling.action);
@@ -1226,6 +1261,35 @@ export class ThreadRecord {
   }
 
   /**
+   * What the thread keeps once the turn on `ctx` failed here: also the steers that it took and the
+   * record never had, since an earlier turn had them as they came. Its next run may have to hear them
+   * again.
+   */
+  private withTaken(
+    record: SessionRecord,
+    ctx: Context,
+  ): Pick<SessionRecord, 'steers' | 'keptCount'> {
+    const isKept = (id: string): boolean =>
+      record.steers?.some((steer) => steer.id === id) === true;
+    const { steers, keptCount } = withQueued(
+      {
+        ...record,
+        // They came before the turn ended, so they go with it.
+        turn: record.turn && {
+          ...record.turn,
+          sentAgain: undefined,
+        },
+      },
+      appliedSteersOf(ctx).filter(({ id }) => !isKept(id)),
+      this,
+    );
+    return {
+      steers,
+      keptCount,
+    };
+  }
+
+  /**
    * The turn on `ctx` is over here. When an abort is on record, of this host or another, the steers
    * go with it that only this host knows it took. Resolves whether one is.
    */
@@ -1245,6 +1309,16 @@ export class ThreadRecord {
     return true;
   }
 
+  /** Whether the turn on `record` failed last here, and not as it ran again on another harness. */
+  hasFailedHere(record: SessionRecord | undefined): boolean {
+    const { executionId, stopped } = record?.turn ?? {};
+    return (
+      this.stoppedHere !== undefined &&
+      this.stoppedHere.executionId === executionId &&
+      this.stoppedHere.at === stopped?.at
+    );
+  }
+
   /**
    * The turn on `ctx` ended here without finishing. Best-effort: a turn whose mark
    * does not land is simply taken for one that was cut off. Resolves `aborted`
@@ -1253,6 +1327,10 @@ export class ThreadRecord {
   async stop(ctx: Context, reason: string, at: number): Promise<'stopped' | 'aborted' | undefined> {
     // A cut aborts the turn too, but nobody gave it up.
     const isGivenUp = ctx.aborted && ctx.abortReason !== TURN_CUT_ABORT;
+    this.stoppedHere = {
+      executionId: ctx.id,
+      at,
+    };
     let wasStopped = false;
     const isMarked = await this.markHeld(ctx, async (record) => {
       if (record.turn?.executionId !== ctx.id) {
@@ -1264,11 +1342,12 @@ export class ThreadRecord {
       }
       return {
         ...record,
-        ...(isGivenUp &&
-          unansweredBy(record, {
-            isGivenUp,
-            taken: takenSteersOf(ctx),
-          })),
+        ...(isGivenUp
+          ? unansweredBy(record, {
+              isGivenUp,
+              taken: takenSteersOf(ctx),
+            })
+          : this.withTaken(record, ctx)),
         turn: {
           ...(isGivenUp
             ? withoutDecided(record.turn)
@@ -1301,6 +1380,7 @@ export class ThreadRecord {
     let isRead = false;
     let isNeeded = false;
     let isMissed = false;
+    let left: ReadonlyArray<string> = [];
     const isWritten = await this.run(() =>
       this.write((record) => {
         isRead = true;
@@ -1310,15 +1390,17 @@ export class ThreadRecord {
         if (ask.by !== undefined && (isPeer(record) || pastOf(record).includes(ask.by))) {
           return undefined;
         }
-        const gone = openingOnly(record, ask);
         meant = record.turn && isMeantBy(ask, record.turn) ? record.turn : undefined;
         const isStopped = ask.by === undefined && meant !== undefined;
+        const opening = openingOf(record, ask, isStopped);
+        left = opening.left;
+        const { gone } = opening;
         isNeeded = isStopped || gone.length > 0 || (meant && !meant.sentAgain) === true;
         if (!isNeeded) {
           return undefined;
         }
-        const left = withoutOpening(record, gone, meant && sentSinceTo(record, ask));
-        return isStopped && left.turn ? abortedTurn(left, left.turn, this.host.now()) : left;
+        const next = withoutOpening(record, gone, meant && sentSinceTo(record, ask));
+        return isStopped && next.turn ? abortedTurn(next, next.turn, this.host.now()) : next;
       }),
     );
     if (!isRead) {
@@ -1329,6 +1411,7 @@ export class ThreadRecord {
       messageIds: meant?.messageIds,
       isMarked: isWritten || !isNeeded,
       isMissed,
+      left,
     };
   }
 
@@ -1547,6 +1630,7 @@ export class ThreadRecord {
           checkMayAnswer(record, ctx, answer);
           const completedAt = this.host.now();
           this.sentSince = record.turn?.sentAgain ?? [];
+          this.droppedSteers = takenSteersOf(ctx).filter((id) => isDropped(record, id));
           return {
             ...withoutTurn(record),
             ...finishInvocation(record, answer === undefined ? 'withdrawn' : 'completed', {
@@ -2289,17 +2373,56 @@ function isMeantBy(
 }
 
 /**
- * The opening messages that `ask` gives up on their own: no turn on record has them. An
- * `interrupt` gives up none: they go into the conversation ahead of it.
+ * Whether the turn on `record` has the message, or has it in its queue as a steer: it can have heard
+ * that, which the record says only once the turn rests or ends. One that another host keeps for after
+ * the turn is not its own, and a turn that failed answers none.
  */
-function openingOnly(
-  { turn }: SessionRecord,
+function isWithTurn({ turn, steers = [] }: SessionRecord, id: string): boolean {
+  if (!turn || turn.stopped) {
+    return false;
+  }
+  const mayHear = !turn.parked && !turn.stuck && !turn.sentAgain?.includes(id);
+  return (
+    isOfTurn(turn, id) ||
+    (mayHear &&
+      steers.some(
+        ({ id: kept, deliveryMode, inTurn }) =>
+          kept === id && deliveryMode !== 'next-turn' && inTurn === turn.executionId,
+      ))
+  );
+}
+
+/**
+ * What an abort does with each of the opening messages. It is `left` to the record, as a copy of what
+ * a turn has answered or of what the turn on record has. Else it is `gone`, given up on its own. One
+ * that was sent since is neither. When the abort `isStopping` the turn on record, the turn's own go
+ * with that, and what only waits for it is given up here. An `interrupt` does nothing with them: they
+ * go into the conversation ahead of it.
+ */
+function openingOf(
+  record: SessionRecord,
   { opening = [], by, sentSince }: GiveUpAsk,
-): string[] {
+  isStopping: boolean,
+): {
+  left: string[];
+  gone: string[];
+} {
+  if (by !== undefined) {
+    return {
+      left: [],
+      gone: [],
+    };
+  }
+  const { turn } = record;
+  const answered = answeredIn(record);
   const since = sentSince?.() ?? [];
-  return by === undefined
-    ? opening.filter((id) => !(turn && isOfTurn(turn, id)) && !since.includes(id))
-    : [];
+  const isLeft = (id: string): boolean =>
+    answered.includes(id) || (!isStopping && isWithTurn(record, id));
+  const isStopped = (id: string): boolean => isStopping && turn !== undefined && isOfTurn(turn, id);
+  return {
+    left: opening.filter(isLeft),
+    gone: opening.filter((id) => !isLeft(id) && !isStopped(id) && !since.includes(id)),
+  };
 }
 
 /** Those of `ids` that the turn on `record` has: as its own, as a steer it took, or kept for it. */
@@ -2351,6 +2474,10 @@ function withoutOpening(
       ...turn,
       ...(sentAgain && {
         sentAgain: sentAgain.filter((id) => !gone.includes(id)),
+      }),
+      // A turn that failed runs again without them.
+      ...(turn.takenSteers && {
+        takenSteers: turn.takenSteers.filter((id) => !gone.includes(id)),
       }),
     },
   };
@@ -2412,16 +2539,37 @@ export function isSentAgain({ messageIds, sentAgain }: StoredTurnRecord): boolea
   return messageIds.every((id) => sentAgain?.includes(id));
 }
 
+/** Whether the thread is still to answer the message: a turn that is to go on has it, or it is kept. */
+function isAwaited(record: SessionRecord | undefined, id: string): boolean {
+  const { turn, steers = [] } = record ?? {};
+  if (turn && !turn.stopped && !turn.stuck && isOfTurn(turn, id)) {
+    return true;
+  }
+  // What a failed turn had taken stays kept too, until that is gone.
+  return !isWithFailed(record, id) && steers.some((steer) => steer.id === id);
+}
+
+/** Whether `id` is a steer that the turn on record had taken when it failed. */
+export function isWithFailed(record: SessionRecord | undefined, id: string): boolean {
+  const { turn } = record ?? {};
+  return (
+    turn?.stopped !== undefined &&
+    !isAborted(turn) &&
+    turn.takenSteers?.includes(id) === true &&
+    !isDropped(record, id)
+  );
+}
+
 /**
  * What has become of the message `id`, by `record`: the one rule for what a harness tells whoever
- * sent it (spec 23a § New or a copy). A turn that is on record waits until it ends or gets stuck.
+ * sent it (spec 23a § New or a copy). A turn that is on record waits until it ends or gets stuck. A
+ * steer that a failed turn had taken stays with that, and is not to be answered unless one of them is
+ * sent again.
  */
 export function outcomeOf(record: SessionRecord | undefined, id: string): Outcome {
-  const { turn, steers = [], done = [], invocations = [] } = record ?? {};
+  const { turn, done = [], invocations = [] } = record ?? {};
   const isInTurn = turn && isOfTurn(turn, id);
-  const isKept = steers.some((steer) => steer.id === id);
-  // A steer that a given-up turn had taken stays among the kept ones until that turn is gone.
-  if (!isDropped(record, id) && (isKept || (isInTurn && !turn.stopped && !turn.stuck))) {
+  if (!isDropped(record, id) && isAwaited(record, id)) {
     return WAITING;
   }
   const answer = done.findLast((row) => messagesOf(row).includes(id));
@@ -2527,30 +2675,34 @@ function withReceipt(
     answer: string | undefined;
     queuedIds: ReadonlyArray<string>;
   },
-): Pick<SessionRecord, 'done'> {
+): Pick<SessionRecord, 'done' | 'unanswered'> {
   const { turn } = record;
   if (answer === undefined || turn?.executionId !== ctx.id || turn.invocationId) {
     return {};
   }
-  // Sent again since the turn was given up, these are new, and wait on record for a turn.
-  const keptAnew = (record.steers ?? []).flatMap(({ id }) =>
-    turn.sentAgain?.includes(id)
-      ? [
-          id,
-        ]
-      : [],
-  );
-  // A steer still queued runs as a turn of its own.
-  const steers = takenBy(ctx, turn).takenSteers?.filter(
-    (id) => !queuedIds.includes(id) && !keptAnew.includes(id),
+  // Sent again since the turn was given up, these are new: its answer is not to them. They wait on
+  // record for a turn, or run at the harness that they were sent to.
+  const { sentAgain = [], messageIds } = turn;
+  const takenSteers = takenBy(ctx, turn).takenSteers ?? [];
+  const toRun = [
+    ...messageIds,
+    ...takenSteers,
+  ].filter((id) => sentAgain.includes(id) && !record.steers?.some((steer) => steer.id === id));
+  // A steer still queued runs as a turn of its own. One given up since has no answer, though the
+  // model can have heard it before.
+  const steers = takenSteers.filter(
+    (id) => !queuedIds.includes(id) && !sentAgain.includes(id) && !isDropped(record, id),
   );
   return {
+    ...(toRun.length > 0 && {
+      unanswered: withStatus(record, 'retry', toRun).unanswered,
+    }),
     done: [
       ...(record.done ?? []).slice(1 - MAX_DONE_TURNS),
       {
-        messageIds: turn.messageIds.filter((id) => !keptAnew.includes(id)),
+        messageIds: messageIds.filter((id) => !sentAgain.includes(id)),
         text: answer,
-        ...(steers?.length && {
+        ...(steers.length > 0 && {
           steers,
         }),
         executionId: ctx.id,
@@ -2826,10 +2978,18 @@ function begunTurn(
   // another harness can begin one for the same messages once this one has looked. This one then
   // takes its place, under an execution of its own.
   const again = same || (prior && isSameList(prior.messageIds, messageIds)) ? prior : undefined;
-  const { cut, sentAgain } = again ?? {};
+  const { cut } = again ?? {};
+  // Begun with one that was sent again since, the turn is no longer given up. A run that goes on
+  // from anything but a stop, or that storage says was cancelled, has none of them: they wait for
+  // a turn of their own.
+  const sentAgain =
+    (same && (isCancellable || !isAtStop(same))) ||
+    !messageIds.some((id) => again?.sentAgain?.includes(id))
+      ? again?.sentAgain
+      : undefined;
   const takenSteers = [
     ...new Set([
-      ...(again?.takenSteers ?? []),
+      ...(again?.takenSteers ?? []).filter((id) => sentAgain || !again?.sentAgain?.includes(id)),
       ...heard,
     ]),
   ].filter((id) => !dropped.includes(id));
@@ -2876,14 +3036,9 @@ function begunTurn(
     ...(takenSteers.length > 0 && {
       takenSteers,
     }),
-    // Begun with one that was sent again since, the turn is no longer given up. A run that goes on
-    // from anything but a stop, or that storage says was cancelled, has none of them: they wait for
-    // a turn of their own.
-    ...(sentAgain &&
-      ((same && (isCancellable || !isAtStop(same))) ||
-        !messageIds.some((id) => sentAgain.includes(id))) && {
-        sentAgain,
-      }),
+    ...(sentAgain && {
+      sentAgain,
+    }),
     // They count until the turn next comes to rest, and not only as it starts.
     ...(same?.decided && {
       decided: same.decided.map((decision) => ({
@@ -3043,7 +3198,7 @@ function steersWithout(
 type StoredSteers = NonNullable<SessionRecord['steers']>;
 
 /** What this harness knows of the order of the messages that it was sent. */
-type SentHere = Pick<ThreadRecord, 'keptAs' | 'sentAfter'>;
+type SentHere = Pick<ThreadRecord, 'keptAs' | 'sentAfter' | 'began'>;
 
 /**
  * `kept` with `steer` in its place (spec 23 § A message for a parked thread). A steer is kept as it
@@ -3149,7 +3304,7 @@ function withFirstSending(
 function withQueued(
   record: SessionRecord,
   messages: readonly QueuedMessage[],
-  { keptAs, sentAfter }: SentHere,
+  { keptAs, sentAfter, began: beganHere }: SentHere,
 ): SessionRecord {
   if (messages.length === 0) {
     return record;
@@ -3164,6 +3319,7 @@ function withQueued(
     messageIds: turn?.messageIds ?? [],
     sentAgain: turn?.sentAgain,
   };
+  const isHere = turn !== undefined && turn.executionId === beganHere;
   // What was sent to a turn goes with it when it is given up. This comes too late for that.
   // A copy of a steer that is kept from before that changes nothing.
   const isLate = ({ id }: QueuedMessage): boolean => {
@@ -3189,6 +3345,8 @@ function withQueued(
       ...(message.missed && {
         missed: message.missed,
       }),
+      // The turn that runs here has it in its queue. Else another host's can have.
+      inTurn: isHere ? turn?.executionId : kept.find(({ id }) => id === message.id)?.inTurn,
       sentAfter: message.sentAs === undefined ? undefined : sentAfter.get(message.id),
       resourceId: message.options.resourceId,
     };

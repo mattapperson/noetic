@@ -441,6 +441,7 @@ What an instance does next comes from the thread's record alone. Each time it lo
 | It waits, and no turn is on record | Delivers it, with its own options and `deliveryMode: 'next-turn'`. |
 | It waits behind a turn that is parked with a deadline | Leaves that turn to its own instance until ten minutes past the deadline. Then wakes it. |
 | It waits behind a turn that is parked with no deadline | Looks again later. An answer to the held call, or the turn's own instance, moves it on. |
+| It waits behind a parked turn that was decided about (`decided`), and that nobody has resumed | Looks again. Ten minutes after it first saw the turn so, it wakes it: the Worker that took the decision is gone. |
 | It waits behind a turn that is neither parked nor stopped: running in some Worker, or cut by a crash | Looks again. Ten minutes after it first saw the turn so, it wakes it. A live Worker holds the lease, so that wake does nothing there. |
 | It waits behind a turn that failed, or was aborted and left on record | Looks again. Ten minutes after it first saw the turn so, it delivers its own message, which replaces that turn. |
 | It is a later message of a turn that failed | Looks again. Ten minutes after it first saw the turn so, it delivers its own message, which runs the turn again without this message's options. A failure fails the step, and Workflows retries it. |
@@ -464,7 +465,7 @@ An instance names the turn ahead by `executionId` and passes no `options` when i
 
 The harness may also set the message aside while a step waits for it: it waited for the lease, and the turn ahead parked meanwhile. The step then ends with what the record says, rather than wait for an answer that is not coming.
 
-The step result carries since when the message has waited, whether any Worker has taken it yet, and since when it has seen the turn ahead neither parked nor over (`waiting`), so a replay sleeps as long. For a message no Worker has taken, it names the turn that kept it out (`waiting.undelivered`). Results stored by an earlier version of the package have none of these, and replay as they are: their messages count as taken.
+The step result carries since when the message has waited, whether any Worker has taken it yet, and since when it has seen the turn ahead neither parked nor over, or decided about (`waiting`), so a replay sleeps as long. For a message no Worker has taken, it names the turn that kept it out (`waiting.undelivered`). Results stored by an earlier version of the package have none of these, and replay as they are: their messages count as taken.
 
 `startTurn(binding, turn)` creates the instance under `turnInstanceId(threadId, messageId)`, so a message delivered twice starts one instance. The id is a readable part cut to fit, then `_` and a hash of the two ids as a pair, so `('a-b', 'c')` and `('a', 'b-c')` are different instances and the id is never over the 100 characters Workflows allows. `wakeTurn(binding, instanceId)` sends the wake event; Workflows keeps an event sent before the instance reaches its wait.
 

@@ -132,8 +132,8 @@ export class DeliveryChecks {
   /** The steers that one had, each with the hosts that ran or finished it: there it was heard. */
   private readonly steered = new Map<string, Set<string>>();
 
-  /** The messages that a turn has begun with. */
-  private readonly begun = new Set<string>();
+  /** The messages that a turn has begun with, and how many had been sent as the last one began. */
+  private readonly begun = new Map<string, number>();
   /** By `interrupt`, the messages of a turn that it stopped as that opened. */
   private readonly stopped = new Map<string, ReadonlySet<string>>();
   /** Those of them that came as a turn was on record: what is kept can be there for after that one. */
@@ -363,12 +363,12 @@ export class DeliveryChecks {
     const texts = turn.messageIds.filter((text) => !ofLeft.includes(text));
     const kept = idsOf(before?.steers).filter((text) => texts.includes(text));
     const interrupt = this.lastInterruptOf(host, texts);
-    for (const text of turn.messageIds) {
-      this.begun.add(text);
-    }
     this.keepFinished(host, turn, idsOf(before?.steers));
     this.checkMeant(host, turn, idsOf(before?.steers));
     this.checkKeptOrder(host, texts, kept);
+    for (const text of turn.messageIds) {
+      this.begun.set(text, this.sendings.length);
+    }
     this.checkSent(host, texts);
     this.checkInterrupt(host, {
       texts,
@@ -504,9 +504,20 @@ export class DeliveryChecks {
     return kept.slice(kept.indexOf(text)).some((moved) => {
       const at = firstOf(moved, host);
       const isMoved = at !== -1 && upToPassed.some((each) => at < firstOf(each, host));
-      const isPassed = at < firstOf(passed, host) || firstOf(moved) < firstOf(passed);
+      const isPassed =
+        at < firstOf(passed, host) ||
+        firstOf(moved) < firstOf(passed) ||
+        at < this.sentSinceBegun(passed);
       return isMoved && isPassed && firstOf(text) <= firstOf(moved);
     });
+  }
+
+  /** Where the message was sent again after a turn began with it: its place is from then on. */
+  private sentSinceBegun(text: string): number {
+    const from = this.begun.get(text);
+    return from === undefined
+      ? -1
+      : this.sendings.findIndex((each, at) => at >= from && each.text === text);
   }
 
   /** Of the messages that were sent once, and to this host, none runs ahead of an earlier one. */

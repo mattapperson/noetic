@@ -328,6 +328,7 @@ return runTurn({
 - A turn that failed or was cut by a crash runs again when Workflows retries the step, even if another message had the thread meanwhile. A message that arrives while another Worker runs a long turn waits for it, however long that takes.
 - A message that a running turn took as a steer shares that turn's outcome: its answer, or `gone` if the turn is interrupted or aborted. If the turn fails and is not run again, the message runs as a turn of its own.
 - A message that waits behind another turn looks again after a minute, then less and less often, up to two hours apart. That stays clear of the Workflow's step limit. `wakeTurn()` makes it look at once.
+- If a Worker records an answer and dies before it resumes the turn, the message behind that turn wakes it, ten minutes or more later, with the harness's `turnOptions`.
 - If the turn ahead loses its instance, the message behind it moves the thread on. It wakes a turn that is ten minutes past its deadline, or that a crash cut, and never passes its own `options`: give the harness [`turnOptions`](/docs/framework/durability) so that the turn gets the right ones. If the turn ahead failed and its retries are over, the message replaces it.
 - A message behind a turn that waits for a person, or that is [stuck](/docs/framework/durability), waits until somebody answers or settles it.
 - An instance whose own turn is stuck waits the same way: find the turn with `harness.listStuckRuns()` and settle it, and the instance resolves its answer, or `gone` if you abandon it.

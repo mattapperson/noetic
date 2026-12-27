@@ -73,6 +73,7 @@ import type { ParkWatchers } from './park-watchers';
 import type { StoredFlows, TurnFlow } from './stored-flows';
 import { isRebuildFailure } from './stored-flows';
 import type {
+  GivenUpMark,
   KeptSteer,
   OpeningInput,
   StoredTurnRecord,
@@ -89,6 +90,7 @@ import {
   isSameDelivery,
   isStale,
   isToBeSentAgain,
+  isWithFailed,
   messagesOf,
   outcomeOf,
   toldBehind,
@@ -181,6 +183,8 @@ export interface GivenUpTurn
   resumeId?: string;
   /** What `SessionRunner.sent` was as `abort()` was called. */
   readonly sent: number;
+  /** What the record says of that. */
+  readonly mark: Promise<GivenUpMark | undefined>;
   /** The record says that the turn was aborted, so that it is over whatever storage does next. */
   isStored?: boolean;
   /** The abort is over. The turn is still here, so it could not be ended, and `abort()` threw. */
@@ -359,6 +363,7 @@ export function createSession(
             return ctx instanceof ContextImpl ? ctx.ledger?.cancelSpawn() : cancelOpening(session);
           }
         : undefined,
+      leaveCopies: (messages, hasTold) => leaveCopies(session, messages, hasTold),
       parkEnd: guarded
         ? (ctx) =>
             endPark({
@@ -453,6 +458,7 @@ export function createSession(
         }
       },
       cutOf: (ctx) => host.cutOfContext.get(ctx),
+      droppedSteers: () => record?.droppedSteers ?? [],
       heldCalls: (ctx) => host.holds.unanswered(rootIdOf(ctx)),
       // Stored totals are the session's usage; the runner only mirrors them.
       onTurnUsage: record ? (spent) => addSpent(record, spent, session) : undefined,
@@ -677,6 +683,15 @@ export async function tellOwed(
   const isToTell = (id: string): boolean =>
     owed.has(id) && !isQueuedHere(session, id) && !isInTurn(id);
   for (const id of ids.filter(isToTell)) {
+    // The turn that failed here can still go on elsewhere, and answer the steers that it had taken.
+    // Whoever waits has its error, or what came here since.
+    if (
+      runner.lastOutcome !== undefined &&
+      record.hasFailedHere(stored) &&
+      isWithFailed(stored, id)
+    ) {
+      continue;
+    }
     const outcome = outcomeOf(stored, id);
     if (outcome === WAITING) {
       isWaiting = true;
@@ -685,6 +700,12 @@ export async function tellOwed(
     told.set(id, outcome instanceof Error ? outcome : record.replayed(stored, outcome.text));
   }
   runner.tell(told, isWaiting);
+  // The turn that failed with these can still run again: an answer that it gives them then is told too.
+  runner.oweOutcome(
+    [
+      ...told.keys(),
+    ].filter((id) => isWithFailed(stored, id)),
+  );
   return isWaiting ? waitFor(session, delivered, stored?.turn) : undefined;
 }
 
@@ -1084,6 +1105,39 @@ function cancelOpening({ lease, record }: Session): Promise<void> | undefined {
       await lease.cancel();
     }
   });
+}
+
+/**
+ * An `abort()` ended the start of a turn with `messages`. Those that are copies of what the turn of
+ * another host has, or has answered, go with that turn, so the record tells of them. The others are
+ * told now, but for any that the start had told of before. Resolves false when there are no copies and
+ * whoever waits was given nothing by that start (`hasTold`): all is as for any that was aborted then.
+ */
+async function leaveCopies(
+  session: Session,
+  messages: ReadonlyArray<QueuedMessage>,
+  hasTold: boolean,
+): Promise<boolean> {
+  const { givenUp, runner } = session;
+  const aborted = runner.signal && givenUp.get(runner.signal);
+  // When storage could not say, `abort()` tells its caller so.
+  const { left = [] } = (await aborted?.mark.catch(() => undefined)) ?? {};
+  const untold = messages.filter(({ id }) => runner.isRunning(id));
+  const copies = untold.filter(({ id }) => left.includes(id));
+  if (copies.length === 0 && !hasTold) {
+    return false;
+  }
+  runner.leaveToRecord(copies.map(({ id }) => id));
+  // What an earlier start came to is no answer to these.
+  waitFor(session, copies);
+  // An answer that is there by now is what whoever waits hears, and not that the others have none.
+  const state = await tellOwed(session, copies).catch(() => WAITING);
+  runner.letGo(
+    untold.filter((message) => !copies.includes(message)).map(({ id }) => id),
+    'The message was given up before it had its turn.',
+    state === WAITING,
+  );
+  return true;
 }
 
 /** An `abort()` gave up the start that an `interrupt` was ending. What came again since that runs. */
@@ -1533,23 +1587,18 @@ export async function answerRecorded({
 
 /**
  * Take the steers off the queue that never were on record, and that another host's turn answered
- * since: the turn that opens would take them a second time. One that was given up before it was sent
- * here is new, and stays.
+ * since: the turn that opens would take them a second time. The turn that one was given up with does
+ * not count: its receipt does not name what was sent again (`withReceipt`).
  */
 async function leaveAnswered({ record, runner }: Session): Promise<void> {
   const { queue } = runner;
-  const waiting = queue.peekAll().filter((message) => isSteer(message) && !message.stored);
-  if (!record || waiting.length === 0) {
+  const isWaiting = (message: QueuedMessage): boolean => isSteer(message) && !message.stored;
+  if (!record || !queue.peekAll().some(isWaiting)) {
     return;
   }
   const { done = [] } = (await record.stored()) ?? {};
   const answered = new Set(done.flatMap(messagesOf));
-  for (const message of waiting.filter(({ id }) => answered.has(id))) {
-    if ((await message.resent) !== undefined) {
-      continue;
-    }
-    queue.take((queued) => queued === message);
-  }
+  queue.take((message) => isWaiting(message) && answered.has(message.id));
 }
 
 /**
@@ -3342,6 +3391,7 @@ async function beginStoredTurn({
     );
     session.runner.claim(ctx.id, messageIds, record.sentSince);
     forgetGivenUp(session);
+    await leaveDropped(session, record, host.agentName);
     await record.clearReplaced();
     if (resumeId !== undefined) {
       // Only what is decided from here on may bring the turn back once it parks.
@@ -3405,6 +3455,25 @@ export function dropGivenUp(session: Session, agentName: string, message: Queued
       agentName,
       reason: 'given_up',
     });
+  }
+}
+
+/**
+ * Take the steers off the queue that another host's `abort()` gave up as the turn here was to begin.
+ * From then on the record says that this turn has them, and no such abort gives them up.
+ */
+async function leaveDropped(
+  session: Session,
+  record: ThreadRecord,
+  agentName: string,
+): Promise<void> {
+  const waiting = session.runner.queue.peekAll().filter((message) => message.stored);
+  if (waiting.length === 0) {
+    return;
+  }
+  const saved = await record.stored().catch(() => undefined);
+  for (const message of waiting.filter(({ id }) => isDropped(saved, id))) {
+    dropGivenUp(session, agentName, message);
   }
 }
 
@@ -3547,7 +3616,8 @@ async function turnInput(
 /**
  * A decision about the turn landed that is not acted on yet. A run that takes the turn up
  * clears the mark, and can die before it acts: the message sent with the decision still
- * says so then, unless the turn has come to rest since.
+ * says so then, unless the turn has come to rest since. One sent with a decision that came again goes
+ * behind whatever turn a host died in, as that can be a newer one.
  */
 function isDecided(
   session: Session,
@@ -3566,7 +3636,7 @@ function isDecided(
   return [
     ...messages,
     ...session.runner.queue.peekAll(),
-  ].some((message) => message.decidedFor === turn.executionId);
+  ].some((message) => message.decidedFor === turn.executionId || message.goesBehind);
 }
 
 /**

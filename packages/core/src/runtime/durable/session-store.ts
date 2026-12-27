@@ -316,6 +316,8 @@ export const SessionRecordSchema = z.object({
         enqueuedAt: z.number(),
         /** It was an `interrupt`, whose turn was over before it could begin. */
         missed: z.literal(true).optional(),
+        /** The execution that has it in its queue: it was sent to the host that ran that, or waited as it began. */
+        inTurn: z.string().optional(),
         /** The `keptCount` that its harness read as it was sent there. */
         sentAfter: z.number().optional(),
         /** The `resourceId` it was sent with: the one option storage can hold. */

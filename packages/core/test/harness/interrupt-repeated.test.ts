@@ -39,6 +39,8 @@ const timesIn = ({ input }: Worker, id: string): number => input.split(`"${id}"`
 
 /** Both messages answered, one model call on each host, and each message once in the conversation. */
 const ONCE_EACH = 'answered,answered,1,1,1,1';
+/** The same, but `m-2` was sent again once its turn was given up, and so runs here as well. */
+const ONCE_MORE = 'answered,answered,1,1,1,2';
 
 /**
  * Another host runs the interrupt `m-2`. A turn of `m-1` opens here, and `m-2` comes here again at
@@ -331,6 +333,10 @@ describe.each([
     );
     expect(came.filter((what) => what !== undefined).length).toBeGreaterThan(30);
     expect(came.at(-1)).toBeUndefined();
-    expect(came.filter((what) => what !== undefined && what !== ONCE_EACH)).toEqual([]);
+    const sent = came.filter((what) => what !== undefined);
+    // As an `interrupt`, `m-1` gives the other host's turn up. Until that has ended, `m-2` is new, and a copy after.
+    const ended = mode === 'interrupt' ? sent.indexOf(ONCE_EACH) : 0;
+    expect(ended > 0).toBe(mode === 'interrupt');
+    expect(sent).toEqual(sent.map((_, at) => (at < ended ? ONCE_MORE : ONCE_EACH)));
   });
 });

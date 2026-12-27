@@ -292,6 +292,12 @@ export interface StoredTurn {
     readonly until?: number;
   };
   /**
+   * A decision about the turn is on record that no run has acted on yet: an answer to a held call
+   * of a parked turn, or `continue` or `restart` for a stuck one. `wake()` has the turn act on it. Never set while the
+   * turn is stuck: an answer to one of its calls counts once the host has settled it.
+   */
+  readonly decided?: true;
+  /**
    * Set when the turn ended without an answer and is still on record: it failed, or was
    * aborted. It stays until its messages are delivered again, or different ones replace it. A
    * wake that names a failed turn runs it again; an aborted one runs only when its message is

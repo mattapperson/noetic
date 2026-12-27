@@ -230,6 +230,8 @@ interface StoredTurn {
   readonly resourceId?: string;
   readonly version?: string;
   readonly parked?: { readonly until?: number };
+  /** A decision about the turn is on record that no run has acted on yet: wake() has it act. Never set while it is stuck. */
+  readonly decided?: true;
   /** The turn failed, or was aborted and is still on record. */
   readonly stopped?: true;
   readonly cut?: { readonly reason: string; readonly count: number; readonly at: number };
