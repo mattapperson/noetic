@@ -1,3 +1,35 @@
+## @noetic-tools/platform-cloudflare-worker-v1.0.0-next.3 (2026-12-27)
+
+* feat(core)!: keep messages in order and make each action once (#220) ([9b3c901](https://github.com/mattapperson/noetic/commit/9b3c901)), closes [#220](https://github.com/mattapperson/noetic/issues/220)
+* feat: add durable named contexts and channel routes (#191) ([66a17a8](https://github.com/mattapperson/noetic/commit/66a17a8)), closes [#191](https://github.com/mattapperson/noetic/issues/191)
+* feat: let inParallel paths depend on each other (#197) ([8f364d9](https://github.com/mattapperson/noetic/commit/8f364d9)), closes [#197](https://github.com/mattapperson/noetic/issues/197)
+* feat: MCP Events extension, trigger outcomes and replay, checked triggers (#187) ([9c6a91c](https://github.com/mattapperson/noetic/commit/9c6a91c)), closes [#187](https://github.com/mattapperson/noetic/issues/187)
+* feat(core): add paths to an open graph while it runs (#219) ([fe414c4](https://github.com/mattapperson/noetic/commit/fe414c4)), closes [#219](https://github.com/mattapperson/noetic/issues/219)
+* feat(core): keep a parallel task graph open while its failed paths wait for a decision (#212) ([612f90b](https://github.com/mattapperson/noetic/commit/612f90b)), closes [#212](https://github.com/mattapperson/noetic/issues/212) [#197](https://github.com/mattapperson/noetic/issues/197)
+* refactor: clean up the code the structural gate flags (#198) ([40b2b4c](https://github.com/mattapperson/noetic/commit/40b2b4c)), closes [#198](https://github.com/mattapperson/noetic/issues/198) [#197](https://github.com/mattapperson/noetic/issues/197)
+* fix: resolve TLA-ts verified concurrency and budget bugs and add TLA-ts CI gate ([92da4a1](https://github.com/mattapperson/noetic/commit/92da4a1))
+
+### BREAKING CHANGE
+
+* `interrupt` stops only the turn that was there when it was sent. An action that may
+have taken place before a crash asks a person (`outcome` question, or `turn_stuck`) instead of being
+sent again. Hold ids and step names in storage changed: let open turns finish before you upgrade,
+update all hosts together, and send `questionId` with each decision. `execute('')` rejects. chat-sdk's
+`ApprovalRequest.requestId` names the question. `runTurn` on Cloudflare needs a harness with durable
+storage.
+
+Signed-off-by: Matt Apperson <mattapperson@Matts-iMac.local>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+* Layer budgets with negative values, NaN, non-finite min, or min > max, and projection configs where totalBudget - responseReserve - systemPromptTokens evaluates to NaN (Infinity - Infinity), now throw NoeticConfigError (INVALID_BUDGET_INPUT) instead of being clamped or producing NaN.
+
+Signed-off-by: Matt Apperson <mattapperson@Matts-iMac.local>
+* what an inParallel without dependsOn records beneath
+its paths is keyed by the path's id instead of its index. A durable run
+in flight during the upgrade does not find what it had recorded there,
+so finished steps run again, side effects included, and waits, approvals
+and decisions start over. Let such runs finish before upgrading. No code
+has to change.
+
 ## @noetic-tools/platform-cloudflare-worker-v1.0.0-next.2 (2026-11-26)
 
 * feat: Durable Object hosting — cut turns, turnOptions, per-turn tools, shared alarm (#166) ([2a3a0cd](https://github.com/mattapperson/noetic/commit/2a3a0cd)), closes [#166](https://github.com/mattapperson/noetic/issues/166)
