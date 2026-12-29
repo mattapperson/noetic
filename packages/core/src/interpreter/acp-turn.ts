@@ -22,7 +22,6 @@ import {
   NoeticErrorImpl,
 } from '@noetic-tools/types';
 import { ContextImpl } from '../runtime/context-impl';
-import { TURN_CUT_ABORT } from '../runtime/durable/parking';
 import { holdSteers } from '../runtime/steer-inbox';
 import { isRpcError, RpcFailure } from '../util/error-message';
 import { isHarnessClosing } from '../util/harness-internals';
@@ -407,9 +406,10 @@ export async function runTurn<TContext, I, O>(params: {
       isReattached: params.isReattached,
     });
     if (isNoeticError(failure) && failure.noeticError.kind === 'acp_link_lost') {
-      baseCtx.abort(TURN_CUT_ABORT);
+      tools?.letGo();
+    } else {
+      await settle(tools, baseCtx, false);
     }
-    await settle(tools, baseCtx, false);
     tools?.takeFinished();
     bridge.abort(failure);
     throw failure;

@@ -32,6 +32,7 @@ import {
   frameworkCast,
   identifyToolCall,
   letsGoOfAgent,
+  NoeticErrorImpl,
   namesBridgedToolCall,
   presentToolCall,
   presentToolContent,
@@ -103,6 +104,8 @@ interface CallBinding extends AcpToolBinding {
   scope?: AgentScope;
   /** The step's own events: held calls are announced there, never scoped. */
   stepEvents: AcpEventBridge;
+  /** Aborted when the active turn lets go of its agent without aborting `ctx`. */
+  readonly turnAbort?: AbortController;
 }
 
 /** One finished bridged call: the pair of items it adds to the log. */
@@ -420,6 +423,10 @@ export class AcpToolRunner implements AcpToolHost {
   private promptId?: string;
   /** The turn just unbound: when it was let go of, a call that still comes in is the next host's. */
   private ended?: AcpToolBinding;
+  /** The per-turn abort controller of `ended`, for calls queued before `bind()`. */
+  private endedAbort?: AbortController;
+  /** Per-turn controller aborted when the turn lets go of its agent without aborting `ctx`. */
+  private turnAbort?: AbortController;
   /** While the host attaches: settles once it knows which prompt the agent's calls are for. */
   private collecting?: PromiseWithResolvers<void>;
 
@@ -454,6 +461,7 @@ export class AcpToolRunner implements AcpToolHost {
   /** Point the runner at the step whose turn is about to start. */
   bind(binding: AcpToolBinding): void {
     this.binding = binding;
+    this.turnAbort = new AbortController();
     this.round = 0;
     this.failed = false;
     this.subagentsThisTurn = false;
@@ -464,7 +472,23 @@ export class AcpToolRunner implements AcpToolHost {
   /** Stop running calls: the turn they belonged to has ended. */
   unbind(): void {
     this.ended = this.binding;
+    this.endedAbort = this.turnAbort;
     this.binding = undefined;
+  }
+
+  /**
+   * Let go of the active turn's bridged tools without aborting the caller's
+   * execution context (for example on `acp_link_lost`). Unbinds immediately,
+   * prevents queued calls from starting, withholds replies to the dropped link,
+   * and wakes held-call waits without cancelling their questions.
+   */
+  letGo(reason = 'acp_link_lost'): void {
+    this.turnAbort?.abort(reason);
+    this.unbind();
+  }
+
+  private hasLetGo(ctx: Context<ContextData>, turnAbort?: AbortController): boolean {
+    return turnAbort?.signal.aborted === true || letsGoOfAgent(ctx.abortReason);
   }
 
   /** Whether no call is queued or running. */
@@ -610,7 +634,11 @@ export class AcpToolRunner implements AcpToolHost {
   }
 
   /** The binding a call reports through: its subagent's nested agent, or the step's. */
-  private bindingFor(binding: AcpToolBinding, owner: CallOwner | undefined): CallBinding {
+  private bindingFor(
+    binding: AcpToolBinding,
+    owner: CallOwner | undefined,
+    turnAbort: AbortController | undefined,
+  ): CallBinding {
     const child =
       owner?.kind === 'subagent' ? binding.events.childBridge(owner.sessionId) : undefined;
     const scope = owner?.kind === 'subagent' ? binding.events.scopeFor(owner.sessionId) : undefined;
@@ -628,6 +656,7 @@ export class AcpToolRunner implements AcpToolHost {
         : {}),
       stepEvents: binding.events,
       provisional: owner === undefined && this.subagentsThisTurn,
+      turnAbort,
     };
   }
 
@@ -717,17 +746,19 @@ export class AcpToolRunner implements AcpToolHost {
 
   private enqueue(call: AcpToolCall): Promise<AcpToolResult> {
     const binding = this.binding;
+    const turnAbort = this.turnAbort;
     this.unsettled += 1;
     const next = this.queue
-      .then(() => this.run(call, binding))
+      .then(() => this.run(call, binding, turnAbort))
       .finally(() => {
         this.unsettled -= 1;
       });
     this.queue = next.catch(() => undefined);
     return next.then((result) => {
       const turn = binding ?? this.ended;
+      const effectiveAbort = turnAbort ?? (turn === this.ended ? this.endedAbort : undefined);
       // The next host answers the call, which the keeper hands to it unanswered.
-      return turn && !turn.shared && letsGoOfAgent(turn.ctx.abortReason)
+      return turn && !turn.shared && this.hasLetGo(turn.ctx, effectiveAbort)
         ? new Promise(() => undefined)
         : result;
     });
@@ -741,6 +772,7 @@ export class AcpToolRunner implements AcpToolHost {
   private async run(
     call: AcpToolCall,
     binding: AcpToolBinding | undefined,
+    turnAbort: AbortController | undefined,
   ): Promise<AcpToolResult> {
     if (!binding || binding !== this.binding) {
       return {
@@ -773,11 +805,11 @@ export class AcpToolRunner implements AcpToolHost {
       };
     }
     try {
-      return await this.runInRound(this.bindingFor(binding, owner), call, callId);
+      return await this.runInRound(this.bindingFor(binding, owner, turnAbort), call, callId);
     } catch (e) {
       this.failed = true;
       // A turn let go of ends for that reason, not for what it cut short.
-      if (this.binding === binding && !letsGoOfAgent(binding.ctx.abortReason)) {
+      if (this.binding === binding && !this.hasLetGo(binding.ctx, turnAbort)) {
         binding.fail(e);
       }
       return {
@@ -969,19 +1001,25 @@ export class AcpToolRunner implements AcpToolHost {
       this.known(params.callId ?? held.callId).heldAs = held.callId;
       // The wait throws `cancelled` when the agent's signal ends it, as it does for
       // the turn's own abort: only the latter is the turn's to handle.
+      const waitSignal = binding.turnAbort
+        ? AbortSignal.any([
+            signal,
+            binding.turnAbort.signal,
+          ])
+        : signal;
       const gaveUp = await waitOnHeldCalls({
         harness: ctx.harness,
         ctx,
         callIds: [
           held.callId,
         ],
-        signal,
+        signal: waitSignal,
         park: false,
       }).then(
-        () => signal.aborted,
+        () => signal.aborted && !this.hasLetGo(ctx, binding.turnAbort),
         (error: unknown) => {
           // Letting go of the agent ends its requests too: the question stays, for the next host.
-          if (signal.aborted && !letsGoOfAgent(ctx.abortReason)) {
+          if (signal.aborted && !this.hasLetGo(ctx, binding.turnAbort)) {
             return true;
           }
           throw error;
@@ -995,6 +1033,12 @@ export class AcpToolRunner implements AcpToolHost {
           output: CANCELLED_OUTPUT,
           error: true,
         };
+      }
+      if (this.hasLetGo(ctx, binding.turnAbort)) {
+        throw new NoeticErrorImpl({
+          kind: 'cancelled',
+          reason: 'acp_link_lost',
+        });
       }
       result = await runRecorded(record, withLatestScope());
     }
