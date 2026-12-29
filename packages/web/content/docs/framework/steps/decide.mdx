@@ -296,6 +296,16 @@ const triage = decide({
 });
 ```
 
+To share native decision-model capability lookups across multiple harnesses without re-querying the provider's model metadata endpoint, pass a shared `DecisionModelCache` (such as a `Map` or `firstHarness.decisionModelCache`) via `decisionModelCache`:
+
+```ts
+import { AgentHarness, type DecisionModelCache } from '@noetic-tools/core';
+
+const decisionModelCache: DecisionModelCache = new Map();
+const harnessA = new AgentHarness({ name: 'a', params: {}, decisionModelCache });
+const harnessB = new AgentHarness({ name: 'b', params: {}, decisionModelCache });
+```
+
 ## API Reference
 
 ### Options

@@ -34,6 +34,11 @@
       "types": "./dist/portable.d.ts",
       "default": "./dist/portable.js"
     },
+    "./connections": {
+      "bun": "./src/connections/index.ts",
+      "types": "./dist/connections/index.d.ts",
+      "default": "./dist/connections/index.js"
+    },
     "./unstable": {
       "bun": "./src/unstable.ts",
       "types": "./dist/unstable.d.ts",

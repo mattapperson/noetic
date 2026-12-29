@@ -63,6 +63,7 @@ export {
   seedNamespaceBaseline,
   snapshotNamespace,
 } from '../../runtime/durable/harness-checkpoints';
+export { TURN_CUT_ABORT } from '../../runtime/durable/parking';
 export { createSpendLog } from '../../runtime/durable/spend-log';
 export type {
   StepLedgerEntry,

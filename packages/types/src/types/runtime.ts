@@ -649,6 +649,13 @@ export interface AgentHarnessContract<
    * whether this call started it or cut it short; `undefined` otherwise.
    */
   cancel(ctx: Context, options?: string | CancelOptions): Promise<DrainReport | undefined>;
+  /**
+   * Detach this process from a running execution so another host can resume it
+   * (for example on orderly shutdown or `SIGTERM`). Aborts `ctx` and its child
+   * contexts with `turn_cut` without rewriting the reason, persisting a permanent
+   * cancellation, or tearing down context layers as aborted.
+   */
+  detach?(ctx: Context): void;
   /** Trace exporter spans are flushed to. Defaults to a no-op exporter. */
   readonly traceExporter: TraceExporter;
   createSpan(name: string, parent: Span | null): Span;

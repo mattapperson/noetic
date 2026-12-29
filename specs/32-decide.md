@@ -463,6 +463,18 @@ interface AgentConfig {
   decisionModel?: string;
 }
 
+/**
+ * `AgentHarnessOpts.decisionModelCache?: DecisionModelCache` and
+ * `harness.decisionModelCache` let callers share native decision-model
+ * capability lookups across multiple harnesses without re-querying the
+ * provider's model metadata endpoint.
+ */
+interface DecisionModelCache {
+  get(model: string): Promise<boolean | undefined> | undefined;
+  set(model: string, value: Promise<boolean | undefined>): unknown;
+  delete(model: string): unknown;
+}
+
 interface DecideRequest {
   model: string;
   instructions?: string;

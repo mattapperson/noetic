@@ -15,7 +15,7 @@ export {
 } from './durability';
 export { bufferedEventStream } from './event-stream';
 export type { GateContext, GateHooks, GateRequest } from './gates';
-export { admitIncoming, gatedCall } from './gates';
+export { admitIncoming, gatedAwaitTask, gatedCall } from './gates';
 export { matchesAnyGlob, matchesGlob } from './glob';
 export { CONNECTION_NAME_PATTERN, connection, handleTarget, isConnectionHandle } from './handle';
 export type {
