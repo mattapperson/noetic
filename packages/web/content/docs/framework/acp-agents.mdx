@@ -216,7 +216,7 @@ Choose a short, stable folder outside system temporary storage if cleanup could 
 | Result | Meaning |
 | --- | --- |
 | `stopped` | The keeper confirmed the agent, its process group and all known descendants are gone. |
-| `not_running` | Stop canceled a pending launch or found an earlier shutdown receipt. |
+| `not_running` | Stop canceled a pending launch, found an earlier shutdown receipt, or confirmed a stale dead Unix socket (`ECONNREFUSED` on the same verified socket inode) and cleaned it up. |
 | `unknown` | There is no proof of shutdown. Keep the handle. A request may still take effect after the five-second socket deadline. |
 
 A recorded launch reserves a file before saving. If the save rejects, the next launch tries again with a fresh handle. Closing the link or aborting during a save cancels the launch without waiting for the callback. The callback itself can still finish later. Each cancellation or confirmed shutdown leaves a receipt bound to the handle's token. After removing the saved handle, call `forgetKeeper(handle)` to remove that receipt. It returns `false` without a matching receipt. Keep the folder and its parents private and stable. Never restore old markers over a live folder.
