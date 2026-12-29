@@ -537,10 +537,12 @@ a token-bound receipt after closing its listener and confirming the agent,
 its process group and known descendants are gone. The keeper lists descendants
 before signaling and cleans up survivors on natural agent exit too. Detached
 processes reparented before discovery may be missed. The result is `stopped` after confirmation,
-`not_running` on cancellation or a prior receipt, and `unknown` without proof.
+`not_running` on cancellation, a prior receipt, or a confirmed stale Unix socket (`ECONNREFUSED`
+on the same verified socket inode after a recheck, which cleans up the stale socket and writes a
+receipt), and `unknown` without proof.
 `forgetKeeper(handle)` retires a matching receipt after the handle is discarded.
-Missing sockets alone cannot establish
-exit, even when reattachment reports `AcpConnectError.gone`.
+Missing sockets (`ENOENT`) and unresponsive keepers (`SIGSTOP`) still return `unknown`, even when
+reattachment reports `AcpConnectError.gone`.
 
 A host built into a single-file executable has no `keeper/main` on disk to run.
 It is its own keeper instead: `keeper: { args }` names the arguments that make

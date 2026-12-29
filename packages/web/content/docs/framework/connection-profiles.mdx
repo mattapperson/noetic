@@ -326,6 +326,8 @@ A refused or failed operation returns an MCP tool error with `structuredContent:
 | `guarded` | Refused on purpose. The harness asks for approval and retries with `_meta["tools.noetic/confirmed"]`, which only it can set. |
 | `malformed` | Bad arguments. Never substitute a default. |
 | `stale_reference` | A volatile ref no longer resolves. |
+| `outcome_unknown` | The operation may have acted and its outcome cannot be confirmed; never retry automatically. |
+| `cancelled` | The operation or task was cancelled. |
 | `not_found` · `permission_denied` · `rate_limited` · `busy` · `conflict` | As named. |
 
 A server never approximates: what it cannot do exactly, it refuses.

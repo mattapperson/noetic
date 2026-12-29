@@ -42,6 +42,18 @@ import type { Spend } from './spend';
 /** @internal The slice of the SDK client the decide caller uses. */
 export type DecisionsClient = Pick<OpenRouter, 'alpha' | 'models'>;
 
+/**
+ * Cache of whether a model id supports the native Decisions API
+ * (`undefined` while a failed lookup is about to be evicted).
+ * Any `Map<string, Promise<boolean | undefined>>` satisfies this contract.
+ * @public
+ */
+export interface DecisionModelCache {
+  get(model: string): Promise<boolean | undefined> | undefined;
+  set(model: string, value: Promise<boolean | undefined>): unknown;
+  delete(model: string): unknown;
+}
+
 /** @internal */
 export interface DecideCallerDeps {
   client?: DecisionsClient;
@@ -52,8 +64,8 @@ export interface DecideCallerDeps {
    */
   serverUrl?: string;
   callModel: (request: CallModelRequest) => Promise<LLMResponse>;
-  /** Per-harness cache: model id → whether it is a decision model (`undefined` while unknown). */
-  nativeModels: Map<string, Promise<boolean | undefined>>;
+  /** Per-harness or shared cache: model id → whether it is a decision model (`undefined` while unknown). */
+  nativeModels: DecisionModelCache;
   /** Records each native call before it is sent. Absent without durable storage. */
   spend?: Spend;
 }
@@ -156,7 +168,7 @@ function isDecisionModel(model: string, deps: DecideCallerDeps): Promise<boolean
   deps.nativeModels.set(model, lookup);
   // A failed lookup says nothing about the model, so the next call asks again.
   void lookup.then((native) => {
-    if (native === undefined) {
+    if (native === undefined && deps.nativeModels.get(model) === lookup) {
       deps.nativeModels.delete(model);
     }
   });

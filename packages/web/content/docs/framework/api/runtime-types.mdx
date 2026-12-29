@@ -108,6 +108,7 @@ declare interface HarnessApi<TParams extends Record<string, unknown> = Record<st
   checkpoint(ctx: Context): Promise<void>;
   restore(executionId: string): Promise<Context | null>;
   cancel(ctx: Context, options?: string | CancelOptions): Promise<DrainReport | undefined>;
+  detach?(ctx: Context): void;
   createSpan(name: string, parent: Span | null): Span;
 }
 
@@ -172,6 +173,7 @@ declare interface RerenderRequest {
 | `checkpoint(ctx)` | Persist current execution state. |
 | `restore(executionId)` | Restore a previously checkpointed context. |
 | `cancel(ctx, options?)` | Cancel an execution: abort `ctx` and every live descendant context, then run layer teardown (`onComplete` with `outcome: 'aborted'`, then `dispose`) bottom-up. No-op if already cancelled. `options` is a reason string or a `CancelOptions`; with `drainMs` it is a [graceful stop](/docs/framework/runtime#graceful-stop). Resolves with the [`DrainReport`](#drainreport) when a drain ran, `undefined` otherwise. |
+| `detach(ctx)` | Orderly shutdown: synchronously abort `ctx` and its descendants with `turn_cut` without persisting a permanent cancellation or tearing down layers as aborted, so kept ACP sessions detach cleanly and long-running tasks stay running for resume. |
 | `createSpan(name, parent)` | Create an observability span. |
 
 ## DeliveryMode

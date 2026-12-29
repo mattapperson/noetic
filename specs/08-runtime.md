@@ -665,6 +665,10 @@ interface AgentHarness<TParams extends Record<string, unknown> = Record<string, 
   // Lifecycle. A string is the reason alone; `{ drainMs }` drains first and
   // resolves with the drain's report (see Graceful Stop).
   cancel(ctx: Context, options?: string | CancelOptions): Promise<DrainReport | undefined>;
+  // Orderly shutdown: abort `ctx` and its descendants with `turn_cut` without
+  // persisting a permanent cancellation or tearing down layers as aborted, so
+  // kept ACP sessions detach and long-running tasks stay running for resume.
+  detach?(ctx: Context): void;
 
   // Observability (see 10-observability)
   createSpan(name: string, parent: Span | null): Span;

@@ -92,6 +92,8 @@ const PendingEntrySchema = z.object({
   taskId: z.string().optional(),
   /** The step may act anew: its long operation failed, or a person said so. */
   failed: z.literal(true).optional(),
+  /** The provider explicitly reported `outcome_unknown`: never auto-retry on resume. */
+  outcomeUnknown: z.literal(true).optional(),
   /** Where the step sits, on an entry whose key is the step's `replayKey`. */
   position: z.string().optional(),
   /** Of a step that code started: which others its run had come to (`StepLedger.besideOf`). */
@@ -613,7 +615,8 @@ export class PendingEntries {
         const { data } = PendingEntrySchema.safeParse(
           await new StepIntent(this.storage, key).read(),
         );
-        const mayHaveActed = data && !data.failed && (data.effect || data.around);
+        const mayHaveActed =
+          data && !data.failed && (data.effect || data.outcomeUnknown || data.around);
         if (mayHaveActed && !isBeside(data, path)) {
           return {
             entry: data,
@@ -642,7 +645,8 @@ export class PendingEntries {
       }),
     };
     // What these say is so already: it is written also after a write that landed and seemed to fail.
-    const isNews = entry.matched !== undefined || entry.taskId !== undefined;
+    const isNews =
+      entry.matched !== undefined || entry.taskId !== undefined || entry.outcomeUnknown === true;
     return this.intent.write(placed, isNews);
   }
 
@@ -736,7 +740,13 @@ export async function pendingTasksOf(
   }> = [];
   for (const key of await storage.list(`execution:${executionId}:pending:`)) {
     const parsed = PendingEntrySchema.safeParse(await storage.get<unknown>(key));
-    if (!parsed.success || parsed.data.kind !== 'call' || parsed.data.taskId === undefined) {
+    if (
+      !parsed.success ||
+      parsed.data.kind !== 'call' ||
+      parsed.data.taskId === undefined ||
+      parsed.data.outcomeUnknown === true ||
+      parsed.data.failed === true
+    ) {
       continue;
     }
     tasks.push({
@@ -1025,7 +1035,8 @@ async function dropReplacedPending({
     if (
       resumesFromCursor(parsed.data) ||
       (parsed.data.kind === 'wait' && parsed.data.durable === false) ||
-      (parsed.data.kind === 'call' && parsed.data.effect !== false)
+      (parsed.data.kind === 'call' &&
+        (parsed.data.effect !== false || parsed.data.outcomeUnknown === true))
     ) {
       continue;
     }

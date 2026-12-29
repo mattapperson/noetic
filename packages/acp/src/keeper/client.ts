@@ -108,6 +108,8 @@ const ABANDONED_AFTER = {
 const START_TIMEOUT_MS = 1e4;
 /** How long `stop` waits for the keeper to close its end. */
 const STOP_WAIT_MS = 5e3;
+/** Delay before re-probing an `ECONNREFUSED` Unix socket to guard against startup races. */
+const STALE_SOCKET_RECHECK_MS = 50;
 
 //#endregion
 
@@ -715,7 +717,8 @@ export async function attachKeeper(
 /**
  * @public `stopped` confirms the agent, its process group and known descendants
  * are gone. Detached children already reparented before discovery can escape.
- * `not_running` means canceled before launch or previously confirmed stopped.
+ * `not_running` means canceled before launch, previously confirmed stopped, or
+ * a confirmed stale Unix socket (`ECONNREFUSED` on the same verified socket inode).
  * `unknown` means the host lacks proof and must retain the handle.
  */
 export type KeeperStopResult = 'stopped' | 'not_running' | 'unknown';
@@ -759,7 +762,219 @@ export function forgetKeeper(handle: AcpReattachHandle): boolean {
   return true;
 }
 
-/** @public Stop by authenticated socket. Only a canceled launch or a shutdown receipt proves absence. */
+function errorCode(error: unknown): string | undefined {
+  if (typeof error !== 'object' || error === null) {
+    return undefined;
+  }
+  const code = Reflect.get(error, 'code');
+  return typeof code === 'string' ? code : undefined;
+}
+
+function socketIdentity(address: string):
+  | {
+      dev: number;
+      ino: number;
+    }
+  | undefined {
+  try {
+    const info = lstatSync(address);
+    return info.isSocket()
+      ? {
+          dev: info.dev,
+          ino: info.ino,
+        }
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function removeStaleSocket(
+  address: string,
+  expected?: {
+    dev: number;
+    ino: number;
+  },
+): void {
+  if (process.platform === 'win32') {
+    return;
+  }
+  const id = socketIdentity(address);
+  if (!id) {
+    return;
+  }
+  if (expected && (id.dev !== expected.dev || id.ino !== expected.ino)) {
+    return;
+  }
+  try {
+    rmSync(address, {
+      force: true,
+    });
+  } catch {
+    // Best-effort cleanup of a confirmed stale socket.
+  }
+}
+
+function removeLog(log: string): void {
+  try {
+    rmSync(log, {
+      force: true,
+    });
+  } catch {
+    // Best-effort cleanup of keeper log.
+  }
+}
+
+function tryStopSocket(
+  named: KeeperHandle,
+  done: string,
+  timeoutMs: number,
+): Promise<'stopped' | 'not_running' | 'refused' | 'unknown'> {
+  return new Promise((resolve) => {
+    let settled = false;
+    let connected = false;
+    let lastError: string | undefined;
+    const finish = (result: 'stopped' | 'not_running' | 'refused' | 'unknown'): void => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      resolve(result);
+    };
+    const socket = net.createConnection(named.address);
+    const timer = setTimeout(() => {
+      finish('unknown');
+      socket.destroy();
+    }, timeoutMs);
+    socket.once('connect', () => {
+      connected = true;
+      socket.write(
+        `${JSON.stringify({
+          keeper: 'hello',
+          token: named.token,
+          whenHostExits: 'stop',
+          stop: true,
+        })}\n`,
+      );
+    });
+    socket.on('error', (error: unknown) => {
+      lastError = errorCode(error);
+    });
+    socket.once('close', () => {
+      if (matches(done, named.token)) {
+        finish(connected ? 'stopped' : 'not_running');
+        return;
+      }
+      finish(!connected && lastError === 'ECONNREFUSED' ? 'refused' : 'unknown');
+    });
+  });
+}
+
+function confirmedAbsent(named: KeeperHandle, log: string, done: string): boolean {
+  if (recordedLog(named) !== log || !matches(done, named.token)) {
+    return false;
+  }
+  removeLog(log);
+  return true;
+}
+
+function sameSocket(
+  a:
+    | {
+        dev: number;
+        ino: number;
+      }
+    | undefined,
+  b: {
+    dev: number;
+    ino: number;
+  },
+): boolean {
+  return a !== undefined && a.dev === b.dev && a.ino === b.ino;
+}
+
+function writeReceiptAndClean(params: {
+  named: KeeperHandle;
+  log: string;
+  done: string;
+  expected: {
+    dev: number;
+    ino: number;
+  };
+}): KeeperStopResult {
+  const { named, log, done, expected } = params;
+  let hasReceipt = false;
+  try {
+    writeFileSync(done, keeperReceipt(named.token), {
+      flag: 'wx',
+      mode: 0o600,
+    });
+    hasReceipt = true;
+  } catch {
+    hasReceipt = matches(done, named.token);
+  }
+  if (!hasReceipt) {
+    return 'unknown';
+  }
+  removeStaleSocket(named.address, expected);
+  removeLog(log);
+  return 'not_running';
+}
+
+async function confirmStaleSocket(params: {
+  named: KeeperHandle;
+  log: string;
+  done: string;
+  deadline: number;
+}): Promise<KeeperStopResult> {
+  const { named, log, done, deadline } = params;
+  const { address } = named;
+  const absent = (): KeeperStopResult =>
+    confirmedAbsent(named, log, done) ? 'not_running' : 'unknown';
+  const before = socketIdentity(address);
+  if (!before) {
+    return absent();
+  }
+  const delay = Math.min(STALE_SOCKET_RECHECK_MS, Math.max(0, deadline - Date.now()));
+  if (delay > 0) {
+    await new Promise<void>((resolve) => setTimeout(resolve, delay));
+  }
+  if (confirmedAbsent(named, log, done)) {
+    removeStaleSocket(address, before);
+    return 'not_running';
+  }
+  const remaining = deadline - Date.now();
+  if (!sameSocket(socketIdentity(address), before) || remaining <= 0) {
+    return absent();
+  }
+  const second = await tryStopSocket(named, done, remaining);
+  if (second === 'stopped') {
+    return 'stopped';
+  }
+  if (second === 'not_running') {
+    removeStaleSocket(address, before);
+    removeLog(log);
+    return 'not_running';
+  }
+  if (second !== 'refused' || recordedLog(named) !== log) {
+    return second !== 'refused' ? absent() : 'unknown';
+  }
+  if (!sameSocket(socketIdentity(address), before)) {
+    return absent();
+  }
+  return writeReceiptAndClean({
+    named,
+    log,
+    done,
+    expected: before,
+  });
+}
+
+/**
+ * @public Stop by authenticated socket. A canceled launch, a shutdown receipt, or a
+ * confirmed stale Unix socket (`ECONNREFUSED` on the same socket inode) returns `not_running`.
+ */
 export async function stopKeeper(handle: AcpReattachHandle): Promise<KeeperStopResult> {
   const named = keeperHandleOf(handle);
   const log = named && recordedLog(named);
@@ -773,9 +988,8 @@ export async function stopKeeper(handle: AcpReattachHandle): Promise<KeeperStopR
       renameSync(`${log}.pending`, done);
     }
     if (matches(done, named.token)) {
-      rmSync(log, {
-        force: true,
-      });
+      removeStaleSocket(address);
+      removeLog(log);
       return 'not_running';
     }
   } catch {
@@ -783,27 +997,26 @@ export async function stopKeeper(handle: AcpReattachHandle): Promise<KeeperStopR
   }
   // Bound connect and shutdown together. In particular, a frozen keeper can
   // accept a connection in the kernel without ever reading our request.
-  return new Promise((resolve) => {
-    const socket = net.createConnection(address);
-    const timer = setTimeout(() => {
-      resolve('unknown');
-      socket.destroy();
-    }, STOP_WAIT_MS);
-    socket.once('connect', () => {
-      socket.write(
-        `${JSON.stringify({
-          keeper: 'hello',
-          token: named.token,
-          whenHostExits: 'stop',
-          stop: true,
-        })}\n`,
-      );
-    });
-    socket.on('error', () => undefined);
-    socket.once('close', () => {
-      clearTimeout(timer);
-      resolve(matches(done, named.token) ? 'stopped' : 'unknown');
-    });
+  const deadline = Date.now() + STOP_WAIT_MS;
+  const first = await tryStopSocket(named, done, STOP_WAIT_MS);
+  if (first === 'stopped') {
+    return 'stopped';
+  }
+  if (first === 'not_running') {
+    removeStaleSocket(address);
+    removeLog(log);
+    return 'not_running';
+  }
+  if (first !== 'refused' || process.platform === 'win32') {
+    return 'unknown';
+  }
+  // Confirm the Unix socket inode still exists and refuses connections after a
+  // brief pause, guarding against bind-before-listen startup races and replacements.
+  return confirmStaleSocket({
+    named,
+    log,
+    done,
+    deadline,
   });
 }
 

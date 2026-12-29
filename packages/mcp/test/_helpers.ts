@@ -105,9 +105,12 @@ export interface TaskRecord {
     }
   >;
   result?: Result;
+  /** Returned by `tasks/result` instead of being inlined on `tasks/get`. */
+  deferredResult?: Result | (() => Promise<Result>);
   error?: {
-    code?: string;
-    message: string;
+    code?: unknown;
+    message?: string;
+    details?: unknown;
   };
   responses: Record<string, unknown>[];
 }
@@ -588,11 +591,24 @@ export class TestServer {
       if (task === undefined) {
         throw new Error(`no task ${taskId}`);
       }
-      const { responses: _responses, ...rest } = task;
+      const { responses: _responses, deferredResult: _deferred, ...rest } = task;
       return {
         taskId,
         ...rest,
       };
+    });
+    server.setRequestHandler(method('tasks/result'), async (request) => {
+      const taskId = String(request.params?.taskId);
+      const task = this.tasks.get(taskId);
+      if (task === undefined) {
+        throw new Error(`no task ${taskId}`);
+      }
+      if (task.deferredResult === undefined) {
+        throw new McpError(-32601, 'Method not found');
+      }
+      return typeof task.deferredResult === 'function'
+        ? await task.deferredResult()
+        : task.deferredResult;
     });
     server.setRequestHandler(method('tasks/update'), async (request) => {
       const taskId = String(request.params?.taskId);

@@ -18,6 +18,7 @@ import {
 } from '../../src/connections/in-memory-connection';
 import type { ConnectionRuntime } from '../../src/connections/registry';
 import { AgentHarness } from '../../src/harness/agent-harness';
+import { pendingTasksOf } from '../../src/interpreter/connection-steps';
 import { createCheckpointStore } from '../../src/runtime/durable/checkpoint-store';
 import { createInMemoryStorage } from '../../src/runtime/in-memory-storage';
 import { until } from '../../src/until/predicates';
@@ -831,5 +832,182 @@ describe('step.call lasting-effect protection from annotations.destructiveHint',
     expect(err.noeticError.reason).toBeUndefined();
     expect(calls).toBe(1);
     await v2.close();
+  });
+
+  test('treats outcome_unknown task failures as non-retryable connection_outcome_unknown and cancelled tasks as connection_failed', async () => {
+    const storage = createInMemoryStorage();
+    const provider = createInMemoryConnection({
+      instance: 'mcp-4',
+      operations: {
+        ambiguousOp: {
+          effects: true,
+          task: [
+            {
+              state: 'working',
+            },
+          ],
+          run() {
+            throw inMemoryRefusal('outcome_unknown', 'state unconfirmed', {
+              retryable: false,
+              requiresReview: true,
+            });
+          },
+        },
+        cancelledOp: {
+          effects: true,
+          task: [
+            {
+              state: 'working',
+            },
+          ],
+          run() {
+            throw inMemoryRefusal('cancelled', 'cancelled by server');
+          },
+        },
+      },
+    });
+    const harness = harnessFor(storage, provider);
+    try {
+      const ctx1 = harness.createContext();
+      const err1 = await harness
+        .run(
+          step.call({
+            id: 'ambiguous',
+            connection: 'app',
+            op: 'ambiguousOp',
+          }),
+          '',
+          ctx1,
+        )
+        .then(
+          () => undefined,
+          (error: unknown) => error,
+        );
+      assert(isNoeticError(err1) && err1.noeticError.kind === 'connection_outcome_unknown');
+      expect(err1.noeticError.retry).toBeUndefined();
+      // A task whose outcome is unknown is terminal and must not keep ParkWatchers polling it.
+      expect(await pendingTasksOf(storage, ctx1.id)).toEqual([]);
+
+      const ctx2 = harness.createContext();
+      const err2 = await harness
+        .run(
+          step.call({
+            id: 'cancelled',
+            connection: 'app',
+            op: 'cancelledOp',
+          }),
+          '',
+          ctx2,
+        )
+        .then(
+          () => undefined,
+          (error: unknown) => error,
+        );
+      assert(isNoeticError(err2) && err2.noeticError.kind === 'connection_failed');
+      expect(err2.noeticError.error.code).toBe('cancelled');
+    } finally {
+      await harness.close();
+    }
+  });
+
+  test('never auto-retries or silently resumes synchronous outcome_unknown even without static effects metadata or with once: true', async () => {
+    const storage = createInMemoryStorage();
+    let plainCalls = 0;
+    let onceCalls = 0;
+    const provider = createInMemoryConnection({
+      instance: 'mcp-5',
+      operations: {
+        plainOp: {
+          run() {
+            plainCalls += 1;
+            throw inMemoryRefusal('outcome_unknown', 'plain write unconfirmed', {
+              retryable: false,
+            });
+          },
+        },
+        onceOp: {
+          effects: true,
+          once: true,
+          run() {
+            onceCalls += 1;
+            throw inMemoryRefusal('outcome_unknown', 'once write unconfirmed', {
+              retryable: false,
+            });
+          },
+        },
+      },
+    });
+    const first = harnessFor(storage, provider);
+    const second = harnessFor(storage, provider);
+    try {
+      const plainStep = step.call({
+        id: 'plain-unknown',
+        connection: 'app',
+        op: 'plainOp',
+        execution: {
+          retry: {
+            maxAttempts: 3,
+            backoff: 'fixed',
+            initialDelay: 1,
+          },
+        },
+      });
+      const ctxPlain = first.createContext();
+      const plainErr = await first.run(plainStep, '', ctxPlain).then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+      assert(isNoeticError(plainErr) && plainErr.noeticError.kind === 'connection_outcome_unknown');
+      expect(plainErr.noeticError.retry).toBeUndefined();
+      expect(plainCalls).toBe(1);
+
+      const restoredPlain = await second.restore(ctxPlain.id);
+      assert(restoredPlain !== null);
+      const plainResumeErr = await second.run(plainStep, '', restoredPlain).then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+      assert(
+        isNoeticError(plainResumeErr) &&
+          plainResumeErr.noeticError.kind === 'connection_outcome_unknown',
+      );
+      expect(plainCalls).toBe(1);
+
+      const onceStep = step.call({
+        id: 'once-unknown',
+        connection: 'app',
+        op: 'onceOp',
+        execution: {
+          retry: {
+            maxAttempts: 3,
+            backoff: 'fixed',
+            initialDelay: 1,
+          },
+        },
+      });
+      const ctxOnce = first.createContext();
+      const onceErr = await first.run(onceStep, '', ctxOnce).then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+      assert(isNoeticError(onceErr) && onceErr.noeticError.kind === 'connection_outcome_unknown');
+      expect(onceErr.noeticError.retry).toBeUndefined();
+      expect(onceCalls).toBe(1);
+
+      const restoredOnce = await second.restore(ctxOnce.id);
+      assert(restoredOnce !== null);
+      const onceResumeErr = await second.run(onceStep, '', restoredOnce).then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+      assert(
+        isNoeticError(onceResumeErr) &&
+          onceResumeErr.noeticError.kind === 'connection_outcome_unknown',
+      );
+      expect(onceCalls).toBe(1);
+    } finally {
+      await first.close();
+      await second.close();
+    }
   });
 });

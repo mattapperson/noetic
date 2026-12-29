@@ -1,6 +1,7 @@
 import type { ItemSchemaRegistry, NoeticConfigError } from '@noetic-tools/types';
 import { frameworkCast } from '@noetic-tools/types';
 import { setHarnessInternals } from '../util/harness-internals';
+import type { DecisionModelCache } from './decide-call';
 import { callDecide, decisionsServerUrl } from './decide-call';
 import { HTTPClient, OpenRouter, OpenRouterSdk } from './deps/adapters';
 import { someStep } from './deps/interpreter';
@@ -70,6 +71,8 @@ export interface LlmGatewayOptions {
   spend?: Spend;
   callModelOverride?: (request: CallModelRequest) => Promise<LLMResponse>;
   decideOverride?: (request: DecideRequest) => Promise<DecideResponse>;
+  /** Shared or pre-populated cache for native decision-model capability lookups. */
+  decisionModelCache?: DecisionModelCache;
   streamIdleTimeoutMs: number;
 }
 
@@ -272,10 +275,12 @@ export class LlmGateway {
   /** Where native decisions go when the provider's base URL is not OpenRouter's. */
   private readonly decisionsServerUrl?: string;
   /** Model id → whether it answers natively as a decision model. */
-  private readonly decisionModels = new Map<string, Promise<boolean>>();
+  readonly decisionModels: DecisionModelCache;
 
   constructor(options: LlmGatewayOptions) {
     this.#options = options;
+    this.decisionModels =
+      options.decisionModelCache ?? new Map<string, Promise<boolean | undefined>>();
     const http = options.spend ? generationHook(options.spend) : undefined;
     this.client = options.callModelOverride
       ? undefined

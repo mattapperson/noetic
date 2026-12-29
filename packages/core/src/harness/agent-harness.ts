@@ -142,6 +142,7 @@ import {
   rootIdOf,
   StepLedger,
   snapshotCwdState,
+  TURN_CUT_ABORT,
   UNKNOWN_AIM,
   wrapHarnessForCassetteTracking,
 } from './deps/runtime';
@@ -230,7 +231,7 @@ import {
   withoutOvertakenMode,
 } from './deps/turns';
 import { HarnessLayers } from './harness-layers';
-import type { AgentHarnessOpts, WakeTimeListener } from './harness-options';
+import type { AgentHarnessOpts, DecisionModelCache, WakeTimeListener } from './harness-options';
 import {
   harnessGraph,
   resolveCheckpointStore,
@@ -479,6 +480,12 @@ export class AgentHarness<
   private readonly ownContextRoots = new WeakSet<Context>();
   /** Per-harness pinned anchor output and epoch bookkeeping, keyed by cache lineage. */
   readonly contextCache: ContextCacheStore;
+  /**
+   * Cache of whether a model id supports the native Decisions API. Pass to
+   * another `AgentHarness` via `decisionModelCache` to share capability lookups.
+   * @public
+   */
+  readonly decisionModelCache: DecisionModelCache;
   readonly traceExporter: TraceExporter;
   /**
    * Long-lived shared cwd state. The same reference is seeded into every
@@ -615,8 +622,10 @@ export class AgentHarness<
       spend: this.spend,
       callModelOverride: opts._testCallModel,
       decideOverride: opts._testDecide,
+      decisionModelCache: opts.decisionModelCache,
       streamIdleTimeoutMs: DEFAULT_STREAM_IDLE_TIMEOUT_MS,
     });
+    this.decisionModelCache = this.llm.decisionModels;
     this.channelStore = new ChannelStore({
       onWarning: (warning) =>
         recordChannelWarning(warning, this.traceExporter, this.roots.live.values()),
@@ -1908,9 +1917,10 @@ export class AgentHarness<
     }
     if (ctx && scope?.drainMs) {
       // The drained turn may end on its own; then the runner has moved on and
-      // there is nothing left to abort.
+      // there is nothing left to abort. A detach during drain must not turn into
+      // a permanent cancellation.
       return this.drains.run(ctx, scope.drainMs, async () => {
-        if (runner.context === ctx) {
+        if (runner.context === ctx && ctx.abortReason !== TURN_CUT_ABORT) {
           await this.abortTurn(session, reason);
         }
       });
@@ -4135,10 +4145,32 @@ export class AgentHarness<
       return undefined;
     }
     if (drainMs) {
-      return this.drains.run(ctx, drainMs, () => this.roots.cancel(ctx, reason));
+      return this.drains.run(ctx, drainMs, () =>
+        ctx.abortReason === TURN_CUT_ABORT ? Promise.resolve() : this.roots.cancel(ctx, reason),
+      );
     }
     await this.roots.cancel(ctx, reason);
     return undefined;
+  }
+
+  /**
+   * Detach this process from a running execution so another host can resume it
+   * (for example on orderly shutdown or `SIGTERM`).
+   *
+   * Aborts `ctx` and its child contexts with `turn_cut` without rewriting the
+   * reason, persisting a permanent cancellation, or tearing down context layers
+   * as aborted. Kept ACP sessions detach cleanly (leaving their agent running
+   * for reattachment) and long-running connection tasks are left running rather
+   * than cancelled. Idempotent: calling `detach()` on an already-aborted context
+   * is a no-op.
+   * @public
+   */
+  detach(ctx: Context): void {
+    if (ctx.aborted) {
+      return;
+    }
+    ctx.abort(TURN_CUT_ABORT);
+    void this.drains.stop(ctx);
   }
 
   createSpan(name: string, parent: Span | null): Span {

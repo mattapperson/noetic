@@ -145,12 +145,14 @@ describe('connection entries', () => {
 });
 
 describe('ConnectionErrorPayloadSchema', () => {
-  it('accepts every spec 36 code', () => {
+  it('accepts every spec 36 code including outcome_unknown and cancelled', () => {
     for (const code of [
       'undeclared',
       'ambiguous',
       'stale_reference',
       'conflict',
+      'outcome_unknown',
+      'cancelled',
     ]) {
       expect(
         ConnectionErrorPayloadSchema.safeParse({
@@ -159,6 +161,15 @@ describe('ConnectionErrorPayloadSchema', () => {
         }).success,
       ).toBe(true);
     }
+    const unknownOutcome = ConnectionErrorPayloadSchema.safeParse({
+      code: 'outcome_unknown',
+      message: 'lost confirmation',
+      details: {
+        retryable: false,
+        requiresReview: true,
+      },
+    });
+    expect(unknownOutcome.success).toBe(true);
   });
 
   it('rejects an unknown code', () => {

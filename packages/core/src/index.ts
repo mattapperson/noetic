@@ -290,6 +290,7 @@ export { AgentHarness } from './harness/agent-harness';
 /** @public */
 export type {
   AgentEnvironmentConfig,
+  DecisionModelCache,
   ParkConfig,
   StorageEnvironmentConfig,
   TurnCutConfig,
@@ -1169,6 +1170,19 @@ export {
   secret,
 } from '@noetic-tools/types';
 /** @public */
+export type { PendingConnectionEntry, ResumeDecision } from './connections/durability';
+/** @public */
+export {
+  resumeDecision,
+  sameInstance,
+  stepIdempotencyKey,
+  toolIdempotencyKey,
+} from './connections/durability';
+/** @public */
+export type { GateContext, GateHooks, GateRequest } from './connections/gates';
+/** @public */
+export { gatedAwaitTask } from './connections/gates';
+/** @public */
 export { connection, isConnectionHandle } from './connections/handle';
 /** @public */
 export type {
@@ -1192,6 +1206,8 @@ export {
 export type { ConnectionToolsOptions } from './connections/model-tools';
 /** @public */
 export { connectionTools } from './connections/model-tools';
+/** @public */
+export type { ConnectionCaller, GatedCallOptions } from './connections/registry-types';
 /** @public */
 export { cron, defineSource } from './connections/sources';
 /** @public */

@@ -166,7 +166,7 @@ describe('long-running operations (Tasks extension)', () => {
     ]);
   });
 
-  it('maps a failed task to its error and a cancelled one to unavailable', async () => {
+  it('maps a failed task to its error and preserves outcome_unknown, details, and cancelled', async () => {
     const task = working();
     task.status = 'failed';
     task.error = {
@@ -196,6 +196,55 @@ describe('long-running operations (Tasks extension)', () => {
     });
     task.status = 'failed';
     task.error = {
+      code: 'outcome_unknown',
+      message: 'downstream state unconfirmed',
+      details: {
+        retryable: false,
+        requiresReview: true,
+      },
+    };
+    expect(
+      await connection.tasks.result('t1', {
+        signal,
+      }),
+    ).toEqual({
+      status: 'error',
+      error: {
+        code: 'outcome_unknown',
+        message: 'downstream state unconfirmed',
+        details: {
+          retryable: false,
+          requiresReview: true,
+        },
+      },
+    });
+    task.status = 'failed';
+    task.error = {
+      code: 'host_crash',
+      message: 'worker terminated mid-write',
+      details: {
+        retryable: false,
+        requiresReview: true,
+      },
+    };
+    expect(
+      await connection.tasks.result('t1', {
+        signal,
+      }),
+    ).toEqual({
+      status: 'error',
+      error: {
+        code: 'outcome_unknown',
+        message: 'worker terminated mid-write',
+        details: {
+          originalCode: 'host_crash',
+          retryable: false,
+          requiresReview: true,
+        },
+      },
+    });
+    task.status = 'failed';
+    task.error = {
       message: 'no code',
     };
     const uncoded = await connection.tasks.result('t1', {
@@ -203,13 +252,187 @@ describe('long-running operations (Tasks extension)', () => {
     });
     assert(uncoded.status === 'error');
     expect(uncoded.error.code).toBe('unavailable');
+    task.status = 'failed';
+    task.error = {
+      message: 'non-retryable uncoded',
+      details: {
+        retryable: false,
+        requiresReview: true,
+      },
+    };
+    expect(
+      await connection.tasks.result('t1', {
+        signal,
+      }),
+    ).toEqual({
+      status: 'error',
+      error: {
+        code: 'outcome_unknown',
+        message: 'non-retryable uncoded',
+        details: {
+          retryable: false,
+          requiresReview: true,
+        },
+      },
+    });
     await connection.tasks.cancel('t1');
     expect(fixture.tasks.get('t1')?.status).toBe('cancelled');
     const cancelled = await connection.tasks.result('t1', {
       signal,
     });
     assert(cancelled.status === 'error');
-    expect(cancelled.error.code).toBe('unavailable');
+    expect(cancelled.error.code).toBe('cancelled');
+  });
+
+  it('fetches deferred task results via SEP-2663 tasks/result when tasks/get omits result', async () => {
+    const task = working();
+    task.status = 'completed';
+    task.deferredResult = structured({
+      receipt: 'r-123',
+    });
+    const fixture = taskServer(task);
+    const connection = await connect(fixture);
+    await connection.call(
+      'install',
+      {},
+      {
+        signal,
+        idempotencyKey: 'k1',
+      },
+    );
+    expect(
+      await connection.tasks.result('t1', {
+        signal,
+      }),
+    ).toEqual({
+      status: 'ok',
+      output: {
+        receipt: 'r-123',
+      },
+    });
+  });
+
+  it('fetches deferred error payloads via SEP-2663 tasks/result when a failed task omits error', async () => {
+    const task = working();
+    task.status = 'failed';
+    task.deferredResult = {
+      isError: true,
+      content: [],
+      structuredContent: {
+        code: 'outcome_unknown',
+        message: 'confirmed via tasks/result',
+        details: {
+          retryable: false,
+          requiresReview: true,
+        },
+      },
+    };
+    const fixture = taskServer(task);
+    const connection = await connect(fixture);
+    await connection.call(
+      'install',
+      {},
+      {
+        signal,
+        idempotencyKey: 'k1',
+      },
+    );
+    expect(
+      await connection.tasks.result('t1', {
+        signal,
+      }),
+    ).toEqual({
+      status: 'error',
+      error: {
+        code: 'outcome_unknown',
+        message: 'confirmed via tasks/result',
+        details: {
+          retryable: false,
+          requiresReview: true,
+        },
+      },
+    });
+  });
+
+  it('tolerates null error.details and omitted error.message on tasks/get', async () => {
+    const task = working();
+    task.status = 'failed';
+    task.statusMessage = 'write state unknown';
+    task.error = {
+      code: 'outcome_unknown',
+      details: null,
+    };
+    const fixture = taskServer(task);
+    const connection = await connect(fixture);
+    await connection.call(
+      'install',
+      {},
+      {
+        signal,
+        idempotencyKey: 'k1',
+      },
+    );
+    expect(
+      await connection.tasks.result('t1', {
+        signal,
+      }),
+    ).toEqual({
+      status: 'error',
+      error: {
+        code: 'outcome_unknown',
+        message: 'write state unknown',
+      },
+    });
+  });
+
+  it('propagates signal abort during deferred tasks/result on a failed task', async () => {
+    const started = Promise.withResolvers<void>();
+    const task = working();
+    task.status = 'failed';
+    task.deferredResult = () => {
+      started.resolve();
+      return new Promise(() => undefined);
+    };
+    const fixture = taskServer(task);
+    const connection = await connect(fixture);
+    await connection.call(
+      'install',
+      {},
+      {
+        signal,
+        idempotencyKey: 'k1',
+      },
+    );
+    const controller = new AbortController();
+    const pending = connection.tasks.result('t1', {
+      signal: controller.signal,
+    });
+    await started.promise;
+    controller.abort(new Error('caller detached'));
+    await expect(pending).rejects.toThrow('caller detached');
+  });
+
+  it('falls back to null output when completed task omits result and server lacks tasks/result', async () => {
+    const task = working();
+    task.status = 'completed';
+    const fixture = taskServer(task);
+    const connection = await connect(fixture);
+    await connection.call(
+      'install',
+      {},
+      {
+        signal,
+        idempotencyKey: 'k1',
+      },
+    );
+    expect(
+      await connection.tasks.result('t1', {
+        signal,
+      }),
+    ).toEqual({
+      status: 'ok',
+      output: null,
+    });
   });
 
   it('maps a completed task whose result is a tool error to that error', async () => {

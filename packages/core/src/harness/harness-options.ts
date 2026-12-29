@@ -14,6 +14,7 @@ import { toStep } from '../builders/sequence';
 import { createInMemoryArtifactStore } from '../runtime/in-memory-artifact-store';
 import { LayerPlanReporter, reportingLayerPlans } from '../runtime/layer-plans';
 import { setHarnessInternals } from '../util/harness-internals';
+import type { DecisionModelCache } from './decide-call';
 import {
   createInMemoryFsAdapter,
   createInMemoryShellAdapter,
@@ -55,6 +56,8 @@ import type {
   ZodType,
 } from './deps/types';
 import { flowVersionOf } from './flow-version';
+
+export type { DecisionModelCache };
 
 //#region Types
 
@@ -283,6 +286,13 @@ export interface AgentHarnessOpts<
   model?: string;
   /** Default model for `decide` steps. */
   decisionModel?: string;
+  /**
+   * Cache of whether a model id supports the native Decisions API. Pass the
+   * same cache (for example a shared `Map` or another harness's
+   * `harness.decisionModelCache`) to share model capability lookups across
+   * harnesses without re-querying the provider.
+   */
+  decisionModelCache?: DecisionModelCache;
   /**
    * Whether a resumed run re-emits completed items as `item_appended`.
    * Defaults to `false`. Named replay repairs missing display completions
