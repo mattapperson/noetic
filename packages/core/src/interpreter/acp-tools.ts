@@ -938,6 +938,38 @@ export class AcpToolRunner implements AcpToolHost {
     return owner?.kind === 'subagent' ? binding.stepEvents.scopeFor(owner.sessionId) : undefined;
   }
 
+  private waitForHeldAnswer(
+    binding: CallBinding,
+    callId: string,
+    signal: AbortSignal,
+  ): Promise<boolean> {
+    const { ctx } = binding;
+    const waitSignal = binding.turnAbort
+      ? AbortSignal.any([
+          signal,
+          binding.turnAbort.signal,
+        ])
+      : signal;
+    return waitOnHeldCalls({
+      harness: ctx.harness,
+      ctx,
+      callIds: [
+        callId,
+      ],
+      signal: waitSignal,
+      park: false,
+    }).then(
+      () => signal.aborted && !this.hasLetGo(ctx, binding.turnAbort),
+      (error: unknown) => {
+        // Letting go of the agent ends its requests too: the question stays, for the next host.
+        if (signal.aborted && !this.hasLetGo(ctx, binding.turnAbort)) {
+          return true;
+        }
+        throw error;
+      },
+    );
+  }
+
   private async settleHeld(
     binding: CallBinding,
     record: BridgedCallRecord,
@@ -1001,30 +1033,7 @@ export class AcpToolRunner implements AcpToolHost {
       this.known(params.callId ?? held.callId).heldAs = held.callId;
       // The wait throws `cancelled` when the agent's signal ends it, as it does for
       // the turn's own abort: only the latter is the turn's to handle.
-      const waitSignal = binding.turnAbort
-        ? AbortSignal.any([
-            signal,
-            binding.turnAbort.signal,
-          ])
-        : signal;
-      const gaveUp = await waitOnHeldCalls({
-        harness: ctx.harness,
-        ctx,
-        callIds: [
-          held.callId,
-        ],
-        signal: waitSignal,
-        park: false,
-      }).then(
-        () => signal.aborted && !this.hasLetGo(ctx, binding.turnAbort),
-        (error: unknown) => {
-          // Letting go of the agent ends its requests too: the question stays, for the next host.
-          if (signal.aborted && !this.hasLetGo(ctx, binding.turnAbort)) {
-            return true;
-          }
-          throw error;
-        },
-      );
+      const gaveUp = await this.waitForHeldAnswer(binding, held.callId, signal);
       // The agent stopped waiting for this call: nobody is left to give an answer to.
       if (gaveUp) {
         this.known(params.callId ?? held.callId).heldAs = undefined;

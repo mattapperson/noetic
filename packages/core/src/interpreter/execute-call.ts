@@ -794,6 +794,38 @@ function isTaskOver(error: unknown, signal: AbortSignal): boolean {
   return kind === 'connection_failed' || kind === 'connection_input_required';
 }
 
+async function handleCallError(params: {
+  error: unknown;
+  key: string;
+  request: CallRequest;
+  progress: CallProgress;
+  signal: AbortSignal;
+}): Promise<never> {
+  const { error, key, request, progress, signal } = params;
+  const isProviderUnknown =
+    isNoeticError(error) &&
+    error.noeticError.kind === 'connection_failed' &&
+    error.noeticError.error.code === 'outcome_unknown';
+  const failure = callFailure({
+    error,
+    key,
+    request,
+    progress,
+    aborted: signal.aborted,
+  });
+  if (isProviderUnknown) {
+    await progress.markOutcomeUnknown().catch(() => undefined);
+  }
+  if (progress.taskId !== undefined && isTaskOver(failure, signal)) {
+    // Only what a retry may do depends on it, so the call's own error comes first.
+    await progress.taskFailed().catch(() => undefined);
+  }
+  if (failure === error && !signal.aborted && progress.taskId === undefined) {
+    await progress.failed();
+  }
+  throw failure;
+}
+
 //#endregion
 
 //#region Public API
@@ -931,28 +963,13 @@ export async function executeCall<TContext, I, O>(
         ? await connection.resolved.awaitTask(prior.taskId, step.op, callOptions)
         : await connection.resolved.call(step.op, args, callOptions);
   } catch (error) {
-    const isProviderUnknown =
-      isNoeticError(error) &&
-      error.noeticError.kind === 'connection_failed' &&
-      error.noeticError.error.code === 'outcome_unknown';
-    const failure = callFailure({
+    await handleCallError({
       error,
       key,
       request,
       progress,
-      aborted: signal.aborted,
+      signal,
     });
-    if (isProviderUnknown) {
-      await progress.markOutcomeUnknown().catch(() => undefined);
-    }
-    if (progress.taskId !== undefined && isTaskOver(failure, signal)) {
-      // Only what a retry may do depends on it, so the call's own error comes first.
-      await progress.taskFailed().catch(() => undefined);
-    }
-    if (failure === error && !signal.aborted && progress.taskId === undefined) {
-      await progress.failed();
-    }
-    throw failure;
   } finally {
     progress.stopWaiting();
   }

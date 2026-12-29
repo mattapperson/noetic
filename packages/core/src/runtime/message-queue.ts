@@ -151,7 +151,7 @@ export function inputToItems(input: ExecuteInput): Item[] {
   ];
 }
 
-export { INTERRUPT_REASON, reasonOfHost } from './durable/parking';
+export { INTERRUPT_REASON, reasonOfHost, TURN_CUT_ABORT } from './durable/parking';
 
 /** @internal Whether a queued message is a steer: one meant for the running turn. */
 export function isSteer(message: QueuedMessage): message is QueuedSteer {

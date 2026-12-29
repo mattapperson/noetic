@@ -879,6 +879,98 @@ function confirmedAbsent(named: KeeperHandle, log: string, done: string): boolea
   return true;
 }
 
+function sameSocket(
+  a:
+    | {
+        dev: number;
+        ino: number;
+      }
+    | undefined,
+  b: {
+    dev: number;
+    ino: number;
+  },
+): boolean {
+  return a !== undefined && a.dev === b.dev && a.ino === b.ino;
+}
+
+function writeReceiptAndClean(params: {
+  named: KeeperHandle;
+  log: string;
+  done: string;
+  expected: {
+    dev: number;
+    ino: number;
+  };
+}): KeeperStopResult {
+  const { named, log, done, expected } = params;
+  let hasReceipt = false;
+  try {
+    writeFileSync(done, keeperReceipt(named.token), {
+      flag: 'wx',
+      mode: 0o600,
+    });
+    hasReceipt = true;
+  } catch {
+    hasReceipt = matches(done, named.token);
+  }
+  if (!hasReceipt) {
+    return 'unknown';
+  }
+  removeStaleSocket(named.address, expected);
+  removeLog(log);
+  return 'not_running';
+}
+
+async function confirmStaleSocket(params: {
+  named: KeeperHandle;
+  log: string;
+  done: string;
+  deadline: number;
+}): Promise<KeeperStopResult> {
+  const { named, log, done, deadline } = params;
+  const { address } = named;
+  const absent = (): KeeperStopResult =>
+    confirmedAbsent(named, log, done) ? 'not_running' : 'unknown';
+  const before = socketIdentity(address);
+  if (!before) {
+    return absent();
+  }
+  const delay = Math.min(STALE_SOCKET_RECHECK_MS, Math.max(0, deadline - Date.now()));
+  if (delay > 0) {
+    await new Promise<void>((resolve) => setTimeout(resolve, delay));
+  }
+  if (confirmedAbsent(named, log, done)) {
+    removeStaleSocket(address, before);
+    return 'not_running';
+  }
+  const remaining = deadline - Date.now();
+  if (!sameSocket(socketIdentity(address), before) || remaining <= 0) {
+    return absent();
+  }
+  const second = await tryStopSocket(named, done, remaining);
+  if (second === 'stopped') {
+    return 'stopped';
+  }
+  if (second === 'not_running') {
+    removeStaleSocket(address, before);
+    removeLog(log);
+    return 'not_running';
+  }
+  if (second !== 'refused' || recordedLog(named) !== log) {
+    return second !== 'refused' ? absent() : 'unknown';
+  }
+  if (!sameSocket(socketIdentity(address), before)) {
+    return absent();
+  }
+  return writeReceiptAndClean({
+    named,
+    log,
+    done,
+    expected: before,
+  });
+}
+
 /**
  * @public Stop by authenticated socket. A canceled launch, a shutdown receipt, or a
  * confirmed stale Unix socket (`ECONNREFUSED` on the same socket inode) returns `not_running`.
@@ -920,61 +1012,12 @@ export async function stopKeeper(handle: AcpReattachHandle): Promise<KeeperStopR
   }
   // Confirm the Unix socket inode still exists and refuses connections after a
   // brief pause, guarding against bind-before-listen startup races and replacements.
-  const before = socketIdentity(address);
-  if (!before) {
-    return confirmedAbsent(named, log, done) ? 'not_running' : 'unknown';
-  }
-  const delay = Math.min(STALE_SOCKET_RECHECK_MS, Math.max(0, deadline - Date.now()));
-  if (delay > 0) {
-    await new Promise<void>((resolve) => setTimeout(resolve, delay));
-  }
-  if (confirmedAbsent(named, log, done)) {
-    removeStaleSocket(address, before);
-    return 'not_running';
-  }
-  const middle = socketIdentity(address);
-  if (!middle || middle.dev !== before.dev || middle.ino !== before.ino) {
-    return confirmedAbsent(named, log, done) ? 'not_running' : 'unknown';
-  }
-  const remaining = deadline - Date.now();
-  if (remaining <= 0) {
-    return confirmedAbsent(named, log, done) ? 'not_running' : 'unknown';
-  }
-  const second = await tryStopSocket(named, done, remaining);
-  if (second === 'stopped') {
-    return 'stopped';
-  }
-  if (second === 'not_running') {
-    removeStaleSocket(address, before);
-    removeLog(log);
-    return 'not_running';
-  }
-  if (second !== 'refused') {
-    return confirmedAbsent(named, log, done) ? 'not_running' : 'unknown';
-  }
-  if (recordedLog(named) !== log) {
-    return 'unknown';
-  }
-  const after = socketIdentity(address);
-  if (!after || after.dev !== before.dev || after.ino !== before.ino) {
-    return confirmedAbsent(named, log, done) ? 'not_running' : 'unknown';
-  }
-  let hasReceipt = false;
-  try {
-    writeFileSync(done, keeperReceipt(named.token), {
-      flag: 'wx',
-      mode: 0o600,
-    });
-    hasReceipt = true;
-  } catch {
-    hasReceipt = matches(done, named.token);
-  }
-  if (!hasReceipt) {
-    return 'unknown';
-  }
-  removeStaleSocket(address, before);
-  removeLog(log);
-  return 'not_running';
+  return confirmStaleSocket({
+    named,
+    log,
+    done,
+    deadline,
+  });
 }
 
 //#endregion
