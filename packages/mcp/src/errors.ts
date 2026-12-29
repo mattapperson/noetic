@@ -8,11 +8,35 @@
 
 import { ErrorCode, McpError } from '@modelcontextprotocol/sdk/types.js';
 import type { ConnectionErrorPayload } from '@noetic-tools/types';
-import { ConnectionErrorPayloadSchema, NoeticErrorImpl } from '@noetic-tools/types';
+import {
+  ConnectionErrorCode,
+  ConnectionErrorPayloadSchema,
+  NoeticErrorImpl,
+} from '@noetic-tools/types';
 import { toolResultText } from './content';
 import type { ToolResult } from './wire';
 
 //#region Helpers
+
+const KNOWN_ERROR_CODES: ReadonlySet<string> = new Set(Object.values(ConnectionErrorCode));
+
+function isKnownCode(code: string): code is ConnectionErrorCode {
+  return KNOWN_ERROR_CODES.has(code);
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function readRawCode(value: unknown): string | undefined {
+  if (typeof value === 'string' && value.length > 0) {
+    return value;
+  }
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return String(value);
+  }
+  return undefined;
+}
 
 function withCandidates(payload: ConnectionErrorPayload): ConnectionErrorPayload {
   if (payload.code !== 'ambiguous' || Array.isArray(payload.details?.candidates)) {
@@ -25,6 +49,49 @@ function withCandidates(payload: ConnectionErrorPayload): ConnectionErrorPayload
       candidates: [],
     },
   };
+}
+
+/**
+ * Parses a server-supplied structured error object (`{ code?, message?, details? }`),
+ * preserving known codes, `details`, and non-retryable semantics instead of silently
+ * downgrading unrecognized host error codes to `'unavailable'`.
+ */
+export function parseStructuredError(
+  raw: unknown,
+  fallbackMessage?: string,
+): ConnectionErrorPayload | undefined {
+  const parsed = ConnectionErrorPayloadSchema.safeParse(raw);
+  if (parsed.success) {
+    return withCandidates(parsed.data);
+  }
+  if (!isRecord(raw)) {
+    return undefined;
+  }
+  const ownMessage =
+    typeof raw.message === 'string' && raw.message.length > 0 ? raw.message : undefined;
+  const message = ownMessage ?? fallbackMessage;
+  if (message === undefined) {
+    return undefined;
+  }
+  const details = isRecord(raw.details) ? raw.details : undefined;
+  const rawCode = readRawCode(raw.code);
+  if (rawCode !== undefined) {
+    if (isKnownCode(rawCode)) {
+      return withCandidates(connectionError(rawCode, message, details));
+    }
+    return connectionError('outcome_unknown', message, {
+      ...details,
+      originalCode: rawCode,
+    });
+  }
+  if (ownMessage !== undefined && details !== undefined) {
+    return connectionError(
+      details.retryable === false ? 'outcome_unknown' : 'unavailable',
+      ownMessage,
+      details,
+    );
+  }
+  return undefined;
 }
 
 //#endregion
@@ -52,15 +119,16 @@ export function connectionError(
  * @public
  * The `ConnectionErrorPayload` of a tool error. A structured payload is used
  * as sent (an `ambiguous` one always carries a `details.candidates` list); an
- * unstructured error is `unavailable`, with the server's text as the message
- * and its content under `details.content`.
+ * unrecognized structured error code maps to `outcome_unknown` with
+ * `details.originalCode` preserved; an unstructured error is `unavailable`,
+ * with the server's text as the message and its content under `details.content`.
  */
 export function toolErrorPayload(result: ToolResult): ConnectionErrorPayload {
-  const parsed = ConnectionErrorPayloadSchema.safeParse(result.structuredContent);
-  if (parsed.success) {
-    return withCandidates(parsed.data);
-  }
   const text = toolResultText(result);
+  const structured = parseStructuredError(result.structuredContent, text === '' ? undefined : text);
+  if (structured !== undefined) {
+    return structured;
+  }
   return connectionError('unavailable', text === '' ? 'The server reported an error.' : text, {
     content: result.content ?? [],
   });

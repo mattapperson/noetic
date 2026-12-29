@@ -528,6 +528,92 @@ describe('error mapping', () => {
     });
   });
 
+  it('preserves known codes with missing message or null details, numeric codes, and non-clobbered originalCode', () => {
+    expect(
+      toolErrorPayload({
+        isError: true,
+        content: [
+          {
+            type: 'text',
+            text: 'approval needed',
+          },
+        ],
+        structuredContent: {
+          code: 'guarded',
+          details: null,
+        },
+      }),
+    ).toEqual({
+      code: 'guarded',
+      message: 'approval needed',
+    });
+
+    expect(
+      toolErrorPayload({
+        isError: true,
+        structuredContent: {
+          code: 'host_crash',
+          message: 'worker died',
+          details: {
+            originalCode: 'spoofed',
+            retryable: false,
+          },
+        },
+      }),
+    ).toEqual({
+      code: 'outcome_unknown',
+      message: 'worker died',
+      details: {
+        originalCode: 'host_crash',
+        retryable: false,
+      },
+    });
+
+    expect(
+      toolErrorPayload({
+        isError: true,
+        structuredContent: {
+          code: -32000,
+          message: 'rpc failure',
+        },
+      }),
+    ).toEqual({
+      code: 'outcome_unknown',
+      message: 'rpc failure',
+      details: {
+        originalCode: '-32000',
+      },
+    });
+
+    expect(
+      toolErrorPayload({
+        isError: true,
+        content: [
+          {
+            type: 'text',
+            text: 'plain failure',
+          },
+        ],
+        structuredContent: {
+          details: {
+            note: 'extra',
+          },
+        },
+      }),
+    ).toEqual({
+      code: 'unavailable',
+      message: 'plain failure',
+      details: {
+        content: [
+          {
+            type: 'text',
+            text: 'plain failure',
+          },
+        ],
+      },
+    });
+  });
+
   it('maps protocol errors onto codes', async () => {
     const { McpError, ErrorCode } = await import('@modelcontextprotocol/sdk/types.js');
     expect(requestErrorPayload(new McpError(ErrorCode.InvalidParams, 'bad')).code).toBe(

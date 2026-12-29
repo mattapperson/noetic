@@ -320,7 +320,11 @@ async function send(
           toolCallId: request.opts.toolCallId,
         }),
   });
-  if (result.status === 'error' && result.error.code !== 'unavailable') {
+  if (
+    result.status === 'error' &&
+    result.error.code !== 'unavailable' &&
+    result.error.code !== 'outcome_unknown'
+  ) {
     await request.opts.onRefused?.();
     await noteEnd?.('refused');
   }

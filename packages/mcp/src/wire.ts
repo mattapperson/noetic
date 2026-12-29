@@ -68,6 +68,7 @@ export const McpMethod = {
   ResourcesRead: 'resources/read',
   ResourcesSubscribe: 'resources/subscribe',
   TasksGet: 'tasks/get',
+  TasksResult: 'tasks/result',
   TasksUpdate: 'tasks/update',
   TasksCancel: 'tasks/cancel',
   EventsList: 'events/list',
@@ -241,7 +242,8 @@ export const TaskStatusSchema = z.looseObject({
   error: z
     .looseObject({
       code: z.unknown().optional(),
-      message: z.string(),
+      message: z.string().optional(),
+      details: z.unknown().optional(),
     })
     .optional(),
   pollInterval: z.number().positive().optional(),

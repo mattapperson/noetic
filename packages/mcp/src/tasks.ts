@@ -4,27 +4,42 @@
  * `input_required` by `tasks/update`, cancellation by `tasks/cancel`.
  */
 
+import { ErrorCode, McpError } from '@modelcontextprotocol/sdk/types.js';
 import type {
   ArtifactStore,
   CallOutcome,
   CallResult,
+  ConnectionErrorPayload,
   ConnectionInputRequest,
   ConnectionTaskStatus,
   ConnectionTasks,
 } from '@noetic-tools/types';
-import { ConnectionErrorPayloadSchema } from '@noetic-tools/types';
 import { toolResultOutput } from './content';
-import { connectionError, toolErrorPayload } from './errors';
+import {
+  connectionError,
+  parseStructuredError,
+  requestErrorPayload,
+  toolErrorPayload,
+} from './errors';
 import type { McpSession } from './session';
 import { pause, Waker } from './timing';
 import type { ToolResult, WireTaskStatus } from './wire';
-import { EmptyResultSchema, McpMethod, McpNotification, TaskStatusSchema } from './wire';
+import {
+  EmptyResultSchema,
+  McpMethod,
+  McpNotification,
+  TaskStatusSchema,
+  ToolResultSchema,
+} from './wire';
 
 //#region Types
 
+/** @public The slice of an MCP session `createTasks` uses. */
+export type TaskSession = Pick<McpSession, 'request' | 'on'>;
+
 /** @public What the task client needs from its connection. */
 export interface TaskContext {
-  readonly session: McpSession;
+  readonly session: TaskSession;
   readonly artifacts: ArtifactStore;
   /** `_meta` sent with every task request (the instance, when one server serves several). */
   readonly meta: Readonly<Record<string, unknown>>;
@@ -118,41 +133,93 @@ export async function okResult(
   };
 }
 
-async function outcomeOf(
-  status: WireTaskStatus,
-  artifacts: ArtifactStore,
-  includeRaw: boolean | undefined,
-): Promise<McpResult<CallOutcome>> {
+function failedTaskError(status: WireTaskStatus): ConnectionErrorPayload {
+  const fallback = status.error?.message ?? status.statusMessage ?? 'The task failed.';
+  return parseStructuredError(status.error, fallback) ?? connectionError('unavailable', fallback);
+}
+
+async function fetchDeferredResult(
+  ctx: TaskContext,
+  taskId: string,
+  signal: AbortSignal,
+): Promise<ToolResult | undefined> {
+  try {
+    return await ctx.session.request(
+      McpMethod.TasksResult,
+      {
+        taskId,
+        _meta: ctx.meta,
+      },
+      ToolResultSchema,
+      {
+        signal,
+      },
+    );
+  } catch (error) {
+    if (error instanceof McpError && error.code === ErrorCode.MethodNotFound) {
+      return undefined;
+    }
+    throw error;
+  }
+}
+
+async function outcomeOf(params: {
+  ctx: TaskContext;
+  status: WireTaskStatus;
+  signal: AbortSignal;
+  includeRaw: boolean | undefined;
+}): Promise<McpResult<CallOutcome>> {
+  const { ctx, status, signal, includeRaw } = params;
   if (status.status === 'completed') {
-    if (status.result?.isError === true) {
+    const result = status.result ?? (await fetchDeferredResult(ctx, status.taskId, signal));
+    if (result?.isError === true) {
       return {
         status: 'error',
-        error: toolErrorPayload(status.result),
+        error: toolErrorPayload(result),
       };
     }
-    if (status.result === undefined) {
+    if (result === undefined) {
       return {
         status: 'ok',
         output: null,
       };
     }
-    return okResult(status.result, artifacts, includeRaw);
+    return okResult(result, ctx.artifacts, includeRaw);
   }
   if (status.status === 'failed') {
-    const parsed = ConnectionErrorPayloadSchema.safeParse(status.error);
+    if (status.error !== undefined) {
+      return {
+        status: 'error',
+        error: failedTaskError(status),
+      };
+    }
+    try {
+      const deferred = status.result ?? (await fetchDeferredResult(ctx, status.taskId, signal));
+      if (deferred !== undefined) {
+        return {
+          status: 'error',
+          error: toolErrorPayload(deferred),
+        };
+      }
+    } catch (error) {
+      signal.throwIfAborted();
+      if (error instanceof McpError) {
+        const structured = parseStructuredError(error.data, error.message);
+        return {
+          status: 'error',
+          error: structured ?? requestErrorPayload(error),
+        };
+      }
+      throw error;
+    }
     return {
       status: 'error',
-      error: parsed.success
-        ? parsed.data
-        : connectionError(
-            'unavailable',
-            status.error?.message ?? status.statusMessage ?? 'The task failed.',
-          ),
+      error: failedTaskError(status),
     };
   }
   return {
     status: 'error',
-    error: connectionError('unavailable', status.statusMessage ?? 'The task was cancelled.'),
+    error: connectionError('cancelled', status.statusMessage ?? 'The task was cancelled.'),
   };
 }
 
@@ -207,7 +274,12 @@ export function createTasks(ctx: TaskContext): McpTasks {
             opts.onProgress?.(reported);
           }
           if (isTerminal(status)) {
-            return outcomeOf(status, ctx.artifacts, opts.includeRaw);
+            return outcomeOf({
+              ctx,
+              status,
+              signal: opts.signal,
+              includeRaw: opts.includeRaw,
+            });
           }
           await pause(status.pollInterval ?? ctx.pollIntervalMs, opts.signal, waker.next);
         }

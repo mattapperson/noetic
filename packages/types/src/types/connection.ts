@@ -76,6 +76,8 @@ export const ConnectionErrorCode = {
   RateLimited: 'rate_limited',
   Busy: 'busy',
   Conflict: 'conflict',
+  OutcomeUnknown: 'outcome_unknown',
+  Cancelled: 'cancelled',
 } as const;
 
 /** @public One of `ConnectionErrorCode`. */
@@ -104,6 +106,8 @@ export const ConnectionErrorPayloadSchema: z.ZodType<ConnectionErrorPayload> = z
     'rate_limited',
     'busy',
     'conflict',
+    'outcome_unknown',
+    'cancelled',
   ]),
   message: z.string(),
   details: z.record(z.string(), z.unknown()).optional(),

@@ -163,7 +163,9 @@ function openQuestion(
   }
   if (entry) {
     const isOpen =
-      entry.kind === 'call' && entry.effect !== false && !entry.once && entry.taskId === undefined;
+      entry.kind === 'call' &&
+      (entry.outcomeUnknown === true ||
+        (entry.effect !== false && !entry.once && entry.taskId === undefined));
     return isOpen
       ? new NoeticErrorImpl({
           kind: 'connection_outcome_unknown',

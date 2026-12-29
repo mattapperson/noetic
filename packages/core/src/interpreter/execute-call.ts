@@ -558,6 +558,20 @@ class CallProgress {
     }
   }
 
+  /** The provider explicitly reported `outcome_unknown`: never auto-retry on resume. */
+  async markOutcomeUnknown(): Promise<void> {
+    await tidyUp(async () =>
+      this.saved.pending?.write({
+        ...this.saved.entry,
+        ...(this.taskId !== undefined && {
+          taskId: this.taskId,
+        }),
+        effect: true,
+        outcomeUnknown: true,
+      }),
+    );
+  }
+
   /**
    * Once the long operation has an id on record the step only waits for it, and a
    * parked turn can come back for it (spec 23 § Parked turns).
@@ -627,6 +641,9 @@ function assertResumable(
   if (!saved || isOverWithTask(saved)) {
     return;
   }
+  if (saved.outcomeUnknown) {
+    throw unknownOutcome(request, saved.key);
+  }
   const mayHaveActed = hasLastingEffect(info) || saved.effect;
   if (mayHaveActed && !canResume(request, saved)) {
     throw unknownOutcome(request, saved.key);
@@ -634,6 +651,9 @@ function assertResumable(
 }
 
 function canResume({ connection, op, argsHash, info }: CallRequest, saved: PendingEntry): boolean {
+  if (saved.outcomeUnknown) {
+    return false;
+  }
   const { resolved } = connection;
   if (saved.connection !== resolved.name) {
     return false;
@@ -721,7 +741,7 @@ function callFailure({
   const failure = isNoeticError(error) ? error.noeticError : undefined;
   const code = failure?.kind === 'connection_failed' ? failure.error.code : undefined;
   const hasTask = progress.taskId !== undefined;
-  if (hasTask && code === 'not_found') {
+  if (code === 'outcome_unknown' || (hasTask && code === 'not_found')) {
     return unknownOutcome(request, key);
   }
   if (aborted || turnEndingIn(error)) {
@@ -911,6 +931,10 @@ export async function executeCall<TContext, I, O>(
         ? await connection.resolved.awaitTask(prior.taskId, step.op, callOptions)
         : await connection.resolved.call(step.op, args, callOptions);
   } catch (error) {
+    const isProviderUnknown =
+      isNoeticError(error) &&
+      error.noeticError.kind === 'connection_failed' &&
+      error.noeticError.error.code === 'outcome_unknown';
     const failure = callFailure({
       error,
       key,
@@ -918,6 +942,9 @@ export async function executeCall<TContext, I, O>(
       progress,
       aborted: signal.aborted,
     });
+    if (isProviderUnknown) {
+      await progress.markOutcomeUnknown().catch(() => undefined);
+    }
     if (progress.taskId !== undefined && isTaskOver(failure, signal)) {
       // Only what a retry may do depends on it, so the call's own error comes first.
       await progress.taskFailed().catch(() => undefined);
