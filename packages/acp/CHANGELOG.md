@@ -1,3 +1,7 @@
+## @noetic-tools/acp-v2.0.0-next.24 (2026-12-29)
+
+* feat: fix 7 upstream types, mcp, acp, and core gaps for noetic-spec (#228) ([6031694](https://github.com/mattapperson/noetic/commit/6031694)), closes [#228](https://github.com/mattapperson/noetic/issues/228)
+
 ## @noetic-tools/acp-v2.0.0-next.23 (2026-12-27)
 
 * feat: persist ACP keeper handles before launch and guard interrupted connection calls (#226) ([8aecc1c](https://github.com/mattapperson/noetic/commit/8aecc1c)), closes [#226](https://github.com/mattapperson/noetic/issues/226) [#223](https://github.com/mattapperson/noetic/issues/223) [#225](https://github.com/mattapperson/noetic/issues/225) [#224](https://github.com/mattapperson/noetic/issues/224)
