@@ -1,3 +1,7 @@
+## @noetic-tools/types-v3.19.0-next.42 (2026-12-30)
+
+* feat(core): add open graph compaction and O(live paths) storage (#229) ([4e576d4](https://github.com/mattapperson/noetic/commit/4e576d4)), closes [#229](https://github.com/mattapperson/noetic/issues/229)
+
 ## @noetic-tools/types-v3.19.0-next.41 (2026-12-29)
 
 * feat: fix 7 upstream types, mcp, acp, and core gaps for noetic-spec (#228) ([6031694](https://github.com/mattapperson/noetic/commit/6031694)), closes [#228](https://github.com/mattapperson/noetic/issues/228)
