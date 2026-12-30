@@ -214,6 +214,12 @@ export interface StorageAdapter {
     next: T;
     guard: StorageGuard;
   }): Promise<boolean>;
+  /**
+   * Conditional delete: remove `key` only when what is stored there now equals
+   * `prev` (and `guard`, when supplied, holds in the same atomic step).
+   * Resolves whether the key was deleted.
+   */
+  deleteIf?<T>(write: { key: string; prev: T; guard?: StorageGuard }): Promise<boolean>;
 }
 
 /** @public Parameters passed to a context layer's `init` hook. */

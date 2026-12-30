@@ -16,6 +16,7 @@ export type {
   InParallelWorkflowNode,
   InvokeToolWorkflowNode,
   LoopWorkflowNode,
+  OpenGraphRetention,
   OutputCodecRef,
   RouteSwitchWorkflowNode,
   RunCodeWorkflowNode,

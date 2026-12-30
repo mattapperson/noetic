@@ -42,10 +42,31 @@ export function createInMemoryStorage(options?: CreateInMemoryStorageOptions): S
     store.set(key, next);
     return true;
   }
+  async function deleteIf<T>({
+    key,
+    prev,
+    guard,
+  }: {
+    key: string;
+    prev: T;
+    guard?: StorageGuard;
+  }): Promise<boolean> {
+    const stored = store.get(key);
+    if (
+      stored === undefined ||
+      JSON.stringify(stored) !== JSON.stringify(prev) ||
+      (guard && !guard.check(store.get(guard.key) ?? null))
+    ) {
+      return false;
+    }
+    store.delete(key);
+    return true;
+  }
   return {
     ...base,
     swap,
     swapGuarded: ({ key, prev, next, guard }) => swap(key, prev, next, guard),
+    deleteIf,
   };
 }
 

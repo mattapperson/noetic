@@ -557,6 +557,33 @@ const AnsweredSchema = z.object({
   resolution: ResolutionSchema.optional(),
 });
 
+const OwnerPlaceSchema = z.object({
+  ownerPlace: z.string().optional(),
+  place: z.string().optional(),
+  code: z.string().optional(),
+  sent: z
+    .object({
+      place: z.string().optional(),
+    })
+    .optional(),
+  madeBy: z
+    .object({
+      place: z.string().optional(),
+    })
+    .optional(),
+});
+
+function ownerPlaceOf(raw: unknown): string | undefined {
+  const parsed = OwnerPlaceSchema.safeParse(raw).data;
+  return (
+    parsed?.place ??
+    parsed?.sent?.place ??
+    parsed?.madeBy?.place ??
+    parsed?.code ??
+    parsed?.ownerPlace
+  );
+}
+
 /** What a question that comes after `raw` under the same id has to know of the answers before it. */
 function answersIn(raw: unknown):
   | {
@@ -792,7 +819,7 @@ export class HeldCalls {
     );
     const onTaking: OnTaking = (executionId, names) => this.recordTaking(executionId, names);
     this.paths = new PathRecords(storage, onTaking);
-    this.graphs = new GraphRecords(storage, this.paths, onTaking);
+    this.graphs = new GraphRecords(storage, this.paths, onTaking, this.clock);
   }
 
   private async recordTaking(
@@ -899,12 +926,22 @@ export class HeldCalls {
     }
   }
 
+  /** Live path records of `executionId`, filtering out stale or compacted ghost records. */
+  private async livePaths(executionId: string): Promise<PathRecord[]> {
+    return this.graphs.filterLivePaths(executionId, await this.paths.list(executionId));
+  }
+
+  /** Whether any live path this flow lacks could go on now (filtering out compacted ghosts). */
+  async isLeftUndone(executionId: string, hasPath: (callId: string) => boolean): Promise<boolean> {
+    return this.paths.isLeftUndone(executionId, hasPath, await this.livePaths(executionId));
+  }
+
   /** What waits for a person: the calls held without an answer, and the paths held after a failure. */
   async unanswered(executionId: string): Promise<HeldCall[]> {
     const calls = (await this.list(executionId))
       .filter((record) => !record.private && !record.resolution && !record.lapsed)
       .map(toHeldCall);
-    const paths = (await this.paths.list(executionId))
+    const paths = (await this.livePaths(executionId))
       .filter((record) => record.state === 'held')
       .map(heldCallOf);
     return [
@@ -919,13 +956,13 @@ export class HeldCalls {
     if (record) {
       return record.threadId;
     }
-    const paths = await this.paths.list(executionId);
+    const paths = await this.livePaths(executionId);
     return paths.find(({ callId, id }) => callId === name || id === name)?.threadId;
   }
 
   /** How each path of the execution's open graphs stands. */
   async describePaths(executionId: string): Promise<ParallelPath[]> {
-    return describePaths(await this.paths.list(executionId));
+    return describePaths(await this.livePaths(executionId));
   }
 
   /** Whether a decision, or a change to an open graph, landed since a run last took the execution up. */
@@ -937,7 +974,7 @@ export class HeldCalls {
       }
     }
     return (
-      (await this.paths.list(executionId)).some(bringsBack) ||
+      (await this.livePaths(executionId)).some(bringsBack) ||
       (await this.graphs.hasNews(executionId))
     );
   }
@@ -945,7 +982,7 @@ export class HeldCalls {
   /** The names of the decisions about the execution that no run has taken up or heard. */
   async untaken(executionId: string): Promise<ReadonlySet<string>> {
     const answers = (await this.list(executionId)).filter(isNews);
-    const paths = (await this.paths.list(executionId)).filter((path) => path.isNews);
+    const paths = (await this.livePaths(executionId)).filter((path) => path.isNews);
     const names = [
       ...answers.map(({ answerId }) => answerId),
       ...paths.map(decisionOf),
@@ -1023,6 +1060,31 @@ export class HeldCalls {
     }
   }
 
+  /** What a cleared intent record leaves on `swap` storage so compaction can sweep `holdIdAt` keys. */
+  private leaveOwner(raw: unknown): object | undefined {
+    const ownerPlace = this.storage.swap ? ownerPlaceOf(raw) : undefined;
+    return ownerPlace !== undefined
+      ? {
+          ownerPlace,
+        }
+      : undefined;
+  }
+
+  /** What a cleared held/intent record leaves on `swap` storage so compaction can sweep `holdIdAt` keys. */
+  private leaveHeld(raw: unknown): object | undefined {
+    const answers = answersIn(raw);
+    const ownerPlace = this.storage.swap ? ownerPlaceOf(raw) : undefined;
+    if (!answers && ownerPlace === undefined) {
+      return undefined;
+    }
+    return {
+      ...answers,
+      ...(ownerPlace !== undefined && {
+        ownerPlace,
+      }),
+    };
+  }
+
   /**
    * Drop the denials that calls under `paths` were given: a person lets a path run again, so
    * those calls are put to a person again too, or it was dropped.
@@ -1041,7 +1103,7 @@ export class HeldCalls {
       await this.exclusive(executionId, callId, async () => {
         await clearStored(this.storage, key, {
           isOurs: ofFirstRead((raw) => mayWrite() && heldIn(raw).denied !== undefined),
-          leave: answersIn,
+          leave: (raw) => this.leaveHeld(raw),
         });
       });
     }
@@ -1629,9 +1691,12 @@ export class HeldCalls {
     } catch (error) {
       // What an earlier run began is still not known to have ended.
       if (!hadBegun) {
-        await clearStored(this.storage, key, (raw) => nonceOf(raw) === nonce && mayWrite()).catch(
-          () => undefined,
-        );
+        await clearStored(this.storage, key, {
+          isOurs: (raw) => nonceOf(raw) === nonce && mayWrite(),
+          ...(this.storage.swap && {
+            leave: (raw) => this.leaveOwner(raw),
+          }),
+        }).catch(() => undefined);
       }
       throw notBegun(
         {
@@ -1736,11 +1801,12 @@ export class HeldCalls {
    * the intent that is read goes, and only while `mayWrite` says the run is still this harness's.
    */
   async disarm(executionId: string, callId: string, mayWrite: MayWrite): Promise<void> {
-    await clearStored(
-      this.storage,
-      `${intentPrefix(executionId)}${callId}`,
-      ofFirstRead(() => mayWrite()),
-    );
+    await clearStored(this.storage, `${intentPrefix(executionId)}${callId}`, {
+      isOurs: ofFirstRead(() => mayWrite()),
+      ...(this.storage.swap && {
+        leave: (raw) => this.leaveOwner(raw),
+      }),
+    });
   }
 
   /**
@@ -1845,7 +1911,7 @@ export class HeldCalls {
       const nonce = nonceOf(left.raw);
       await clearStored(this.storage, storageKey, {
         isOurs: (raw) => nonceOf(raw) === nonce,
-        leave: answersIn,
+        leave: (raw) => this.leaveHeld(raw),
       });
     }
     if (settledBy !== undefined) {
@@ -2075,7 +2141,10 @@ export class HeldCalls {
     name: string,
     answer: Parameters<PathRecords['decide']>[2],
   ): Promise<AcceptedDecision | undefined> {
-    const result = await this.paths.decide(executionId, name, answer);
+    const result = await this.paths.decide(executionId, name, answer, {
+      isLive: (record) => this.graphs.isLivePath(executionId, record),
+      liveList: () => this.livePaths(executionId),
+    });
     if (!result) {
       throw refused(name, await this.whyNotHeld(executionId, name));
     }
@@ -2563,7 +2632,12 @@ export function mayWriteHolds(ctx: Context, found?: Parameters<MayWrite>[0]): bo
   ]) {
     if (candidate instanceof ContextImpl && candidate.ledger) {
       const { isHeld, writerTerm = Number.POSITIVE_INFINITY } = candidate.ledger;
-      return isHeld && (found?.term ?? 0) <= writerTerm;
+      const fencedTerm = Math.max(
+        found?.term ?? 0,
+        found?.bornTerm ?? 0,
+        found?.compactedTerm ?? 0,
+      );
+      return isHeld && fencedTerm <= writerTerm;
     }
   }
   return true;
@@ -3083,7 +3157,7 @@ class SentCalls {
   private readonly cameIn = new WeakMap<Attempt, Set<SentCall>>();
 
   /** Those of earlier runs, by place. */
-  private earlier: ReadonlySet<string> = new Set();
+  private earlier = new Set<string>();
 
   constructor(private readonly root: ContextImpl) {}
 
@@ -3117,7 +3191,32 @@ class SentCalls {
     const sent = this.calls.get(path);
     if (sent) {
       this.calls.delete(path);
-      this.left.get(codeAndTool(sent.name, path))?.delete(sent);
+      const key = codeAndTool(sent.name, path);
+      const bucket = this.left.get(key);
+      if (bucket) {
+        bucket.delete(sent);
+        if (bucket.size === 0) {
+          this.left.delete(key);
+        }
+      }
+    }
+  }
+
+  /** Purges in-memory sent calls at or beneath `path` (e.g., dropped open-graph path). */
+  forgetWithin(path: string): void {
+    for (const place of [
+      ...this.calls.keys(),
+    ]) {
+      if (place === path || isBeneath(place, path)) {
+        this.delete(place);
+      }
+    }
+    for (const place of [
+      ...this.earlier,
+    ]) {
+      if (place === path || isBeneath(place, path)) {
+        this.earlier.delete(place);
+      }
     }
   }
 
@@ -3231,6 +3330,11 @@ export async function callsBehind(holds: HeldCalls, ctx: Context): Promise<Stuck
 export async function forgetSent(harness: HoldHost, ctx: Context): Promise<void> {
   sentCallsOf.delete(liveRootOf(ctx));
   await heldCallsOf(harness).dropSent(heldScopeOf(ctx));
+}
+
+/** @internal Purges in-memory sent calls beneath `path` when an open-graph path is dropped. */
+export function forgetSentWithin(ctx: Context, path: string): void {
+  sentCallsOf.get(liveRootOf(ctx))?.forgetWithin(path);
 }
 
 /**

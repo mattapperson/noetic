@@ -670,6 +670,17 @@ export interface RouteSwitchWorkflowNode extends WorkflowNodeBase {
   uncertain?: WorkflowNode;
 }
 
+/** @public Retention policy for an open graph's historical tombstones and addition receipts. */
+export interface OpenGraphRetention {
+  /** Retain addition keys and drop tombstones for at least this long (ms) before age-based background compaction. */
+  readonly minAgeMs?: number;
+  /**
+   * Maximum number of dropped tombstones to retain before compacting the oldest on the next turn wake.
+   * Acts as a hard upper bound even if excess tombstones are newer than `minAgeMs`.
+   */
+  readonly maxTombstones?: number;
+}
+
 export interface InParallelWorkflowNode extends WorkflowNodeBase {
   kind: 'inParallel';
   /** `merge` names a function `(results, ctx)` that gives the node's output. */
@@ -703,6 +714,11 @@ export interface InParallelWorkflowNode extends WorkflowNodeBase {
    * (spec 03 § Adding Paths).
    */
   open?: true;
+  /**
+   * With `open: true` only. Bounds how long dropped tombstones and addition receipts are
+   * retained before background compaction runs on turn wake.
+   */
+  retention?: OpenGraphRetention;
 }
 
 export interface SpawnWorkflowNode extends WorkflowNodeBase {
@@ -1471,6 +1487,12 @@ const InParallelNodeSchema = z
     concurrency: z.number().int().positive().optional(),
     onFailure: z.literal('hold').optional(),
     open: z.literal(true).optional(),
+    retention: z
+      .strictObject({
+        minAgeMs: z.number().finite().nonnegative().optional(),
+        maxTombstones: z.number().int().nonnegative().optional(),
+      })
+      .optional(),
     fromParams: fromParams([
       'merge',
     ]),
@@ -1494,6 +1516,12 @@ const InParallelNodeSchema = z
     message: "'open' only goes on an inParallel node with 'onFailure': 'hold' and 'paths'.",
     path: [
       'open',
+    ],
+  })
+  .refine((node) => node.retention === undefined || node.open === true, {
+    message: "'retention' only goes on an 'open' inParallel node.",
+    path: [
+      'retention',
     ],
   });
 

@@ -113,7 +113,7 @@ export const RESTART: DecisionItem = {
 };
 
 /** The storage without what `without` names. */
-export const lacking = (...without: 'swapGuarded'[]): StorageAdapter => ({
+export const lacking = (...without: Array<'swapGuarded' | 'deleteIf'>): StorageAdapter => ({
   ...swapStorage(),
   ...Object.fromEntries(
     without.map((name) => [

@@ -225,9 +225,10 @@ type PathsItem = { type: 'noetic:paths'; parallel: string } & (
   | { key: string; add: ReadonlyArray<WorkflowNode> }  // more paths, each with an id and maybe `dependsOn`
   | { close: true }                                    // no more paths: end once they have
   | { drop: ReadonlyArray<string> }                    // forget paths that have ended
+  | { compact: { beforeRevision?: number; beforeMs?: number } }  // prune historical tombstones and receipts
 );
 
-harness.execute(item: PathsItem, options?): Promise<PathsReceipt>;  // { status: 'applied' | 'duplicate' }
+harness.execute(item: PathsItem, options?): Promise<PathsReceipt>;  // { status: 'applied' | 'duplicate', compacted?: ... }
 ```
 
 `execute()` resolves as soon as the change is stored. It waits for no path, for no turn and not for the graph. A change is taken at any moment of the turn: running here or in another process, coming to rest, parked, or left behind by a process that died. A parked turn is woken by an addition and by the close. One that cannot be made fails with `paths_refused` and changes nothing:
@@ -251,7 +252,9 @@ harness.execute(item: PathsItem, options?): Promise<PathsReceipt>;  // { status:
 
 **Closing.** After `close` the graph takes no more paths. It ends, and `merge` runs, once every path has ended; a held path still waits for its decision. Closing twice is a `duplicate`.
 
-**Dropping.** A graph that is open for weeks gathers paths that ended long ago. `drop` forgets them: their records, their results and their nodes. Only a path that has ended can be dropped, and only when each path that depends on it is dropped before or with it, since a resumed run gives a path the outputs it had. What stays is the id and the key, a few bytes each, so neither runs again, and the mark of a cleared record (below) in place of the path's. A dropped path is no longer in `getStoredThread().paths` and not in `merge`'s results. A later path may still depend on one that had completed: it is satisfied, and `outputs` is without it. Dropping what was dropped is a `duplicate`. A drop does not wake a parked turn: the results are deleted when it next runs.
+**Dropping.** A graph that is open for weeks gathers paths that ended long ago. `drop` forgets them: their records, their results and their nodes. Only a path that has ended can be dropped, and only when each path that depends on it is dropped before or with it, since a resumed run gives a path the outputs it had. What stays is the id and the key, a few bytes each, so neither runs again, and the mark of a cleared record (below) in place of the path's until the turn cleans up leftovers or compacts. A dropped path is no longer in `getStoredThread().paths` and not in `merge`'s results. A later path may still depend on one that had completed: it is satisfied, and `outputs` is without it. Dropping what was dropped is a `duplicate`. A drop does not wake a parked turn: the results are deleted when it next runs.
+
+**Compacting.** Long-lived open graphs can prune historical addition receipts, drop tombstones, cleared marks, and pruned trail stubs either explicitly with `{ type: 'noetic:paths', parallel, compact: { beforeRevision?, beforeMs? } }` or automatically by setting `retention: { minAgeMs?, maxTombstones? }` on the `open` `inParallel` node (`maxTombstones` caps total retained tombstones even if excess entries are newer than `minAgeMs`). Compaction never prunes past `heard`, paths still awaiting leftover cleanup, or tombstones of statically declared document paths. It follows the same compare-and-set `pending` protocol so a mid-sweep crash resumes cleanly, and fences stale lease terms via `compactedTerm`. Once a revision is compacted, duplicate `add` keys from it are treated as new, previously dropped path ids may be reused, and new paths cannot declare `dependsOn` a compacted path id. Graphs that never call `compact` and omit `retention` keep forever-retention semantics.
 
 **Several changes at once.** Each graph has one record, and a change is made by one compare-and-set on it: the change is written there whole, then carried out on the records of the paths, then taken off again. Whoever comes upon a change that its process never carried out does so first. So additions from several processes are all kept, of two with one id one is refused, and a process that dies leaves either all of an addition or none. A change has to fit in one value of the storage, and one with a path id that the storage has no key for (a file name has a length) is refused before anything is written.
 

@@ -504,7 +504,7 @@ Add `"open": true`, and the graph takes more paths for as long as it is open. `p
 { "kind": "inParallel", "id": "tasks", "mode": "settle", "onFailure": "hold", "open": true, "merge": "results", "paths": [] }
 ```
 
-You add nodes, close the graph and drop finished paths with a `noetic:paths` item passed to `harness.execute()`. See [Adding Paths](/docs/framework/operators/in-parallel#adding-paths). The ids of the document's `open` nodes must differ, and so must those of one graph's paths. A subflow, an `each` template and a document run by `dynamicWorkflow` or `parseAndRunWorkflow` cannot have an `open` graph.
+You add nodes, close the graph, drop finished paths, and compact historical tombstones/receipts with a `noetic:paths` item passed to `harness.execute()`, or declare `"retention": { "minAgeMs"?, "maxTombstones"? }` on the `open` node for automatic bounded compaction on wake. See [Adding Paths](/docs/framework/operators/in-parallel#adding-paths). The ids of the document's `open` nodes must differ, and so must those of one graph's paths. A subflow, an `each` template and a document run by `dynamicWorkflow` or `parseAndRunWorkflow` cannot have an `open` graph.
 
 #### Results by path
 

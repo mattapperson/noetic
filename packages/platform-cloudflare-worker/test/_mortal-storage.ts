@@ -44,7 +44,7 @@ export function mortal(storage: StorageAdapter, life: Life): StorageAdapter {
     return isAlive(life) ? run() : never<T>();
   };
   const read = <T>(run: () => Promise<T>): Promise<T> => (isAlive(life) ? run() : never<T>());
-  const { swap, swapGuarded } = storage;
+  const { swap, swapGuarded, deleteIf } = storage;
   assert(swap);
   return {
     get: (key) => read(() => storage.get(key)),
@@ -54,6 +54,9 @@ export function mortal(storage: StorageAdapter, life: Life): StorageAdapter {
     swap: (key, prev, next) => write(() => swap.call(storage, key, prev, next)),
     ...(swapGuarded && {
       swapGuarded: (request) => write(() => swapGuarded.call(storage, request)),
+    }),
+    ...(deleteIf && {
+      deleteIf: (request) => write(() => deleteIf.call(storage, request)),
     }),
   };
 }

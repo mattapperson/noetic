@@ -121,6 +121,16 @@ const withoutCalls = (path: string): string =>
 
 const keyOf = ({ place, call = '', nth = 0 }: Action): string => `${place} ${call} ${nth}`;
 
+/** Extracts `place` from a `keyOf` string (`"${place} ${call} ${nth}"`), safe when `place` has spaces. */
+const placeOfActionKey = (key: string): string => {
+  const lastSpace = key.lastIndexOf(' ');
+  if (lastSpace === -1) {
+    return key;
+  }
+  const prevSpace = key.lastIndexOf(' ', lastSpace - 1);
+  return prevSpace === -1 ? key : key.slice(0, prevSpace);
+};
+
 /** The key of a call without the id of the run: for most it is their place. */
 const placeOfKey = (key: string): string => key.slice(key.indexOf(':/') + 1);
 
@@ -367,6 +377,145 @@ export class LeftActions {
       this.finished,
     ]) {
       part.clear();
+    }
+  }
+
+  /**
+   * Purges all in-memory action state at or beneath `path` (e.g., for a dropped open-graph
+   * path so reusing the path ID after compaction in the same live turn starts clean).
+   */
+  forgetWithin(path: string): void {
+    const removedKeys = this.removePrimaryActionKeys(path);
+    const matchesActionKey = (key: string): boolean =>
+      removedKeys.has(key) || isWithin(placeOfActionKey(key), path);
+    this.removeKeyedSets(matchesActionKey, removedKeys);
+    this.removeKeyedMaps(path, matchesActionKey, removedKeys);
+    this.pruneIndexedSets(path, removedKeys);
+    this.removePlaceEntries(path);
+  }
+
+  private removePrimaryActionKeys(path: string): Set<string> {
+    const removedKeys = new Set<string>();
+    for (const [key, action] of this.all) {
+      if (isWithin(action.place, path)) {
+        removedKeys.add(key);
+        this.all.delete(key);
+      }
+    }
+    for (const key of this.within.get(path) ?? []) {
+      removedKeys.add(key);
+      this.all.delete(key);
+    }
+    return removedKeys;
+  }
+
+  private removeKeyedSets(
+    matchesActionKey: (key: string) => boolean,
+    removedKeys: Set<string>,
+  ): void {
+    for (const keySet of [
+      this.indexed,
+      this.claimed,
+      this.stood,
+      this.settled,
+      this.over,
+      this.passed,
+      this.finished,
+    ]) {
+      for (const key of [
+        ...keySet,
+      ]) {
+        if (matchesActionKey(key)) {
+          removedKeys.add(key);
+          keySet.delete(key);
+        }
+      }
+    }
+  }
+
+  private removeKeyedMaps(
+    path: string,
+    matchesActionKey: (key: string) => boolean,
+    removedKeys: Set<string>,
+  ): void {
+    for (const map of [
+      this.wanted,
+      this.ended,
+    ]) {
+      for (const key of [
+        ...map.keys(),
+      ]) {
+        if (matchesActionKey(key)) {
+          removedKeys.add(key);
+          map.delete(key);
+        }
+      }
+    }
+    for (const [key, { at }] of [
+      ...this.asked.entries(),
+    ]) {
+      if (matchesActionKey(key) || isWithin(at, path)) {
+        removedKeys.add(key);
+        this.asked.delete(key);
+      }
+    }
+    for (const [key, servedAt] of [
+      ...this.served.entries(),
+    ]) {
+      if (matchesActionKey(key) || isWithin(servedAt, path)) {
+        removedKeys.add(key);
+        this.served.delete(key);
+      }
+    }
+  }
+
+  private pruneIndexedSets(path: string, removedKeys: ReadonlySet<string>): void {
+    for (const map of [
+      this.alike,
+      this.earlier,
+      this.byCode,
+    ]) {
+      for (const [mapKey, set] of map) {
+        for (const key of removedKeys) {
+          set.delete(key);
+        }
+        if (set.size === 0 || (map === this.byCode && isWithin(mapKey, path))) {
+          map.delete(mapKey);
+        }
+      }
+    }
+    for (const [place, keys] of this.within) {
+      if (isWithin(place, path)) {
+        this.within.delete(place);
+      } else if (removedKeys.size > 0) {
+        const kept = keys.filter((key) => !removedKeys.has(key));
+        if (kept.length === 0) {
+          this.within.delete(place);
+        } else if (kept.length !== keys.length) {
+          this.within.set(place, kept);
+        }
+      }
+    }
+  }
+
+  private removePlaceEntries(path: string): void {
+    for (const placeMap of [
+      this.numbered,
+      this.started,
+      this.replayed,
+      this.failures,
+      this.anew,
+    ]) {
+      for (const place of placeMap.keys()) {
+        if (isWithin(place, path)) {
+          placeMap.delete(place);
+        }
+      }
+    }
+    for (const place of this.refused) {
+      if (isWithin(place, path)) {
+        this.refused.delete(place);
+      }
     }
   }
 

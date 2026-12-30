@@ -158,6 +158,35 @@ export function createD1Storage(options: CreateD1StorageOptions): StorageAdapter
           : db.prepare(sql.replace).bind(encoded, ...sql.scope, key, JSON.stringify(prev));
       return (await statement.run()).meta.changes === 1;
     },
+    async deleteIf({ key, prev, guard }): Promise<boolean> {
+      await ready();
+      const encodedPrev = JSON.stringify(prev);
+      if (encodedPrev === undefined) {
+        return false;
+      }
+      if (!guard) {
+        const result = await db
+          .prepare(sql.removeValue)
+          .bind(...sql.scope, key, encodedPrev)
+          .run();
+        return result.meta.changes === 1;
+      }
+      const guardedRaw = await raw(guard.key);
+      const guarded = guardedRaw === undefined ? null : decoded(guardedRaw);
+      if (!guard.check(guarded)) {
+        return false;
+      }
+      // Enforce the exact observed guard snapshot inside the single SQL DELETE statement.
+      const statement =
+        guardedRaw === undefined
+          ? db
+              .prepare(sql.removeValueWhenNoGuard)
+              .bind(...sql.scope, key, encodedPrev, ...sql.scope, guard.key)
+          : db
+              .prepare(sql.removeValueWhenGuard)
+              .bind(...sql.scope, key, encodedPrev, ...sql.scope, guard.key, guardedRaw);
+      return (await statement.run()).meta.changes === 1;
+    },
   };
   const batch = db.batch?.bind(db);
   if (!options.spill || !batch) {

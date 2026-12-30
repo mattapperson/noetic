@@ -40,6 +40,10 @@ export interface StorageTable {
   removeJson: string;
   /** Delete a row only if its stored encoding matches the last binding. */
   removeValue: string;
+  /** Delete a row only if its encoding AND a guard key's exact encoding both match in one statement. */
+  removeValueWhenGuard: string;
+  /** Delete a row only if its encoding matches AND a guard key is absent in one statement. */
+  removeValueWhenNoGuard: string;
   list: string;
   /** Insert a key only when it is missing. */
   insertNew: string;
@@ -82,6 +86,8 @@ export function storageTable(
     upsertJson: `INSERT INTO ${table} (${columns}, value) VALUES (${places}, ?) ON CONFLICT(${columns}) DO UPDATE SET value = excluded.value WHERE json_valid(${table}.value) RETURNING 1`,
     removeJson: `DELETE FROM ${table} WHERE ${at} AND json_valid(value) RETURNING 1`,
     removeValue: `DELETE FROM ${table} WHERE ${at} AND value = ?`,
+    removeValueWhenGuard: `DELETE FROM ${table} WHERE ${at} AND value = ? AND EXISTS (SELECT 1 FROM ${table} WHERE ${at} AND value = ?)`,
+    removeValueWhenNoGuard: `DELETE FROM ${table} WHERE ${at} AND value = ? AND NOT EXISTS (SELECT 1 FROM ${table} WHERE ${at})`,
     list: `SELECT key FROM ${table} WHERE ${within}key >= ? AND key < ? AND substr(key, 1, length(?)) = ?`,
     insertNew: `INSERT INTO ${table} (${columns}, value) VALUES (${places}, ?) ON CONFLICT(${columns}) DO NOTHING`,
     replace: `UPDATE ${table} SET value = ? WHERE ${at} AND value = ?`,

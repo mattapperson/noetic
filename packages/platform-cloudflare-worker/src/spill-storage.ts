@@ -394,6 +394,45 @@ class Spill {
     }
   }
 
+  async deleteIf<T>(key: string, prev: T, guard?: StorageGuard): Promise<boolean> {
+    const inner = this.storage.deleteIf;
+    if (!inner) {
+      return false;
+    }
+    let held: unknown = await this.rowHolding(key, prev);
+    if (held === undefined) {
+      return false;
+    }
+    const check = guard && (await this.readGuard(guard));
+    let deleted = await inner.call(this.storage, {
+      key,
+      prev: held,
+      ...(check && {
+        guard: check,
+      }),
+    });
+    if (!deleted && this.pointee(held) === undefined) {
+      const row = await this.storage.get<unknown>(key);
+      if ((await this.spilledText(row)) === JSON.stringify(prev)) {
+        held = row;
+        deleted = await inner.call(this.storage, {
+          key,
+          prev: held,
+          ...(check && {
+            guard: check,
+          }),
+        });
+      }
+    }
+    if (deleted) {
+      const object = this.pointee(held);
+      if (object !== undefined) {
+        await dropObject(this.blobs, object);
+      }
+    }
+    return deleted;
+  }
+
   /** Read `keys` with `getMany`, the storage underneath's. */
   async getMany<T>(
     keys: string[],
@@ -451,6 +490,9 @@ function wrapSpill(storage: StorageAdapter, spill: Spill): StorageAdapter {
   }
   if (storage.swap && storage.swapGuarded) {
     spilling.swapGuarded = ({ key, prev, next, guard }) => spill.swap(key, prev, next, guard);
+  }
+  if (storage.deleteIf) {
+    spilling.deleteIf = ({ key, prev, guard }) => spill.deleteIf(key, prev, guard);
   }
   return spilling;
 }

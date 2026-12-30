@@ -110,7 +110,11 @@ function storedMatches(stored: string, prev: unknown): boolean {
   } catch {
     return false;
   }
-  return jsonValuesEqual(parsedStored, JSON.parse(JSON.stringify(prev)));
+  const encodedPrev = JSON.stringify(prev);
+  if (encodedPrev === undefined) {
+    return false;
+  }
+  return jsonValuesEqual(parsedStored, JSON.parse(encodedPrev));
 }
 
 function jsonValuesEqual(a: unknown, b: unknown): boolean {
@@ -188,9 +192,10 @@ function pause(ms: number): Promise<void> {
 /**
  * Hold `lockDir` while `run` executes. `mkdir` is the atomic step: of two
  * processes creating the same directory, one gets `EEXIST`. Waiting for the lock
- * does not block the process; `run` itself is synchronous.
+ * does not block the process; `run` may be synchronous or async (e.g., nested lock
+ * acquisition for guarded `deleteIf`).
  */
-async function withLock<T>(lockDir: string, run: () => T): Promise<T> {
+async function withLock<T>(lockDir: string, run: () => T | Promise<T>): Promise<T> {
   const deadline = Date.now() + LOCK_WAIT_MS;
   for (;;) {
     try {
@@ -211,7 +216,7 @@ async function withLock<T>(lockDir: string, run: () => T): Promise<T> {
     }
   }
   try {
-    return run();
+    return await run();
   } finally {
     tryRemoveLock(lockDir);
   }
@@ -274,6 +279,43 @@ function ensureDir(dir: string): void {
   }
 }
 
+async function deleteEntryIf(
+  root: string,
+  { key, prev, guard }: Parameters<NonNullable<StorageAdapter['deleteIf']>>[0],
+): Promise<boolean> {
+  ensureDir(root);
+  const file = keyToPath(root, key);
+  const run = (): boolean => {
+    if (!existsSync(file) || !storedMatches(readFileSync(file, 'utf8'), prev)) {
+      return false;
+    }
+    if (guard && !guard.check(readEntry(root, guard.key))) {
+      return false;
+    }
+    try {
+      unlinkSync(file);
+    } catch {
+      return false;
+    }
+    return true;
+  };
+  if (!guard || guard.key === key) {
+    return withLock(`${file}.lock`, run);
+  }
+  const guardFile = keyToPath(root, guard.key);
+  const [first, second] =
+    file < guardFile
+      ? [
+          file,
+          guardFile,
+        ]
+      : [
+          guardFile,
+          file,
+        ];
+  return withLock(`${first}.lock`, () => withLock(`${second}.lock`, run));
+}
+
 /**
  * @public
  * Create a file-backed `StorageAdapter` that writes each key to a JSON
@@ -314,6 +356,9 @@ export function createFileStorage(options: CreateFileStorageOptions = {}): Stora
         writeEntry(file, encode(next));
         return true;
       });
+    },
+    deleteIf(options): Promise<boolean> {
+      return deleteEntryIf(root, options);
     },
     async set<T>(key: string, value: T): Promise<void> {
       ensureDir(root);

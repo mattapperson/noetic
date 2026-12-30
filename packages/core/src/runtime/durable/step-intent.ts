@@ -99,8 +99,15 @@ export class StepIntent {
       return;
     }
     if (this.storage.swap) {
+      const position =
+        typeof this.raw === 'object' && this.raw !== null
+          ? Reflect.get(this.raw, 'position')
+          : undefined;
       await this.write({
         cleared: true,
+        ...(typeof position === 'string' && {
+          position,
+        }),
       });
     } else {
       await this.ledger?.verifyHeld();

@@ -9,12 +9,12 @@
  */
 
 import { storageGetMany } from '@noetic-tools/context';
-import type { HeldCall, ParallelPath, StorageAdapter } from '@noetic-tools/types';
+import type { HeldCall, ParallelPath, StorageAdapter, StorageGuard } from '@noetic-tools/types';
 import { z } from 'zod';
 import { hashStepInput } from './durable/step-ledger';
 import { KeyedQueue } from './keyed-queue';
 import type { MayWrite } from './stored-record';
-import { changeStored, clearStored } from './stored-record';
+import { changeStored, clearStored, isNoRecord } from './stored-record';
 
 //#region Types
 
@@ -91,6 +91,10 @@ const PathRecordShape = z.object({
   isNews: z.literal(true).optional(),
   /** The lease term of the run that last opened or wrote it: an earlier holder leaves it alone. */
   term: z.number().optional(),
+  /** Immutable lease term at which this path generation was created (fences stale ledger writes after reuse). */
+  bornTerm: z.number().optional(),
+  /** The graph revision that added this path (fences stale swap-only resurrections after compaction). */
+  addedRevision: z.number().optional(),
   /** The thread whose turn runs the graph. Records of earlier releases do not say. */
   threadId: z.string().optional(),
 });
@@ -358,6 +362,9 @@ function obstacleOf(
   // A set visits what is added to it while it is being walked.
   for (const path of seen) {
     for (const id of path.dependsOn) {
+      if (path.gone?.includes(id)) {
+        continue;
+      }
       const dependency = siblings.get(id);
       if (dependency?.state === 'failed' || dependency?.state === 'withdrawn') {
         return dependency;
@@ -436,6 +443,15 @@ export function pathPrefix(executionId: string): string {
   return `execution:${executionId}:path:`;
 }
 
+/** The prefix where cleared path marks are kept apart from live path records. */
+export function clearedPrefix(executionId: string): string {
+  return `execution:${executionId}:cleared:`;
+}
+
+const ClearedGivenSchema = z.object({
+  given: z.array(z.string()).optional(),
+});
+
 /** @internal The path records of one harness's executions. */
 export class PathRecords {
   private readonly queue = new KeyedQueue();
@@ -476,18 +492,54 @@ export class PathRecords {
     executionId: string,
     callId: string,
     next: (record: PathRecord | undefined) => PathRecord | undefined,
+    guard?: StorageGuard,
+    verify?: (record: PathRecord | undefined, changed: PathRecord) => Promise<boolean>,
   ): Promise<PathRecord | undefined> {
     const key = `${pathPrefix(executionId)}${callId}`;
     // Without `swap`, only this queue keeps two changes in this process apart.
-    return this.queue.run(key, () =>
-      changeStored(this.storage, key, PathRecordSchema, next, async (record, changed) => {
+    return this.queue.run(key, async () => {
+      // If a previously held+dropped path moved its `given` history off `path:` into `cleared:`,
+      // merge those hashes back when creating a new record so `MAYBE_A_COPY` stays intact.
+      let cachedClearedGiven: string[] | undefined;
+      let checkedCleared = false;
+      const clearedKey = `${clearedPrefix(executionId)}${callId}`;
+      const withClearedGiven = async (
+        record: PathRecord | undefined,
+        changed: PathRecord,
+      ): Promise<void> => {
+        if (record === undefined && !checkedCleared) {
+          checkedCleared = true;
+          cachedClearedGiven = ClearedGivenSchema.safeParse(
+            await this.storage.get<unknown>(clearedKey),
+          ).data?.given;
+        }
+        if (cachedClearedGiven && cachedClearedGiven.length > 0) {
+          const merged = [
+            ...new Set([
+              ...cachedClearedGiven,
+              ...(changed.given ?? []),
+            ]),
+          ].slice(0, MAX_EARLIER);
+          Object.assign(changed, {
+            given: merged,
+          });
+        }
         if (record?.isNews && !changed.isNews) {
           await this.onTaking(executionId, [
             decisionOf(record),
           ]);
         }
-      }),
-    );
+      };
+      return changeStored(
+        this.storage,
+        key,
+        PathRecordSchema,
+        next,
+        withClearedGiven,
+        guard,
+        verify,
+      );
+    });
   }
 
   /**
@@ -502,6 +554,10 @@ export class PathRecords {
       decision: PathDecision;
       argsHash?: string;
     },
+    filter?: {
+      readonly isLive: (record: PathRecord) => Promise<boolean>;
+      readonly liveList: () => Promise<PathRecord[]>;
+    },
   ): Promise<
     | DecidedPath
     | {
@@ -509,13 +565,16 @@ export class PathRecords {
       }
     | undefined
   > {
-    const records = await this.list(executionId);
-    const exact = records.find((record) => record.callId === name);
-    const named = exact
+    const exact = await this.load(executionId, name);
+    const exactLive =
+      exact?.callId === name && (!filter || (await filter.isLive(exact))) ? exact : undefined;
+    const named = exactLive
       ? [
-          exact,
+          exactLive,
         ]
-      : records.filter((record) => record.id === name);
+      : (filter ? await filter.liveList() : await this.list(executionId)).filter(
+          (record) => record.id === name,
+        );
     const [path, ...others] = named;
     if (!path) {
       return undefined;
@@ -550,7 +609,7 @@ export class PathRecords {
 
   /** Whether `held` is still the failure that waits for a decision. */
   async isHeld(executionId: string, held: HeldCall): Promise<boolean> {
-    const record = (await this.list(executionId)).find(({ callId }) => callId === held.callId);
+    const record = await this.load(executionId, held.callId);
     return record?.state === 'held' && pathArgsHash(record) === held.argsHash;
   }
 
@@ -558,8 +617,12 @@ export class PathRecords {
    * Whether a path that this run's flow lacks could go on now, on a flow that has it. Only a
    * graph the run opened tells: it may have yet to come to another, or never come to it again.
    */
-  async isLeftUndone(executionId: string, hasPath: (callId: string) => boolean): Promise<boolean> {
-    const records = await this.list(executionId);
+  async isLeftUndone(
+    executionId: string,
+    hasPath: (callId: string) => boolean,
+    live?: ReadonlyArray<PathRecord>,
+  ): Promise<boolean> {
+    const records = live ?? (await this.list(executionId));
     const opened = new Set(
       records.filter(({ callId }) => hasPath(callId)).map(({ graph }) => graph),
     );
@@ -643,6 +706,48 @@ export class PathRecords {
         },
       }),
     );
+  }
+
+  /**
+   * Deletes a cleared mark at `callId` under `path:` so `list("execution:<id>:path:")` stays
+   * O(live paths). Uses atomic `deleteIf` when supported so a stalled worker can never delete
+   * a newer live `PathRecord` written at the same key.
+   */
+  deleteCleared(
+    executionId: string,
+    callId: string,
+    isOurs: (raw: unknown) => boolean | Promise<boolean>,
+    guard?: StorageGuard,
+    onCleared?: (raw: unknown) => Promise<void>,
+  ): Promise<boolean> {
+    const key = `${pathPrefix(executionId)}${callId}`;
+    return this.queue.run(key, async () => {
+      if (!this.storage.deleteIf && this.storage.swap) {
+        return false;
+      }
+      const raw = await this.storage.get<unknown>(key);
+      if (raw === null || raw === undefined || !isNoRecord(raw)) {
+        return false;
+      }
+      if (!(await isOurs(raw))) {
+        return false;
+      }
+      await onCleared?.(raw);
+      if (this.storage.deleteIf) {
+        return this.storage.deleteIf({
+          key,
+          prev: raw,
+          ...(guard && {
+            guard,
+          }),
+        });
+      }
+      if (guard && !guard.check(await this.storage.get<unknown>(guard.key))) {
+        return false;
+      }
+      await this.storage.delete(key);
+      return true;
+    });
   }
 
   /** Forget these paths of the execution, which is over. */
