@@ -68,7 +68,7 @@ function around(
   storage: StorageAdapter,
   attempt: <T>(key: string, work: () => Promise<T>) => Promise<T>,
 ): StorageAdapter {
-  const { getMany, swap, swapGuarded } = storage;
+  const { getMany, swap, swapGuarded, deleteIf } = storage;
   return {
     get: (key) => attempt(key, () => storage.get(key)),
     set: (key, value) => attempt(key, () => storage.set(key, value)),
@@ -83,6 +83,9 @@ function around(
     }),
     ...(swapGuarded && {
       swapGuarded: (write) => attempt(write.key, () => swapGuarded.call(storage, write)),
+    }),
+    ...(deleteIf && {
+      deleteIf: (write) => attempt(write.key, () => deleteIf.call(storage, write)),
     }),
   };
 }

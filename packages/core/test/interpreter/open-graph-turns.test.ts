@@ -210,6 +210,14 @@ describe('a turn that a change to its open graph brings back', () => {
         }
         return storage.swap?.(key, prev, next) ?? Promise.resolve(false);
       },
+      ...(storage.swapGuarded && {
+        swapGuarded: (write) => {
+          if (write.key.includes(':path:')) {
+            writes.push(write.next);
+          }
+          return storage.swapGuarded?.(write) ?? Promise.resolve(false);
+        },
+      }),
     });
     await harness.execute(adding('k', begin('slow')), THREAD);
     await eventually(() => log.length === 1);
@@ -517,7 +525,7 @@ describe('a turn with an open graph that starts over', () => {
         await goOn.promise;
       }
     };
-    const { swap } = storage;
+    const { swap, swapGuarded } = storage;
     const adapter: StorageAdapter = {
       ...storage,
       set: async (key, value) => {
@@ -528,6 +536,12 @@ describe('a turn with an open graph that starts over', () => {
         swap: async (key, prev, next) => {
           await wait(key);
           return swap(key, prev, next);
+        },
+      }),
+      ...(swapGuarded && {
+        swapGuarded: async (write) => {
+          await wait(write.key);
+          return swapGuarded(write);
         },
       }),
     };
@@ -788,7 +802,7 @@ describe('a turn with an open graph that starts over', () => {
         ]),
       );
       await makeStuck(storage);
-      const slow = stalling(storage, ':dropped:');
+      const slow = stalling(storage, ':gone:');
       const other = open(slow.adapter);
       const drops = other.execute(dropping('d'), by('bob'));
       await slow.stalled;

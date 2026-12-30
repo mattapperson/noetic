@@ -860,18 +860,27 @@ describe('additions from several processes', () => {
       gate(),
     ];
     let writes = 0;
+    const onWrite = async (key: string): Promise<void> => {
+      const isPath = key.includes(':path:');
+      writes += isPath ? 1 : 0;
+      if (isPath && writes === 2) {
+        half.open();
+        await rest.promise;
+      }
+    };
     const adder = host(
       {
         ...storage,
         swap: async (key, prev, next) => {
-          const isPath = key.includes(':path:');
-          writes += isPath ? 1 : 0;
-          if (isPath && writes === 2) {
-            half.open();
-            await rest.promise;
-          }
+          await onWrite(key);
           return (await storage.swap?.(key, prev, next)) ?? false;
         },
+        ...(storage.swapGuarded && {
+          swapGuarded: async (write) => {
+            await onWrite(write.key);
+            return (await storage.swapGuarded?.(write)) ?? false;
+          },
+        }),
       },
       world,
     );

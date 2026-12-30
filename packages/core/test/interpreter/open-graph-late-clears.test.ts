@@ -135,7 +135,9 @@ const RELEASES = [
 
 async function expectNoKeys(storage: StorageAdapter): Promise<void> {
   expect(
-    (await storage.list('')).filter((key) => /:(graph|addition|dropped|gone|path):/.test(key)),
+    (await storage.list('')).filter((key) =>
+      /:(graph|addition|dropped|gone|path|cleared):/.test(key),
+    ),
   ).toEqual([]);
 }
 
@@ -190,10 +192,11 @@ for (const { kind, make } of STORAGES) {
           ':graph:',
           ':path:',
           ':addition:',
-          ':dropped:',
-          // An earlier release knows no such records.
+          // An earlier release writes `:dropped:` without `graphNonce`; current release writes `:gone:`.
           ...(isBefore
-            ? []
+            ? [
+                ':dropped:' as const,
+              ]
             : [
                 ':gone:' as const,
               ]),
@@ -207,7 +210,20 @@ for (const { kind, make } of STORAGES) {
             ]);
             await first.close();
             await makeStuck(storage);
-            await (isBefore && asBefore(storage));
+            if (isBefore) {
+              await asBefore(storage);
+              // Seed legacy `:dropped:` record as an earlier release wrote it.
+              for (const key of (await storage.list('execution:')).filter((k) =>
+                k.includes(':gone:'),
+              )) {
+                const match = /^(execution:[^:]+):gone:[^:]+:(.+)$/.exec(key);
+                if (match) {
+                  await storage.set(`${match[1]}:dropped:${match[2]}`, {
+                    isDone: true,
+                  });
+                }
+              }
+            }
             const held = holding(storage, clears(part));
             const slow = open(held.adapter);
             void slow.execute(RESTART, by('bob')).catch(() => undefined);
@@ -247,7 +263,6 @@ for (const { kind, make } of STORAGES) {
             ':graph:',
             ':path:',
             ':addition:',
-            ':dropped:',
             ':gone:',
           ] as const
         ).map((part) => ({
@@ -301,12 +316,6 @@ for (const { kind, make } of STORAGES) {
           change: adding('k', begin('p')),
           stalls: ':path:',
           part: ':addition:',
-        },
-        {
-          what: 'the mark of a drop',
-          change: dropping('x'),
-          stalls: ':dropped:',
-          part: ':dropped:',
         },
         {
           what: 'the mark of a drop, by the graph',
@@ -368,10 +377,6 @@ for (const { kind, make } of STORAGES) {
     {
       change: adding('k', begin('p')),
       stalls: ':addition:',
-    },
-    {
-      change: dropping('x'),
-      stalls: ':dropped:',
     },
     {
       change: dropping('x'),
@@ -447,8 +452,13 @@ it.each([
   ]);
   await first.close();
   const isDropped = (key: string): boolean => key.includes(':dropped:');
-  const [dropped] = (await storage.list('execution:')).filter(isDropped);
-  // An earlier release goes by the key.
+  const [gone] = (await storage.list('execution:')).filter((key) => key.includes(':gone:'));
+  const match = /^(execution:[^:]+):gone:[^:]+:(.+)$/.exec(gone ?? '');
+  const dropped = `${match?.[1]}:dropped:${match?.[2]}`;
+  // Seed legacy `:dropped:` record as an earlier release wrote it.
+  await storage.set(dropped, {
+    isDone: true,
+  });
   expect(dropped).toEndWith('[x]');
   if (mark) {
     await storage.set(dropped.replace('[x]', '[y]'), mark);

@@ -1,6 +1,6 @@
 /** Changes a stored record by compare-and-set, whichever process it is changed from. */
 
-import type { StorageAdapter } from '@noetic-tools/types';
+import type { StorageAdapter, StorageGuard } from '@noetic-tools/types';
 import { frameworkCast } from '@noetic-tools/types';
 import type { z } from 'zod';
 
@@ -24,9 +24,11 @@ const cleared = (left?: object) => ({
  */
 export type MayWrite = (found?: Termed) => boolean;
 
-/** A record that says under which lease a run last opened or wrote it (spec 23 § One writer per turn). */
+/** A record that says under which lease a run last opened, wrote, created, or compacted it (spec 23 § One writer per turn). */
 interface Termed {
   readonly term?: number;
+  readonly bornTerm?: number;
+  readonly compactedTerm?: number;
 }
 
 /** For a run under no lease, which nobody can replace. */
@@ -114,6 +116,7 @@ function leftBy(raw: unknown): object {
   const {
     cleared: _cleared,
     writeId: _writeId,
+    ownerPlace: _ownerPlace,
     ...left
   } = frameworkCast<Record<string, unknown>>(raw);
   return left;
@@ -131,6 +134,8 @@ export async function changeStored<T>(
   schema: z.ZodType<T>,
   next: (record: T | undefined) => T | undefined,
   before?: (record: T | undefined, changed: T) => Promise<void>,
+  guard?: StorageGuard,
+  verify?: (record: T | undefined, changed: T) => Promise<boolean>,
 ): Promise<T | undefined> {
   for (let tries = 0; tries < MAX_TRIES; tries += 1) {
     const raw = await storage.get<unknown>(key);
@@ -143,7 +148,29 @@ export async function changeStored<T>(
       ...leftBy(raw),
       ...wanted,
     };
+    if (verify && !(await verify(record, changed))) {
+      return record;
+    }
     await before?.(record, changed);
+    if (guard && storage.swapGuarded) {
+      if (
+        await storage.swapGuarded({
+          key,
+          prev: raw,
+          next: changed,
+          guard,
+        })
+      ) {
+        return changed;
+      }
+      if (!guard.check(await storage.get<unknown>(guard.key))) {
+        return record;
+      }
+      continue;
+    }
+    if (guard && !guard.check(await storage.get<unknown>(guard.key))) {
+      return record;
+    }
     if (!storage.swap) {
       await storage.set(key, changed);
       return changed;

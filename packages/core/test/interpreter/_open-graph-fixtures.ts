@@ -256,5 +256,8 @@ export function mortal(
     delete: (key) => write(() => storage.delete(key)),
     swap: (key, prev, next) => write(() => storage.swap?.(key, prev, next) ?? never()),
     swapGuarded: (request) => write(() => storage.swapGuarded?.(request) ?? never()),
+    ...(storage.deleteIf && {
+      deleteIf: (request) => write(() => storage.deleteIf?.(request) ?? never()),
+    }),
   };
 }

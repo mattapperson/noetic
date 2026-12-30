@@ -6,7 +6,7 @@
  * turn is running, coming to rest or parked.
  */
 
-import type { Context, Step, StepInParallelSettle } from '@noetic-tools/types';
+import type { Context, Step, StepInParallelSettle, StorageGuard } from '@noetic-tools/types';
 import { frameworkCast, isNoeticError, NoeticErrorImpl } from '@noetic-tools/types';
 import { recordedScopeOf, recordStepOutput } from '../expression/step-outputs';
 import type { ContextImpl } from '../runtime/context-impl';
@@ -17,6 +17,7 @@ import { isOfEarlier } from '../runtime/graph-records';
 import type { HeldCalls, HoldHost, MayWrite } from '../runtime/held-calls';
 import {
   announcerOf,
+  forgetSentWithin,
   HELD_POLL_MS,
   heldCallsOf,
   heldScopeOf,
@@ -146,9 +147,15 @@ function askNext(question: NoeticErrorImpl): Transition {
 }
 
 /** The path as new, for another input of the graph. */
-function startedOver(record: PathRecord, inputHash: string | undefined): PathRecord {
-  const { callId, id, graph, graphNonce, parallel, dependsOn, gone, node, index } = record;
+function startedOver(
+  record: PathRecord,
+  inputHash: string | undefined,
+  writerTerm: number | undefined,
+): PathRecord {
+  const { callId, id, graph, graphNonce, parallel, dependsOn, gone, node, index, addedRevision } =
+    record;
   const given = givenTo(record);
+  const bornTerm = Math.max(record.bornTerm ?? 0, writerTerm ?? 0);
   return {
     callId,
     id,
@@ -166,6 +173,12 @@ function startedOver(record: PathRecord, inputHash: string | undefined): PathRec
     }),
     node,
     index,
+    ...(addedRevision !== undefined && {
+      addedRevision,
+    }),
+    ...(bornTerm > 0 && {
+      bornTerm,
+    }),
     ...(inputHash !== undefined && {
       inputHash,
     }),
@@ -303,12 +316,17 @@ export class OpenGraph<TContext, I, O> {
             parallel: this.step.id,
             inputHash,
             next: this.callIds.length,
+            declared: this.callIds.slice(0, this.declared),
             ...this.owner,
           },
           this.mayWrite,
+          this.writeGuard,
         );
         await this.adopt(await this.records(), graph);
         this.isGrowing = !graph.closed;
+        if (!graph.isNews && !graph.leftovers?.length) {
+          await this.compactRetention();
+        }
       }
     });
   }
@@ -643,7 +661,7 @@ export class OpenGraph<TContext, I, O> {
         if (this.isAtRest()) {
           return;
         }
-        const index = this.callIds.indexOf(record.callId);
+        const index = this.activeIndexOf(record.callId);
         if (index !== -1) {
           // Delivered first: a write that fails here must not cost the decision.
           this.deliver(index, record);
@@ -653,6 +671,16 @@ export class OpenGraph<TContext, I, O> {
     } finally {
       release?.();
     }
+  }
+
+  /** Index of the active (non-dropped) path with `callId`, or `-1` when none is active. */
+  private activeIndexOf(callId: string): number {
+    for (let i = this.callIds.length - 1; i >= 0; i -= 1) {
+      if (this.callIds[i] === callId && !this.dropped.has(i)) {
+        return i;
+      }
+    }
+    return -1;
   }
 
   private isAtRest(): boolean {
@@ -674,28 +702,91 @@ export class OpenGraph<TContext, I, O> {
     if (graph.closed && this.isGrowing) {
       this.end();
     }
-    await this.stored(() => this.holds.graphs.acknowledge(this.executionId, graph, this.mayWrite));
+    await this.stored(() =>
+      this.holds.graphs.acknowledge(this.executionId, graph, this.mayWrite, this.writeGuard),
+    );
+    await this.compactRetention();
+  }
+
+  /** Runs bounded background compaction when the open graph node declares a retention policy. */
+  private async compactRetention(): Promise<void> {
+    const retention = this.step._openRetention;
+    if (!retention || !this.step._openPath || this.isAtRest()) {
+      return;
+    }
+    await this.stored(() =>
+      this.holds.graphs.compactByRetention(this.place, retention, this.ctx.ledger?.writerTerm),
+    );
   }
 
   /** Brings the run's paths in line with the graph's `records`, and deletes what dropped ones left. */
   private async adopt(records: ReadonlyArray<PathRecord>, graph: GraphRecord): Promise<void> {
-    await this.adoptAdded(
-      records.filter((record) => !isOfEarlier(graph, record)),
-      graph,
-    );
+    const compactedRevision = graph.compactedRevision ?? 0;
+    const ghosts: Array<{
+      readonly callId: string;
+      readonly nonce: string;
+    }> = [];
+    const liveRecords: PathRecord[] = [];
+    for (const record of records) {
+      if (isOfEarlier(graph, record)) {
+        continue;
+      }
+      if (record.addedRevision !== undefined && record.addedRevision <= compactedRevision) {
+        ghosts.push({
+          callId: record.callId,
+          nonce: record.nonce,
+        });
+        continue;
+      }
+      liveRecords.push(record);
+    }
+    if (ghosts.length > 0) {
+      await this.holds.graphs.deleteCompactedGhosts(
+        this.executionId,
+        graph,
+        ghosts,
+        this.mayWrite,
+        this.deleteGuard,
+      );
+    }
+    await this.adoptAdded(liveRecords, graph);
     const { leftovers = [] } = graph;
     if (leftovers.length === 0) {
       return;
     }
     for (const callId of leftovers) {
-      this.leaveOut(this.callIds.indexOf(callId));
+      this.leaveOut(this.activeIndexOf(callId));
+    }
+    // Drop any live nested `inParallel(onFailure: 'hold')` paths strictly beneath dropped `leftovers`
+    // (e.g., settled paths retained by `giveUp()` before the outer path was dropped).
+    const nestedLive = (await this.holds.paths.list(this.executionId)).filter((path) =>
+      leftovers.some((callId) => isBeneath(path.callId, callId)),
+    );
+    if (nestedLive.length > 0) {
+      await this.holds.dropPaths(this.executionId, nestedLive, this.mayWrite);
     }
     // Again: a run that was just opening the path may have made its record anew.
-    await this.holds.graphs.clearPaths(this.executionId, graph, leftovers);
+    await this.holds.graphs.clearPaths(
+      this.executionId,
+      graph,
+      leftovers.map((callId) => ({
+        callId,
+        nonce: graph.leftoverNonces?.[callId],
+      })),
+      this.mayWrite,
+    );
+    await this.holds.graphs.deleteClearedPaths(
+      this.executionId,
+      graph,
+      leftovers,
+      this.mayWrite,
+      this.deleteGuard,
+    );
     await this.holds.forgetDenials(this.executionId, leftovers, this.mayWrite);
     await dropPending(this.ctx, leftovers);
     for (const callId of leftovers) {
-      await this.ctx.ledger?.dropWithin(callId);
+      forgetSentWithin(frameworkCast<Context>(this.ctx), callId);
+      await this.ctx.ledger?.forgetWithin(callId);
     }
   }
 
@@ -705,18 +796,35 @@ export class OpenGraph<TContext, I, O> {
     // the others of its item.
     const unknown = records.filter(
       ({ node, callId, index }) =>
-        node !== undefined && index < graph.next && !this.callIds.includes(callId),
+        node !== undefined && index < graph.next && this.activeIndexOf(callId) === -1,
     );
     if (unknown.length === 0) {
       return;
     }
     // A process that was slow to add a path may have done so after the path ran and was dropped.
-    const dropped = await this.holds.graphs.droppedOf(this.executionId, this.graph);
-    await this.holds.graphs.clearPaths(
-      this.executionId,
-      graph,
-      unknown.map(({ callId }) => callId).filter((callId) => dropped.has(callId)),
+    const dropped = await this.holds.graphs.droppedAmong(
+      this.place,
+      unknown.map(({ callId }) => callId),
     );
+    const droppedGhosts = unknown.filter(({ callId }) => dropped.has(callId));
+    if (droppedGhosts.length > 0) {
+      await this.holds.graphs.clearPaths(
+        this.executionId,
+        graph,
+        droppedGhosts.map(({ callId, nonce }) => ({
+          callId,
+          nonce,
+        })),
+        this.mayWrite,
+      );
+      await this.holds.graphs.deleteClearedPaths(
+        this.executionId,
+        graph,
+        droppedGhosts.map(({ callId }) => callId),
+        this.mayWrite,
+        this.deleteGuard,
+      );
+    }
     const inputHash = hashStepInput(this.run.input);
     const added: PathRecord[] = [];
     for (const record of this.withMissing(
@@ -750,7 +858,7 @@ export class OpenGraph<TContext, I, O> {
   ): PathRecord[] {
     const missing = new Map(
       records
-        .filter(({ callId }) => !this.callIds.includes(callId))
+        .filter(({ callId }) => this.activeIndexOf(callId) === -1)
         .map((record) => [
           record.id,
           record,
@@ -758,8 +866,11 @@ export class OpenGraph<TContext, I, O> {
     );
     const all = new Set(added);
     // Those that are added on the way are gone through as well.
-    for (const { dependsOn } of all) {
+    for (const { dependsOn, gone } of all) {
       for (const id of dependsOn) {
+        if (gone?.includes(id)) {
+          continue;
+        }
         const record = missing.get(id);
         if (record) {
           all.add(record);
@@ -775,7 +886,7 @@ export class OpenGraph<TContext, I, O> {
   private async openAdded(record: PathRecord, inputHash: string | undefined): Promise<PathRecord> {
     const opened = await this.changePath(record.callId, (current) =>
       current && current.inputHash !== inputHash
-        ? startedOver(current, inputHash)
+        ? startedOver(current, inputHash, this.ctx.ledger?.writerTerm)
         : current && (reopen(current) ?? current),
     );
     return opened ?? record;
@@ -799,12 +910,15 @@ export class OpenGraph<TContext, I, O> {
 
   /** Notes which of the flow's own paths were dropped by an earlier run. */
   private async noteDropped(): Promise<void> {
-    const dropped = await this.holds.graphs.droppedOf(this.executionId, this.graph);
+    if (this.callIds.length === 0) {
+      return;
+    }
+    const dropped = await this.holds.graphs.droppedAmong(this.place, this.callIds);
     for (const [index, callId] of this.callIds.entries()) {
-      if (dropped.has(callId)) {
+      const path = dropped.get(callId);
+      if (path) {
         this.leaveOut(index);
-        const path = await this.holds.graphs.dropped(this.place, callId);
-        if (path?.isDone) {
+        if (path.isDone) {
           this.gone.add(index);
         }
       }
@@ -852,7 +966,7 @@ export class OpenGraph<TContext, I, O> {
     }
     // A decision on a path this flow does not have is for a run on one that does.
     return (await this.records()).some(
-      ({ isNews, callId }) => isNews && this.callIds.includes(callId),
+      ({ isNews, callId }) => isNews && this.activeIndexOf(callId) !== -1,
     );
   }
 
@@ -920,26 +1034,47 @@ export class OpenGraph<TContext, I, O> {
       }),
       index,
     };
+    const writerTerm = this.ctx.ledger?.writerTerm;
     const fresh: PathRecord = {
       ...place,
       ...(inputHash !== undefined && {
         inputHash,
       }),
+      ...(writerTerm !== undefined && {
+        bornTerm: writerTerm,
+      }),
       nonce: crypto.randomUUID(),
       attempt: 1,
       state: 'pending',
     };
-    const opened = await this.changePath(place.callId, (record) => {
-      if (!record || record.id !== place.id || record.inputHash !== inputHash) {
-        return fresh;
-      }
-      // The flow has it, whichever record of the graph it was added to.
-      const { graphNonce: _graphNonce, ...own } = withoutNews(record);
-      return {
-        ...own,
-        ...place,
-      };
-    });
+    const opened = await this.changePath(
+      place.callId,
+      (record) => {
+        if (!record || record.id !== place.id || record.inputHash !== inputHash) {
+          return fresh;
+        }
+        // The flow has it, whichever record of the graph it was added to.
+        const { graphNonce: _graphNonce, ...own } = withoutNews(record);
+        return {
+          ...own,
+          ...place,
+        };
+      },
+      this.step._openPath
+        ? async (record) => {
+            if (record !== undefined) {
+              return true;
+            }
+            const fenced = await this.holds.graphs.fencedTermOf(this.place);
+            return (
+              fenced === 0 ||
+              this.mayWrite({
+                compactedTerm: fenced,
+              })
+            );
+          }
+        : undefined,
+    );
     // A cassette holds what was decided, and replays it without asking again.
     const replayed = childContexts[index].cassetteTainted
       ? undefined
@@ -1026,15 +1161,32 @@ export class OpenGraph<TContext, I, O> {
   private changePath(
     callId: string,
     change: (record: PathRecord | undefined) => PathRecord | undefined,
+    verify?: (record: PathRecord | undefined, changed: PathRecord) => Promise<boolean>,
   ): Promise<PathRecord | undefined> {
-    return this.holds.paths.change(this.executionId, callId, (record) => {
-      const changed = this.mayWrite(record) ? change(record) : undefined;
-      const next = changed && {
-        ...changed,
-        ...this.owner,
-      };
-      return JSON.stringify(next) === JSON.stringify(record) ? undefined : next;
-    });
+    return this.holds.paths.change(
+      this.executionId,
+      callId,
+      (record) => {
+        const changed = this.mayWrite(record) ? change(record) : undefined;
+        const next = changed && {
+          ...changed,
+          ...this.owner,
+        };
+        return JSON.stringify(next) === JSON.stringify(record) ? undefined : next;
+      },
+      this.writeGuard,
+      verify,
+    );
+  }
+
+  /** Atomic lease guard for `swapGuarded` storage, preventing stale-term resurrection. */
+  private get writeGuard(): StorageGuard | undefined {
+    return this.ctx.ledger?.checkpointGuard();
+  }
+
+  /** Atomic lease guard for `deleteIf` storage (including SQLite, FileStorage, and D1). */
+  private get deleteGuard(): StorageGuard | undefined {
+    return this.ctx.ledger?.deleteGuard();
   }
 
   /** The step's own failure, for storage that failed under it. */

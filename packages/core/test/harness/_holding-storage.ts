@@ -24,7 +24,7 @@ export function holding(storage: StorageAdapter, picks: (operation: Operation) =
       await released.promise;
     }
   };
-  const { swap } = storage;
+  const { swap, swapGuarded, deleteIf } = storage;
   const adapter: StorageAdapter = {
     ...storage,
     get: async (key) => {
@@ -62,6 +62,24 @@ export function holding(storage: StorageAdapter, picks: (operation: Operation) =
           key,
         });
         return swap(key, prev, next);
+      },
+    }),
+    ...(swapGuarded && {
+      swapGuarded: async (write) => {
+        await reach({
+          name: isCleared(write.next) ? 'clear' : 'write',
+          key: write.key,
+        });
+        return swapGuarded(write);
+      },
+    }),
+    ...(deleteIf && {
+      deleteIf: async (write) => {
+        await reach({
+          name: 'delete',
+          key: write.key,
+        });
+        return deleteIf(write);
       },
     }),
   };

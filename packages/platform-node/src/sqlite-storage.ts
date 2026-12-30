@@ -95,6 +95,13 @@ export function createSqliteStorage(options: CreateSqliteStorageOptions): Storag
     `INSERT INTO ${table} (key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING`,
   );
   const replace = db.prepare(`UPDATE ${table} SET value = ? WHERE key = ? AND value = ?`);
+  const removeValue = db.prepare(`DELETE FROM ${table} WHERE key = ? AND value = ?`);
+  const removeValueWhenGuard = db.prepare(
+    `DELETE FROM ${table} WHERE key = ? AND value = ? AND EXISTS (SELECT 1 FROM ${table} WHERE key = ? AND value = ?)`,
+  );
+  const removeValueWhenNoGuard = db.prepare(
+    `DELETE FROM ${table} WHERE key = ? AND value = ? AND NOT EXISTS (SELECT 1 FROM ${table} WHERE key = ?)`,
+  );
 
   function read<T>(key: string): T | null {
     const raw = storedValue(select.get(key));
@@ -136,6 +143,25 @@ export function createSqliteStorage(options: CreateSqliteStorageOptions): Storag
       const encoded = JSON.stringify(next);
       const result =
         prev === null ? create.run(key, encoded) : replace.run(encoded, key, JSON.stringify(prev));
+      return Number(result.changes) === 1;
+    },
+    async deleteIf({ key, prev, guard }): Promise<boolean> {
+      const encodedPrev = JSON.stringify(prev);
+      if (encodedPrev === undefined) {
+        return false;
+      }
+      if (!guard) {
+        return Number(removeValue.run(key, encodedPrev).changes) === 1;
+      }
+      const guardedRaw = storedValue(select.get(guard.key));
+      const guarded = guardedRaw === undefined ? null : JSON.parse(guardedRaw);
+      if (!guard.check(guarded)) {
+        return false;
+      }
+      const result =
+        guardedRaw === undefined
+          ? removeValueWhenNoGuard.run(key, encodedPrev, guard.key)
+          : removeValueWhenGuard.run(key, encodedPrev, guard.key, guardedRaw);
       return Number(result.changes) === 1;
     },
   };

@@ -2663,7 +2663,7 @@ async function lookAgainForPaths(host: SessionHost, ctx: Context): Promise<void>
   if (!ledger) {
     return;
   }
-  if (await host.holds.paths.isLeftUndone(rootIdOf(ctx), (at) => ledger.keepsResultOf(at))) {
+  if (await host.holds.isLeftUndone(rootIdOf(ctx), (at) => ledger.keepsResultOf(at))) {
     ledger.parking.lookAgain();
   }
 }

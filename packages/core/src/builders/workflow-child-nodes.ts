@@ -155,6 +155,9 @@ export function hydrateInParallelNode(
       }),
       ...(node.open && {
         _openPath: openSiteOf(node, ctx).open,
+        ...(node.retention && {
+          _openRetention: node.retention,
+        }),
       }),
       _dependentInput: dependentInput(ctx),
       _givenOutput: outputText,

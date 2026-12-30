@@ -895,6 +895,11 @@ export interface StepInParallelSettle<TContext = ContextData, I = unknown, O = u
    * graph stays open until it is closed (spec 03 § Adding Paths).
    */
   _openPath?: (path: StoredPath) => Step<TContext, I, O>;
+  /** @internal Optional retention policy for background compaction of an open graph. */
+  _openRetention?: {
+    readonly minAgeMs?: number;
+    readonly maxTombstones?: number;
+  };
   /** @internal Turns an output a person gave for a path into what its step returns; a JSON workflow node returns text. */
   _givenOutput?: (output: unknown) => unknown;
   paths: (input: I, ctx: Context<TContext>) => Step<TContext, I, O>[];

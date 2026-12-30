@@ -155,6 +155,30 @@ export function createDurableObjectStorage(
     return true;
   }
 
+  async function deleteIf<T>({
+    key,
+    prev,
+    guard,
+  }: {
+    key: string;
+    prev: T;
+    guard?: StorageGuard;
+  }): Promise<boolean> {
+    const expected = JSON.stringify(prev);
+    const stored = raw(key);
+    // No await between either check and the delete: all rows belong to this object.
+    if (
+      stored === undefined ||
+      expected === undefined ||
+      stored !== expected ||
+      (guard && !guard.check(read(guard.key)))
+    ) {
+      return false;
+    }
+    sql.exec(statements.remove, ...statements.scope, key);
+    return true;
+  }
+
   const storage: StorageAdapter = {
     async get<T>(key: string): Promise<T | null> {
       return read<T>(key);
@@ -183,6 +207,7 @@ export function createDurableObjectStorage(
     },
     swap,
     swapGuarded: ({ key, prev, next, guard }) => swap(key, prev, next, guard),
+    deleteIf,
   };
   return withSpill({
     storage,

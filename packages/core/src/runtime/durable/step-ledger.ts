@@ -95,6 +95,7 @@ export interface LedgerFence {
     },
   ): boolean;
   writeGuard?(executionId?: string, allowCancelled?: boolean): StorageGuard | undefined;
+  deleteGuard?(executionId?: string, allowCancelled?: boolean): StorageGuard | undefined;
   cancel?(path?: readonly string[]): Promise<void> | undefined;
   /** Whether an abort was stored for `executionId`. */
   wasCancelled?(executionId: string): boolean;
@@ -790,10 +791,156 @@ const AllowedPathSchema = z.object({
   about: z.string(),
 });
 
-/** The calls that paths were allowed to make once more: a turn that comes back can open another graph. */
-async function settledCalls(storage: StorageAdapter, executionId: string): Promise<string[]> {
+const LivePathKeySchema = z.object({
+  callId: z.string(),
+  graph: z.string().optional(),
+  graphNonce: z.string().optional(),
+  addedRevision: z.number().optional(),
+  bornTerm: z.number().optional(),
+});
+
+const CompactedGraphFenceSchema = z.object({
+  graph: z.string(),
+  nonce: z.string().optional(),
+  compactedRevision: z.number().optional(),
+  compactedTerm: z.number().optional(),
+});
+
+interface LivePathInfo {
+  readonly callId: string;
+  readonly graph?: string;
+  readonly graphNonce?: string;
+  readonly addedRevision?: number;
+  readonly bornTerm: number;
+}
+
+interface CompactedGraphFence {
+  readonly graph: string;
+  readonly nonce?: string;
+  readonly compactedRevision: number;
+  readonly compactedTerm: number;
+}
+
+/** Live path metadata and calls allowed to run again, read in a single pass over `path:`. */
+async function readPathWindow(
+  storage: StorageAdapter,
+  executionId: string,
+): Promise<{
+  readonly settled: string[];
+  readonly livePaths: ReadonlyArray<LivePathInfo>;
+}> {
   const records = await begunRecords(storage, `execution:${executionId}:path:`);
-  return records.flatMap(([, raw]) => AllowedPathSchema.safeParse(raw).data?.about ?? []);
+  const settled: string[] = [];
+  const livePaths: LivePathInfo[] = [];
+  for (const [, raw] of records) {
+    const live = LivePathKeySchema.safeParse(raw).data;
+    if (live) {
+      livePaths.push({
+        callId: live.callId,
+        graph: live.graph,
+        graphNonce: live.graphNonce,
+        addedRevision: live.addedRevision,
+        bornTerm: live.bornTerm ?? 0,
+      });
+    }
+    const allowed = AllowedPathSchema.safeParse(raw).data;
+    if (allowed) {
+      settled.push(allowed.about);
+    }
+  }
+  return {
+    settled,
+    livePaths,
+  };
+}
+
+/** Open-graph compaction fences (`graph -> compactedTerm`) to reject zombie ledger writes on swap-only storage. */
+async function compactedGraphFences(
+  storage: StorageAdapter,
+  executionId: string,
+): Promise<CompactedGraphFence[]> {
+  const prefix = `execution:${executionId}:graph:`;
+  const keys = await storage.list(prefix);
+  if (keys.length === 0) {
+    return [];
+  }
+  const raws = await storageGetMany<unknown>(storage, keys);
+  const fences: CompactedGraphFence[] = [];
+  for (const key of keys) {
+    const parsed = CompactedGraphFenceSchema.safeParse(raws.get(key));
+    if (parsed.success && (parsed.data.compactedTerm ?? 0) > 0) {
+      fences.push({
+        graph: parsed.data.graph,
+        nonce: parsed.data.nonce,
+        compactedRevision: parsed.data.compactedRevision ?? 0,
+        compactedTerm: parsed.data.compactedTerm ?? 0,
+      });
+    }
+  }
+  return fences;
+}
+
+function liveBornTermsFor(
+  livePaths: ReadonlyArray<LivePathInfo>,
+  fences: ReadonlyArray<CompactedGraphFence>,
+): ReadonlyMap<string, number> {
+  const fenceByGraph = new Map(
+    fences.map((fence) => [
+      fence.graph,
+      fence,
+    ]),
+  );
+  const liveBornTerms = new Map<string, number>();
+  for (const live of livePaths) {
+    const fence = live.graph !== undefined ? fenceByGraph.get(live.graph) : undefined;
+    if (
+      fence &&
+      ((live.graphNonce !== undefined && live.graphNonce !== fence.nonce) ||
+        (live.addedRevision !== undefined && live.addedRevision <= fence.compactedRevision))
+    ) {
+      continue;
+    }
+    liveBornTerms.set(live.callId, live.bornTerm);
+  }
+  return liveBornTerms;
+}
+
+function isFencedByCompaction({
+  entryPath,
+  term,
+  fences,
+  liveBornTerms,
+}: {
+  entryPath: string;
+  term: number | undefined;
+  fences: ReadonlyArray<CompactedGraphFence>;
+  liveBornTerms: ReadonlyMap<string, number>;
+}): boolean {
+  if (term === undefined || fences.length === 0) {
+    return false;
+  }
+  for (const { graph, compactedTerm } of fences) {
+    const pathPrefixWithBracket = `${graph}[`;
+    if (!entryPath.startsWith(pathPrefixWithBracket)) {
+      continue;
+    }
+    const closeBracket = entryPath.indexOf(']', pathPrefixWithBracket.length);
+    if (closeBracket === -1) {
+      continue;
+    }
+    const ownerCallId = entryPath.slice(0, closeBracket + 1);
+    const bornTerm = liveBornTerms.get(ownerCallId);
+    if (bornTerm !== undefined) {
+      if (term < bornTerm) {
+        return true;
+      }
+      continue;
+    }
+    if (term < compactedTerm) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /** Where steps and calls of the execution stopped with no result: each noted that before it acted or asked. */
@@ -876,7 +1023,10 @@ async function loadLedgerWindow(
   storage: StorageAdapter,
   executionId: string,
 ): Promise<StepLedgerWindow> {
-  const keys = await storage.list(stepLedgerPrefix(executionId));
+  const [keys, pathWindow] = await Promise.all([
+    storage.list(stepLedgerPrefix(executionId)),
+    readPathWindow(storage, executionId),
+  ]);
   /* One batch read, not one round trip per completed step. Recovery is the
    * moment a network-backed adapter can least afford an N+1. */
   const raws = await storageGetMany<unknown>(storage, keys);
@@ -888,6 +1038,12 @@ async function loadLedgerWindow(
    * term after it came from a harness that had already been replaced. */
   let highestTerm = -1;
   const seqs = new Map<string, number>();
+  let fenceState:
+    | {
+        readonly fences: ReadonlyArray<CompactedGraphFence>;
+        readonly liveBornTerms: ReadonlyMap<string, number>;
+      }
+    | undefined;
   // Walk the keys sorted: `seqKey`'s zero-padding makes key order dispatch order,
   // and a later entry at a path must win over an earlier one.
   for (const key of [
@@ -911,6 +1067,25 @@ async function loadLedgerWindow(
     if (term !== undefined && term < highestTerm) {
       continue;
     }
+    if (term !== undefined && parsed.data.path.includes('[')) {
+      if (fenceState === undefined) {
+        const fences = await compactedGraphFences(storage, executionId);
+        fenceState = {
+          fences,
+          liveBornTerms: liveBornTermsFor(pathWindow.livePaths, fences),
+        };
+      }
+      if (
+        isFencedByCompaction({
+          entryPath: parsed.data.path,
+          term,
+          fences: fenceState.fences,
+          liveBornTerms: fenceState.liveBornTerms,
+        })
+      ) {
+        continue;
+      }
+    }
     highestTerm = Math.max(highestTerm, term ?? -1);
     entries.set(parsed.data.path, parsed.data);
     seqs.set(parsed.data.path, seq);
@@ -929,7 +1104,7 @@ async function loadLedgerWindow(
     seqs,
     nextSeq: highestSeq + 1,
     ...(await begunPlaces(storage, executionId)),
-    settled: await settledCalls(storage, executionId),
+    settled: pathWindow.settled,
   };
 }
 
@@ -1031,6 +1206,17 @@ class Places {
   delete(path: string): void {
     if (this.all.delete(path)) {
       this.count(path, -1);
+    }
+  }
+
+  /** Remove every place at or beneath `prefix`. */
+  deleteWithin(prefix: string): void {
+    for (const path of [
+      ...this.all,
+    ]) {
+      if (isWithin(path, prefix)) {
+        this.delete(path);
+      }
     }
   }
 
@@ -2808,6 +2994,10 @@ export class StepLedger {
     return this.held?.writeGuard?.(this.executionId, true);
   }
 
+  deleteGuard(): StorageGuard | undefined {
+    return this.held?.deleteGuard?.(this.executionId, true) ?? this.checkpointGuard();
+  }
+
   ownsWriter(stored: unknown, executionId: string, path: readonly string[]): boolean {
     return (
       this.held?.owns?.(stored, {
@@ -3551,6 +3741,102 @@ export class StepLedger {
       ],
       coveredBy === undefined ? undefined : this.entries.get(coveredBy),
     );
+  }
+
+  /**
+   * Drop entries at or beneath `path` AND purge all in-memory action/done/note state beneath
+   * `path`, so a dropped open-graph path whose ID is reused after compaction in the same live
+   * turn starts completely fresh.
+   */
+  async forgetWithin(path: string): Promise<void> {
+    await this.dropWithin(path);
+    this.effects.deleteWithin(path);
+    this.actions.forgetWithin(path);
+    this.begunAt = this.begunAt.filter((place) => !isWithin(place, path));
+    this.begunIn = new Set(this.begunAt.flatMap(placesIn));
+    this.sent = this.sent.filter((action) => !isWithin(action.place, path));
+    this.carried = this.carried.filter((calls) => !isWithin(calls.path, path));
+    this.deletePlaceMapsAndSetsWithin(path);
+    this.pruneIndexedActionMapsWithin(path);
+    this.deleteDoneMapsBeneath(path);
+  }
+
+  private deletePlaceMapsAndSetsWithin(path: string): void {
+    for (const map of [
+      this.callsAt,
+      this.calls,
+      this.topNumbers,
+      this.numbers,
+      this.numbersBy,
+      this.connectionNotes,
+      this.steerNotes,
+      this.takenCalls,
+      this.lostResults,
+      this.reached,
+      this.unreached,
+    ]) {
+      for (const key of map.keys()) {
+        if (isWithin(key, path)) {
+          map.delete(key);
+        }
+      }
+    }
+    for (const set of [
+      this.movedFrom,
+      this.newPlaces,
+      this.olderPlaces,
+      this.notRun,
+      this.resultPlaces,
+      this.results,
+    ]) {
+      for (const key of set) {
+        if (isWithin(key, path)) {
+          set.delete(key);
+        }
+      }
+    }
+  }
+
+  private pruneIndexedActionMapsWithin(path: string): void {
+    const pruneListMap = <T>(map: Map<string, T[]>, keep: (item: T) => boolean): void => {
+      for (const [key, list] of map) {
+        const kept = list.filter(keep);
+        if (kept.length === 0) {
+          map.delete(key);
+        } else if (kept.length !== list.length) {
+          map.set(key, kept);
+        }
+      }
+    };
+    for (const key of this.placesOf.keys()) {
+      if (isWithin(key.slice(0, key.indexOf(' ')), path)) {
+        this.placesOf.delete(key);
+      }
+    }
+    pruneListMap(this.placesOf, (place) => !isWithin(place, path));
+    pruneListMap(this.askedAt, (place) => !isWithin(place, path));
+    pruneListMap(
+      this.given,
+      ([action, served]) => !isWithin(action.place, path) && !isWithin(served.by.place, path),
+    );
+  }
+
+  private deleteDoneMapsBeneath(path: string): void {
+    for (const map of [
+      this.denied,
+      this.done,
+    ]) {
+      for (const key of map.keys()) {
+        if (isBeneath(key, path)) {
+          map.delete(key);
+        }
+      }
+    }
+    for (const [key, [action]] of this.doneHere) {
+      if (isBeneath(key, path) || isWithin(action.place, path)) {
+        this.doneHere.delete(key);
+      }
+    }
   }
 
   /** Have the model steps at these paths go on from the calls of the turn that this one replaced. */

@@ -375,6 +375,7 @@ export type {
   InvokeToolWorkflowNode,
   LoopWorkflowNode,
   MergeStrategy,
+  OpenGraphRetention,
   RouteSwitchWorkflowNode,
   ScheduleWorkflowNode,
   SequenceWorkflowNode,

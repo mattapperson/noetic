@@ -1851,7 +1851,7 @@ describe('an open graph under a newer flow, a lost write or a lost race', () => 
     storage: StorageAdapter,
     spoil: (record: Record<string, unknown>, swapIn: () => Promise<boolean>) => Promise<boolean>,
   ): StorageAdapter {
-    const { swap } = storage;
+    const { swap, swapGuarded } = storage;
     assert(swap);
     return Object.assign(Object.create(storage), {
       swap: (key: string, prev: unknown, next: unknown) => {
@@ -1866,6 +1866,20 @@ describe('an open graph under a newer flow, a lost write or a lost race', () => 
             )
           : swapIn();
       },
+      ...(swapGuarded && {
+        swapGuarded: <T>(write: {
+          key: string;
+          prev: T | null;
+          next: T;
+          guard: Parameters<NonNullable<StorageAdapter['swapGuarded']>>[0]['guard'];
+        }) => {
+          const swapIn = () => swapGuarded.call(storage, write);
+          const { next } = write;
+          return write.key.includes(':path:') && typeof next === 'object' && next !== null
+            ? spoil(Object.fromEntries(Object.entries(next)), swapIn)
+            : swapIn();
+        },
+      }),
     });
   }
 

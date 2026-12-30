@@ -49,6 +49,13 @@ const PathsItemSchema = z.union([
     ...target,
     drop: z.array(z.string().min(1)).min(1),
   }),
+  z.strictObject({
+    ...target,
+    compact: z.strictObject({
+      beforeRevision: z.number().int().nonnegative().optional(),
+      beforeMs: z.number().finite().nonnegative().optional(),
+    }),
+  }),
 ]);
 
 /** A `PathsItem`, read. */
@@ -121,7 +128,7 @@ export function readPathsItem(threadId: string, item: PathsItem): ReadPathsItem 
     },
     {
       code: 'invalid',
-      reason: `the item names a 'parallel' and has one of: 'add' (nodes) with a 'key' of at most ${MAX_KEY_LENGTH} characters, 'close': true, or 'drop' (path ids)`,
+      reason: `the item names a 'parallel' and has one of: 'add' (nodes) with a 'key' of at most ${MAX_KEY_LENGTH} characters, 'close': true, 'drop' (path ids), or 'compact'`,
     },
   );
 }
@@ -141,13 +148,19 @@ export function graphChangeOf(
       },
     };
   }
-  return 'drop' in change
-    ? {
-        drop: change.drop,
-      }
-    : {
-        close: true,
-      };
+  if ('drop' in change) {
+    return {
+      drop: change.drop,
+    };
+  }
+  if ('compact' in change) {
+    return {
+      compact: change.compact,
+    };
+  }
+  return {
+    close: true,
+  };
 }
 
 /** The open graphs of every document that runs in the tree under `root`, by id. */

@@ -482,6 +482,21 @@ export class TurnLease implements LedgerFence {
     }
   }
 
+  /** Lease guard for conditional `deleteIf` on adapters with either `swapGuarded` or `deleteIf`. */
+  deleteGuard(executionId?: string, allowCancelled?: boolean): StorageGuard | undefined {
+    if (this.opts.storage.swapGuarded || this.opts.storage.deleteIf) {
+      return {
+        key: leaseKey(this.threadId),
+        check: (stored) =>
+          this.holdsLease(stored, {
+            executionId,
+            path: [],
+            allowCancelled,
+          }),
+      };
+    }
+  }
+
   /** Save a cancellation before releasing the lease or acknowledging an abort. */
   cancel(path?: readonly string[]): Promise<void> | undefined {
     const executionId = this.boundTo;
@@ -583,6 +598,17 @@ export class TurnLease implements LedgerFence {
 
   owns(
     stored: unknown,
+    target: {
+      executionId: string | undefined;
+      path: readonly string[];
+      allowCancelled?: boolean;
+    },
+  ): boolean {
+    return this.opts.storage.swapGuarded !== undefined && this.holdsLease(stored, target);
+  }
+
+  private holdsLease(
+    stored: unknown,
     {
       executionId,
       path,
@@ -596,7 +622,6 @@ export class TurnLease implements LedgerFence {
     const current = LeaseRecordSchema.safeParse(stored).data;
     const mark = current?.cancelled;
     return (
-      this.opts.storage.swapGuarded !== undefined &&
       !this.lost &&
       this.boundTo === executionId &&
       sameLease(current, this.record) &&

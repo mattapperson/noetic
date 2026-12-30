@@ -272,6 +272,8 @@ Both adapters implement `StorageAdapter.swap` and `getMany`, store each value as
 
 The Durable Object SQLite and in-memory adapters also support optional `swapGuarded({ key, prev, next, guard })`. They check a second key through a synchronous guard in the same storage operation as the compare-and-set. A spill adapter runs the guard at the row swap after staging blobs. This gives spawn admission one ordering point with the caller lease. Other adapters may keep ordinary `swap`; they cannot accept a guarded spawn.
 
+All `swap`-capable storage adapters (in-memory, Durable Object SQLite, D1, spill, Node SQLite, and Node file storage) also support optional `deleteIf({ key, prev, guard? })`, which atomically deletes `key` only when it still matches `prev` and any `guard` holds on a second key. Open-graph compaction and cleared-path cleanup use `deleteIf` so a stalled worker can never delete a newly written or reused record.
+
 
 - **`createD1Storage({ database, table?, scope?, spill? })`** — one row per key in a D1 database. Every Worker bound to the database shares the storage. `swap` is a single conditional statement (`INSERT … ON CONFLICT DO NOTHING` for a missing key, `UPDATE … WHERE key = ? AND value = ?` otherwise) and wins when it changed one row. The table is made on first use.
 - **`createDurableObjectStorage({ sql, table?, scope?, spill? })`** — one row per key in a Durable Object's SQLite storage (`ctx.storage.sql`). One object is one storage. `swap` reads, compares and writes with no `await` between, which an object runs as one atomic step.
