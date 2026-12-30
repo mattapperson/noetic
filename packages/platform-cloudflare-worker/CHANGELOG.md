@@ -1,3 +1,7 @@
+## @noetic-tools/platform-cloudflare-worker-v1.0.0-next.6 (2026-12-30)
+
+* feat(core): add open graph compaction and O(live paths) storage (#229) ([4e576d4](https://github.com/mattapperson/noetic/commit/4e576d4)), closes [#229](https://github.com/mattapperson/noetic/issues/229)
+
 ## @noetic-tools/platform-cloudflare-worker-v1.0.0-next.5 (2026-12-27)
 
 * fix(core): tell each sender once what became of a message that hosts share (#227) ([a2b6dfa](https://github.com/mattapperson/noetic/commit/a2b6dfa)), closes [#227](https://github.com/mattapperson/noetic/issues/227)
