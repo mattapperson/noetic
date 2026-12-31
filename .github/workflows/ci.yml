@@ -59,6 +59,9 @@ jobs:
       - name: Typecheck inspector
         run: bun run --cwd packages/inspector typecheck
 
+      - name: Typecheck mcp
+        run: bun run --cwd packages/mcp typecheck
+
       # @noetic-tools/agent-plugins depends only on @noetic-tools/types, whose
       # dist is built above.
       - name: Typecheck agent-plugins
@@ -91,6 +94,10 @@ jobs:
 
       - name: Test inspector
         run: bun run --cwd packages/inspector test:ci
+
+      # Its consumer matrix also drives the tool bridge of packages/acp.
+      - name: Test mcp
+        run: bun run --cwd packages/mcp test:ci
 
       - name: Test agent-plugins
         run: bun run --cwd packages/agent-plugins test:ci
