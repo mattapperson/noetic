@@ -235,4 +235,11 @@ export interface LlmProviderConfig {
    * useful for deterministic re-runs (evals, regression suites).
    */
   cache?: boolean;
+  /**
+   * Sends every HTTP request the harness makes to its provider: model calls, native
+   * decisions, extractions, and model, price and generation lookups. An abort signal
+   * arrives as `init.signal` when there is one, else on the `Request` given as `input`.
+   * Defaults to the global `fetch`, looked up at each request.
+   */
+  fetch?: (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 }

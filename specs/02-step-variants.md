@@ -148,6 +148,7 @@ interface LlmProviderConfig {
   apiKey?: string;                     // default: NOETIC_API_KEY or OPENROUTER_API_KEY, per provider
   baseUrl?: string;                    // override the API base URL (advanced / self-host)
   cache?: boolean;                     // send `X-OpenRouter-Cache: true` on every model call
+  fetch?: (input: string | URL | Request, init?: RequestInit) => Promise<Response>;  // default: the global `fetch`
 }
 ```
 
@@ -155,6 +156,7 @@ interface LlmProviderConfig {
 - **`apiKey`.** Falls back to `NOETIC_API_KEY` for `'noetic'` and `OPENROUTER_API_KEY` for `'openrouter'`. The other provider's variable is never read, so `OPENROUTER_API_KEY` alone does nothing unless `provider: 'openrouter'` is set. With no key at all, the first model call fails with `NoeticConfigError` `NO_LLM_PROVIDER`.
 - **`baseUrl`.** For `'noetic'` it falls back to `NOETIC_BASE_URL`, then the platform URL. For `'openrouter'` it falls back to the SDK's default endpoint.
 - **`cache`.** Asks OpenRouter to serve identical requests from its response cache without billing them again, which suits deterministic re-runs (evals, regression suites). Defaults to `false`.
+- **`fetch`.** Sends every HTTP request the harness makes to its provider: `callModel` rounds (streamed ones too), native decisions and extractions, and the model, price and generation lookups. It belongs to its harness, so two harnesses in one process can use different transports, and it is never stored or recorded. The cache breakpoint and the `cache` header are already on the request it gets, and paid-dispatch records (`23-durable-execution` § Paid dispatches) read the response it returns. An abort signal arrives as `init.signal` when there is one, else on the `Request` given as `input`. The SDK's retry of a failed request calls it again. Defaults to the global `fetch`, looked up at each request.
 
 The agent harness constructs and manages the OpenRouter client internally. There is no user-facing `CallModelFn` — the adapter seam is the `LlmProviderConfig` on the harness.
 

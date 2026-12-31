@@ -3,7 +3,7 @@
 // ceiling. A host killed mid-call is simulated by abandoning its harness and building
 // a new one over the same storage. Generation and price lookups are mocked.
 
-import { afterEach, describe, expect, it } from 'bun:test';
+import { afterEach, describe, expect, it, spyOn } from 'bun:test';
 import assert from 'node:assert';
 import type { StorageAdapter } from '@noetic-tools/context';
 import type { Context, ContextData, PendingSpend, StreamEvent } from '@noetic-tools/types';
@@ -12,7 +12,7 @@ import { z } from 'zod';
 import { inParallel } from '../../src/builders/control-flow-builders';
 import { decide } from '../../src/builders/decide-builders';
 import { loop } from '../../src/builders/loop-builder';
-import { callModel, runCode } from '../../src/builders/step-builders';
+import { callModel, runCode, step } from '../../src/builders/step-builders';
 import { tool } from '../../src/builders/tool-builder';
 import { AgentHarness } from '../../src/harness/agent-harness';
 import type { DispatchRecord, SpendRecord } from '../../src/runtime/durable/spend-log';
@@ -1233,5 +1233,334 @@ describe('settling once', () => {
         threadId: 't',
       }).heldCost,
     ).toBeUndefined();
+  });
+});
+
+/** Each request a transport was given, and the signal it came with. */
+interface Transported {
+  route: string;
+  body: string;
+  signal: AbortSignal;
+}
+
+interface Transport {
+  sent: Transported[];
+  fetch(input: string | URL | Request, init?: RequestInit): Promise<Response>;
+}
+
+const realFetch = globalThis.fetch;
+
+/** Metadata of a decision model for `typesafe/…`, and of a priced text model for any other. */
+function modelReply(id: string): Response {
+  return Response.json({
+    data: {
+      id,
+      canonical_slug: id,
+      name: id,
+      created: 0,
+      context_length: 8e3,
+      architecture: {
+        modality: null,
+        input_modalities: [
+          'text',
+        ],
+        output_modalities: [
+          id.startsWith('typesafe/') ? 'decisions' : 'text',
+        ],
+      },
+      default_parameters: null,
+      endpoints: [],
+      links: {
+        details: '/model',
+      },
+      per_request_limits: null,
+      pricing: {
+        prompt: String(PROMPT_PRICE),
+        completion: String(COMPLETION_PRICE),
+      },
+      supported_parameters: [],
+      supported_voices: null,
+      top_provider: {
+        max_completion_tokens: MAX_COMPLETION,
+        is_moderated: false,
+      },
+    },
+  });
+}
+
+/** The bill of a cut-off round, with every field the SDK's schema requires. */
+function billReply(): Response {
+  return Response.json({
+    data: {
+      id: 'gen-2',
+      model: 'test/model',
+      created_at: '2026-12-31T00:00:00Z',
+      data_region: 'global',
+      origin: '',
+      is_byok: false,
+      usage: CUT_BILL,
+      total_cost: CUT_BILL,
+      tokens_prompt: 12,
+      tokens_completion: 166,
+      api_type: null,
+      app_id: null,
+      cache_discount: null,
+      cancelled: null,
+      external_user: null,
+      finish_reason: null,
+      generation_time: null,
+      http_referer: null,
+      latency: null,
+      moderation_latency: null,
+      native_finish_reason: null,
+      native_tokens_cached: null,
+      native_tokens_completion: null,
+      native_tokens_completion_images: null,
+      native_tokens_prompt: null,
+      native_tokens_reasoning: null,
+      num_fetches: null,
+      num_input_audio_prompt: null,
+      num_media_completion: null,
+      num_media_prompt: null,
+      num_search_results: null,
+      preset_id: null,
+      provider_name: null,
+      provider_responses: null,
+      router: null,
+      service_tier: null,
+      streamed: null,
+      upstream_id: null,
+      upstream_inference_cost: null,
+      user_agent: null,
+      web_search_engine: null,
+      workspace_id: null,
+    },
+  });
+}
+
+/** A provider reached only through `fetch`: model rounds go to `server`, the rest is answered here. */
+function transportTo(server: FakeOpenRouter): Transport {
+  const sent: Transported[] = [];
+  const replies: Record<string, () => Response> = {
+    '/api/alpha/decisions': () =>
+      Response.json({
+        model: 'typesafe/jev',
+        answers: {
+          urgent: {
+            type: 'noul',
+            noul: 0.9,
+            confidence: 0.9,
+          },
+        },
+        usage: {
+          input_tokens: 10,
+          output_tokens: 1,
+          cost: 0.001,
+        },
+      }),
+    '/api/alpha/extractions': () =>
+      Response.json({
+        id: 'gen-extract',
+        model: 'cloudflare/clairic',
+        truncated: false,
+        answers: {
+          total: {
+            type: 'number',
+            value: 42,
+            confidence: 0.9,
+            source: 'state',
+          },
+        },
+        usage: {
+          input_tokens: 10,
+          output_tokens: 0,
+          cost: 0.001,
+        },
+      }),
+    '/generation': billReply,
+  };
+  return {
+    sent,
+    async fetch(input, init) {
+      const request =
+        input instanceof Request ? new Request(input, init) : new Request(input.toString(), init);
+      const route = new URL(request.url).pathname.replace('/api/v1', '');
+      sent.push({
+        route,
+        body: await request.clone().text(),
+        signal: init?.signal ?? request.signal,
+      });
+      if (route === '/responses') {
+        return realFetch(new Request(`${server.baseUrl}${route}`, request));
+      }
+      const model = /^\/models?\/(.+)$/.exec(route)?.[1];
+      const reply = model ? () => modelReply(model) : replies[route];
+      assert(reply, `no reply for ${route}`);
+      return reply();
+    },
+  };
+}
+
+function harnessThrough(
+  fetch: Transport['fetch'] | undefined,
+  host: string,
+  storage: StorageAdapter = createInMemoryStorage(),
+): AgentHarness {
+  return new AgentHarness({
+    name: 'transport',
+    params: {},
+    callModelDefaults: {
+      provider: 'openrouter',
+      apiKey: 'sk-test',
+      baseUrl: `https://${host}/api/v1`,
+      fetch,
+    },
+    environment: {
+      storage: {
+        adapter: storage,
+      },
+    },
+  });
+}
+
+/** Replaces the global `fetch` while `run` runs, and returns the hosts that were asked through it. */
+async function withGlobalFetch(send: Transport['fetch'], run: () => Promise<void>) {
+  const hosts: string[] = [];
+  const spy = spyOn(globalThis, 'fetch').mockImplementation(
+    Object.assign(
+      (input: string | URL | Request, init?: RequestInit) => {
+        hosts.push(new URL(input instanceof Request ? input.url : input).host);
+        return send(input, init);
+      },
+      {
+        preconnect: realFetch.preconnect,
+      },
+    ),
+  );
+  try {
+    await run();
+  } finally {
+    spy.mockRestore();
+  }
+  return hosts;
+}
+
+const refuse: Transport['fetch'] = async () => {
+  throw new Error('sent through the global fetch');
+};
+
+const total = step.extract({
+  id: 'total',
+  state: 'Total $42.00',
+  fields: {
+    total: {
+      type: 'number',
+    },
+  },
+});
+
+describe('callModelDefaults.fetch', () => {
+  it('sends each kind of provider request, and never the global fetch', async () => {
+    const server = startServer();
+    server.hangAt.add(2);
+    const transport = transportTo(server);
+    const storage = createInMemoryStorage();
+    const harness = harnessThrough(transport.fetch, 'given.test', storage);
+
+    const hosts = await withGlobalFetch(refuse, async () => {
+      const ctx = harness.createContext();
+      expect(await harness.run(agent, 'go', ctx)).toBe('done');
+      const decided = await harness.run(triage, 'help', ctx);
+      expect(decided.urgent).toMatchObject({
+        value: true,
+      });
+      const extracted = await harness.run(total, 'x', ctx);
+      expect(extracted.answers.total.value).toBe(42);
+      expect(await harness.pendingSpend()).toEqual([]);
+
+      // A cut-off round: the spend hook saved its id, the signal got through, and its
+      // hold is priced from the model and settled with the generation's bill.
+      const cut = harness.createContext();
+      const run = harness.run(agent, 'go', cut).catch(() => {});
+      const rounds = () => transport.sent.filter(({ route }) => route === '/responses');
+      await waitFor(pendingSeenBy(storage), (list) => list[0]?.generationId === 'gen-2');
+      expect(rounds()[1]?.signal.aborted).toBe(false);
+      await harness.cancel(cut);
+      await run;
+      expect(rounds()[1]?.signal.aborted).toBe(true);
+      await harness.reconcileSpend({
+        executionId: cut.id,
+        patienceMs: 1e3,
+      });
+      expect(cut.billedCost).toBeCloseTo(CUT_BILL);
+      expect(await harness.pendingSpend()).toEqual([]);
+    });
+
+    expect(hosts).not.toContain('given.test');
+    const routes = new Set(transport.sent.map(({ route }) => route));
+    expect([
+      ...routes,
+    ]).toEqual(
+      expect.arrayContaining([
+        '/responses',
+        '/api/alpha/decisions',
+        '/api/alpha/extractions',
+        '/generation',
+        '/model/typesafe/jev',
+        '/model/test/model',
+      ]),
+    );
+    // The cache breakpoint is on the request it gets.
+    expect(transport.sent[0]?.body).toContain('"cache_control":{"type":"ephemeral"}');
+  });
+
+  it('belongs to its harness: two harnesses do not mix', async () => {
+    const transports = [
+      transportTo(startServer()),
+      transportTo(startServer()),
+    ];
+    const hosts = await withGlobalFetch(refuse, async () => {
+      await Promise.all(
+        transports.map(async ({ fetch }, i) => {
+          const harness = harnessThrough(fetch, 'both.test');
+          const ctx = harness.createContext();
+          await harness.run(agent, `from ${i}`, ctx);
+          await harness.run(triage, `from ${i}`, ctx);
+        }),
+      );
+    });
+    expect(hosts).not.toContain('both.test');
+    for (const [i, { sent }] of transports.entries()) {
+      const bodies = sent.map(({ body }) => body).join();
+      expect(sent.map(({ route }) => route)).toEqual([
+        '/responses',
+        '/model/typesafe/jev',
+        '/api/alpha/decisions',
+      ]);
+      expect(bodies).toContain(`from ${i}`);
+      expect(bodies).not.toContain(`from ${1 - i}`);
+    }
+  });
+
+  it('defaults to the global fetch of the moment a request is sent', async () => {
+    const harness = harnessThrough(undefined, 'global.test');
+    const transport = transportTo(startServer());
+    const hosts = await withGlobalFetch(transport.fetch, async () => {
+      expect(await harness.run(agent, 'go', harness.createContext())).toBe('done');
+    });
+    expect(hosts).toContain('global.test');
+  });
+
+  it('calls the function without a receiver, as the platform fetch requires', async () => {
+    const transport = transportTo(startServer());
+    const receivers: unknown[] = [];
+    const harness = harnessThrough(function (this: unknown, input, init) {
+      receivers.push(this);
+      return transport.fetch(input, init);
+    }, 'receiver.test');
+    await harness.run(agent, 'go', harness.createContext());
+    expect(receivers).toEqual([
+      undefined,
+    ]);
   });
 });

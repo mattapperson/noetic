@@ -220,13 +220,34 @@ function createClient(
 }
 
 /**
- * An HTTP client that saves a paid call's generation id the moment its headers
- * arrive. The SDK awaits the hook before it reads the body, so a call cut off after
- * its headers can still be priced. Both the model client and the decisions client
- * send through it; requests without a dispatch header pass untouched.
+ * The HTTP client every provider request goes through, or undefined when the SDK's own
+ * will do: no `fetch` was given and no spend is recorded.
  */
-function generationHook(spend: Spend): HTTPClient {
-  return new HTTPClient().addHook('response', async (res, req) => {
+function createHttpClient(
+  send: LlmProviderConfig['fetch'],
+  spend: Spend | undefined,
+): HTTPClient | undefined {
+  if (!send && !spend) {
+    return undefined;
+  }
+  const http = new HTTPClient(
+    send && {
+      // The SDK calls its fetcher as a method, and a platform's `fetch` may refuse a
+      // `this` that is not the global object.
+      fetcher: (input, init) => (init ? send(input, init) : send(input)),
+    },
+  );
+  return spend ? generationHook(http, spend) : http;
+}
+
+/**
+ * Makes `http` save a paid call's generation id the moment its headers arrive. The SDK
+ * awaits the hook before it reads the body, so a call cut off after its headers can
+ * still be priced. Both the model client and the decisions client send through it;
+ * requests without a dispatch header pass untouched.
+ */
+function generationHook(http: HTTPClient, spend: Spend): HTTPClient {
+  return http.addHook('response', async (res, req) => {
     const dispatchId = req.headers.get(DISPATCH_HEADER);
     const generationId = res.headers.get(GENERATION_HEADER);
     // An error response is retried or refused; only a success carries the call's id.
@@ -281,7 +302,7 @@ export class LlmGateway {
     this.#options = options;
     this.decisionModels =
       options.decisionModelCache ?? new Map<string, Promise<boolean | undefined>>();
-    const http = options.spend ? generationHook(options.spend) : undefined;
+    const http = createHttpClient(options.providerConfig?.fetch, options.spend);
     this.client = options.callModelOverride
       ? undefined
       : createClient(options.providerConfig, options.contextCache, http);
