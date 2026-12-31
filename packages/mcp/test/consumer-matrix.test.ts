@@ -19,8 +19,6 @@
  */
 
 import { afterAll, beforeAll, describe, expect, it } from 'bun:test';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
@@ -41,6 +39,7 @@ import { z } from 'zod';
 import { defineAcpAgent } from '../../acp/src/define';
 import { claudeToolWiring } from '../../acp/src/tool-wiring';
 import { loopbackLink } from '../../acp/src/transport-loopback';
+import { connectToBridge } from '../../acp/test/fixtures/mcp-client';
 import type { ContextData } from '../../core/src/index';
 import {
   AgentHarness,
@@ -266,22 +265,7 @@ function claudeShapedSubprocess(log: AgentLog): SubprocessAdapter {
           if (!bridge || !('url' in bridge)) {
             throw new Error('no tool bridge in session/new');
           }
-          const client = new Client({
-            name: 'claude-shaped',
-            version: '0.0.0',
-          });
-          await client.connect(
-            new StreamableHTTPClientTransport(new URL(bridge.url), {
-              requestInit: {
-                headers: Object.fromEntries(
-                  bridge.headers.map((header) => [
-                    header.name,
-                    header.value,
-                  ]),
-                ),
-              },
-            }),
-          );
+          const client = await connectToBridge(bridge);
           log.listed = (await client.listTools()).tools.map((tool) => tool.name);
           await conn.sessionUpdate({
             sessionId: params.sessionId,
