@@ -115,8 +115,6 @@ const ABANDONED_AFTER = {
 const START_TIMEOUT_MS = 1e4;
 /** How long `stop` waits for the keeper to close its end. */
 const STOP_WAIT_MS = 5e3;
-/** Cap on `.procs` evidence file size so a tampered file cannot exhaust memory. */
-const MAX_PROCS_BYTES = 1024 * 1024;
 
 //#endregion
 
@@ -772,38 +770,16 @@ export function forgetKeeper(handle: AcpReattachHandle): boolean {
   return true;
 }
 
-function errorCode(error: unknown): string | undefined {
-  if (typeof error !== 'object' || error === null) {
-    return undefined;
-  }
-  const code = Reflect.get(error, 'code');
-  return typeof code === 'string' ? code : undefined;
-}
-
-function socketIdentity(address: string):
-  | {
-      dev: number;
-      ino: number;
-    }
-  | undefined {
+function isSocket(address: string): boolean {
   try {
-    const info = lstatSync(address);
-    return info.isSocket()
-      ? {
-          dev: info.dev,
-          ino: info.ino,
-        }
-      : undefined;
+    return lstatSync(address).isSocket();
   } catch {
-    return undefined;
+    return false;
   }
 }
 
 function removeStaleSocket(address: string): void {
-  if (process.platform === 'win32') {
-    return;
-  }
-  if (!socketIdentity(address)) {
+  if (process.platform === 'win32' || !isSocket(address)) {
     return;
   }
   try {
@@ -827,8 +803,7 @@ function removeFile(path: string): void {
 
 function readProcsEvidence(procsPath: string): KeeperProcs | undefined {
   try {
-    const info = lstatSync(procsPath);
-    if (!info.isFile() || info.size === 0 || info.size > MAX_PROCS_BYTES) {
+    if (!lstatSync(procsPath).isFile()) {
       return undefined;
     }
     const parsed = KeeperProcsSchema.safeParse(JSON.parse(readFileSync(procsPath, 'utf8')));
@@ -838,7 +813,7 @@ function readProcsEvidence(procsPath: string): KeeperProcs | undefined {
   }
 }
 
-type SocketStopOutcome = 'stopped' | 'not_running' | 'gone' | 'closed' | 'timeout';
+type SocketStopOutcome = 'stopped' | 'not_running' | 'closed' | 'timeout';
 
 function tryStopSocket(
   named: KeeperHandle,
@@ -848,7 +823,6 @@ function tryStopSocket(
   return new Promise((resolve) => {
     let settled = false;
     let connected = false;
-    let lastError: string | undefined;
     const finish = (result: SocketStopOutcome): void => {
       if (settled) {
         return;
@@ -873,19 +847,13 @@ function tryStopSocket(
         })}\n`,
       );
     });
-    socket.on('error', (error: unknown) => {
-      lastError = errorCode(error);
-    });
+    socket.on('error', () => undefined);
     socket.once('close', () => {
       if (matches(done, named.token)) {
         finish(connected ? 'stopped' : 'not_running');
         return;
       }
-      if (connected) {
-        finish('closed');
-        return;
-      }
-      finish(lastError === 'ENOENT' || lastError === 'ECONNREFUSED' ? 'gone' : 'timeout');
+      finish('closed');
     });
   });
 }

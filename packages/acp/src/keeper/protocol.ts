@@ -12,20 +12,17 @@ export function keeperReceipt(token: string): string {
   return createHash('sha256').update('keeper stopped\0').update(token).digest('hex');
 }
 
-export const ProcessIdentitySchema = z.object({
+const ProcessIdentitySchema = z.object({
   pid: z.number().int().positive(),
   started: z.string().min(1),
 });
 
 export const KeeperProcsSchema = z.object({
-  version: z.literal(1),
   keeper: ProcessIdentitySchema,
   group: z.number().int().positive().nullable(),
-  agentStarted: z.string().min(1).nullable(),
   processes: z.array(ProcessIdentitySchema),
 });
 
-export type ProcessIdentity = z.infer<typeof ProcessIdentitySchema>;
 export type KeeperProcs = z.infer<typeof KeeperProcsSchema>;
 
 //#region Schemas

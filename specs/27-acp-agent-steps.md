@@ -535,8 +535,9 @@ Otherwise it asks the keeper to stop over its authenticated socket with a
 five-second deadline. A recorded keeper writes its own identity, the agent's
 identity, and the agent's process group next to its log (mode `0600`, holding no
 secret or token) in the background after launch, and replaces that file with the
-fuller descendant list if shutdown cannot confirm (retaining the launch record
-if shutdown enumeration fails). Process listing is asynchronous, retries quick
+fuller descendant list if shutdown cannot confirm (removing the launch record
+if shutdown enumeration fails or aborts without a full list, so detached
+children cannot be overlooked). Process listing is asynchronous, retries quick
 failures, and on Linux uses `/proc/sys/kernel/random/boot_id` plus `/proc/<pid>/stat`
 start ticks rather than wall-clock `lstart`. A recorded keeper or one asked to
 stop writes its token-bound receipt before closing its listener once it confirms

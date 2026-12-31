@@ -27,7 +27,7 @@ import * as net from 'node:net';
 import { frameworkCast } from '@noetic-tools/types';
 import { z } from 'zod';
 import { AnswerStream, REDELIVERED_HEADER } from '../redelivery';
-import type { StopAgentTreeResult, StopEvidence } from './descendants';
+import type { StopAgentTreeResult } from './descendants';
 import { captureLaunchEvidence, stopAgentTree } from './descendants';
 import type { KeeperConfig, KeeperHostLine, KeeperLine, KeeperProcs } from './protocol';
 import { isControlLine, KeeperHostLineSchema, keeperReceipt, LineSplitter } from './protocol';
@@ -192,17 +192,10 @@ function isEventStream(response: IncomingMessage): boolean {
 }
 
 /** Atomically persist process-identity evidence (mode 0600, no secret/token). */
-function writeProcsEvidence(log: string, evidence: StopEvidence): void {
-  const payload: KeeperProcs = {
-    version: 1,
-    keeper: evidence.keeper,
-    group: evidence.group,
-    agentStarted: evidence.agentStarted,
-    processes: evidence.processes,
-  };
+function writeProcsEvidence(log: string, evidence: KeeperProcs): void {
   const tmp = `${log}.procs.${process.pid}`;
   try {
-    writeFileSync(tmp, JSON.stringify(payload), {
+    writeFileSync(tmp, JSON.stringify(evidence), {
       flag: 'wx',
       mode: 0o600,
     });
@@ -534,7 +527,7 @@ class Keeper {
     const agent = this.agent;
     this.agent = undefined;
     let confirmed = !agent;
-    let evidence: StopEvidence | undefined;
+    let evidence: KeeperProcs | undefined;
     if (agent) {
       const outcome = await stopAgentTree(agent, this.launched).catch(
         (error: unknown): StopAgentTreeResult => {
@@ -580,6 +573,12 @@ class Keeper {
         }
       } else if (evidence) {
         writeProcsEvidence(this.config.log, evidence);
+      } else {
+        // Without a full shutdown listing, detached children may still run:
+        // drop any launch record so a later call answers an honest unknown.
+        rmSync(`${this.config.log}.procs`, {
+          force: true,
+        });
       }
     }
     this.onStopped();
