@@ -1,13 +1,12 @@
 /**
- * Keeper entry fixture that intercepts `/bin/ps` (both sync and async calls)
- * to simulate slow or failing process listings on a busy host.
+ * Keeper entry fixture that intercepts `/bin/ps` (`execFile`) to simulate
+ * slow or failing process listings on a busy host.
  */
 
 import { mock } from 'bun:test';
 import childProcess from 'node:child_process';
 
 const [mode] = process.argv.slice(2);
-const realExecFileSync = childProcess.execFileSync;
 const realExecFile = childProcess.execFile;
 let calls = 0;
 
@@ -21,40 +20,10 @@ function makeError(code: string, message: string): Error {
   });
 }
 
-function sleepSync(ms: number): void {
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-}
-
 type ExecFileCallback = (error: Error | null, stdout: string, stderr: string) => void;
 
 mock.module('node:child_process', () => ({
   ...childProcess,
-  execFileSync(
-    file: string,
-    args?: readonly string[],
-    options?: Parameters<typeof realExecFileSync>[2],
-  ) {
-    if (!isPs(file)) {
-      return realExecFileSync(file, args, options);
-    }
-    calls += 1;
-    const timeout =
-      typeof options === 'object' && options !== null && 'timeout' in options
-        ? Number(options.timeout)
-        : undefined;
-    if (mode === 'slow' && calls === 1) {
-      if (timeout !== undefined && timeout < 1300) {
-        sleepSync(timeout);
-        throw makeError('ETIMEDOUT', 'ps timed out');
-      }
-      sleepSync(1300);
-    } else if (mode === 'fail-once' && calls === 1) {
-      throw makeError('EAGAIN', 'ps failed transiently');
-    } else if (mode === 'second-ps-fails' && calls >= 2) {
-      throw makeError('EAGAIN', 'second ps failed');
-    }
-    return realExecFileSync(file, args, options);
-  },
   execFile(
     file: string,
     args?: readonly string[] | ExecFileCallback,
@@ -77,24 +46,30 @@ mock.module('node:child_process', () => ({
     const timeout = typeof rawTimeout === 'number' ? rawTimeout : undefined;
     calls += 1;
     const call = calls;
-    if (mode === 'fail-once' && call === 1) {
+
+    // Call 1 is the background launch snapshot; calls 2+ occur during shutdown.
+    if (mode === 'fail-once' && call === 2) {
       queueMicrotask(() => cb?.(makeError('EAGAIN', 'ps failed transiently'), '', ''));
-      return {
-        pid: undefined,
-      };
+      return {};
     }
-    if (mode === 'second-ps-fails' && call >= 2) {
+    if (mode === 'shutdown-ps-fails' && call >= 2) {
+      queueMicrotask(() => cb?.(makeError('EAGAIN', 'shutdown ps failed'), '', ''));
+      return {};
+    }
+    if (mode === 'second-ps-fails' && call >= 3) {
       queueMicrotask(() => cb?.(makeError('EAGAIN', 'second ps failed'), '', ''));
-      return {
-        pid: undefined,
-      };
+      return {};
     }
-    if (mode === 'slow' && call === 1) {
-      if (timeout !== undefined && timeout < 1300) {
+    const delayMs =
+      mode === 'slow' && call === 2
+        ? 1300
+        : mode === 'slow-shutdown' && (call === 2 || call === 3)
+          ? 2000
+          : 0;
+    if (delayMs > 0) {
+      if (timeout !== undefined && timeout < delayMs) {
         setTimeout(() => cb?.(makeError('ETIMEDOUT', 'ps timed out'), '', ''), timeout);
-        return {
-          pid: undefined,
-        };
+        return {};
       }
       setTimeout(() => {
         Reflect.apply(realExecFile, childProcess, [
@@ -103,10 +78,8 @@ mock.module('node:child_process', () => ({
           opts,
           cb,
         ]);
-      }, 1300);
-      return {
-        pid: undefined,
-      };
+      }, delayMs);
+      return {};
     }
     return Reflect.apply(realExecFile, childProcess, [
       file,

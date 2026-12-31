@@ -17,7 +17,7 @@ import { spawn } from 'node:child_process';
 /** @public How long a group has to exit after SIGTERM before it is killed. */
 export const TERM_GRACE_MS = 2e3;
 /** How long to wait for the group to vanish after SIGKILL, and for taskkill. */
-export const KILL_WAIT_MS = 1_500;
+const KILL_WAIT_MS = 1e3;
 const POLL_MS = 20;
 
 //#endregion

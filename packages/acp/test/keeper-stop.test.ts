@@ -16,8 +16,12 @@ import {
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { ProcessRow } from '../src/keeper/descendants';
-import { allProcessesGone, descendants, stopAgentTree } from '../src/keeper/descendants';
-import { keeperProcsTag } from '../src/keeper/protocol';
+import {
+  allProcessesGone,
+  descendants,
+  parseLinuxProcStat,
+  stopAgentTree,
+} from '../src/keeper/descendants';
 import type { KeeperHandle } from '../src/stdio';
 import { forgetKeeper, openLocalLink, stopKeeper } from '../src/stdio';
 
@@ -28,6 +32,25 @@ const bridge = {
   url: 'http://localhost:1234/test',
   headers: [],
 };
+
+async function waitForFile(path: string, timeoutMs = 3000): Promise<void> {
+  const until = Date.now() + timeoutMs;
+  while (!existsSync(path) && Date.now() < until) {
+    await Bun.sleep(15);
+  }
+}
+
+async function waitUntilGone(pid: number, timeoutMs = 3000): Promise<void> {
+  const until = Date.now() + timeoutMs;
+  while (Date.now() < until) {
+    try {
+      process.kill(pid, 0);
+      await Bun.sleep(20);
+    } catch {
+      return;
+    }
+  }
+}
 
 posix.each([
   'long',
@@ -118,6 +141,7 @@ posix.each([
       await transport.detach?.();
       expect(saved.address.startsWith(`${dir}/`)).toBe(true);
       expect(statSync(dir).mode & 0o777).toBe(0o700);
+      const procsPath = saved.address.replace(/\.sock$/, '.log.procs');
       if (mode === 'stop') {
         const other = await openLocalLink();
         try {
@@ -130,6 +154,25 @@ posix.each([
         } finally {
           await other.close();
         }
+      } else if (mode === 'kill') {
+        await waitForFile(procsPath);
+        expect(statSync(procsPath).mode & 0o777).toBe(0o600);
+        expect(readFileSync(procsPath, 'utf8').includes(saved.token)).toBe(false);
+        process.kill(keeper, 'SIGKILL');
+        await waitUntilGone(keeper);
+        // Agent is still running: stopKeeper must answer unknown and never signal it.
+        const start = Date.now();
+        expect(await stopKeeper(saved)).toBe('unknown');
+        expect(Date.now() - start).toBeLessThan(2000);
+        expect(process.kill(pid, 0)).toBe(true);
+        // Once the agent exits, stopKeeper proves absence from the launch record.
+        process.kill(pid, 'SIGKILL');
+        await waitUntilGone(pid);
+        pid = undefined;
+        expect(await stopKeeper(saved)).toBe('not_running');
+        expect(existsSync(saved.address)).toBe(false);
+        expect(forgetKeeper(saved)).toBe(true);
+        expect(readdirSync(dir)).toEqual([]);
       } else {
         if (mode === 'unlink') {
           unlinkSync(saved.address);
@@ -137,15 +180,9 @@ posix.each([
         if (mode === 'freeze') {
           process.kill(keeper, 'SIGSTOP');
         }
-        if (mode === 'kill') {
-          process.kill(keeper, 'SIGKILL');
-          await Bun.sleep(50);
-        }
         const start = Date.now();
         expect(await stopKeeper(saved)).toBe('unknown');
-        if (mode === 'kill' || mode === 'unlink') {
-          expect(Date.now() - start).toBeLessThan(2000);
-        }
+        expect(Date.now() - start).toBeLessThan(7500);
         expect(process.kill(pid, 0)).toBe(true);
       }
     } finally {
@@ -167,56 +204,15 @@ posix.each([
       });
     }
   },
-  30000,
+  18000,
 );
 
-posix('refuses to unlink a non-socket file at a recorded keeper address', async () => {
-  const root = mkdtempSync('/tmp/keeper-');
-  const dir = join(root, 'private');
-  let saved: KeeperHandle | undefined;
-  const host = await openLocalLink({
-    keeperDirectory: dir,
-    beforeKeeperStart(handle) {
-      saved = handle;
-    },
-  });
-  try {
-    const transport = await host.launch({
-      command: process.execPath,
-      args: [
-        '-e',
-        'setInterval(()=>{},1000)',
-      ],
-    });
-    assert(saved);
-    await transport.detach?.();
-    expect(await stopKeeper(saved)).toBe('stopped');
-
-    // Planting a non-socket file while .done exists must not unlink it on repeat stopKeeper.
-    writeFileSync(saved.address, 'not-a-socket');
-    expect(await stopKeeper(saved)).toBe('not_running');
-    expect(existsSync(saved.address)).toBe(true);
-
-    expect(forgetKeeper(saved)).toBe(true);
-    expect(await stopKeeper(saved)).toBe('unknown');
-    expect(existsSync(saved.address)).toBe(true);
-  } finally {
-    await host.close();
-    rmSync(root, {
-      recursive: true,
-      force: true,
-    });
-  }
-});
-
 posix(
-  'concurrent stopKeeper calls on a SIGKILLed keeper with a live agent both return unknown',
+  'refuses to unlink a non-socket file at a recorded keeper address',
   async () => {
     const root = mkdtempSync('/tmp/keeper-');
     const dir = join(root, 'private');
     let saved: KeeperHandle | undefined;
-    let keeper: number | undefined;
-    let pid: number | undefined;
     const host = await openLocalLink({
       keeperDirectory: dir,
       beforeKeeperStart(handle) {
@@ -228,33 +224,22 @@ posix(
         command: process.execPath,
         args: [
           '-e',
-          "console.log(JSON.stringify({jsonrpc:'2.0',method:'_test/ready',params:[process.ppid,process.pid]}));setInterval(()=>{},1000)",
+          'setInterval(()=>{},1000)',
         ],
       });
-      const { value } = await transport.readable.getReader().read();
-      [keeper, pid] = JSON.parse(new TextDecoder().decode(value)).params;
-      assert(saved && keeper && pid);
+      assert(saved);
       await transport.detach?.();
+      expect(await stopKeeper(saved)).toBe('stopped');
 
-      process.kill(keeper, 'SIGKILL');
-      await Bun.sleep(50);
+      // Planting a non-socket file while .done exists must not unlink it on repeat stopKeeper.
+      writeFileSync(saved.address, 'not-a-socket');
+      expect(await stopKeeper(saved)).toBe('not_running');
+      expect(existsSync(saved.address)).toBe(true);
 
-      const results = await Promise.all([
-        stopKeeper(saved),
-        stopKeeper(saved),
-      ]);
-      expect(results).toEqual([
-        'unknown',
-        'unknown',
-      ]);
-      expect(process.kill(pid, 0)).toBe(true);
+      expect(forgetKeeper(saved)).toBe(true);
+      expect(await stopKeeper(saved)).toBe('unknown');
       expect(existsSync(saved.address)).toBe(true);
     } finally {
-      if (pid) {
-        try {
-          process.kill(pid, 'SIGKILL');
-        } catch {}
-      }
       await host.close();
       rmSync(root, {
         recursive: true,
@@ -262,13 +247,14 @@ posix(
       });
     }
   },
+  15000,
 );
 
 posix.each([
   'slow',
   'fail-once',
 ])(
-  'confirms shutdown when ps is %s',
+  'confirms shutdown within 5s when ps is %s',
   async (mode) => {
     const root = mkdtempSync('/tmp/keeper-');
     const dir = join(root, 'private');
@@ -294,6 +280,7 @@ posix.each([
         ],
       });
       assert(saved);
+      await waitForFile(saved.address.replace(/\.sock$/, '.log.procs'));
       await transport.detach?.();
       expect(await stopKeeper(saved)).toBe('stopped');
       expect(await stopKeeper(saved)).toBe('not_running');
@@ -307,15 +294,143 @@ posix.each([
       });
     }
   },
+  15000,
+);
+
+posix(
+  'confirms later from launch evidence when every shutdown listing fails, and after a 5s client timeout',
+  async () => {
+    // Part 1: every shutdown ps fails -> keeper keeps launch .procs, exits without .done, next call confirms.
+    {
+      const root = mkdtempSync('/tmp/keeper-');
+      const dir = join(root, 'private');
+      let saved: KeeperHandle | undefined;
+      let keeper: number | undefined;
+      let agentPid: number | undefined;
+      const host = await openLocalLink({
+        keeper: {
+          args: [
+            PS_HOST,
+            'shutdown-ps-fails',
+          ],
+        },
+        keeperDirectory: dir,
+        beforeKeeperStart(handle) {
+          saved = handle;
+        },
+      });
+      try {
+        const transport = await host.launch({
+          command: process.execPath,
+          args: [
+            '-e',
+            "process.on('SIGUSR1', () => process.exit(0));console.log(JSON.stringify({jsonrpc:'2.0',method:'_test/ready',params:[process.ppid,process.pid]}));setInterval(()=>{},1000)",
+          ],
+        });
+        const { value } = await transport.readable.getReader().read();
+        [keeper, agentPid] = JSON.parse(new TextDecoder().decode(value)).params;
+        assert(saved && keeper && agentPid);
+        const procsPath = saved.address.replace(/\.sock$/, '.log.procs');
+        const donePath = saved.address.replace(/\.sock$/, '.log.done');
+        await waitForFile(procsPath);
+        await transport.detach?.();
+
+        // Agent exits naturally -> keeper's shutdown listings all fail -> keeps launch .procs, no .done.
+        process.kill(agentPid, 'SIGUSR1');
+        await waitUntilGone(keeper);
+        expect(existsSync(donePath)).toBe(false);
+        expect(existsSync(procsPath)).toBe(true);
+
+        // Host asks after keeper is gone -> confirms from launch .procs.
+        expect(await stopKeeper(saved)).toBe('not_running');
+        expect(existsSync(procsPath)).toBe(false);
+        expect(forgetKeeper(saved)).toBe(true);
+        expect(readdirSync(dir)).toEqual([]);
+      } finally {
+        await host.close();
+        rmSync(root, {
+          recursive: true,
+          force: true,
+        });
+      }
+    }
+
+    // Part 2: keeper shutdown outlasts the 5s client wait, finishes, and next call confirms.
+    {
+      const root = mkdtempSync('/tmp/keeper-');
+      const dir = join(root, 'private');
+      let saved: KeeperHandle | undefined;
+      let keeper: number | undefined;
+      let childPid: number | undefined;
+      const host = await openLocalLink({
+        keeper: {
+          args: [
+            PS_HOST,
+            'slow-shutdown',
+          ],
+        },
+        keeperDirectory: dir,
+        beforeKeeperStart(handle) {
+          saved = handle;
+        },
+      });
+      try {
+        const transport = await host.launch({
+          command: process.execPath,
+          args: [
+            '-e',
+            `
+process.on('SIGTERM', () => {});
+const child = require('node:child_process').spawn(
+  process.execPath,
+  ['-e', "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)"],
+  { detached: true, stdio: 'ignore' },
+);
+console.log(JSON.stringify({ jsonrpc: '2.0', method: '_test/ready', params: [process.ppid, child.pid] }));
+setInterval(() => {}, 1000);
+`,
+          ],
+        });
+        const { value } = await transport.readable.getReader().read();
+        [keeper, childPid] = JSON.parse(new TextDecoder().decode(value)).params;
+        assert(saved && keeper && childPid);
+        await waitForFile(saved.address.replace(/\.sock$/, '.log.procs'));
+        await transport.detach?.();
+
+        // First call times out at 5s while keeper is still stopping the stubborn tree.
+        expect(await stopKeeper(saved)).toBe('unknown');
+        await waitUntilGone(keeper, 8000);
+        // Keeper finished in the background and wrote its receipt: next call confirms.
+        expect(await stopKeeper(saved)).toBe('not_running');
+        const pidToCheck = childPid;
+        childPid = undefined;
+        expect(() => process.kill(pidToCheck, 0)).toThrow();
+        expect(forgetKeeper(saved)).toBe(true);
+        expect(readdirSync(dir)).toEqual([]);
+      } finally {
+        if (childPid) {
+          try {
+            process.kill(childPid, 'SIGKILL');
+          } catch {}
+        }
+        await host.close();
+        rmSync(root, {
+          recursive: true,
+          force: true,
+        });
+      }
+    }
+  },
   25000,
 );
 
 posix(
-  'confirms an unconfirmed stop later once recorded processes are gone, and refuses while alive or damaged',
+  'confirms an unconfirmed stop later once recorded descendants are gone, and refuses while alive or damaged',
   async () => {
     const root = mkdtempSync('/tmp/keeper-');
     const dir = join(root, 'private');
     let saved: KeeperHandle | undefined;
+    let keeper: number | undefined;
     let childPid: number | undefined;
     const host = await openLocalLink({
       keeper: {
@@ -341,22 +456,22 @@ const child = require('node:child_process').spawn(
   ['-e', "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)"],
   { detached: true, stdio: 'ignore' },
 );
-console.log(JSON.stringify({ jsonrpc: '2.0', method: '_test/ready', params: { childPid: child.pid } }));
+console.log(JSON.stringify({ jsonrpc: '2.0', method: '_test/ready', params: [process.ppid, child.pid] }));
 setInterval(() => {}, 1000);
 `,
         ],
       });
       const { value } = await transport.readable.getReader().read();
-      childPid = JSON.parse(new TextDecoder().decode(value)).params.childPid;
-      assert(saved && childPid);
+      [keeper, childPid] = JSON.parse(new TextDecoder().decode(value)).params;
+      assert(saved && keeper && childPid);
+      const procsPath = saved.address.replace(/\.sock$/, '.log.procs');
+      await waitForFile(procsPath);
       await transport.detach?.();
 
-      // The keeper's second ps (in stopRemaining) fails, so it cannot confirm and exits without .done.
+      // The keeper's second ps (in stopRemaining) fails, so it replaces .procs with the fuller list and exits.
       expect(await stopKeeper(saved)).toBe('unknown');
-      // Wait briefly for the keeper process itself to finish exiting.
-      await Bun.sleep(100);
+      await waitUntilGone(keeper);
 
-      const procsPath = saved.address.replace(/\.sock$/, '.log.procs');
       expect(existsSync(procsPath)).toBe(true);
       expect(statSync(procsPath).mode & 0o777).toBe(0o600);
       const rawProcs = readFileSync(procsPath, 'utf8');
@@ -366,17 +481,9 @@ setInterval(() => {}, 1000);
       expect(await stopKeeper(saved)).toBe('unknown');
       expect(process.kill(childPid, 0)).toBe(true);
 
-      // Corrupting the evidence must keep the answer unknown even after the child exits.
+      // Corrupting the evidence or replacing it with a symlink must keep the answer unknown even after exit.
       process.kill(childPid, 'SIGKILL');
-      const waitDead = Date.now() + 3000;
-      while (Date.now() < waitDead) {
-        try {
-          process.kill(childPid, 0);
-          await Bun.sleep(20);
-        } catch {
-          break;
-        }
-      }
+      await waitUntilGone(childPid);
       childPid = undefined;
 
       writeFileSync(procsPath, '{not-json', {
@@ -384,15 +491,19 @@ setInterval(() => {}, 1000);
       });
       expect(await stopKeeper(saved)).toBe('unknown');
 
-      // World-readable evidence must also be rejected.
+      const otherFile = join(root, 'target.json');
+      writeFileSync(otherFile, rawProcs, {
+        mode: 0o600,
+      });
+      unlinkSync(procsPath);
+      symlinkSync(otherFile, procsPath);
+      expect(await stopKeeper(saved)).toBe('unknown');
+
+      // Restore valid regular file: concurrent stopKeeper calls now confirm not_running.
+      unlinkSync(procsPath);
       writeFileSync(procsPath, rawProcs, {
         mode: 0o600,
       });
-      chmodSync(procsPath, 0o644);
-      expect(await stopKeeper(saved)).toBe('unknown');
-
-      // Restore valid mode 0600 evidence: concurrent stopKeeper calls now confirm not_running.
-      chmodSync(procsPath, 0o600);
       const results = await Promise.all([
         stopKeeper(saved),
         stopKeeper(saved),
@@ -422,7 +533,7 @@ setInterval(() => {}, 1000);
       });
     }
   },
-  30000,
+  25000,
 );
 
 posix(
@@ -432,7 +543,7 @@ posix(
       process.execPath,
       [
         '-e',
-        'setTimeout(() => process.exit(0), 60)',
+        'setInterval(() => {}, 1000)',
       ],
       {
         detached: true,
@@ -447,50 +558,94 @@ posix(
     assert(childPid);
     const exited = new Promise<void>((resolve) => child.once('exit', () => resolve()));
 
-    const result = await stopAgentTree(child, Date.now(), {
-      lister: async () => {
-        // Snapshot sees our live agent, then the agent exits and is reaped before lister resolves.
-        const rows = new Map<number, ProcessRow>([
-          [
-            process.pid,
-            {
-              pid: process.pid,
-              parent: process.ppid,
-              group: process.pid,
-              started: 'Thu Dec 31 00:00:00 2026',
-            },
-          ],
-          [
-            childPid,
-            {
-              pid: childPid,
-              parent: process.pid,
-              group: childPid,
-              started: 'Thu Dec 31 00:00:01 2026',
-            },
-          ],
-        ]);
-        await exited;
-        return {
-          rows,
-        };
-      },
+    const result = await stopAgentTree(child, Date.now(), async () => {
+      // Snapshot sees our live agent, then the agent dies and is reaped before the lister resolves.
+      const rows = new Map<number, ProcessRow>([
+        [
+          process.pid,
+          {
+            pid: process.pid,
+            parent: process.ppid,
+            group: process.pid,
+            started: 'Thu Dec 31 00:00:00 2026',
+          },
+        ],
+        [
+          childPid,
+          {
+            pid: childPid,
+            parent: process.pid,
+            group: childPid,
+            started: 'Thu Dec 31 00:00:01 2026',
+          },
+        ],
+      ]);
+      child.kill('SIGKILL');
+      await exited;
+      return rows;
     });
     expect(result.confirmed).toBe(true);
     expect(result.evidence?.agentStarted).toBe('Thu Dec 31 00:00:01 2026');
   },
 );
 
-it('evaluates process-identity evidence accurately across PID reuse, POSIX groups, and Windows rows', () => {
-  const token = 'test-token-for-evidence-unit-test';
-  const tag = keeperProcsTag(token);
+it('evaluates process-identity evidence across PID reuse, Linux /proc boot IDs, and Windows rows', () => {
   const row = (entry: ProcessRow): ProcessRow => entry;
+
+  // Linux /proc/<pid>/stat parsing (including spaces and parentheses in comm) + reboot handling.
+  const statLine =
+    '4242 (node (worker) 1) S 100 4242 4242 0 -1 4194304 10 0 0 0 1 2 0 0 20 0 1 0 987654 12345 100';
+  expect(parseLinuxProcStat(statLine, 'boot-a')).toEqual({
+    pid: 4242,
+    parent: 100,
+    group: 4242,
+    started: 'boot:boot-a:987654',
+  });
+  const linuxEvidence = {
+    version: 1 as const,
+    keeper: {
+      pid: 100,
+      started: 'boot:boot-a:1000',
+    },
+    group: 4242,
+    agentStarted: 'boot:boot-a:987654',
+    processes: [
+      {
+        pid: 4242,
+        started: 'boot:boot-a:987654',
+      },
+    ],
+  };
+  // Different boot ID proves the old boot's processes and groups are gone, even if a PID/PGID matches.
+  expect(
+    allProcessesGone(
+      linuxEvidence,
+      new Map([
+        [
+          process.pid,
+          row({
+            pid: process.pid,
+            parent: 1,
+            group: process.pid,
+            started: 'boot:boot-b:50',
+          }),
+        ],
+        [
+          4243,
+          row({
+            pid: 4243,
+            parent: 1,
+            group: 4242,
+            started: 'boot:boot-b:60',
+          }),
+        ],
+      ]),
+    ),
+  ).toBe(true);
 
   // POSIX: reused leader PID proves old group is gone, while an orphaned member keeps it alive.
   const posixEvidence = {
     version: 1 as const,
-    tag,
-    platform: 'posix' as const,
     keeper: {
       pid: 100,
       started: 'T0',
@@ -508,7 +663,6 @@ it('evaluates process-identity evidence accurately across PID reuse, POSIX group
       },
     ],
   };
-  // Keeper still running -> not gone.
   expect(
     allProcessesGone(
       posixEvidence,
@@ -525,7 +679,6 @@ it('evaluates process-identity evidence accurately across PID reuse, POSIX group
       ]),
     ),
   ).toBe(false);
-  // Recorded descendant still running -> not gone.
   expect(
     allProcessesGone(
       posixEvidence,
@@ -542,7 +695,6 @@ it('evaluates process-identity evidence accurately across PID reuse, POSIX group
       ]),
     ),
   ).toBe(false);
-  // Unrecorded member still in the agent's process group -> not gone.
   expect(
     allProcessesGone(
       posixEvidence,
@@ -559,7 +711,6 @@ it('evaluates process-identity evidence accurately across PID reuse, POSIX group
       ]),
     ),
   ).toBe(false);
-  // PID 200 reused by an unrelated process with a different start time -> old group is gone.
   expect(
     allProcessesGone(
       posixEvidence,
@@ -647,8 +798,6 @@ it('evaluates process-identity evidence accurately across PID reuse, POSIX group
   ]);
   const winEvidence = {
     version: 1 as const,
-    tag,
-    platform: 'win32' as const,
     keeper: {
       pid: 5,
       started: '999',

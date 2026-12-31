@@ -28,15 +28,9 @@ import { frameworkCast } from '@noetic-tools/types';
 import { z } from 'zod';
 import { AnswerStream, REDELIVERED_HEADER } from '../redelivery';
 import type { StopAgentTreeResult, StopEvidence } from './descendants';
-import { stopAgentTree } from './descendants';
+import { captureLaunchEvidence, stopAgentTree } from './descendants';
 import type { KeeperConfig, KeeperHostLine, KeeperLine, KeeperProcs } from './protocol';
-import {
-  isControlLine,
-  KeeperHostLineSchema,
-  keeperProcsTag,
-  keeperReceipt,
-  LineSplitter,
-} from './protocol';
+import { isControlLine, KeeperHostLineSchema, keeperReceipt, LineSplitter } from './protocol';
 import { AcpRelay } from './relay';
 
 //#region Types
@@ -198,11 +192,9 @@ function isEventStream(response: IncomingMessage): boolean {
 }
 
 /** Atomically persist process-identity evidence (mode 0600, no secret/token). */
-function writeProcsEvidence(log: string, token: string, evidence: StopEvidence): void {
+function writeProcsEvidence(log: string, evidence: StopEvidence): void {
   const payload: KeeperProcs = {
     version: 1,
-    tag: keeperProcsTag(token),
-    platform: process.platform === 'win32' ? 'win32' : 'posix',
     keeper: evidence.keeper,
     group: evidence.group,
     agentStarted: evidence.agentStarted,
@@ -483,6 +475,29 @@ class Keeper {
       keeper: 'launched',
       id: line.id,
     });
+    if (agent.exitCode !== null || agent.signalCode !== null) {
+      this.log(`agent exited (${agent.exitCode ?? agent.signalCode})`);
+      void this.stop();
+      return;
+    }
+    if (this.config.recorded) {
+      void this.recordLaunched(agent);
+    }
+  }
+
+  private async recordLaunched(agent: ChildProcess): Promise<void> {
+    if (this.stopping) {
+      return;
+    }
+    try {
+      const evidence = await captureLaunchEvidence(agent);
+      if (!evidence || this.stopping || this.agent !== agent) {
+        return;
+      }
+      writeProcsEvidence(this.config.log, evidence);
+    } catch {
+      // Background evidence recording must never take the keeper down.
+    }
   }
 
   private stderr(chunk: Buffer): void {
@@ -564,7 +579,7 @@ class Keeper {
           // The host treats a missing receipt as unknown.
         }
       } else if (evidence) {
-        writeProcsEvidence(this.config.log, this.config.token, evidence);
+        writeProcsEvidence(this.config.log, evidence);
       }
     }
     this.onStopped();

@@ -5,7 +5,7 @@
  */
 
 import { spawn } from 'node:child_process';
-import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   existsSync,
   lstatSync,
@@ -27,18 +27,12 @@ import type {
 } from '@noetic-tools/types';
 import { AcpConnectError } from '@noetic-tools/types';
 import { z } from 'zod';
-import {
-  allProcessesGone,
-  LIST_TIMEOUT_MS,
-  listProcesses,
-  STOP_TREE_BUDGET_MS,
-} from './descendants';
+import { allProcessesGone, listProcesses } from './descendants';
 import type { KeeperConfig, KeeperHostLine, KeeperLine, KeeperProcs } from './protocol';
 import {
   isControlLine,
   KeeperLineSchema,
   KeeperProcsSchema,
-  keeperProcsTag,
   keeperReceipt,
   LineSplitter,
 } from './protocol';
@@ -119,11 +113,8 @@ const ABANDONED_AFTER = {
 };
 /** How long a keeper may take to start listening. */
 const START_TIMEOUT_MS = 1e4;
-/**
- * How long `stop` waits for the keeper to close its end. Exceeds the keeper's
- * own shutdown budget (`STOP_TREE_BUDGET_MS`) with margin for IPC and receipts.
- */
-export const STOP_WAIT_MS = STOP_TREE_BUDGET_MS + 2_000;
+/** How long `stop` waits for the keeper to close its end. */
+const STOP_WAIT_MS = 5e3;
 /** Cap on `.procs` evidence file size so a tampered file cannot exhaust memory. */
 const MAX_PROCS_BYTES = 1024 * 1024;
 
@@ -753,20 +744,10 @@ function recordedLog(named: KeeperHandle): string | undefined {
   }
 }
 
-function sameDigest(given: string, expected: string): boolean {
-  const a = Buffer.from(given);
-  const b = Buffer.from(expected);
-  return a.length === b.length && timingSafeEqual(a, b);
-}
-
 function matches(path: string, token: string): boolean {
   try {
     const info = lstatSync(path);
-    return (
-      info.isFile() &&
-      info.size === 64 &&
-      sameDigest(readFileSync(path, 'utf8'), keeperReceipt(token))
-    );
+    return info.isFile() && info.size === 64 && readFileSync(path, 'utf8') === keeperReceipt(token);
   } catch {
     return false;
   }
@@ -844,33 +825,14 @@ function removeFile(path: string): void {
   }
 }
 
-function readProcsEvidence(procsPath: string, token: string): KeeperProcs | undefined {
+function readProcsEvidence(procsPath: string): KeeperProcs | undefined {
   try {
     const info = lstatSync(procsPath);
     if (!info.isFile() || info.size === 0 || info.size > MAX_PROCS_BYTES) {
       return undefined;
     }
-    if (
-      process.platform !== 'win32' &&
-      (info.uid !== process.getuid?.() || (info.mode & 0o077) !== 0)
-    ) {
-      return undefined;
-    }
     const parsed = KeeperProcsSchema.safeParse(JSON.parse(readFileSync(procsPath, 'utf8')));
-    if (!parsed.success) {
-      return undefined;
-    }
-    const expectedPlatform = process.platform === 'win32' ? 'win32' : 'posix';
-    if (parsed.data.platform !== expectedPlatform) {
-      return undefined;
-    }
-    if (expectedPlatform === 'win32' && parsed.data.group !== null) {
-      return undefined;
-    }
-    if (!sameDigest(parsed.data.tag, keeperProcsTag(token))) {
-      return undefined;
-    }
-    return parsed.data;
+    return parsed.success ? parsed.data : undefined;
   } catch {
     return undefined;
   }
@@ -945,7 +907,7 @@ async function confirmFromEvidence(params: {
   if (recordedLog(named) !== log) {
     return 'unknown';
   }
-  const evidence = readProcsEvidence(procsPath, named.token);
+  const evidence = readProcsEvidence(procsPath);
   if (!evidence) {
     if (matches(done, named.token)) {
       cleanConfirmed(named.address, log);
@@ -953,11 +915,11 @@ async function confirmFromEvidence(params: {
     }
     return 'unknown';
   }
-  let rows: Awaited<ReturnType<typeof listProcesses>>['rows'];
+  let rows: Awaited<ReturnType<typeof listProcesses>>;
   try {
-    ({ rows } = await listProcesses({
-      deadline: Math.max(deadline, Date.now() + LIST_TIMEOUT_MS),
-    }));
+    rows = await listProcesses({
+      deadline: Math.max(deadline, Date.now() + STOP_WAIT_MS),
+    });
   } catch {
     return 'unknown';
   }
