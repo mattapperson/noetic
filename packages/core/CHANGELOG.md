@@ -1,3 +1,7 @@
+## @noetic-tools/core-v5.22.0-next.47 (2026-12-31)
+
+* feat: let an app choose how a harness's model requests are sent (#232) ([26f1893](https://github.com/mattapperson/noetic/commit/26f1893)), closes [#232](https://github.com/mattapperson/noetic/issues/232)
+
 ## @noetic-tools/core-v5.22.0-next.46 (2026-12-30)
 
 * feat(core): add open graph compaction and O(live paths) storage (#229) ([4e576d4](https://github.com/mattapperson/noetic/commit/4e576d4)), closes [#229](https://github.com/mattapperson/noetic/issues/229)
