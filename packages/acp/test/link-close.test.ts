@@ -72,12 +72,16 @@ function rig(opts: {
 }): {
   counts: Counts;
   connect: AcpConnectOptions;
+  /** Whether the tool bridge still answered when the agent was let go of. */
+  wasBridgeUp: () => boolean | undefined;
 } {
   const counts: Counts = {
     opened: 0,
     closed: 0,
     detached: 0,
   };
+  let bridgeUrl: string | undefined;
+  let bridgeUp: boolean | undefined;
   const open = loopbackLink(() => agentThat(opts.agentFails));
   const refuse = (step: Fault): void => {
     if (opts.fault === step) {
@@ -90,6 +94,12 @@ function rig(opts: {
     reattach: HANDLE,
     async detach() {
       counts.detached += 1;
+      if (bridgeUrl) {
+        bridgeUp = await fetch(bridgeUrl).then(
+          () => true,
+          () => false,
+        );
+      }
     },
   });
   const adapter = createLinkSubprocessAdapter(async (given): Promise<SubprocessLink> => {
@@ -99,6 +109,7 @@ function rig(opts: {
       ...link,
       async reach(bridge) {
         refuse('reach');
+        bridgeUrl = bridge.url;
         return opts.isSilent ? await new Promise(() => undefined) : bridge;
       },
       async launch(command) {
@@ -131,6 +142,7 @@ function rig(opts: {
   });
   return {
     counts,
+    wasBridgeUp: () => bridgeUp,
     connect: {
       host,
       subprocess: {
@@ -287,6 +299,20 @@ describe('a link opened to reattach', () => {
       closed: 1,
       detached: 1,
     });
+  });
+
+  it('lets go of the agent before it closes the bridge, so no call reaches it as failed', async () => {
+    const { wasBridgeUp, connect } = rig({
+      agentFails: 'initialize',
+      tools: true,
+    });
+    await failureOf(
+      agent.connect({
+        ...connect,
+        reattach: HANDLE,
+      }),
+    );
+    expect(wasBridgeUp()).toBe(true);
   });
 
   it.each([

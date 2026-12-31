@@ -127,6 +127,8 @@ class RunnerPeer {
   private readonly bridges = new Map<string, string>();
   private readonly requests = new Map<string, AbortController>();
   private lost: Error | undefined;
+  /** Whether the runner keeps this link's agents once it drops. */
+  private keepsAgents = true;
   private closing: Promise<void> | undefined;
 
   constructor(
@@ -250,6 +252,7 @@ class RunnerPeer {
 
   /** What becomes of this link's agents when it drops. The runner goes by the last one sent. */
   keep(whenHostExits: AcpWhenHostExits): void {
+    this.keepsAgents = whenHostExits === 'keep';
     this.link.send({
       t: 'keep',
       id: this.id(),
@@ -502,7 +505,7 @@ class RunnerPeer {
         body,
         signal: abort.signal,
       });
-      this.link.send({
+      this.reply({
         t: 'response',
         id: frame.id,
         status: response.status,
@@ -510,14 +513,14 @@ class RunnerPeer {
       });
       if (response.body) {
         for await (const chunk of chunksOf(response.body)) {
-          this.link.send({
+          this.reply({
             t: 'body',
             id: frame.id,
             data: toBase64(chunk),
           });
         }
       }
-      this.link.send({
+      this.reply({
         t: 'end',
         id: frame.id,
       });
@@ -538,16 +541,23 @@ class RunnerPeer {
       ]
     >,
   ): void {
-    this.link.send({
+    this.reply({
       t: 'response',
       id,
       status,
       headers,
     });
-    this.link.send({
+    this.reply({
       t: 'end',
       id,
     });
+  }
+
+  /** Send the runner part of an answer. A link that dropped has nobody left to read it. */
+  private reply(frame: Record<string, unknown>): void {
+    if (!this.lost) {
+      this.link.send(frame);
+    }
   }
 
   private drop(reason: Error): void {
@@ -560,6 +570,11 @@ class RunnerPeer {
       ...this.streams.keys(),
     ]) {
       this.ended(id, null);
+    }
+    // A kept agent's calls are the next host's. Closing their requests would tell the
+    // bridge that the agent cancelled them, so the bridge's own closing ends those.
+    if (this.keepsAgents) {
+      return;
     }
     for (const request of this.requests.values()) {
       request.abort();

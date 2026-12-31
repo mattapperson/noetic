@@ -10,7 +10,6 @@
 import { describe, expect, it } from 'bun:test';
 import assert from 'node:assert';
 import type * as acp from '@agentclientprotocol/sdk';
-import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import type { ContextData } from '@noetic-tools/context';
 import { plan } from '@noetic-tools/context';
 import { AgentHarness, execute, step, toolWithGenerator } from '@noetic-tools/core';
@@ -21,6 +20,7 @@ import { defineAcpAgent } from '../src/define';
 import { claudeToolId } from '../src/tool-ids';
 import { claudeToolWiring } from '../src/tool-wiring';
 import { scripted, scriptedSubprocess } from './_helpers';
+import { connectToBridge } from './fixtures/mcp-client';
 
 //#region Helpers
 
@@ -246,22 +246,7 @@ async function callBridgedTool(
 ): Promise<void> {
   const server = servers.find((candidate) => candidate.name === 'noetic');
   assert(server && 'type' in server && server.type === 'http');
-  const client = new Client({
-    name: 'scripted',
-    version: '0.0.0',
-  });
-  await client.connect(
-    new StreamableHTTPClientTransport(new URL(server.url), {
-      requestInit: {
-        headers: Object.fromEntries(
-          server.headers.map((header) => [
-            header.name,
-            header.value,
-          ]),
-        ),
-      },
-    }),
-  );
+  const client = await connectToBridge(server);
   const toolCallId = 'toolu_1';
   await update(conn, sessionId, {
     sessionUpdate: 'tool_call',
@@ -603,22 +588,7 @@ describe("a plan layer's plan in an agent step, over the wire", () => {
     const agent = scriptedAgent(async (conn, sessionId, servers) => {
       const server = servers.find((candidate) => candidate.name === 'noetic');
       assert(server && 'type' in server && server.type === 'http');
-      const client = new Client({
-        name: 'scripted',
-        version: '0.0.0',
-      });
-      await client.connect(
-        new StreamableHTTPClientTransport(new URL(server.url), {
-          requestInit: {
-            headers: Object.fromEntries(
-              server.headers.map((header) => [
-                header.name,
-                header.value,
-              ]),
-            ),
-          },
-        }),
-      );
+      const client = await connectToBridge(server);
       listed.push(...(await client.listTools()).tools.map((tool) => tool.name));
       for (const [index, call] of calls.entries()) {
         const toolCallId = `toolu_${index}`;

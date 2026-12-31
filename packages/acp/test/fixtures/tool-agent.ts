@@ -7,29 +7,14 @@
 import { Readable, Writable } from 'node:stream';
 import type * as acp from '@agentclientprotocol/sdk';
 import { AgentSideConnection, ndJsonStream } from '@agentclientprotocol/sdk';
-import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import { frameworkCast } from '@noetic-tools/types';
+import { connectToBridge } from './mcp-client';
 
 async function callEcho(server: acp.McpServer): Promise<string> {
   if (!('type' in server) || server.type !== 'http') {
     return 'no http server';
   }
-  const client = new Client({
-    name: 'tool-agent',
-    version: '0.0.0',
-  });
-  await client.connect(
-    new StreamableHTTPClientTransport(new URL(server.url), {
-      requestInit: {
-        headers: Object.fromEntries(
-          server.headers.map((h) => [
-            h.name,
-            h.value,
-          ]),
-        ),
-      },
-    }),
-  );
+  const client = await connectToBridge(server);
   const names = (await client.listTools()).tools.map((t) => t.name);
   const result = await client.callTool({
     name: 'echo',

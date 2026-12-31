@@ -8,9 +8,10 @@ import { describe, expect, it } from 'bun:test';
 import assert from 'node:assert';
 import { execFileSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { AcpToolHost } from '@noetic-tools/types';
+import type { AcpToolCall, AcpToolHost } from '@noetic-tools/types';
 import { serveToolsOverHttp } from '../src/mcp/node';
 import noeticTools from '../src/pi/extension';
 import { piToolWiring } from '../src/tool-wiring';
@@ -198,6 +199,51 @@ describe('pi-noetic-tools extension', () => {
     }
   });
 
+  it('sends pi’s own call id with a call, and cancels it by hanging up', async () => {
+    const calls: AcpToolCall[] = [];
+    const asked = Promise.withResolvers<void>();
+    const http = await serveToolsOverHttp(() => ({
+      ...host(),
+      call: (call) => {
+        calls.push(call);
+        asked.resolve();
+        return new Promise(() => undefined);
+      },
+    }));
+    process.env.NOETIC_TOOLS_URL = http.url;
+    process.env.NOETIC_TOOLS_HEADERS = JSON.stringify([
+      {
+        name: 'Authorization',
+        value: `Bearer ${http.token}`,
+      },
+    ]);
+    const registered: Registered[] = [];
+    try {
+      await noeticTools({
+        registerTool: (tool) => {
+          registered.push(tool);
+        },
+      });
+      const [echo] = registered;
+      assert(echo);
+      const turn = new AbortController();
+      const running = echo.execute('call-1', {}, turn.signal);
+      running.catch(() => undefined);
+      await asked.promise;
+      const [call] = calls;
+      assert(call);
+      expect(call.agentCallId).toBe('call-1');
+      const cancelled = new Promise<void>((resolve) => {
+        call.signal.addEventListener('abort', () => resolve());
+      });
+      turn.abort();
+      await cancelled;
+      await expect(running).rejects.toThrow();
+    } finally {
+      await http.close();
+    }
+  });
+
   it('registers nothing without a bridge address', async () => {
     delete process.env.NOETIC_TOOLS_URL;
     const registered: string[] = [];
@@ -220,6 +266,39 @@ describe('pi-noetic-tools extension', () => {
       expect(String(failure)).toContain('HTTP 401');
     } finally {
       await http.close();
+    }
+  });
+});
+
+describe('a refused pi-noetic-tools request', () => {
+  it('fails with what the bridge said', async () => {
+    const server = createServer((_req, res) => {
+      res.writeHead(400, {
+        'content-type': 'application/json',
+      });
+      res.end(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          error: {
+            code: -32022,
+            message: 'Unsupported protocol version',
+          },
+        }),
+      );
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    assert(address && typeof address !== 'string');
+    process.env.NOETIC_TOOLS_URL = `http://127.0.0.1:${address.port}/mcp`;
+    try {
+      await expect(
+        noeticTools({
+          registerTool: () => undefined,
+        }),
+      ).rejects.toThrow('HTTP 400 (Unsupported protocol version)');
+    } finally {
+      server.close();
     }
   });
 });

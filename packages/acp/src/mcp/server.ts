@@ -82,10 +82,10 @@ function textResult(output: string, isError: boolean): CallToolResult {
 
 //#endregion
 
-//#region Public API
+//#region Calls
 
 /** Run one `tools/call` on the tool host. */
-export async function runToolCall(
+async function runToolCall(
   host: AcpToolHost | undefined,
   params: CallToolRequest['params'],
   call: Pick<AcpToolCall, 'signal' | 'redelivered'>,
@@ -102,11 +102,18 @@ export async function runToolCall(
   return textResult(result.output, result.isError);
 }
 
+//#endregion
+
+//#region Public API
+
 /**
- * Build an MCP server over the tool host. `getHost` is read on every request,
- * so a host rebound between turns takes effect without reconnecting.
+ * Build the MCP server that answers one request from the tool host `getHost`
+ * gives then. `redelivered` marks a request an earlier host was already given.
  */
-export function createToolServer(getHost: () => AcpToolHost | undefined): Server {
+export function createToolServer(
+  getHost: () => AcpToolHost | undefined,
+  { redelivered }: Pick<AcpToolCall, 'redelivered'> = {},
+): Server {
   const server = new Server(
     {
       name: 'noetic',
@@ -126,6 +133,7 @@ export function createToolServer(getHost: () => AcpToolHost | undefined): Server
   server.setRequestHandler('tools/call', (request, ctx) =>
     runToolCall(getHost(), request.params, {
       signal: ctx.mcpReq.signal,
+      redelivered,
     }),
   );
 

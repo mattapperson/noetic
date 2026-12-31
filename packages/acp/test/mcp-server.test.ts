@@ -1,10 +1,11 @@
 import { afterEach, describe, expect, it } from 'bun:test';
 import assert from 'node:assert';
-import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
+import type { Client } from '@modelcontextprotocol/client';
 import type { AcpToolCall, AcpToolHost } from '@noetic-tools/types';
 import type { HttpToolServer } from '../src/mcp/node';
 import { serveToolsOverHttp } from '../src/mcp/node';
 import { agentCallIdOf } from '../src/mcp/server';
+import { connectToBridge } from './fixtures/mcp-client';
 
 const servers: HttpToolServer[] = [];
 const clients: Client[] = [];
@@ -59,21 +60,70 @@ async function start(host: AcpToolHost | undefined): Promise<HttpToolServer> {
 }
 
 async function connect(server: HttpToolServer): Promise<Client> {
-  const client = new Client({
-    name: 'test',
-    version: '0.0.0',
+  const client = await connectToBridge({
+    url: server.url,
+    headers: [
+      {
+        name: 'Authorization',
+        value: `Bearer ${server.token}`,
+      },
+    ],
   });
-  await client.connect(
-    new StreamableHTTPClientTransport(new URL(server.url), {
-      requestInit: {
-        headers: {
-          Authorization: `Bearer ${server.token}`,
+  clients.push(client);
+  return client;
+}
+
+/** Send one 2026-07-28 request by hand. */
+function post(
+  server: HttpToolServer,
+  request: {
+    method: string;
+    params?: Record<string, unknown>;
+  },
+  opts: {
+    version?: string;
+    headers?: Record<string, string>;
+    signal?: AbortSignal;
+  } = {},
+): Promise<Response> {
+  const version = opts.version ?? '2026-07-28';
+  const name = request.params?.name;
+  return fetch(server.url, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${server.token}`,
+      'Content-Type': 'application/json',
+      Accept: 'application/json, text/event-stream',
+      'MCP-Protocol-Version': version,
+      'Mcp-Method': request.method,
+      ...(typeof name === 'string'
+        ? {
+            'Mcp-Name': name,
+          }
+        : {}),
+      ...opts.headers,
+    },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      method: request.method,
+      params: {
+        ...request.params,
+        _meta: {
+          'io.modelcontextprotocol/protocolVersion': version,
+          'io.modelcontextprotocol/clientCapabilities': {},
         },
       },
     }),
-  );
-  clients.push(client);
-  return client;
+    signal: opts.signal,
+  });
+}
+
+/** The one message on a response's event stream. */
+async function answerOf(res: Response): Promise<unknown> {
+  const data = (await res.text()).split('\n').find((line) => line.startsWith('data:'));
+  assert(data);
+  return JSON.parse(data.slice(5));
 }
 
 describe('serveToolsOverHttp', () => {
@@ -173,24 +223,195 @@ describe('serveToolsOverHttp', () => {
     expect(res.status).toBe(403);
   });
 
-  it('opens sessions only by POST and refuses unknown session ids', async () => {
-    const server = await start(echoHost());
-    const headers = {
-      Authorization: `Bearer ${server.token}`,
-    };
-    const get = await fetch(server.url, {
-      headers,
+  it('answers server/discover and calls with no handshake and no session', async () => {
+    const calls: AcpToolCall[] = [];
+    const server = await start(echoHost(calls));
+    const discovered = await post(server, {
+      method: 'server/discover',
     });
-    expect(get.status).toBe(405);
-    const unknown = await fetch(server.url, {
-      method: 'POST',
-      body: '{}',
-      headers: {
-        ...headers,
-        'mcp-session-id': 'nope',
+    expect(discovered.status).toBe(200);
+    expect(discovered.headers.get('mcp-session-id')).toBeNull();
+    expect(await answerOf(discovered)).toMatchObject({
+      result: {
+        resultType: 'complete',
+        supportedVersions: [
+          '2026-07-28',
+        ],
+        capabilities: {
+          tools: {},
+        },
       },
     });
-    expect(unknown.status).toBe(404);
+    const called = await post(server, {
+      method: 'tools/call',
+      params: {
+        name: 'echo',
+        arguments: {
+          text: 'hi',
+        },
+      },
+    });
+    expect(called.headers.get('content-type')).toStartWith('text/event-stream');
+    expect(await answerOf(called)).toMatchObject({
+      result: {
+        isError: false,
+      },
+    });
+    expect(calls).toHaveLength(1);
+  });
+
+  it.each([
+    '2025-11-25',
+    '2025-06-18',
+  ])('refuses a client that opens with initialize for %s', async (version) => {
+    const server = await start(echoHost());
+    const res = await fetch(server.url, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${server.token}`,
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: version,
+          capabilities: {},
+          clientInfo: {
+            name: 'old',
+            version: '1',
+          },
+        },
+      }),
+    });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({
+      id: 1,
+      error: {
+        code: -32022,
+        data: {
+          supported: [
+            '2026-07-28',
+          ],
+          requested: version,
+        },
+      },
+    });
+  });
+
+  it('refuses a request that names an older version', async () => {
+    const calls: AcpToolCall[] = [];
+    const server = await start(echoHost(calls));
+    const res = await post(
+      server,
+      {
+        method: 'tools/call',
+        params: {
+          name: 'echo',
+        },
+      },
+      {
+        version: '2025-11-25',
+      },
+    );
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({
+      error: {
+        code: -32022,
+      },
+    });
+    expect(calls).toEqual([]);
+  });
+
+  it.each([
+    'GET',
+    'DELETE',
+  ])('has no session to %s', async (method) => {
+    const server = await start(echoHost());
+    const res = await fetch(server.url, {
+      method,
+      headers: {
+        Authorization: `Bearer ${server.token}`,
+        'mcp-session-id': 's',
+      },
+    });
+    expect(res.status).toBe(405);
+  });
+
+  it('tells the tool host which calls an earlier host was already given', async () => {
+    const calls: AcpToolCall[] = [];
+    const server = await start(echoHost(calls));
+    const request = {
+      method: 'tools/call',
+      params: {
+        name: 'echo',
+      },
+    };
+    await answerOf(await post(server, request));
+    await answerOf(
+      await post(server, request, {
+        headers: {
+          'x-noetic-redelivered': '1',
+        },
+      }),
+    );
+    expect(calls.map((call) => call.redelivered ?? false)).toEqual([
+      false,
+      true,
+    ]);
+  });
+
+  it('sends the head of a slow call at once, not with its first keepalive', async () => {
+    const server = await start({
+      ...echoHost(),
+      call: () => new Promise(() => undefined),
+    });
+    const res = await Promise.race([
+      post(server, {
+        method: 'tools/call',
+        params: {
+          name: 'echo',
+        },
+      }),
+      Bun.sleep(3e3),
+    ]);
+    assert(res);
+    expect(res.status).toBe(200);
+  });
+
+  it('cancels a call whose response the agent closes', async () => {
+    const asked = Promise.withResolvers<AcpToolCall>();
+    const server = await start({
+      ...echoHost(),
+      call: (call) => {
+        asked.resolve(call);
+        return new Promise(() => undefined);
+      },
+    });
+    const agent = new AbortController();
+    void post(
+      server,
+      {
+        method: 'tools/call',
+        params: {
+          name: 'echo',
+        },
+      },
+      {
+        signal: agent.signal,
+      },
+    )
+      .then((res) => res.text())
+      .catch(() => undefined);
+    const { signal } = await asked.promise;
+    expect(signal.aborted).toBe(false);
+    const cancelled = new Promise<void>((resolve) => {
+      signal.addEventListener('abort', () => resolve());
+    });
+    agent.abort();
+    await cancelled;
   });
 
   it('accepts its path with a query string', async () => {
@@ -228,8 +449,18 @@ describe('a handed-over call no one settles', () => {
       }));
       void fetch(server.url, {
         method: 'POST',
-        headers: { authorization: 'Bearer ' + server.token, 'x-noetic-redelivered': '1' },
-        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'act' } }),
+        headers: {
+          authorization: 'Bearer ' + server.token,
+          'content-type': 'application/json',
+          'mcp-protocol-version': '2026-07-28',
+          'mcp-method': 'tools/call',
+          'mcp-name': 'act',
+          'x-noetic-redelivered': '1',
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'act', _meta: {
+          'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+          'io.modelcontextprotocol/clientCapabilities': {},
+        } } }),
       }).then((res) => res.text()).catch(() => undefined);
       await asked.promise;
       await server.close();

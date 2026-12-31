@@ -427,6 +427,8 @@ export class AcpToolRunner implements AcpToolHost {
   private endedAbort?: AbortController;
   /** Per-turn controller aborted when the turn lets go of its agent without aborting `ctx`. */
   private turnAbort?: AbortController;
+  /** Aborted when the agent is gone, and with it whoever its calls would answer. */
+  private agentGone = new AbortController();
   /** While the host attaches: settles once it knows which prompt the agent's calls are for. */
   private collecting?: PromiseWithResolvers<void>;
 
@@ -462,6 +464,7 @@ export class AcpToolRunner implements AcpToolHost {
   bind(binding: AcpToolBinding): void {
     this.binding = binding;
     this.turnAbort = new AbortController();
+    this.agentGone = new AbortController();
     this.round = 0;
     this.failed = false;
     this.subagentsThisTurn = false;
@@ -485,6 +488,14 @@ export class AcpToolRunner implements AcpToolHost {
   letGo(reason = 'acp_link_lost'): void {
     this.turnAbort?.abort(reason);
     this.unbind();
+  }
+
+  /**
+   * Cancel the active turn's calls, as the agent's closing each would: its connection is
+   * gone, and no host will reach it. A tool that runs still runs to its end.
+   */
+  cancelCalls(): void {
+    this.agentGone.abort('the agent is gone');
   }
 
   private hasLetGo(ctx: Context<ContextData>, turnAbort?: AbortController): boolean {
@@ -744,7 +755,14 @@ export class AcpToolRunner implements AcpToolHost {
     return this.enqueue(call);
   };
 
-  private enqueue(call: AcpToolCall): Promise<AcpToolResult> {
+  private enqueue(made: AcpToolCall): Promise<AcpToolResult> {
+    const call = {
+      ...made,
+      signal: AbortSignal.any([
+        made.signal,
+        this.agentGone.signal,
+      ]),
+    };
     const binding = this.binding;
     const turnAbort = this.turnAbort;
     this.unsettled += 1;

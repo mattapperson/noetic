@@ -201,4 +201,89 @@ describe('acp_link_lost does not abort baseCtx', () => {
     await sleep(30);
     expect(toolReplySettled).toBe(false);
   });
+
+  it('cancels a held call when the agent is gone and no host can reach it again', async () => {
+    const lost = Promise.withResolvers<void>();
+    const agent: AcpAgent = {
+      specificationVersion: 'acp-v1',
+      agentId: 'gone',
+      connect: async ({ host }: { host: AcpClientHost }) => {
+        const session: AcpSession = {
+          sessionId: 's-3',
+          availableCommands: [],
+          async prompt() {
+            void host.tools?.call({
+              name: 'gated',
+              args: {},
+              // The request itself stays open, as one over a dropped runner link does.
+              signal: new AbortController().signal,
+            });
+            await lost.promise;
+            throw new AcpConnectError({
+              agentId: 'gone',
+              message: 'the runner went away',
+            });
+          },
+          async cancel() {},
+          async setMode() {},
+          async setModel() {},
+        };
+        return {
+          agentCapabilities: {},
+          authMethods: [],
+          protocolVersion: 1,
+          fingerprintFor: () => 'fp-3',
+          async authenticate() {},
+          newSession: async () => session,
+          loadSession: async () => session,
+          async close() {},
+        };
+      },
+    };
+    const harness = new AgentHarness({
+      name: 'agent-gone',
+      params: {},
+      environment: {
+        subprocess: createInMemorySubprocessAdapter(),
+      },
+    });
+    open.push(harness);
+    const ctx = harness.createContext();
+    const held = () =>
+      harness.pending({
+        executionId: ctx.id,
+      });
+    const run = harness
+      .run(
+        step.acpAgent<ContextData, string, string>({
+          id: 'code',
+          agent,
+          prompt: 'Go.',
+          tools: [
+            tool({
+              name: 'gated',
+              description: 'Asks first.',
+              input: z.object({}),
+              output: z.string(),
+              needsApproval: true,
+              execute: async () => 'ran',
+            }),
+          ],
+        }),
+        '',
+        ctx,
+      )
+      .catch((e: unknown) => e);
+    while ((await held()).length === 0) {
+      await sleep(5);
+    }
+    lost.resolve();
+    const error = await Promise.race([
+      run,
+      sleep(2000).then(() => 'timed_out'),
+    ]);
+    assert(isNoeticError(error));
+    expect(error.noeticError.kind).toBe('acp_outcome_unknown');
+    expect(await held()).toEqual([]);
+  });
 });

@@ -139,6 +139,12 @@ export const codexToolWiring: AcpToolWiring = {
       CODEX_CONFIG: JSON.stringify({
         ...config,
         mcp_servers: servers,
+        // The bridge speaks no older version, and Codex opens with one unless told to.
+        // With this it still falls back for the user's own servers that need it.
+        features: {
+          ...recordAt(config, 'features'),
+          mcp_2026_07_28: true,
+        },
         shell_environment_policy: {
           ...shellPolicy,
           exclude: [

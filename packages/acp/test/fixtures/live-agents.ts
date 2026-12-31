@@ -1,5 +1,5 @@
 /**
- * The live reattach test's host: real presets, and one noetic tool, `echo`,
+ * The live tests' host: real presets, and one noetic tool, `echo`,
  * that answers with the mark of the host that served it.
  */
 
@@ -10,12 +10,13 @@ import type {
   AcpToolHost,
 } from '@noetic-tools/types';
 import { createLocalSubprocessAdapter } from '../../../platform-node/src/local-subprocess-adapter';
-import { claudeCode, codex } from '../../src/agents';
+import { antigravity, claudeCode, codex } from '../../src/agents';
 import { MemoryFs, RecordingShell, through } from '../_helpers';
 
 export const LIVE_AGENTS = {
   'claude-code': claudeCode,
   codex,
+  antigravity,
 } as const;
 
 export type LiveAgentId = keyof typeof LIVE_AGENTS;

@@ -325,8 +325,16 @@ async function relay(session: Session, req: IncomingMessage, res: ServerResponse
   session.next += 1;
   const id = `r${session.next}`;
   const chunks: Buffer[] = [];
-  for await (const chunk of req) {
-    chunks.push(Buffer.from(chunk));
+  try {
+    for await (const chunk of req) {
+      chunks.push(Buffer.from(chunk));
+    }
+  } catch {
+    // The agent hung up while it sent the request.
+    return;
+  }
+  if (res.destroyed) {
+    return;
   }
   session.responses.set(id, res);
   res.on('close', () => {
