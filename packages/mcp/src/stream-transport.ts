@@ -5,9 +5,8 @@
  * over them, as the stdio transport does over a local subprocess.
  */
 
-import { ReadBuffer, serializeMessage } from '@modelcontextprotocol/sdk/shared/stdio.js';
-import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
-import type { JSONRPCMessage } from '@modelcontextprotocol/sdk/types.js';
+import type { JSONRPCMessage, Transport } from '@modelcontextprotocol/client';
+import { ReadBuffer, serializeMessage } from '@modelcontextprotocol/client';
 import type { ByteStream, Spawn, SpawnCommand, SubprocessChoice } from '@noetic-tools/types';
 
 //#region Public API
@@ -17,6 +16,13 @@ export class SpawnedTransport implements Transport {
   onclose?: () => void;
   onerror?: (error: Error) => void;
   onmessage?: (message: JSONRPCMessage) => void;
+
+  /**
+   * The SDK tells a stdio transport by these two: a stdio server that says
+   * nothing to a question about versions is an older one, not a dead one.
+   */
+  readonly pid = null;
+  readonly stderr = null;
 
   private process?: ByteStream;
   private writer?: WritableStreamDefaultWriter<Uint8Array>;
@@ -31,7 +37,7 @@ export class SpawnedTransport implements Transport {
   ) {}
 
   async start(): Promise<void> {
-    this.process = await this.spawn(
+    const started = await this.spawn(
       this.command,
       this.subprocess
         ? {
@@ -39,6 +45,12 @@ export class SpawnedTransport implements Transport {
           }
         : undefined,
     );
+    if (this.closed) {
+      // Nobody waited for it to start, and nobody else would stop it.
+      await started.close();
+      throw new Error('the spawned MCP server was closed while it started');
+    }
+    this.process = started;
     this.writer = this.process.writable.getWriter();
     void this.read(this.process.readable);
   }

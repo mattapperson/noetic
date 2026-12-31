@@ -6,12 +6,20 @@
  */
 
 /** The SDK types an `auth: { kind: 'oauth', provider }` implements, so hosts need not import the MCP SDK. */
-export type { OAuthClientProvider } from '@modelcontextprotocol/sdk/client/auth.js';
+/** The shapes a server's questions and their answers take (`McpOptions.answer`). */
 export type {
+  CreateMessageRequestParams,
+  CreateMessageResult,
+  ElicitRequestFormParams,
+  ElicitRequestURLParams,
+  ElicitResult,
   OAuthClientInformationMixed,
   OAuthClientMetadata,
+  OAuthClientProvider,
+  OAuthDiscoveryState,
   OAuthTokens,
-} from '@modelcontextprotocol/sdk/shared/auth.js';
+  Root,
+} from '@modelcontextprotocol/client';
 export type { McpNamedValue } from '@noetic-tools/types';
 export { PROFILES_CAPABILITY } from '@noetic-tools/types';
 export type {
@@ -31,7 +39,13 @@ export {
   DEFAULT_REQUEST_TIMEOUT_MS,
   resolveMcpConfig,
 } from './config';
-export type { McpCallOptions, McpConnectionInit } from './connection';
+export type {
+  McpCallOptions,
+  McpCompletionRef,
+  McpCompletionRequest,
+  McpConnectionInit,
+  McpInputRequiredResult,
+} from './connection';
 export { McpConnection } from './connection';
 export type {
   Catalog,
@@ -41,17 +55,35 @@ export type {
   ServedParts,
 } from './declaration';
 export { discover, overForgivingDeterminism, overTrustedSenses } from './declaration';
-export { connectionError, requestErrorPayload, toolErrorPayload } from './errors';
+export type { McpDelivery } from './errors';
+export {
+  connectionError,
+  requestErrorPayload,
+  ToolCallRefusedError,
+  toolErrorPayload,
+} from './errors';
 export { deliveryModes } from './events';
+export type { EventDelivery } from './events-wire';
+export {
+  EVENTS_EXTENSION,
+  EVENTS_SPECIFICATION_COMMIT,
+  EventsMethod,
+  EventsNotification,
+} from './events-wire';
 export { coverageUri, parseAnomalies, parseCoverage } from './evidence';
 export { createMemoryArtifactStore } from './memory-artifacts';
 export { McpProvider, mcp } from './provider';
+export type { McpAnswer, McpAnswerRoute, McpQuestion, McpRequestRef } from './questions';
+export type { McpInputRequired, McpRequestOptions, McpResume, McpSend } from './rounds';
+export type { McpServerInfo, Progress as McpProgress } from './session';
 export { SpawnedTransport } from './stream-transport';
 export type { McpResult, McpTasks, TaskContext, TaskSession } from './tasks';
 export { createTasks, toTaskStatus } from './tasks';
-export { originAwareFetch } from './transports';
+export { finishSignIn, originAwareFetch } from './transports';
 export type { McpUiMeta } from './ui';
 export { UI_EXTENSION, UI_RESOURCE_MIME_TYPE } from './ui';
+export type { McpProtocolVersion } from './versions';
+export { CURRENT_PROTOCOL_VERSION, MCP_PROTOCOL_VERSIONS } from './versions';
 export type {
   McpWebhooks,
   SeenIds,
@@ -69,14 +101,17 @@ export {
   WEBHOOK_TOLERANCE_SEC,
 } from './webhooks';
 export type {
-  EventDelivery,
+  Completion as McpCompletion,
+  PromptInfo as McpPrompt,
+  PromptResult as McpPromptResult,
   ResourceContent as McpResourceContent,
   ResourceInfo as McpResource,
+  ResourceTemplate as McpResourceTemplate,
   ToolResult as McpToolResult,
+  WireInputRequest as McpInputRequest,
 } from './wire';
 export {
   COVERAGE_URI,
-  EVENTS_EXTENSION,
   IDENTITY_CHANGED_EVENT,
   IDENTITY_URI,
   McpMethod,

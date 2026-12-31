@@ -615,16 +615,16 @@ describe('error mapping', () => {
   });
 
   it('maps protocol errors onto codes', async () => {
-    const { McpError, ErrorCode } = await import('@modelcontextprotocol/sdk/types.js');
-    expect(requestErrorPayload(new McpError(ErrorCode.InvalidParams, 'bad')).code).toBe(
-      'malformed',
-    );
-    expect(requestErrorPayload(new McpError(ErrorCode.MethodNotFound, 'what')).code).toBe(
-      'undeclared',
-    );
-    expect(requestErrorPayload(new McpError(ErrorCode.InternalError, 'oops')).code).toBe(
-      'unavailable',
-    );
+    const { ProtocolError, ProtocolErrorCode } = await import('@modelcontextprotocol/client');
+    expect(
+      requestErrorPayload(new ProtocolError(ProtocolErrorCode.InvalidParams, 'bad')).code,
+    ).toBe('malformed');
+    expect(
+      requestErrorPayload(new ProtocolError(ProtocolErrorCode.MethodNotFound, 'what')).code,
+    ).toBe('undeclared');
+    expect(
+      requestErrorPayload(new ProtocolError(ProtocolErrorCode.InternalError, 'oops')).code,
+    ).toBe('unavailable');
     expect(requestErrorPayload('plain').message).toBe('plain');
   });
 });
@@ -818,11 +818,9 @@ describe('memory artifact store', () => {
 describe('createTransport', () => {
   it('builds the transport each target asks for, without starting it', async () => {
     const { createTransport } = await import('../src/transports');
-    const { StdioClientTransport } = await import('@modelcontextprotocol/sdk/client/stdio.js');
-    const { StreamableHTTPClientTransport } = await import(
-      '@modelcontextprotocol/sdk/client/streamableHttp.js'
-    );
-    const { SSEClientTransport } = await import('@modelcontextprotocol/sdk/client/sse.js');
+    const { StdioClientTransport } = await import('@modelcontextprotocol/client/stdio');
+    const { StreamableHTTPClientTransport } = await import('@modelcontextprotocol/client');
+    const { SSEClientTransport } = await import('@modelcontextprotocol/client');
     expect(
       await createTransport({
         command: 'node',

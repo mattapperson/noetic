@@ -21,21 +21,10 @@ import type {
 import { WAIT_BUFFER_LIMIT } from '@noetic-tools/types';
 import type { z } from 'zod';
 import { storeInlineBlobs } from './content';
-import type { McpSession } from './session';
-import { pause } from './timing';
-import type {
-  McpWebhooks,
-  SeenIds,
-  WebhookDelivery,
-  WebhookRegistration,
-  WebhookReply,
-} from './webhooks';
-import { generateWebhookSecret, verifyWebhook } from './webhooks';
-import type { EventDelivery, WireErrorSchema, WireEvent } from './wire';
+import type { EventDelivery, WireErrorSchema, WireEvent } from './events-wire';
 import {
-  EmptyResultSchema,
-  McpMethod,
-  McpNotification,
+  EventsMethod,
+  EventsNotification,
   PollResultSchema,
   StreamActiveParamsSchema,
   StreamErrorParamsSchema,
@@ -46,7 +35,19 @@ import {
   SubscribeResultSchema,
   WebhookControlSchema,
   WireEventSchema,
-} from './wire';
+} from './events-wire';
+import { paramHeaders } from './param-headers';
+import type { McpSession } from './session';
+import { pause } from './timing';
+import type {
+  McpWebhooks,
+  SeenIds,
+  WebhookDelivery,
+  WebhookRegistration,
+  WebhookReply,
+} from './webhooks';
+import { generateWebhookSecret, verifyWebhook } from './webhooks';
+import { EmptyResultSchema } from './wire';
 
 //#region Types
 
@@ -57,6 +58,8 @@ export interface EventContext {
   readonly meta: Readonly<Record<string, unknown>>;
   /** The modes the event type offers (`events/list`). */
   readonly delivery: ReadonlyArray<EventDelivery>;
+  /** The event type's `inputSchema`, which may mark arguments to send as headers too. */
+  readonly inputSchema?: Readonly<Record<string, unknown>>;
   /** The shortest wait between polls, and the wait when the server suggests none. */
   readonly pollIntervalMs: number;
   readonly webhooks?: McpWebhooks;
@@ -78,6 +81,8 @@ class MessageQueue implements AsyncIterable<Message> {
   private waiting: ((result: IteratorResult<Message>) => void) | undefined;
   private ended = false;
   private dropped = 0;
+  /** The cursor of the last event handed on. */
+  private read: string | null = null;
 
   push(message: Message): void {
     if (this.ended) {
@@ -86,6 +91,7 @@ class MessageQueue implements AsyncIterable<Message> {
     if (this.waiting !== undefined) {
       const resolve = this.waiting;
       this.waiting = undefined;
+      this.passed(message);
       resolve({
         done: false,
         value: message,
@@ -111,6 +117,12 @@ class MessageQueue implements AsyncIterable<Message> {
     }
   }
 
+  private passed(message: Message): void {
+    if (message.type === 'event') {
+      this.read = message.event.cursor ?? this.read;
+    }
+  }
+
   private next(): Promise<IteratorResult<Message>> {
     if (this.dropped > 0) {
       const count = this.dropped;
@@ -120,11 +132,14 @@ class MessageQueue implements AsyncIterable<Message> {
         value: {
           type: 'gap',
           reason: `buffer overflow: ${count} event(s) dropped`,
+          from: this.read,
+          to: this.items.find((item) => item.type === 'event')?.event.cursor ?? null,
         },
       });
     }
     const item = this.items.shift();
     if (item !== undefined) {
+      this.passed(item);
       return Promise.resolve({
         done: false,
         value: item,
@@ -339,17 +354,37 @@ class McpEventStream implements EventStream {
     };
   }
 
+  /** Ends with the stream, and carries the headers the event type asks for. */
+  private sendOptions(): {
+    signal: AbortSignal;
+    headers: Record<string, string>;
+  } {
+    return {
+      signal: this.controller.signal,
+      headers: this.headers(),
+    };
+  }
+
+  private headers(): Record<string, string> {
+    return this.ctx.session.mirrorsArguments
+      ? paramHeaders(this.ctx.inputSchema, this.req.arguments)
+      : {};
+  }
+
   private confirm(cursor: string | null | undefined): void {
     this.settleReady({
       cursor: cursor ?? null,
     });
   }
 
-  private gap(): void {
+  /** Says events may be missing between where the listener was and `to`. */
+  private gap(to: string | null | undefined): void {
     this.enqueue(async () => {
       this.queue.push({
         type: 'gap',
         reason: SKIPPED_AHEAD,
+        from: this.place,
+        to: to ?? null,
       });
     });
   }
@@ -361,7 +396,7 @@ class McpEventStream implements EventStream {
    */
   private grant(cursor: string | null | undefined, truncated: boolean | undefined): void {
     if (truncated) {
-      this.gap();
+      this.gap(cursor);
     }
     if (truncated || this.place === null) {
       this.commit(cursor);
@@ -487,27 +522,27 @@ class McpEventStream implements EventStream {
     ): (() => void) =>
       session.on(method, (params) => {
         const parsed = schema.safeParse(params);
-        if (!parsed.success || parsed.data._meta[SUBSCRIPTION_META] !== id) {
+        if (!parsed.success || String(parsed.data._meta[SUBSCRIPTION_META]) !== String(id)) {
           return;
         }
         take(parsed.data);
         beat();
       });
     const offs = [
-      on(McpNotification.EventsActive, StreamActiveParamsSchema, (params) => {
+      on(EventsNotification.Active, StreamActiveParamsSchema, (params) => {
         heartbeatMs = params.heartbeatMs ?? heartbeatMs;
         this.confirm(params.cursor);
         this.grant(params.cursor, params.truncated);
       }),
-      on(McpNotification.EventsEvent, StreamEventParamsSchema, (params) => {
+      on(EventsNotification.Event, StreamEventParamsSchema, (params) => {
         void this.enqueueEvent(params).catch(() => {});
       }),
-      on(McpNotification.EventsHeartbeat, StreamHeartbeatParamsSchema, (params) =>
+      on(EventsNotification.Heartbeat, StreamHeartbeatParamsSchema, (params) =>
         this.commit(params.cursor),
       ),
       // A passing fault: the stream stays open.
-      on(McpNotification.EventsError, StreamErrorParamsSchema, () => {}),
-      on(McpNotification.EventsTerminated, StreamErrorParamsSchema, (params) =>
+      on(EventsNotification.Error, StreamErrorParamsSchema, () => {}),
+      on(EventsNotification.Terminated, StreamErrorParamsSchema, (params) =>
         this.enqueue(async () => this.terminate(ended(params.error))),
       ),
     ];
@@ -518,12 +553,12 @@ class McpEventStream implements EventStream {
       }
     });
     const stream = session.stream(
-      McpMethod.EventsStream,
+      EventsMethod.Stream,
       {
         ...this.baseParams(),
         cursor: this.req.cursor ?? null,
       },
-      this.controller.signal,
+      this.sendOptions(),
     );
     id = stream.id;
     this.watchSession();
@@ -560,16 +595,14 @@ class McpEventStream implements EventStream {
       params: Record<string, unknown>,
     ): Promise<z.infer<typeof SubscribeResultSchema>> => {
       const result = await this.ctx.session.request(
-        McpMethod.EventsSubscribe,
+        EventsMethod.Subscribe,
         {
           ...this.baseParams(),
           ...params,
           delivery,
         },
         SubscribeResultSchema,
-        {
-          signal: this.controller.signal,
-        },
+        this.sendOptions(),
       );
       this.subscriptionId = result.id;
       return result;
@@ -598,7 +631,7 @@ class McpEventStream implements EventStream {
         cursor: this.place,
       });
       if (again.truncated) {
-        this.gap();
+        this.gap(again.cursor);
       }
       this.commit(again.cursor);
       delay = refreshDelay(again.refreshBefore, Date.now());
@@ -607,7 +640,7 @@ class McpEventStream implements EventStream {
 
   private async unsubscribe(url: string): Promise<void> {
     await this.ctx.session.request(
-      McpMethod.EventsUnsubscribe,
+      EventsMethod.Unsubscribe,
       {
         ...this.baseParams(),
         delivery: {
@@ -617,6 +650,7 @@ class McpEventStream implements EventStream {
       EmptyResultSchema,
       {
         timeoutMs: UNSUBSCRIBE_TIMEOUT_MS,
+        headers: this.headers(),
       },
     );
   }
@@ -717,7 +751,7 @@ class McpEventStream implements EventStream {
       };
     }
     if (message.type === 'gap') {
-      this.gap();
+      this.gap(message.cursor);
       this.commit(message.cursor);
     } else {
       this.enqueue(async () => this.terminate(ended(message.error)));
@@ -733,15 +767,13 @@ class McpEventStream implements EventStream {
     while (!this.closed) {
       // A subscription the server ended answers with an error, which ends the stream.
       const result = await this.ctx.session.request(
-        McpMethod.EventsPoll,
+        EventsMethod.Poll,
         {
           ...this.baseParams(),
           cursor,
         },
         PollResultSchema,
-        {
-          signal: this.controller.signal,
-        },
+        this.sendOptions(),
       );
       const next = result.cursor ?? null;
       if (first) {
@@ -751,7 +783,8 @@ class McpEventStream implements EventStream {
         this.confirm(result.events.length > 0 ? cursor : (next ?? cursor));
       }
       if (result.truncated) {
-        this.gap();
+        // The page starts past the gap, and its cursor is the end of the page.
+        this.gap(result.events.length === 0 ? next : (result.events[0]?.cursor ?? null));
       }
       const last = result.events.at(-1);
       for (const event of result.events) {
@@ -764,6 +797,7 @@ class McpEventStream implements EventStream {
       }
       if (next !== null && next !== cursor) {
         await this.req.checkpoint?.(next);
+        this.place = next;
       }
       cursor = next ?? cursor;
       if (!result.hasMore) {

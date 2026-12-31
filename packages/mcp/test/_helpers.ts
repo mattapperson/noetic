@@ -19,10 +19,11 @@ import type { ConnectOptions } from '@noetic-tools/types';
 import { PROFILES_CAPABILITY } from '@noetic-tools/types';
 import { z } from 'zod';
 import type { McpOptions } from '../src/config';
+import { EVENTS_EXTENSION, SUBSCRIPTION_META } from '../src/events-wire';
 import { createMemoryArtifactStore } from '../src/memory-artifacts';
 import type { McpProvider } from '../src/provider';
 import { mcp } from '../src/provider';
-import { EVENTS_EXTENSION, SUBSCRIPTION_META, TASKS_EXTENSION } from '../src/wire';
+import { TASKS_EXTENSION } from '../src/wire';
 
 //#region Types
 
@@ -672,6 +673,14 @@ export function textResult(text: string): Result {
         text,
       },
     ],
+  };
+}
+
+/** The call result of a tool that answered with this text. */
+export function said(text: string) {
+  return {
+    status: 'ok',
+    output: textResult(text),
   };
 }
 

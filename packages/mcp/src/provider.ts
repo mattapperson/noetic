@@ -10,7 +10,12 @@
 import type { ConnectionProvider, ConnectOptions } from '@noetic-tools/types';
 import { ConnectionUnsatisfiedError, isNoeticError } from '@noetic-tools/types';
 import type { McpConfig, ResolvedMcpConfig } from './config';
-import { isStdioTarget, isTransportTarget, resolveMcpConfig } from './config';
+import {
+  DEFAULT_REQUEST_TIMEOUT_MS,
+  isStdioTarget,
+  isTransportTarget,
+  resolveMcpConfig,
+} from './config';
 import { McpConnection, readIdentity } from './connection';
 import type { Catalog, Discovery, ServedParts } from './declaration';
 import { discover } from './declaration';
@@ -59,6 +64,13 @@ export class McpProvider implements ConnectionProvider {
   readonly kind = 'mcp';
   readonly config: ResolvedMcpConfig;
   readonly name?: string;
+
+  /**
+   * This server is an older one: a local process that ignores
+   * `server/discover` holds up connecting, so it is asked once. Forgotten when
+   * a connect fails, as the command may run something else by then.
+   */
+  private handshakes = false;
 
   constructor(config: ResolvedMcpConfig) {
     this.config = config;
@@ -161,9 +173,11 @@ export class McpProvider implements ConnectionProvider {
   }
 
   private async open(opts: ConnectOptions): Promise<OpenedSession> {
+    const { target } = this.config;
     let session: McpSession;
     try {
-      session = await McpSession.open(this.config.target, this.config.options, opts.signal, {
+      session = await McpSession.open(target, this.config.options, opts.signal, {
+        handshake: this.handshakes,
         ...(opts.redact === undefined
           ? {}
           : {
@@ -175,7 +189,9 @@ export class McpProvider implements ConnectionProvider {
               subprocess: opts.subprocess,
             }),
       });
+      this.handshakes = isStdioTarget(target) && !session.isCurrent;
     } catch (error) {
+      this.handshakes = false;
       opts.signal.throwIfAborted();
       throw unavailable(
         opts.name,
@@ -261,31 +277,27 @@ export class McpProvider implements ConnectionProvider {
       throw unavailable(opts.name, `${UniversalTool.Provision} returned no instance id`);
     }
     const instance = parsed.data.instance;
-    return this.build({
+    const connection = await this.build({
       opened,
       opts,
       instance,
       onRelease: async () => {
-        await opened.session
-          .request(
-            'tools/call',
+        const { requestTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS } = this.config.options;
+        await connection
+          .runTool(
+            UniversalTool.Release,
             {
-              name: UniversalTool.Release,
-              arguments: {
-                instance,
-              },
-              _meta: instanceMeta(instance),
+              instance,
             },
-            ProvisionReleaseSchema,
+            AbortSignal.timeout(requestTimeoutMs),
           )
           .catch(() => {});
         await opened.session.close();
       },
     });
+    return connection;
   }
 }
-
-const ProvisionReleaseSchema = ProvisionResultSchema.partial();
 
 function instanceMeta(instance: string): Record<string, unknown> {
   return {

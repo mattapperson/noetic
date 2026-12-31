@@ -108,9 +108,9 @@ A record key that disagrees with `mcp({ name })`, or a list entry with no name, 
 |---|---|
 | Remote | `{ name, type: 'http' \| 'sse', url, headers?: [{ name, value }] }` (`'sse'` is the old 2024-11-05 transport) |
 | Stdio | `{ name, command, args?, env?: [{ name, value }] }` (`type: 'stdio'` may be given; ACP leaves it out) |
-| In process | `{ transport }`, a caller-built MCP transport |
+| In process | `{ transport }`, such as an [in-memory server](#a-server-in-your-own-process)'s |
 
-Options sit beside those fields: `auth`, `fetch` (remote), `cwd` and `spawn` (stdio), `webhooks` when the server delivers events by webhook, `profiles` / `extensions` — the definitions the bridge checks a declaring server against — and `timeoutMs`, `requestTimeoutMs`, `pollIntervalMs`, `enableUiExtension` ([MCP Apps](#mcp-apps)), `clientInfo`. A header or environment variable given twice is `CONNECTION_INVALID`. A stdio server that must run elsewhere — where an ACP agent runs, a container — takes `spawn`, which starts the process there and returns its stdio as a `{ readable, writable, close }` stream (`Spawn` from `@noetic-tools/types`; an ACP agent's `agent.spawn` is one); the bridge speaks MCP over it. `policy`, `expose`, `look` and `pool` belong to the entry, not to `mcp()`.
+Options sit beside those fields: `auth`, `fetch` (remote), `cwd` and `spawn` (stdio), `webhooks` when the server delivers events by webhook, `profiles` / `extensions` — the definitions the bridge checks a declaring server against — and `timeoutMs`, `requestTimeoutMs`, `pollIntervalMs`, `enableUiExtension` ([MCP Apps](#mcp-apps)), `answer` ([questions](#answering-a-servers-questions)), `protocolVersions`, `logLevel`, `clientInfo`. A header or environment variable given twice is `CONNECTION_INVALID`. A stdio server that must run elsewhere — where an ACP agent runs, a container — takes `spawn`, which starts the process there and returns its stdio as a `{ readable, writable, close }` stream (`Spawn` from `@noetic-tools/types`; an ACP agent's `agent.spawn` is one); the bridge speaks MCP over it. `policy`, `expose`, `look` and `pool` belong to the entry, not to `mcp()`.
 
 ### Signing in to a remote server
 
@@ -138,7 +138,7 @@ const connections = {
 | `{ kind: 'bearer', token }` | Every request to the server carries `Authorization: Bearer <token>`. |
 | `{ kind: 'oauth', provider }` | The MCP SDK transport reads the provider's tokens and, on a 401, runs discovery, refresh or authorization through it. `OAuthClientProvider` is re-exported from `@noetic-tools/mcp`, so you need not import the MCP SDK. |
 
-The credential (and any `headers`) goes to the server's origin only — never across a redirect to another origin, and configured headers never to the authorization server. Passing both `auth` and an `Authorization` header is `CONNECTION_INVALID`. The `Authorization` header and its bearer token, and every OAuth token the provider hands out or saves, is scrubbed from outputs, events, traces and connection status like a resolved secret.
+The credential (and any `headers`) goes to the server's origin only — never across a redirect to another origin, and configured headers never to the authorization server. Codes, refresh tokens and client secrets go only to the authorization server they were made at: store the `issuer` field of what the provider is given to save, or name it in `auth.issuer`. When the person comes back from signing in, check `state` and call `finishSignIn(server, new URL(callbackUrl).searchParams)`, then connect again. Passing both `auth` and an `Authorization` header is `CONNECTION_INVALID`. The `Authorization` header and its bearer token, and every OAuth token the provider hands out or saves, is scrubbed from outputs, events, traces and connection status like a resolved secret.
 
 Providers connect when the harness starts: on the first `execute()` or `run()`, or on an explicit `await harness.start()` for a harness that only reacts to triggers. A start that fails, because storage did for a moment, fails the turns waiting for it, and the next turn or `start()` tries again. Construction stays synchronous. A connection that drops is marked unavailable: its tools and steps report it, and every other connection keeps working while it reconnects. `harness.getConnectionStatus(name?)` reports each one's state, identity, and pool usage, and `harness.close()` stops triggers and releases every connection and lease, closing everything even when one part throws and then rethrowing the first failure.
 
@@ -836,6 +836,103 @@ console.log(shop.connection.calls); // [{ op: 'ui.tap', … }]
 `mcp()` receives events by webhook, push, or poll, preferring them in that order among those the event type offers; callers never see the difference. Webhook delivery is used only when you pass a receiver — `createWebhookReceiver()` from [`@noetic-tools/platform-node`](/docs/framework/platform-packages#webhook-receiver) — as `mcp(server, { webhooks: { receiver } })`. Deliveries are verified (Standard Webhooks signature, five-minute timestamp window). A trigger drops an event it has already taken by its id; for any other listener the bridge drops duplicate delivery ids.
 
 [Agent plugins](/docs/framework/context-layers/agent-plugins) turn each plugin MCP server into an `mcp()` connection entry with `expose: 'call'` (`pluginConnections()`), which you attach to the harness or a turn, so a plugin's tools and a configured server's tools share one registry, one naming rule, and one set of gates.
+
+### Protocol versions
+
+`mcp()` speaks MCP 2026-07-28, 2025-11-25, 2025-06-18, 2025-03-26 and 2024-11-05, and finds out which one a server has. `McpConnection.server` tells you: `protocolVersion`, `name`, `version`, `instructions`, `capabilities`, and `answers`. Pass `protocolVersions` to offer fewer.
+
+### Answering a server's questions
+
+A server may ask for a form, a link to be opened, a model's reply, or folders to work in. Give `answer` a hook for each kind you support. The server is told only of those, and Noetic never asks a person or calls a model by itself.
+
+```ts
+import type { McpQuestion } from '@noetic-tools/mcp';
+import { mcp } from '@noetic-tools/mcp';
+
+declare function showForm(question: McpQuestion<{ message: string }>): Promise<Record<string, string> | undefined>;
+
+const drive = mcp({
+  name: 'drive',
+  type: 'http',
+  url: 'https://drive-mcp.example.com/mcp',
+  answer: {
+    form: async (question) => {
+      const content = await showForm(question);
+      return content === undefined ? { action: 'decline' } : { action: 'accept', content };
+    },
+  },
+});
+```
+
+`question.route` says how the answer goes back:
+
+| `route` | What happens |
+|---|---|
+| `'new-request'` | The server ended the call to ask (2026-07-28). The tool is called again, with the answer. |
+| `'open-request'` | The call is still open (older servers). The answer goes back to it, and the tool is not called again. |
+| `'task-update'` | A long-running task is waiting. The answer goes to the task. |
+
+`question.from` is the request that asked. An older server does not say, so it is absent then, and `question.open` lists the requests that were open. While a hook answers an open request, requests do not time out; `connection.pauseTimeouts()` does the same for you.
+
+`question.signal` aborts when nobody waits for the answer any more, so close the form then.
+
+A hook that throws fails the call as `cancelled`. If the server had already taken an earlier answer in the same call, or its reply to an answer cannot be read, the call fails as `outcome_unknown` instead, because the server may have acted on the answer.
+
+### Recording and resuming calls
+
+A host that keeps its own record of tool calls works on the `McpConnection`. `beforeSend` runs before every send, answers included, and a throw stops the send. `returnInputRequired` hands you a server's questions as a result, and `resume` goes on from them in a later call:
+
+```ts
+import { createMemoryArtifactStore, mcp } from '@noetic-tools/mcp';
+
+declare function save(record: unknown): Promise<void>;
+declare function askLater(questions: unknown): Promise<Record<string, unknown>>;
+
+const signal = AbortSignal.timeout(6e4);
+const [mail] = await mcp({
+  type: 'http',
+  url: 'https://mail-mcp.example.com/mcp',
+  answer: { form: async () => ({ action: 'cancel' }) },
+}).connect({ name: 'mail', signal, artifacts: createMemoryArtifactStore() });
+
+if (mail) {
+  const options = { signal, idempotencyKey: 'send-1', beforeSend: save };
+  const result = await mail.call('send', { to: 'ada' }, { ...options, returnInputRequired: true });
+  if (result.status === 'input_required') {
+    const { round, requestState } = result;
+    const inputResponses = await askLater(result.inputRequests);
+    await mail.call('send', { to: 'ada' }, { ...options, resume: { round, requestState, inputResponses } });
+  }
+}
+```
+
+A tool call is sent once: not again after a renewed sign-in, a redirect, a timeout or a dropped connection. A failed one says in `error.details.delivery` whether it may have run: `'not_sent'`, `'refused'`, `'answered'` or `'unknown'`.
+
+### Resources and prompts
+
+A model sees a server's tools, and the reads its profile declares. Your code can use the rest on the `McpConnection`: `listResources`, `listResourceTemplates`, `readResource`, `subscribeResource`, `listPrompts`, `getPrompt`, `complete` and `onNotification`. What they return comes as the server sent it, so treat it as untrusted.
+
+### A server in your own process
+
+`inMemoryServer()` runs an MCP server with no subprocess and no network. The factory builds one server for each session, so keep what they share outside it:
+
+```ts
+import { mcp } from '@noetic-tools/mcp';
+import { inMemoryServer, McpServer } from '@noetic-tools/mcp/server';
+import { z } from 'zod';
+
+const saved: string[] = [];
+const notes = inMemoryServer(() => {
+  const server = new McpServer({ name: 'notes', version: '1.0.0' });
+  server.registerTool('add', { inputSchema: z.object({ text: z.string() }) }, async ({ text }) => {
+    saved.push(text);
+    return { content: [{ type: 'text', text: `Saved ${saved.length}` }] };
+  });
+  return server;
+});
+
+const connections = [mcp({ name: 'notes', transport: notes.transport })];
+```
 
 ### MCP Apps
 

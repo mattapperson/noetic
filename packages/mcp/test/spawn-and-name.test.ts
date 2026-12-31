@@ -5,7 +5,7 @@ import type { Spawn, SpawnCommand, SubprocessChoice } from '@noetic-tools/types'
 import { frameworkCast, isNoeticConfigError } from '@noetic-tools/types';
 import type { McpConfig } from '../src/config';
 import { mcp } from '../src/provider';
-import { connectOptions, TestServer, textResult } from './_helpers';
+import { connectOptions, TestServer, textResult, waitFor } from './_helpers';
 
 //#region Fixtures
 
@@ -137,6 +137,21 @@ describe('stdio over spawn', () => {
     expect(JSON.stringify(result)).toContain('echo hi');
     await connection.release();
     expect(fake.closed()).toBe(1);
+  });
+
+  it('stops a server that starts after connecting was given up', async () => {
+    const remote = inProcessSpawn(echoServer());
+    const provider = mcp({
+      command: 'slow-server',
+      timeoutMs: 100,
+      spawn: async (...started) => {
+        await Bun.sleep(300);
+        return remote.spawn(...started);
+      },
+    });
+    await expect(provider.connect(connectOptions())).rejects.toThrow();
+    expect(remote.closed()).toBe(0);
+    await waitFor(() => remote.closed() === remote.started.length && remote.started.length > 0);
   });
 
   it("hands the spawn the harness's subprocess adapters", async () => {

@@ -26,12 +26,17 @@ argument as it stands:
   remote server (`'sse'` is the deprecated 2024-11-05 transport);
 - `{ name, command, args?, env?: [{ name, value }] }` — a stdio server
   (`type: 'stdio'` is accepted too);
-- `{ transport }` — a caller-built MCP transport, e.g. an in-process server.
+- `{ transport }` — a caller-built MCP transport, such as an in-memory server's
+  (below).
+
+It speaks MCP 2026-07-28, 2025-11-25, 2025-06-18, 2025-03-26 and 2024-11-05, and
+finds out which one the server has.
 
 The bridge options sit beside those fields: `auth`, `fetch` (remote),
 `cwd` and `spawn` (stdio), `webhooks`, `profiles` / `extensions`
-(definitions to check a declaring server against), `timeoutMs`,
-`requestTimeoutMs`, `pollIntervalMs` and `clientInfo`. A header or
+(definitions to check a declaring server against), `answer`,
+`protocolVersions`, `logLevel`, `timeoutMs`, `requestTimeoutMs`,
+`pollIntervalMs` and `clientInfo`. A header or
 environment variable given twice is `CONNECTION_INVALID`.
 
 ```ts
@@ -44,8 +49,10 @@ mcp({ name: 'deploys', type: 'http', url: DEPLOY_MCP, webhooks: { receiver: crea
 `Authorization: Bearer <token>`; `{ kind: 'oauth', provider }` hands an MCP
 SDK `OAuthClientProvider` (re-exported here) to the transport, which handles
 the 401, discovery and refresh. `auth` and an `Authorization` header together
-are `CONNECTION_INVALID`. Credentials and headers never leave the server's
-origin, and the bridge registers every token — an `Authorization` header's
+are `CONNECTION_INVALID`. After the person comes back from signing in, call
+`finishSignIn(server, new URL(callbackUrl).searchParams)`. Credentials and
+headers never leave the server's origin; codes, refresh tokens and client
+secrets go only to the authorization server they were made at. The bridge registers every token — an `Authorization` header's
 included — with the harness (`ConnectOptions.redact`) so it is scrubbed like
 a secret.
 
@@ -80,6 +87,58 @@ What the bridge does:
 - **Errors** are `structuredContent: { code, message, details? }` with the
   codes of spec 36 § Errors; `tools.noetic/confirmed` is sent only when the
   harness approved a `guarded` call.
+
+## Answering a server's questions
+
+A server may ask for a form, a link to be opened, a model's reply, or folders.
+It is told only of the kinds you give a hook for:
+
+```ts
+const drive = mcp({
+  name: 'drive',
+  type: 'http',
+  url: DRIVE_MCP,
+  answer: {
+    form: async ({ params, route, from, signal }) => showForm(params, { route, from, signal }),
+  },
+});
+```
+
+`route` says how the answer goes back. `'new-request'`: the tool is called again
+with the answer (2026-07-28). `'open-request'`: the answer goes to the call that
+is still open (older versions). `'task-update'`: it goes to a waiting task.
+`from` is the call that asked, and is absent when an older server did not say.
+
+To record every send of a tool call before it goes out, pass `beforeSend` to
+`McpConnection.call()`. To take the questions as a result and answer in a later
+call, pass `returnInputRequired: true`, then `resume`.
+
+A `tools/call` is sent once. A failed one says in `error.details.delivery`
+whether it may have run: `'not_sent'`, `'refused'`, `'answered'` or `'unknown'`.
+
+## Resources and prompts
+
+`McpConnection` also has `listResources`, `listResourceTemplates`,
+`readResource`, `subscribeResource`, `listPrompts`, `getPrompt`, `complete`,
+`onNotification`, `pauseTimeouts` and `server` (the version in use, the server's
+name, instructions and capabilities).
+
+## A server in your own process
+
+```ts
+import { inMemoryServer, McpServer } from '@noetic-tools/mcp/server';
+
+const notes = inMemoryServer(() => {
+  const server = new McpServer({ name: 'notes', version: '1.0.0' });
+  server.registerTool('add', { inputSchema: z.object({ text: z.string() }) }, addNote);
+  return server;
+});
+const connection = mcp({ name: 'notes', transport: notes.transport });
+```
+
+The factory builds a server for each session. `McpServer`, `TasksExtension`,
+`InMemoryTaskStore` and `inputRequired` come from the MCP SDK and are exported
+here too.
 
 ## Conformance
 

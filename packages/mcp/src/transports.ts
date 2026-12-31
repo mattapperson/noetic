@@ -12,13 +12,23 @@
  * endpoints), which keep only the credentials the SDK sets for them.
  */
 
-import type { OAuthClientProvider } from '@modelcontextprotocol/sdk/client/auth.js';
-import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
-import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
+import type {
+  OAuthClientProvider,
+  OAuthDiscoveryState,
+  SSEClientTransport,
+  Transport,
+} from '@modelcontextprotocol/client';
+import {
+  SdkErrorCode,
+  SdkHttpError,
+  StreamableHTTPClientTransport,
+} from '@modelcontextprotocol/client';
+import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import type { SubprocessChoice } from '@noetic-tools/types';
+import { z } from 'zod';
 import type { McpAuth, McpFetch, McpHttpServer, McpServerTarget, McpStdioServer } from './config';
 import { isStdioTarget, isTransportTarget, namedRecord } from './config';
+import { ToolCallRefusedError } from './errors';
 import type { HttpTransportOptions } from './sse-transport';
 import { createSseTransport } from './sse-transport';
 import { SpawnedTransport } from './stream-transport';
@@ -27,6 +37,20 @@ import { SpawnedTransport } from './stream-transport';
 
 /** Redirect hops to follow before giving up, matching the fetch default. */
 const MAX_REDIRECTS = 20;
+
+/** Tool calls remembered so that none is sent twice; far more than are ever open together. */
+const SENT_LIMIT = 1e3;
+
+const RpcMessageSchema = z.looseObject({
+  jsonrpc: z.literal('2.0'),
+  method: z.string().optional(),
+  id: z
+    .union([
+      z.string(),
+      z.number(),
+    ])
+    .optional(),
+});
 
 function isRedirect(response: Response): boolean {
   return response.status >= 300 && response.status < 400 && response.headers.has('location');
@@ -44,14 +68,115 @@ function withoutHeaders(headers: Headers, names: ReadonlyArray<string>): Headers
   return stripped;
 }
 
+/** The MCP message a request carries; an OAuth request carries none. */
+function rpcMessage(init: RequestInit | undefined): z.infer<typeof RpcMessageSchema> | undefined {
+  if (typeof init?.body !== 'string' || !init.body.includes('"jsonrpc"')) {
+    return undefined;
+  }
+  try {
+    return RpcMessageSchema.safeParse(JSON.parse(init.body)).data;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Sends a request and follows its redirects. `url` is where it ended up, unless
+ * it became a GET on the way.
+ */
+async function followRedirects(
+  base: McpFetch,
+  asked: URL,
+  request: {
+    readonly init: RequestInit | undefined;
+    readonly headers: Headers;
+    /** Dropped once a redirect leaves the origin asked for. */
+    readonly credentialNames: ReadonlyArray<string>;
+    /** An OAuth request carries none, and its body goes to no other origin. */
+    readonly carriesMessage: boolean;
+  },
+): Promise<{
+  readonly response: Response;
+  readonly url?: URL;
+}> {
+  let { headers } = request;
+  let url = asked;
+  let init: RequestInit = {
+    ...request.init,
+  };
+  for (let hop = 0; ; hop++) {
+    const response = await base(url, {
+      ...init,
+      headers,
+      redirect: 'manual',
+    });
+    const here = {
+      response,
+      ...(init.method === 'POST'
+        ? {
+            url,
+          }
+        : {}),
+    };
+    if (!isRedirect(response) || hop >= MAX_REDIRECTS) {
+      return here;
+    }
+    const next = new URL(response.headers.get('location') ?? '', url);
+    const leaves = next.origin !== asked.origin;
+    if (becomesGet(response.status, init.method)) {
+      init = {
+        ...init,
+        method: 'GET',
+        body: undefined,
+      };
+    }
+    if (leaves && !request.carriesMessage && init.body) {
+      return here;
+    }
+    url = next;
+    if (leaves) {
+      headers = withoutHeaders(headers, request.credentialNames);
+    }
+  }
+}
+
+/** Remembers which tool calls went out, and what the server answered. */
+class SentCalls {
+  private readonly statuses = new Map<string | number, number | undefined>();
+
+  /** @throws ToolCallRefusedError when the call was sent before. */
+  send(id: string | number): void {
+    if (this.statuses.has(id)) {
+      throw new ToolCallRefusedError(this.statuses.get(id));
+    }
+    this.statuses.set(id, undefined);
+    const [oldest] = this.statuses.keys();
+    if (this.statuses.size > SENT_LIMIT && oldest !== undefined) {
+      this.statuses.delete(oldest);
+    }
+  }
+
+  answered(id: string | number, status: number): void {
+    this.statuses.set(id, status);
+  }
+}
+
 /**
  * @public
- * A `fetch` that keeps credentials on their origin. `configured` headers are
- * dropped from a request sent to an origin other than `origin` (the SDK's
- * OAuth metadata and token requests), and — with `Authorization`, however it
- * was set — from any redirect that leaves the request's own origin.
- * Same-origin redirects keep them; a 303 (or a 301/302 on a POST) becomes a
- * bodyless GET. Without `origin`, only redirects are checked.
+ * A `fetch` that keeps credentials on their origin and sends a tool call once.
+ *
+ * `configured` headers are dropped from a request sent to an origin other than
+ * `origin` (the SDK's OAuth metadata and token requests), and, with
+ * `Authorization` however it was set, from any redirect that leaves the
+ * request's own origin. Same-origin redirects keep them; a 303 (or a 301/302
+ * on a POST) becomes a bodyless GET. Without `origin`, only redirects are
+ * checked. An OAuth request (a code, a refresh token, a client secret) is never
+ * redirected to another origin.
+ *
+ * A `tools/call` is sent once. It goes straight to where the server last
+ * redirected its other messages; one the server redirects itself, or that the
+ * transport would send again after a sign-in, fails with a
+ * `ToolCallRefusedError` instead.
  */
 export function originAwareFetch(
   configured: Readonly<Record<string, string>>,
@@ -59,41 +184,47 @@ export function originAwareFetch(
   origin?: string | URL,
 ): McpFetch {
   const configuredNames = Object.keys(configured).map((name) => name.toLowerCase());
-  const redirectNames = [
+  const credentialNames = [
     ...new Set([
       'authorization',
       ...configuredNames,
     ]),
   ];
   const home = origin === undefined ? undefined : new URL(origin).origin;
+  const calls = new SentCalls();
+  /** Where the server last redirected a message sent to an address. */
+  const moved = new Map<string, URL>();
   return async (input: string | URL, init?: RequestInit): Promise<Response> => {
-    let url = new URL(input);
-    const requestOrigin = url.origin;
-    let headers = new Headers(init?.headers);
-    if (home !== undefined && requestOrigin !== home) {
-      headers = withoutHeaders(headers, configuredNames);
-    }
-    const request: RequestInit = {
-      ...init,
-    };
-    for (let hop = 0; ; hop++) {
-      const response = await base(url, {
-        ...request,
+    const asked = new URL(input);
+    const headers =
+      home !== undefined && asked.origin !== home
+        ? withoutHeaders(new Headers(init?.headers), configuredNames)
+        : new Headers(init?.headers);
+    const message = rpcMessage(init);
+    if (message?.method !== 'tools/call' || message.id === undefined) {
+      const { response, url } = await followRedirects(base, asked, {
+        init,
         headers,
-        redirect: 'manual',
+        credentialNames,
+        carriesMessage: message !== undefined,
       });
-      if (!isRedirect(response) || hop >= MAX_REDIRECTS) {
-        return response;
+      if (url !== undefined && message !== undefined) {
+        moved.set(asked.href, url);
       }
-      url = new URL(response.headers.get('location') ?? '', url);
-      if (url.origin !== requestOrigin) {
-        headers = withoutHeaders(headers, redirectNames);
-      }
-      if (becomesGet(response.status, request.method)) {
-        request.method = 'GET';
-        request.body = undefined;
-      }
+      return response;
     }
+    calls.send(message.id);
+    const url = moved.get(asked.href) ?? asked;
+    const response = await base(url, {
+      ...init,
+      headers: url.origin === asked.origin ? headers : withoutHeaders(headers, credentialNames),
+      redirect: 'manual',
+    });
+    calls.answered(message.id, response.status);
+    if (isRedirect(response)) {
+      throw new ToolCallRefusedError(response.status);
+    }
+    return response;
   };
 }
 
@@ -105,46 +236,119 @@ export function originAwareFetch(
 export interface TransportHooks {
   /** Registers a credential so the harness scrubs it (`ConnectOptions.redact`). */
   readonly redact?: (value: string) => void;
+  /** This transport redeems a sign-in's code, and carries no messages. */
+  readonly finishingSignIn?: boolean;
+  /** Told when each new access token expires, if it says. */
+  readonly onAccessToken?: (expiresAt: number | undefined) => void;
   /** The harness's subprocess adapters (`ConnectOptions.subprocess`), passed to a stdio server's `spawn`. */
   readonly subprocess?: SubprocessChoice;
 }
 
-function redactTokens(
-  tokens: Awaited<ReturnType<OAuthClientProvider['tokens']>>,
-  redact: (value: string) => void,
-): void {
-  if (tokens === undefined) {
+type Tokens = Awaited<ReturnType<OAuthClientProvider['tokens']>>;
+
+function redactTokens(tokens: Tokens, redact: ((value: string) => void) | undefined): void {
+  if (!tokens) {
     return;
   }
-  redact(tokens.access_token);
+  redact?.(tokens.access_token);
   if (tokens.refresh_token !== undefined) {
-    redact(tokens.refresh_token);
+    redact?.(tokens.refresh_token);
   }
 }
 
+/** The first authorization server each provider signed in at, for one that stores no `issuer`. */
+const FIRST_ISSUERS = new WeakMap<OAuthClientProvider, string>();
+
+/** Where each sign-in under way was sent, for a provider that does not store it (`saveDiscoveryState`). */
+const SIGN_IN_SERVERS = new WeakMap<OAuthClientProvider, OAuthDiscoveryState>();
+
+function sameIssuer(a: string, b: string): boolean {
+  return a.replace(/\/$/, '') === b.replace(/\/$/, '');
+}
+
 /**
- * An `OAuthClientProvider` that registers every token it hands out or is
- * given with `redact`, and otherwise is `provider` itself (methods are bound
- * to it, so class instances with private state keep working).
+ * `stored` when it may go to the authorization server `issuer`. The SDK checks
+ * the `issuer` it stamps on what it saves; this covers what carries no stamp,
+ * so a server that names another authorization server is never sent a refresh
+ * token or client secret made for the first.
  */
-function redactingProvider(
-  provider: OAuthClientProvider,
-  redact: (value: string) => void,
+function forIssuer<
+  T extends {
+    issuer?: string;
+  },
+>(
+  stored: T | null | undefined,
+  issuer: string | undefined,
+  signIn: {
+    readonly provider: OAuthClientProvider;
+    readonly issuer?: string;
+  },
+): T | undefined {
+  if (!stored || issuer === undefined) {
+    return stored ?? undefined;
+  }
+  const recorded = signIn.issuer ?? stored.issuer ?? FIRST_ISSUERS.get(signIn.provider);
+  if (recorded === undefined) {
+    FIRST_ISSUERS.set(signIn.provider, issuer);
+    return stored;
+  }
+  return sameIssuer(recorded, issuer) ? stored : undefined;
+}
+
+/**
+ * An `OAuthClientProvider` that registers every token it hands out or is given
+ * with `redact`, says when the access token expires, and hands credentials to
+ * their own issuer only. Otherwise it is the provider itself (methods are
+ * bound to it, so class instances with private state keep working).
+ */
+function guardedProvider(
+  signIn: Extract<
+    McpAuth,
+    {
+      kind: 'oauth';
+    }
+  >,
+  hooks: TransportHooks,
 ): OAuthClientProvider {
-  return new Proxy(provider, {
+  let seen: string | undefined;
+  const note = (tokens: Tokens): void => {
+    redactTokens(tokens, hooks.redact);
+    if (!tokens || tokens.access_token === seen) {
+      return;
+    }
+    seen = tokens.access_token;
+    // How long it has left is unknown for one that was stored, so this is the latest it can be.
+    hooks.onAccessToken?.(
+      tokens.expires_in === undefined ? undefined : Date.now() + tokens.expires_in * 1e3,
+    );
+  };
+  const wrapped: Partial<OAuthClientProvider> = {
+    ...(signIn.provider.saveDiscoveryState === undefined
+      ? {
+          saveDiscoveryState: (state) => {
+            SIGN_IN_SERVERS.set(signIn.provider, state);
+          },
+          // Read only to finish a sign-in: at any other time a server may have moved to another one.
+          discoveryState: () =>
+            hooks.finishingSignIn === true ? SIGN_IN_SERVERS.get(signIn.provider) : undefined,
+        }
+      : {}),
+    tokens: async (ctx) => {
+      const tokens = await signIn.provider.tokens(ctx);
+      note(tokens);
+      return forIssuer(tokens, ctx?.issuer, signIn);
+    },
+    saveTokens: (tokens, ctx) => {
+      note(tokens);
+      return signIn.provider.saveTokens(tokens, ctx);
+    },
+    clientInformation: async (ctx) =>
+      forIssuer(await signIn.provider.clientInformation(ctx), ctx?.issuer, signIn),
+  };
+  return new Proxy(signIn.provider, {
     get(target, property): unknown {
-      if (property === 'tokens') {
-        return async () => {
-          const tokens = await target.tokens();
-          redactTokens(tokens, redact);
-          return tokens;
-        };
-      }
-      if (property === 'saveTokens') {
-        return (tokens: Parameters<OAuthClientProvider['saveTokens']>[0]) => {
-          redactTokens(tokens, redact);
-          return target.saveTokens(tokens);
-        };
+      if (Object.hasOwn(wrapped, property)) {
+        return Reflect.get(wrapped, property);
       }
       const value = Reflect.get(target, property, target);
       return typeof value === 'function' ? value.bind(target) : value;
@@ -175,8 +379,7 @@ function credentials(
   }
   return {
     headers: {},
-    authProvider:
-      hooks.redact === undefined ? auth.provider : redactingProvider(auth.provider, hooks.redact),
+    authProvider: guardedProvider(auth, hooks),
   };
 }
 
@@ -257,10 +460,41 @@ function decoded(text: string): string {
 
 //#region Public API
 
-async function createHttpTransport(
+/**
+ * A local subprocess. A subclass, because for its own class the SDK asks a
+ * second, short-lived copy of the server which version it speaks, and a server
+ * must run once.
+ */
+class LocalTransport extends StdioClientTransport {}
+
+/**
+ * A `fetch` that fails with the status of a refused message, as Streamable HTTP
+ * does. The SDK's HTTP+SSE transport gives only a text. A 401 is left to it
+ * when it can sign in.
+ */
+function withStatus(base: McpFetch, canSignIn: boolean): McpFetch {
+  return async (url, init) => {
+    const response = await base(url, init);
+    if (response.ok || rpcMessage(init) === undefined || (response.status === 401 && canSignIn)) {
+      return response;
+    }
+    const text = await response.text();
+    throw new SdkHttpError(
+      SdkErrorCode.ClientHttpNotImplemented,
+      `Error POSTing to endpoint (HTTP ${response.status}): ${text}`,
+      {
+        status: response.status,
+        statusText: response.statusText,
+        text,
+      },
+    );
+  };
+}
+
+function createHttpTransport(
   target: McpHttpServer,
   hooks: TransportHooks,
-): Promise<Transport> {
+): StreamableHTTPClientTransport | SSEClientTransport {
   const url = new URL(target.url);
   const signIn = credentials(target.auth, hooks);
   const headers = {
@@ -283,9 +517,48 @@ async function createHttpTransport(
         }),
   };
   if (target.type === 'sse') {
-    return createSseTransport(url, options);
+    return createSseTransport(url, {
+      ...options,
+      fetch: withStatus(options.fetch, signIn.authProvider !== undefined),
+    });
   }
   return new StreamableHTTPClientTransport(url, options);
+}
+
+/**
+ * @public
+ * Finishes a sign-in that `auth.provider` started: redeems the code in the
+ * parameters of the URL the person came back to, at the authorization server
+ * they were sent to and no other. Then connect again, or call again.
+ *
+ * Check `state` against yours first. A provider that is to finish a sign-in
+ * another process started must store where it was sent (`saveDiscoveryState`,
+ * `discoveryState`).
+ *
+ * @throws Error when it is not known where the person was sent, another server
+ *   answered (`iss`), or the code is refused.
+ */
+export async function finishSignIn(
+  server: McpHttpServer,
+  callback: URLSearchParams,
+): Promise<void> {
+  const { auth } = server;
+  if (auth?.kind !== 'oauth') {
+    throw new Error("finishSignIn() needs a server with auth: { kind: 'oauth', provider }.");
+  }
+  const state = auth.provider.discoveryState
+    ? await auth.provider.discoveryState()
+    : SIGN_IN_SERVERS.get(auth.provider);
+  const sentTo = state?.authorizationServerMetadata?.issuer ?? state?.authorizationServerUrl;
+  if (sentTo === undefined) {
+    throw new Error('No sign-in is under way: it is not known which server the code is for.');
+  }
+  if (auth.issuer !== undefined && !sameIssuer(auth.issuer, sentTo)) {
+    throw new Error(`The sign-in went to ${sentTo}, and auth.issuer is ${auth.issuer}.`);
+  }
+  await createHttpTransport(server, {
+    finishingSignIn: true,
+  }).finishAuth(callback);
 }
 
 /** @public Builds a fresh transport for one MCP session. */
@@ -324,7 +597,7 @@ export async function createTransport(
     );
   }
   if (isStdioTarget(target)) {
-    return new StdioClientTransport({
+    return new LocalTransport({
       command: target.command,
       args: [
         ...(target.args ?? []),

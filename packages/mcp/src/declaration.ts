@@ -45,8 +45,9 @@ import {
   satisfiesRange,
 } from '@noetic-tools/types';
 import { z } from 'zod';
+import type { EventInfo } from './events-wire';
 import { isUiUri, toolUi, UI_RESOURCE_MIME_TYPE } from './ui';
-import type { EventInfo, ResourceInfo, ToolInfo } from './wire';
+import type { ResourceInfo, ToolInfo } from './wire';
 import { COVERAGE_URI, IDENTITY_CHANGED_EVENT, IDENTITY_URI, UniversalTool } from './wire';
 
 //#region Types
