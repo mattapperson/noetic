@@ -1,3 +1,16 @@
+## @noetic-tools/acp-v2.0.0-next.26 (2026-12-31)
+
+* feat(acp)!: serve tools to agents over MCP 2026-07-28 only (#233) ([9faed15](https://github.com/mattapperson/noetic/commit/9faed15)), closes [#233](https://github.com/mattapperson/noetic/issues/233)
+
+### BREAKING CHANGE
+
+* an agent whose MCP client does not speak MCP 2026-07-28
+gets no Noetic tools. An agent an older host left running is refused
+too: finish or stop it before upgrading. Run the same release on a
+remote runner as on its host.
+
+Signed-off-by: Matt Apperson <me@mattapperson.com>
+
 ## @noetic-tools/acp-v2.0.0-next.25 (2026-12-31)
 
 * fix(acp): confirm that an agent stopped on a busy computer (#231) ([009c483](https://github.com/mattapperson/noetic/commit/009c483)), closes [#231](https://github.com/mattapperson/noetic/issues/231)
