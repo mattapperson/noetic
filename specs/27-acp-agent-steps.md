@@ -532,17 +532,31 @@ and checks the socket byte limit before spawn. A recorded launch reserves a
 file that the keeper must unlink before listening. `stopKeeper(handle)` can
 atomically rename that reservation to a receipt, preventing a late start.
 Otherwise it asks the keeper to stop over its authenticated socket with a
-five-second deadline. A recorded keeper or one asked to stop this way leaves
-a token-bound receipt after closing its listener and confirming the agent,
-its process group and known descendants are gone. The keeper lists descendants
-before signaling and cleans up survivors on natural agent exit too. Detached
-processes reparented before discovery may be missed. The result is `stopped` after confirmation,
-`not_running` on cancellation, a prior receipt, or a confirmed stale Unix socket (`ECONNREFUSED`
-on the same verified socket inode after a recheck, which cleans up the stale socket and writes a
-receipt), and `unknown` without proof.
-`forgetKeeper(handle)` retires a matching receipt after the handle is discarded.
-Missing sockets (`ENOENT`) and unresponsive keepers (`SIGSTOP`) still return `unknown`, even when
-reattachment reports `AcpConnectError.gone`.
+five-second deadline. A recorded keeper writes its own identity, the agent's
+identity, and the agent's process group next to its log (mode `0600`, holding no
+secret or token) in the background after launch, and replaces that file with the
+fuller descendant list if shutdown cannot confirm (removing the launch record
+if shutdown enumeration fails or aborts without a full list, so detached
+children cannot be overlooked). Process listing is asynchronous, retries quick
+failures, and on Linux uses `/proc/sys/kernel/random/boot_id` plus `/proc/<pid>/stat`
+start ticks rather than wall-clock `lstart`. A recorded keeper or one asked to
+stop writes its token-bound receipt before closing its listener once it confirms
+the agent, its process group and known descendants are gone. If the client gave
+up at five seconds or the keeper exited without writing a receipt (including
+`SIGKILL`, crash, or reboot), a subsequent `stopKeeper(handle)` verifies
+read-only from the saved process-identity file inside the private directory that
+the keeper, all recorded processes, and (on POSIX) the agent's process group are
+gone—without ever signaling a saved PID—writes the receipt, cleans up the
+evidence, and returns `not_running`. The keeper cleans up survivors on natural
+agent exit too. Detached processes reparented before discovery, or a detached
+child of a killed keeper, may escape. The result is `stopped` after direct
+confirmation, `not_running` on cancellation, a prior receipt, or subsequent
+process-identity confirmation, and `unknown` without proof (including a live
+agent after `SIGKILL`, an unresponsive keeper under `SIGSTOP`, or missing or
+damaged evidence). `forgetKeeper(handle)` retires a matching receipt and removes
+any saved process-identity file after the handle is discarded. Missing sockets
+(`ENOENT`) without evidence and unresponsive keepers (`SIGSTOP`) still return
+`unknown`, even when reattachment reports `AcpConnectError.gone`.
 
 A host built into a single-file executable has no `keeper/main` on disk to run.
 It is its own keeper instead: `keeper: { args }` names the arguments that make
