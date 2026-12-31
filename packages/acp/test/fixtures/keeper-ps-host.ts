@@ -1,15 +1,18 @@
 /**
- * Keeper entry fixture that intercepts `/bin/ps` (`execFile`) to simulate
- * slow, failing, or racing process listings on a busy host.
+ * Keeper entry fixture that intercepts the process listing (`/bin/ps`, or
+ * `/proc` on Linux) to simulate slow, failing, or racing listings on a busy host.
  */
 
 import { mock } from 'bun:test';
 import childProcess from 'node:child_process';
+import fs from 'node:fs/promises';
 
 type ExecFileCallback = (error: Error | null, stdout: string, stderr: string) => void;
 
 const [mode] = process.argv.slice(2);
 const realExecFile = childProcess.execFile;
+const realReaddir = fs.readdir;
+const realReadFile = fs.readFile;
 let calls = 0;
 
 function makeError(code: string, message: string): Error {
@@ -33,28 +36,48 @@ function delayFor(call: number): number {
   return mode === 'slow-shutdown' && (call === 2 || call === 3) ? 2000 : 0;
 }
 
+async function killAndReap(pid: number): Promise<void> {
+  try {
+    process.kill(pid, 'SIGKILL');
+    while (process.kill(pid, 0)) {
+      await Bun.sleep(10);
+    }
+  } catch {}
+}
+
 function killAgentAndDeliver(stdout: string, stderr: string, cb?: ExecFileCallback): void {
   const agentLine = stdout
     .trim()
     .split(/\r?\n/)
     .map((line) => line.trim().match(/^(\d+)\s+(\d+)\s+(\d+)\s+/))
     .find((m) => m && Number(m[2]) === process.pid && Number(m[1]) === Number(m[3]));
-  const agentPid = agentLine ? Number(agentLine[1]) : undefined;
-  if (!agentPid) {
-    cb?.(null, stdout, stderr);
-    return;
-  }
-  try {
-    process.kill(agentPid, 'SIGKILL');
-  } catch {}
-  const timer = setInterval(() => {
-    try {
-      process.kill(agentPid, 0);
-    } catch {
-      clearInterval(timer);
-      cb?.(null, stdout, stderr);
+  const done = agentLine ? killAndReap(Number(agentLine[1])) : Promise.resolve();
+  void done.then(() => cb?.(null, stdout, stderr));
+}
+
+/** Linux: the agent is this keeper's child that leads its own process group. */
+async function killAgentInProc(names: string[]): Promise<void> {
+  for (const name of names.filter((entry) => /^\d+$/.test(entry))) {
+    const stat = await realReadFile(`/proc/${name}/stat`, 'utf8').catch(() => '');
+    const [, parent, group] = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+    if (Number(parent) === process.pid && group === name) {
+      await killAndReap(Number(name));
     }
-  }, 10);
+  }
+}
+
+async function interceptProc(): Promise<string[]> {
+  calls += 1;
+  const call = calls;
+  if (shouldFail(call)) {
+    throw makeError('EAGAIN', 'proc failed');
+  }
+  await Bun.sleep(delayFor(call));
+  const names = await realReaddir('/proc');
+  if (mode === 'exit-during-ps' && call === 2) {
+    await killAgentInProc(names);
+  }
+  return names;
 }
 
 function interceptPs(params: {
@@ -131,6 +154,11 @@ mock.module('node:child_process', () => ({
       cb,
     });
   },
+}));
+
+mock.module('node:fs/promises', () => ({
+  ...fs,
+  readdir: (path: string) => (path === '/proc' ? interceptProc() : realReaddir(path)),
 }));
 
 await import('../../src/keeper/main');
