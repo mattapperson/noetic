@@ -647,7 +647,7 @@ describe.skipIf(!POSIX)('the keeper bridge port', () => {
         });
       }
     },
-    15e3,
+    25e3,
   );
 });
 

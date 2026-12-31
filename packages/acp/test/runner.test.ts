@@ -342,7 +342,7 @@ describe.skipIf(process.platform === 'win32')('a keeper that never answers a run
         });
       }
     },
-    15e3,
+    25e3,
   );
 });
 

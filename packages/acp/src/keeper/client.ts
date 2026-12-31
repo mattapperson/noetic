@@ -5,7 +5,7 @@
  */
 
 import { spawn } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import {
   existsSync,
   lstatSync,
@@ -27,8 +27,21 @@ import type {
 } from '@noetic-tools/types';
 import { AcpConnectError } from '@noetic-tools/types';
 import { z } from 'zod';
-import type { KeeperConfig, KeeperHostLine, KeeperLine } from './protocol';
-import { isControlLine, KeeperLineSchema, keeperReceipt, LineSplitter } from './protocol';
+import {
+  allProcessesGone,
+  LIST_TIMEOUT_MS,
+  listProcesses,
+  STOP_TREE_BUDGET_MS,
+} from './descendants';
+import type { KeeperConfig, KeeperHostLine, KeeperLine, KeeperProcs } from './protocol';
+import {
+  isControlLine,
+  KeeperLineSchema,
+  KeeperProcsSchema,
+  keeperProcsTag,
+  keeperReceipt,
+  LineSplitter,
+} from './protocol';
 
 //#region Types
 
@@ -106,10 +119,13 @@ const ABANDONED_AFTER = {
 };
 /** How long a keeper may take to start listening. */
 const START_TIMEOUT_MS = 1e4;
-/** How long `stop` waits for the keeper to close its end. */
-const STOP_WAIT_MS = 5e3;
-/** Delay before re-probing an `ECONNREFUSED` Unix socket to guard against startup races. */
-const STALE_SOCKET_RECHECK_MS = 50;
+/**
+ * How long `stop` waits for the keeper to close its end. Exceeds the keeper's
+ * own shutdown budget (`STOP_TREE_BUDGET_MS`) with margin for IPC and receipts.
+ */
+export const STOP_WAIT_MS = STOP_TREE_BUDGET_MS + 2_000;
+/** Cap on `.procs` evidence file size so a tampered file cannot exhaust memory. */
+const MAX_PROCS_BYTES = 1024 * 1024;
 
 //#endregion
 
@@ -718,7 +734,7 @@ export async function attachKeeper(
  * @public `stopped` confirms the agent, its process group and known descendants
  * are gone. Detached children already reparented before discovery can escape.
  * `not_running` means canceled before launch, previously confirmed stopped, or
- * a confirmed stale Unix socket (`ECONNREFUSED` on the same verified socket inode).
+ * subsequently proven stopped from the keeper's recorded process identities.
  * `unknown` means the host lacks proof and must retain the handle.
  */
 export type KeeperStopResult = 'stopped' | 'not_running' | 'unknown';
@@ -737,10 +753,20 @@ function recordedLog(named: KeeperHandle): string | undefined {
   }
 }
 
+function sameDigest(given: string, expected: string): boolean {
+  const a = Buffer.from(given);
+  const b = Buffer.from(expected);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
 function matches(path: string, token: string): boolean {
   try {
     const info = lstatSync(path);
-    return info.isFile() && info.size === 64 && readFileSync(path, 'utf8') === keeperReceipt(token);
+    return (
+      info.isFile() &&
+      info.size === 64 &&
+      sameDigest(readFileSync(path, 'utf8'), keeperReceipt(token))
+    );
   } catch {
     return false;
   }
@@ -754,6 +780,9 @@ export function forgetKeeper(handle: AcpReattachHandle): boolean {
     return false;
   }
   rmSync(log, {
+    force: true,
+  });
+  rmSync(`${log}.procs`, {
     force: true,
   });
   rmSync(`${log}.done`, {
@@ -789,21 +818,11 @@ function socketIdentity(address: string):
   }
 }
 
-function removeStaleSocket(
-  address: string,
-  expected?: {
-    dev: number;
-    ino: number;
-  },
-): void {
+function removeStaleSocket(address: string): void {
   if (process.platform === 'win32') {
     return;
   }
-  const id = socketIdentity(address);
-  if (!id) {
-    return;
-  }
-  if (expected && (id.dev !== expected.dev || id.ino !== expected.ino)) {
+  if (!socketIdentity(address)) {
     return;
   }
   try {
@@ -811,30 +830,64 @@ function removeStaleSocket(
       force: true,
     });
   } catch {
-    // Best-effort cleanup of a confirmed stale socket.
+    // Best-effort cleanup of a verified stale socket.
   }
 }
 
-function removeLog(log: string): void {
+function removeFile(path: string): void {
   try {
-    rmSync(log, {
+    rmSync(path, {
       force: true,
     });
   } catch {
-    // Best-effort cleanup of keeper log.
+    // Best-effort cleanup.
   }
 }
+
+function readProcsEvidence(procsPath: string, token: string): KeeperProcs | undefined {
+  try {
+    const info = lstatSync(procsPath);
+    if (!info.isFile() || info.size === 0 || info.size > MAX_PROCS_BYTES) {
+      return undefined;
+    }
+    if (
+      process.platform !== 'win32' &&
+      (info.uid !== process.getuid?.() || (info.mode & 0o077) !== 0)
+    ) {
+      return undefined;
+    }
+    const parsed = KeeperProcsSchema.safeParse(JSON.parse(readFileSync(procsPath, 'utf8')));
+    if (!parsed.success) {
+      return undefined;
+    }
+    const expectedPlatform = process.platform === 'win32' ? 'win32' : 'posix';
+    if (parsed.data.platform !== expectedPlatform) {
+      return undefined;
+    }
+    if (expectedPlatform === 'win32' && parsed.data.group !== null) {
+      return undefined;
+    }
+    if (!sameDigest(parsed.data.tag, keeperProcsTag(token))) {
+      return undefined;
+    }
+    return parsed.data;
+  } catch {
+    return undefined;
+  }
+}
+
+type SocketStopOutcome = 'stopped' | 'not_running' | 'gone' | 'closed' | 'timeout';
 
 function tryStopSocket(
   named: KeeperHandle,
   done: string,
   timeoutMs: number,
-): Promise<'stopped' | 'not_running' | 'refused' | 'unknown'> {
+): Promise<SocketStopOutcome> {
   return new Promise((resolve) => {
     let settled = false;
     let connected = false;
     let lastError: string | undefined;
-    const finish = (result: 'stopped' | 'not_running' | 'refused' | 'unknown'): void => {
+    const finish = (result: SocketStopOutcome): void => {
       if (settled) {
         return;
       }
@@ -844,7 +897,7 @@ function tryStopSocket(
     };
     const socket = net.createConnection(named.address);
     const timer = setTimeout(() => {
-      finish('unknown');
+      finish('timeout');
       socket.destroy();
     }, timeoutMs);
     socket.once('connect', () => {
@@ -866,44 +919,54 @@ function tryStopSocket(
         finish(connected ? 'stopped' : 'not_running');
         return;
       }
-      finish(!connected && lastError === 'ECONNREFUSED' ? 'refused' : 'unknown');
+      if (connected) {
+        finish('closed');
+        return;
+      }
+      finish(lastError === 'ENOENT' || lastError === 'ECONNREFUSED' ? 'gone' : 'timeout');
     });
   });
 }
 
-function confirmedAbsent(named: KeeperHandle, log: string, done: string): boolean {
-  if (recordedLog(named) !== log || !matches(done, named.token)) {
-    return false;
-  }
-  removeLog(log);
-  return true;
+function cleanConfirmed(address: string, log: string): void {
+  removeStaleSocket(address);
+  removeFile(`${log}.procs`);
+  removeFile(log);
 }
 
-function sameSocket(
-  a:
-    | {
-        dev: number;
-        ino: number;
-      }
-    | undefined,
-  b: {
-    dev: number;
-    ino: number;
-  },
-): boolean {
-  return a !== undefined && a.dev === b.dev && a.ino === b.ino;
-}
-
-function writeReceiptAndClean(params: {
+async function confirmFromEvidence(params: {
   named: KeeperHandle;
   log: string;
   done: string;
-  expected: {
-    dev: number;
-    ino: number;
-  };
-}): KeeperStopResult {
-  const { named, log, done, expected } = params;
+  deadline: number;
+}): Promise<KeeperStopResult> {
+  const { named, log, done, deadline } = params;
+  const procsPath = `${log}.procs`;
+  if (recordedLog(named) !== log) {
+    return 'unknown';
+  }
+  const evidence = readProcsEvidence(procsPath, named.token);
+  if (!evidence) {
+    if (matches(done, named.token)) {
+      cleanConfirmed(named.address, log);
+      return 'not_running';
+    }
+    return 'unknown';
+  }
+  let rows: Awaited<ReturnType<typeof listProcesses>>['rows'];
+  try {
+    ({ rows } = await listProcesses({
+      deadline: Math.max(deadline, Date.now() + LIST_TIMEOUT_MS),
+    }));
+  } catch {
+    return 'unknown';
+  }
+  if (!allProcessesGone(evidence, rows)) {
+    return 'unknown';
+  }
+  if (recordedLog(named) !== log) {
+    return 'unknown';
+  }
   let hasReceipt = false;
   try {
     writeFileSync(done, keeperReceipt(named.token), {
@@ -917,63 +980,14 @@ function writeReceiptAndClean(params: {
   if (!hasReceipt) {
     return 'unknown';
   }
-  removeStaleSocket(named.address, expected);
-  removeLog(log);
+  cleanConfirmed(named.address, log);
   return 'not_running';
 }
 
-async function confirmStaleSocket(params: {
-  named: KeeperHandle;
-  log: string;
-  done: string;
-  deadline: number;
-}): Promise<KeeperStopResult> {
-  const { named, log, done, deadline } = params;
-  const { address } = named;
-  const absent = (): KeeperStopResult =>
-    confirmedAbsent(named, log, done) ? 'not_running' : 'unknown';
-  const before = socketIdentity(address);
-  if (!before) {
-    return absent();
-  }
-  const delay = Math.min(STALE_SOCKET_RECHECK_MS, Math.max(0, deadline - Date.now()));
-  if (delay > 0) {
-    await new Promise<void>((resolve) => setTimeout(resolve, delay));
-  }
-  if (confirmedAbsent(named, log, done)) {
-    removeStaleSocket(address, before);
-    return 'not_running';
-  }
-  const remaining = deadline - Date.now();
-  if (!sameSocket(socketIdentity(address), before) || remaining <= 0) {
-    return absent();
-  }
-  const second = await tryStopSocket(named, done, remaining);
-  if (second === 'stopped') {
-    return 'stopped';
-  }
-  if (second === 'not_running') {
-    removeStaleSocket(address, before);
-    removeLog(log);
-    return 'not_running';
-  }
-  if (second !== 'refused' || recordedLog(named) !== log) {
-    return second !== 'refused' ? absent() : 'unknown';
-  }
-  if (!sameSocket(socketIdentity(address), before)) {
-    return absent();
-  }
-  return writeReceiptAndClean({
-    named,
-    log,
-    done,
-    expected: before,
-  });
-}
-
 /**
- * @public Stop by authenticated socket. A canceled launch, a shutdown receipt, or a
- * confirmed stale Unix socket (`ECONNREFUSED` on the same socket inode) returns `not_running`.
+ * @public Stop by authenticated socket. A canceled launch, a shutdown receipt, or
+ * verified absence of all processes recorded by an unconfirmed keeper stop
+ * returns `not_running`. Never signals a saved PID.
  */
 export async function stopKeeper(handle: AcpReattachHandle): Promise<KeeperStopResult> {
   const named = keeperHandleOf(handle);
@@ -988,8 +1002,7 @@ export async function stopKeeper(handle: AcpReattachHandle): Promise<KeeperStopR
       renameSync(`${log}.pending`, done);
     }
     if (matches(done, named.token)) {
-      removeStaleSocket(address);
-      removeLog(log);
+      cleanConfirmed(address, log);
       return 'not_running';
     }
   } catch {
@@ -998,21 +1011,18 @@ export async function stopKeeper(handle: AcpReattachHandle): Promise<KeeperStopR
   // Bound connect and shutdown together. In particular, a frozen keeper can
   // accept a connection in the kernel without ever reading our request.
   const deadline = Date.now() + STOP_WAIT_MS;
-  const first = await tryStopSocket(named, done, STOP_WAIT_MS);
-  if (first === 'stopped') {
+  const outcome = await tryStopSocket(named, done, STOP_WAIT_MS);
+  if (outcome === 'stopped') {
     return 'stopped';
   }
-  if (first === 'not_running') {
-    removeStaleSocket(address);
-    removeLog(log);
+  if (outcome === 'not_running') {
+    cleanConfirmed(address, log);
     return 'not_running';
   }
-  if (first !== 'refused' || process.platform === 'win32') {
+  if (outcome === 'timeout') {
     return 'unknown';
   }
-  // Confirm the Unix socket inode still exists and refuses connections after a
-  // brief pause, guarding against bind-before-listen startup races and replacements.
-  return confirmStaleSocket({
+  return await confirmFromEvidence({
     named,
     log,
     done,

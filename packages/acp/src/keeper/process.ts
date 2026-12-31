@@ -19,7 +19,7 @@
 import type { ChildProcess } from 'node:child_process';
 import { spawn } from 'node:child_process';
 import { timingSafeEqual } from 'node:crypto';
-import { appendFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import type { ClientRequest, IncomingMessage, Server, ServerResponse } from 'node:http';
 import * as http from 'node:http';
 import type { Socket } from 'node:net';
@@ -27,9 +27,16 @@ import * as net from 'node:net';
 import { frameworkCast } from '@noetic-tools/types';
 import { z } from 'zod';
 import { AnswerStream, REDELIVERED_HEADER } from '../redelivery';
+import type { StopAgentTreeResult, StopEvidence } from './descendants';
 import { stopAgentTree } from './descendants';
-import type { KeeperConfig, KeeperHostLine, KeeperLine } from './protocol';
-import { isControlLine, KeeperHostLineSchema, keeperReceipt, LineSplitter } from './protocol';
+import type { KeeperConfig, KeeperHostLine, KeeperLine, KeeperProcs } from './protocol';
+import {
+  isControlLine,
+  KeeperHostLineSchema,
+  keeperProcsTag,
+  keeperReceipt,
+  LineSplitter,
+} from './protocol';
 import { AcpRelay } from './relay';
 
 //#region Types
@@ -190,6 +197,31 @@ function isEventStream(response: IncomingMessage): boolean {
   );
 }
 
+/** Atomically persist process-identity evidence (mode 0600, no secret/token). */
+function writeProcsEvidence(log: string, token: string, evidence: StopEvidence): void {
+  const payload: KeeperProcs = {
+    version: 1,
+    tag: keeperProcsTag(token),
+    platform: process.platform === 'win32' ? 'win32' : 'posix',
+    keeper: evidence.keeper,
+    group: evidence.group,
+    agentStarted: evidence.agentStarted,
+    processes: evidence.processes,
+  };
+  const tmp = `${log}.procs.${process.pid}`;
+  try {
+    writeFileSync(tmp, JSON.stringify(payload), {
+      flag: 'wx',
+      mode: 0o600,
+    });
+    renameSync(tmp, `${log}.procs`);
+  } catch {
+    rmSync(tmp, {
+      force: true,
+    });
+  }
+}
+
 //#endregion
 
 //#region Keeper
@@ -204,6 +236,8 @@ class Keeper {
   private whenHostExits: 'keep' | 'stop' = 'keep';
   private detachedTimer?: ReturnType<typeof setTimeout>;
   private readonly ports = new Map<string, Port>();
+  /** Authenticated `hello { stop: true }` sockets waiting for shutdown to finish. */
+  private readonly stoppers = new Set<Socket>();
   private stopping?: Promise<void>;
   /** The log stays after exit unless a host stopped the keeper on purpose. */
   private keepLog = true;
@@ -287,9 +321,14 @@ class Keeper {
       return false;
     }
     if (parsed.data.stop) {
-      // No takeover or replay. The socket closes when this process exits.
+      // No takeover or replay. Keep the socket open until shutdown writes its
+      // receipt (or process-identity evidence), then close it.
       this.config.recorded = true;
       this.keepLog = false;
+      this.stoppers.add(socket);
+      socket.once('close', () => {
+        this.stoppers.delete(socket);
+      });
       void this.stop();
       return true;
     }
@@ -480,11 +519,18 @@ class Keeper {
     const agent = this.agent;
     this.agent = undefined;
     let confirmed = !agent;
+    let evidence: StopEvidence | undefined;
     if (agent) {
-      confirmed = await stopAgentTree(agent, this.launched).catch((error: unknown) => {
-        this.log(`could not stop the agent: ${String(error)}`);
-        return false;
-      });
+      const outcome = await stopAgentTree(agent, this.launched).catch(
+        (error: unknown): StopAgentTreeResult => {
+          this.log(`could not stop the agent: ${String(error)}`);
+          return {
+            confirmed: false,
+          };
+        },
+      );
+      confirmed = outcome.confirmed;
+      evidence = outcome.evidence;
     }
     for (const port of this.ports.values()) {
       for (const { res } of port.held) {
@@ -502,20 +548,31 @@ class Keeper {
         force: true,
       });
     }
-    this.onStopped();
-    if (this.config.recorded && confirmed) {
-      // SIGKILL cannot produce this receipt. If storage fails, leave the
-      // outcome unknown rather than falling back to socket or PID absence.
-      try {
-        writeFileSync(`${this.config.log}.done`, keeperReceipt(this.config.token), {
-          flag: 'wx',
-          mode: 0o600,
-        });
-      } catch {
-        // The host treats a missing receipt as unknown.
+    if (this.config.recorded) {
+      if (confirmed) {
+        // SIGKILL cannot produce this receipt. Write it before unlinking the
+        // socket so no caller observes a missing socket without proof.
+        try {
+          writeFileSync(`${this.config.log}.done`, keeperReceipt(this.config.token), {
+            flag: 'wx',
+            mode: 0o600,
+          });
+          rmSync(`${this.config.log}.procs`, {
+            force: true,
+          });
+        } catch {
+          // The host treats a missing receipt as unknown.
+        }
+      } else if (evidence) {
+        writeProcsEvidence(this.config.log, this.config.token, evidence);
       }
     }
+    this.onStopped();
     this.host?.end();
+    for (const socket of this.stoppers) {
+      socket.end();
+    }
+    this.stoppers.clear();
   }
 
   /** Set by {@link runKeeper}: release the socket and exit. */
