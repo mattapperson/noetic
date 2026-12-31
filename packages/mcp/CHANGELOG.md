@@ -1,3 +1,7 @@
+## @noetic-tools/mcp-v2.0.0-next.4 (2026-12-31)
+
+* feat(mcp)!: support the full Model Context Protocol (#230) ([56fdaf4](https://github.com/mattapperson/noetic/commit/56fdaf4)), closes [#230](https://github.com/mattapperson/noetic/issues/230)
+
 ## @noetic-tools/mcp-v2.0.0-next.3 (2026-12-30)
 
 * feat: fix 7 upstream types, mcp, acp, and core gaps for noetic-spec (#228) ([6031694](https://github.com/mattapperson/noetic/commit/6031694)), closes [#228](https://github.com/mattapperson/noetic/issues/228)
