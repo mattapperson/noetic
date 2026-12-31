@@ -21,6 +21,7 @@ interface LlmProviderConfig {
   apiKey?: string;
   baseUrl?: string;
   cache?: boolean;
+  fetch?: (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 }
 ```
 
@@ -30,6 +31,31 @@ interface LlmProviderConfig {
 | `apiKey` | `string` | No | API key. Defaults to `NOETIC_API_KEY` for `'noetic'` and `OPENROUTER_API_KEY` for `'openrouter'`. Only the selected provider's variable is read. |
 | `baseUrl` | `string` | No | Override the API base URL. For `'noetic'` it defaults to `NOETIC_BASE_URL`, then `https://platform.noetic.tools/v1`; for `'openrouter'`, the SDK default. |
 | `cache` | `boolean` | No | Send `X-OpenRouter-Cache: true` on every model call so identical requests come from cache without being billed again. Useful for evals and regression runs. Default `false`. |
+| `fetch` | `(input: string \| URL \| Request, init?: RequestInit) => Promise<Response>` | No | Sends every HTTP request this harness makes to its provider: model calls (streamed too), native decisions, extractions, and model, price and generation lookups. Defaults to the global `fetch`, looked up at each request. |
+
+### Choose how requests are sent
+
+Pass `fetch` to sign requests, or to send them over another transport. Each harness keeps its own function.
+
+```ts
+import { AgentHarness } from '@noetic-tools/core';
+
+const harness = new AgentHarness({
+  name: 'signed',
+  params: {},
+  callModelDefaults: {
+    provider: 'openrouter',
+    apiKey: process.env.OPENROUTER_API_KEY,
+    fetch: async (input, init) => {
+      const request = new Request(input, init);
+      request.headers.set('X-Request-Source', 'my-app');
+      return fetch(request);
+    },
+  },
+});
+```
+
+`input` is usually a `Request` that already has its method, headers and body. Pass its abort signal on, so that a cancelled turn stops the request: it is `init.signal` when there is one, else `input.signal`. `new Request(input, init)` keeps it either way. `createOpenRouterEmbed` does not belong to a harness, so it does not use this function.
 
 ## OpenRouter Adapter
 
