@@ -11,9 +11,13 @@ export const PATHS_ITEM_TYPE = 'noetic:paths';
  * with `open: true`, named by its id as `parallel`. It is passed to
  * `AgentHarness.execute()` on the graph's thread and never written to the conversation.
  *
- * - `add` gives the graph more paths: JSON workflow nodes, each with an id no path of the
- *   graph has had, and `dependsOn` naming paths of the graph or of the same item. All of
- *   them are added or none. `key` names the addition: the same one again changes nothing.
+ * - `add` gives the graph more paths: JSON workflow nodes, each with an unused id and
+ *   `dependsOn` naming paths of the graph or of the same item. All are added or none.
+ *   `key` names the addition: the same key and nodes deduplicate in the same graph
+ *   execution while its addition receipt is retained. Compaction can retire that receipt
+ *   and free dropped ids while the graph is still open, so an uncertain addition is not
+ *   safe to resend if the receipt may have been pruned or the graph execution changed.
+ *   Reconcile side-effecting work against independent durable effect records before retrying.
  * - `close` ends it: no more paths are added, and the graph is over once every path is.
  * - `drop` forgets paths that have ended and that no remaining path depends on. Their ids
  *   stay taken until compacted.
