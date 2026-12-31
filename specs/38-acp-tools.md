@@ -30,7 +30,29 @@ call (see Layers).
 | Tool runner | `core` (`interpreter/acp-tools.ts`) | Builds the tool listing and implements `AcpToolHost.call` with the step's `ctx`, layers, and event bridge. |
 | Contract | `types` | `AcpToolHost` on `AcpClientHost.tools`; `AcpAgent.refusesTools`; `SubprocessLink.reach`. Core never imports `acp`. |
 | Tool bridge | `acp` (`tool-bridge.ts`, `tool-wiring.ts`, `tool-permissions.ts`) | Starts the server for a connection, applies the agent's settings, answers the agent's permission requests for bridged tools. |
-| MCP server | `acp` (`mcp/server.ts`, `mcp/node.ts`) | `tools/list` and `tools/call` over the host, on `@modelcontextprotocol/server`; loopback streamable HTTP on `@modelcontextprotocol/node` (hono, no express). `node.ts` needs `node:http`, so the bridge loads it on first use and the `.` entry stays runtime-neutral. |
+| MCP server | `acp` (`mcp/server.ts`, `mcp/node.ts`) | `tools/list` and `tools/call` over the host, on `@modelcontextprotocol/server`; loopback streamable HTTP on `@modelcontextprotocol/node` (hono, no express). MCP 2026-07-28 only (§ Protocol version). `node.ts` needs `node:http`, so the bridge loads it on first use and the `.` entry stays runtime-neutral. |
+
+## Protocol version
+
+The bridge speaks MCP 2026-07-28 and nothing older. It answers `server/discover`,
+opens no session and takes no handshake: every request names its version and
+is answered alone, always on an event stream. A request that names another version, or opens with
+`initialize`, gets HTTP 400 with the `UnsupportedProtocolVersion` error (`-32022`)
+listing the version it has; `GET` and `DELETE` get 405. There is no fallback, so
+an agent whose MCP client is older reaches no tools. A remote runner and its host
+run the same release: the runner's keeper and pi extension are part of this protocol. The bearer token, `Host`,
+`Origin` and path are checked before the protocol is.
+
+An agent cancels a call by closing its response, so everything between the agent and
+the bridge must pass on a hang-up, and must not make one. The keeper's port and a
+remote runner's close their request to the bridge when the agent closes its own.
+When a call instead moves to another host (§ Handing a call over), or
+a runner's link drops, the request to the first host's bridge is left open and its
+answer unread: closed, it would read as the agent cancelling, and drop a held
+call that is the next host's. That bridge's own closing ends it. When the
+connection is lost before the agent answers its prompt, and no host can reach the
+agent again, the step cancels the turn's calls itself: a held one would otherwise wait for a person on behalf of an
+agent that is gone.
 
 ## Tool listing
 
@@ -167,8 +189,8 @@ The agent makes a call once, and its MCP client waits on that one request. So
 when the host answering it goes away, the keeper keeps the agent's request open
 (`27-acp-agent-steps` § A local agent outlives its host) and sends it to the
 next host's bridge with the header `x-noetic-redelivered`. The bridge answers it
-on the stream the agent still reads, outside any MCP session, since the session
-it was made in ended with the first host. The call carries
+as any other request, since no request depends on an earlier one, on the stream
+the agent still reads. The call carries
 `AcpToolCall.redelivered`. It can arrive while the new host is still attaching:
 where the turn was on a guidance prompt, it waits until the host knows which
 prompt it collects.
@@ -192,8 +214,7 @@ for itself what the call did.
 A host that lets go of a turn (`27-acp-agent-steps` § Stopping and letting go)
 answers none of its calls and closes none of their holds: they are the next
 host's. A shared session (`session.reuse`) has no next host, so its calls are
-answered. A call the agent cancels meanwhile, or whose MCP session it ends, is
-dropped.
+answered. A call the agent cancels meanwhile, by closing its request, is dropped.
 
 ### Held calls
 
@@ -301,9 +322,7 @@ the nested run returns.
   loopback interface that forwards over the runner's channel, so the address
   the agent and its launch settings name is always one it can reach. Every request
   must carry the connection's bearer token (compared in constant time), a `Host`
-  naming that port, and no `Origin` (the MCP guard against DNS rebinding). Only
-  a `POST` may open an MCP session; an unknown session id is `404`, and a
-  transport the request did not initialize is closed at once.
+  naming that port, and no `Origin` (the MCP guard against DNS rebinding).
 - One server per agent **connection**, started in `connect` before the agent
   process spawns and closed with the connection. It reads `host.tools` on every
   request, so rebinding the host between turns takes effect at once.
@@ -320,7 +339,7 @@ remove the agent's own differences from `callModel`:
 | Agent | `declare` | Settings |
 |---|---|---|
 | Claude Code | `session` | listing `_meta` (above); `MCP_TOOL_TIMEOUT` raised to the timer maximum and `MAX_MCP_OUTPUT_TOKENS` lifted, unless already set |
-| Codex | `launch` | `CODEX_CONFIG.mcp_servers` declares the bridge with `omit_tools_from: ["code_mode", "deferred"]`, `default_tools_approval_mode: "approve"`, no call timeout, and an unbounded `output_token_limit` per tool, plus the user's own MCP servers; `session/new` carries none. `shell_environment_policy.exclude` gains `CODEX_CONFIG`, so the token and server env never reach commands Codex runs |
+| Codex | `launch` | `CODEX_CONFIG.mcp_servers` declares the bridge with `omit_tools_from: ["code_mode", "deferred"]`, `default_tools_approval_mode: "approve"`, no call timeout, and an unbounded `output_token_limit` per tool, plus the user's own MCP servers; `session/new` carries none. `features.mcp_2026_07_28` is on, without which Codex opens with an older version; with it Codex still falls back for the user's own HTTP servers that need it. `shell_environment_policy.exclude` gains `CODEX_CONFIG`, so the token and server env never reach commands Codex runs |
 | opencode | `session` | `OPENCODE_CONFIG_CONTENT.tool_output` limits lifted |
 | Gemini CLI | `session` | none: tools are listed up front and output arrives whole as is. Gemini starts no MCP server — the bridge included — in a folder it does not trust, so a step with tools needs `gemini({ trustWorkspace: true })`; see below |
 | Antigravity | `session` | temporary workarounds for `agy acp` v1.5.20 (to be removed once fixed upstream): `antigravity()` sets `assumeHttpMcp: true` because `agy acp` accepts HTTP MCP servers in `session/new` without advertising `mcpCapabilities.http` (`google-antigravity/antigravity-cli#1604`); `antigravityToolId` and `antigravityBridgedPermission` read the non-standard top-level `toolCall.name`; `callId` correlation falls back to the `Run mcp_<server>_<tool>` title; MCP timeout and output-cap overrides await upstream support (`google-antigravity/antigravity-cli#1929`) |
@@ -362,7 +381,7 @@ every prompt hangs; 0.0.32 works with it. pi 1.x
 (`@earendil-works/pi-coding-agent`) is untested.
 
 The `pi-noetic-tools` extension runs in pi's process and imports nothing: it
-speaks MCP streamable HTTP over `fetch`. At load it reads the bridge address
+speaks MCP 2026-07-28 streamable HTTP over `fetch`. At load it reads the bridge address
 and removes it from the environment, so commands pi runs never see the token;
 then it registers each listed tool with `pi.registerTool` — same name,
 description, and JSON Schema (pi validates raw JSON Schema as it does

@@ -2,8 +2,7 @@
  * Live, opt-in: the real Claude Code and Codex bridges keep serving noetic
  * tools after their host is killed and a new host reattaches. The new host
  * serves the bridge again under the same address and token, so the agent's
- * MCP client must reconnect to it (its old MCP session is gone) for the call
- * to reach the new host.
+ * next call, a request of its own, reaches the new host.
  *
  * Runs real model turns. Needs the agent CLIs logged in and network access:
  *   ACP_LIVE_AGENT=1 bun test test/live-reattach.test.ts

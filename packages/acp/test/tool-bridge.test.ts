@@ -8,7 +8,7 @@
 import { describe, expect, it } from 'bun:test';
 import assert from 'node:assert';
 import type * as acp from '@agentclientprotocol/sdk';
-import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
+import type { Client } from '@modelcontextprotocol/client';
 import type { ContextData } from '@noetic-tools/context';
 import {
   AgentHarness,
@@ -50,6 +50,7 @@ import {
   piToolWiring,
 } from '../src/tool-wiring';
 import { loopbackLink } from '../src/transport-loopback';
+import { connectToBridge } from './fixtures/mcp-client';
 
 //#region Tools under test
 
@@ -406,22 +407,7 @@ function claudeShapedAgent(log: AgentLog): (conn: acp.AgentSideConnection) => ac
       async prompt(params) {
         const server = servers.find((s) => s.name === 'noetic');
         assert(server && 'type' in server && server.type === 'http');
-        const client = new Client({
-          name: 'claude-shaped',
-          version: '0.0.0',
-        });
-        await client.connect(
-          new StreamableHTTPClientTransport(new URL(server.url), {
-            requestInit: {
-              headers: Object.fromEntries(
-                server.headers.map((h) => [
-                  h.name,
-                  h.value,
-                ]),
-              ),
-            },
-          }),
-        );
+        const client = await connectToBridge(server);
         log.listedNames = (await client.listTools()).tools.map((t) => t.name);
         for (const [index, call] of CALLS.entries()) {
           const toolCallId = `toolu_${index}`;
@@ -917,6 +903,9 @@ describe('agent tool wiring', () => {
       env: {
         CODEX_CONFIG: JSON.stringify({
           model: 'x',
+          features: {
+            web_search: true,
+          },
           mcp_servers: {
             existing: {
               command: 'e',
@@ -932,6 +921,10 @@ describe('agent tool wiring', () => {
       'CODEX_CONFIG',
     ]);
     expect(config.model).toBe('x');
+    expect(config.features).toEqual({
+      web_search: true,
+      mcp_2026_07_28: true,
+    });
     expect(Object.keys(config.mcp_servers).sort()).toEqual([
       'existing',
       'github',

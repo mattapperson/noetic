@@ -4,9 +4,11 @@
  * runner's `exit` frame.
  */
 
-import { describe, expect, it } from 'bun:test';
+import { afterEach, describe, expect, it } from 'bun:test';
 import assert from 'node:assert';
-import type { FrameLink, HostFrame, RunnerFrame } from '@noetic-tools/types';
+import type { Server } from 'node:http';
+import { createServer } from 'node:http';
+import type { AcpWhenHostExits, FrameLink, HostFrame, RunnerFrame } from '@noetic-tools/types';
 import {
   HostFrameSchema,
   isAcpConnectError,
@@ -94,12 +96,19 @@ function manualRunner(): {
   dial: () => Promise<FrameLink>;
   reply: (frame: RunnerFrame) => void;
   log: string[];
+  /** The link drops, as when the runner or the network goes away. */
+  drop: () => void;
 } {
   const log: string[] = [];
   let deliver: (frame: unknown) => void = () => undefined;
   const closeListeners: Array<() => void> = [];
   return {
     log,
+    drop: () => {
+      for (const listener of closeListeners) {
+        listener();
+      }
+    },
     reply: (frame) => deliver(RunnerFrameSchema.parse(frame)),
     dial: async () => ({
       send(frame) {
@@ -562,5 +571,91 @@ describe('a turn that ends while it reattaches through a runner', () => {
       name: 'AcpConnectError',
     });
     expect(closed()).toBe(1);
+  });
+});
+
+describe('a bridge request the agent waits on', () => {
+  const bridges: Server[] = [];
+  afterEach(() => {
+    for (const bridge of bridges.splice(0)) {
+      bridge.close();
+      bridge.closeAllConnections();
+    }
+  });
+
+  /** A bridge that never answers, and one request to it carried over a runner's link. */
+  async function waiting(whenHostExits: AcpWhenHostExits = 'keep'): Promise<{
+    runner: ReturnType<typeof manualRunner>;
+    hungUp: () => boolean;
+  }> {
+    const asked = Promise.withResolvers<void>();
+    let hungUp = false;
+    const bridge = createServer((_req, res) => {
+      res.on('close', () => {
+        hungUp = true;
+      });
+      res.writeHead(200, {
+        'content-type': 'text/event-stream',
+      });
+      res.write(': keepalive\n\n');
+      asked.resolve();
+    });
+    bridges.push(bridge);
+    await new Promise<void>((resolve) => bridge.listen(0, '127.0.0.1', resolve));
+    const address = bridge.address();
+    assert(address && typeof address !== 'string');
+    const runner = manualRunner();
+    const link = await createRunnerSubprocessAdapter(runner.dial).open({
+      whenHostExits,
+    });
+    const reaching = link.reach({
+      serverName: 'noetic',
+      url: `http://127.0.0.1:${address.port}/mcp/abc`,
+      headers: [],
+    });
+    runner.reply({
+      t: 'reached',
+      id: 'h2',
+      url: 'http://127.0.0.1:1/mcp/abc',
+    });
+    await reaching;
+    runner.reply({
+      t: 'request',
+      id: 'r1',
+      method: 'POST',
+      path: '/mcp/abc',
+      headers: [],
+      body: '',
+    });
+    await asked.promise;
+    await Bun.sleep(50);
+    return {
+      runner,
+      hungUp: () => hungUp,
+    };
+  }
+
+  it('is closed at the bridge when the agent hangs up, which cancels its call', async () => {
+    const { runner, hungUp } = await waiting();
+    runner.reply({
+      t: 'abort',
+      id: 'r1',
+    });
+    await Bun.sleep(100);
+    expect(hungUp()).toBe(true);
+  });
+
+  it('is closed when the link drops and the runner stops the agent with it', async () => {
+    const { runner, hungUp } = await waiting('stop');
+    runner.drop();
+    await Bun.sleep(100);
+    expect(hungUp()).toBe(true);
+  });
+
+  it('stays open when the link drops: the call is not cancelled, but the next host’s', async () => {
+    const { runner, hungUp } = await waiting();
+    runner.drop();
+    await Bun.sleep(100);
+    expect(hungUp()).toBe(false);
   });
 });

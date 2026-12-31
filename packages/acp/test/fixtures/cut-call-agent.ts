@@ -8,8 +8,8 @@ import { appendFileSync } from 'node:fs';
 import { Readable, Writable } from 'node:stream';
 import type * as acp from '@agentclientprotocol/sdk';
 import { AgentSideConnection, ndJsonStream } from '@agentclientprotocol/sdk';
-import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import { frameworkCast } from '@noetic-tools/types';
+import { connectToBridge } from './mcp-client';
 
 if (process.env.CUT_CALL_AGENT_PIDS) {
   appendFileSync(process.env.CUT_CALL_AGENT_PIDS, `${process.pid}\n`);
@@ -19,22 +19,7 @@ async function callAct(server: acp.McpServer | undefined): Promise<string> {
   if (!server || !('type' in server) || server.type !== 'http') {
     return 'no http server';
   }
-  const client = new Client({
-    name: 'cut-call-agent',
-    version: '0.0.0',
-  });
-  await client.connect(
-    new StreamableHTTPClientTransport(new URL(server.url), {
-      requestInit: {
-        headers: Object.fromEntries(
-          server.headers.map((h) => [
-            h.name,
-            h.value,
-          ]),
-        ),
-      },
-    }),
-  );
+  const client = await connectToBridge(server);
   const result = await client.callTool(
     {
       name: 'act',

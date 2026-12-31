@@ -395,11 +395,12 @@ async function reattachTo(
       reattached: true,
     });
   } catch (e) {
-    await bridge?.close();
     // This host did not adopt the agent: let go of it, so it keeps running
     // for a host that can — never stop it. Letting go closes the link.
     await attached?.detach?.().catch(() => undefined);
     await close().catch(() => undefined);
+    // Last: over a link still up, a call it cuts off would reach the agent as failed.
+    await bridge?.close();
     throw e;
   }
 }

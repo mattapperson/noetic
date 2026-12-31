@@ -397,19 +397,19 @@ export async function runTurn<TContext, I, O>(params: {
   } catch (e) {
     steers?.stop();
     bridge.withdrawChildStops();
+    const cause = turnError.error ?? e;
     const failure = (sent ? sendFailure : setupFailure)({
       step,
       ctx: baseCtx,
       session,
-      cause: turnError.error ?? e,
+      cause,
       recovery: params.recovery,
       isReattached: params.isReattached,
     });
-    if (isNoeticError(failure) && failure.noeticError.kind === 'acp_link_lost') {
-      tools?.letGo();
-    } else {
-      await settle(tools, baseCtx, false);
-    }
+    await endCalls(tools, baseCtx, {
+      failure,
+      cause,
+    });
     tools?.takeFinished();
     bridge.abort(failure);
     throw failure;
@@ -496,6 +496,28 @@ function promptFailure({
     sessionId: session.sessionId,
     cause: failure.noeticError.kind === 'step_failed' ? failure.noeticError.cause : failure,
   });
+}
+
+/** End the bridged calls of a turn that failed with `failure`, because of `cause`. */
+async function endCalls(
+  tools: AcpToolRunner | undefined,
+  ctx: Context<ContextData>,
+  {
+    failure,
+    cause,
+  }: {
+    failure: unknown;
+    cause: unknown;
+  },
+): Promise<void> {
+  if (isNoeticError(failure) && failure.noeticError.kind === 'acp_link_lost') {
+    tools?.letGo();
+    return;
+  }
+  if (isAcpConnectError(cause)) {
+    tools?.cancelCalls();
+  }
+  await settle(tools, ctx, false);
 }
 
 /**

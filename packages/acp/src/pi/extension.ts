@@ -5,8 +5,8 @@
  * unchanged.
  *
  * pi loads this file into its own process (through jiti), so it imports
- * nothing: it speaks just enough MCP streamable HTTP over `fetch` to list and
- * call tools. It reads the bridge address from the environment and then
+ * nothing: it speaks just enough MCP 2026-07-28 streamable HTTP over `fetch` to
+ * list and call tools. It reads the bridge address from the environment and then
  * removes it, so the token never reaches commands pi runs.
  */
 
@@ -55,7 +55,17 @@ interface JsonRpcReply {
 /** Environment the pi wiring sets: the bridge URL and its headers as JSON pairs. */
 const URL_VAR = 'NOETIC_TOOLS_URL';
 const HEADERS_VAR = 'NOETIC_TOOLS_HEADERS';
-const PROTOCOL_VERSION = '2025-06-18';
+const PROTOCOL_VERSION = '2026-07-28';
+
+/** What every request says about its sender, as there is no handshake to say it once. */
+const CLIENT_META = {
+  'io.modelcontextprotocol/protocolVersion': PROTOCOL_VERSION,
+  'io.modelcontextprotocol/clientCapabilities': {},
+  'io.modelcontextprotocol/clientInfo': {
+    name: 'pi-noetic-tools',
+    version: '1.0.0',
+  },
+};
 
 //#endregion
 
@@ -71,7 +81,6 @@ export default async function noeticTools(pi: PiExtensionApi): Promise<void> {
   delete process.env[URL_VAR];
   delete process.env[HEADERS_VAR];
   const bridge = new BridgeClient(url, headers);
-  await bridge.open();
   for (const tool of await bridge.listTools()) {
     pi.registerTool({
       name: tool.name,
@@ -101,28 +110,12 @@ export default async function noeticTools(pi: PiExtensionApi): Promise<void> {
 //#region Bridge client
 
 class BridgeClient {
-  private session: string | undefined;
   private next = 0;
 
   constructor(
     private readonly url: string,
     private readonly headers: Record<string, string>,
   ) {}
-
-  async open(): Promise<void> {
-    await this.request('initialize', {
-      protocolVersion: PROTOCOL_VERSION,
-      capabilities: {},
-      clientInfo: {
-        name: 'pi-noetic-tools',
-        version: '1.0.0',
-      },
-    });
-    await this.post({
-      jsonrpc: '2.0',
-      method: 'notifications/initialized',
-    });
-  }
 
   async listTools(): Promise<McpTool[]> {
     const tools: McpTool[] = [];
@@ -176,26 +169,14 @@ class BridgeClient {
       .join('');
   }
 
-  private async request(method: string, params: unknown, signal?: AbortSignal): Promise<unknown> {
+  /** Send one request. Aborting `signal` closes its response, which cancels it. */
+  private async request(
+    method: string,
+    params: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<unknown> {
     this.next += 1;
     const id = this.next;
-    const response = await this.post(
-      {
-        jsonrpc: '2.0',
-        id,
-        method,
-        params,
-      },
-      signal,
-    );
-    const reply = await readReply(response, id);
-    if (reply.error) {
-      throw new Error(`noetic tools: ${method} failed: ${reply.error.message ?? 'unknown error'}`);
-    }
-    return reply.result;
-  }
-
-  private async post(body: unknown, signal?: AbortSignal): Promise<Response> {
     const response = await fetch(this.url, {
       method: 'POST',
       headers: {
@@ -203,26 +184,49 @@ class BridgeClient {
         'Content-Type': 'application/json',
         Accept: 'application/json, text/event-stream',
         'MCP-Protocol-Version': PROTOCOL_VERSION,
-        ...(this.session
+        'Mcp-Method': method,
+        // The bridge's tool names are plain ASCII, so they need no encoding.
+        ...(typeof params.name === 'string'
           ? {
-              'Mcp-Session-Id': this.session,
+              'Mcp-Name': params.name,
             }
           : {}),
       },
-      body: JSON.stringify(body),
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id,
+        method,
+        params: {
+          ...params,
+          _meta: {
+            ...asRecord(params._meta),
+            ...CLIENT_META,
+          },
+        },
+      }),
       signal,
     });
     if (!response.ok) {
-      throw new Error(`noetic tools: the bridge answered HTTP ${response.status}.`);
+      const reason = await refusalIn(response);
+      throw new Error(`noetic tools: the bridge answered HTTP ${response.status}${reason}.`);
     }
-    this.session = response.headers.get('mcp-session-id') ?? this.session;
-    return response;
+    const reply = await readReply(response, id);
+    if (reply.error) {
+      throw new Error(`noetic tools: ${method} failed: ${reply.error.message ?? 'unknown error'}`);
+    }
+    return reply.result;
   }
 }
 
 //#endregion
 
 //#region Helpers
+
+/** What a refused request's JSON-RPC error says, for the end of a message. */
+async function refusalIn(response: Response): Promise<string> {
+  const reply = await response.json().then(replyOf, () => undefined);
+  return reply?.error?.message ? ` (${reply.error.message})` : '';
+}
 
 /** A JSON reply, or the matching message of an SSE stream. */
 async function readReply(response: Response, id: number): Promise<JsonRpcReply> {

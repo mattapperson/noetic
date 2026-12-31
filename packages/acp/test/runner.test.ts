@@ -12,8 +12,8 @@ import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { AgentHarness, execute, step, tool } from '@noetic-tools/core';
-import type { FrameLink, Item, SubprocessAdapter } from '@noetic-tools/types';
-import { isNoeticConfigError } from '@noetic-tools/types';
+import type { FrameLink, Item, RunnerFrame, SubprocessAdapter } from '@noetic-tools/types';
+import { isNoeticConfigError, RunnerFrameSchema } from '@noetic-tools/types';
 import { z } from 'zod';
 import {
   createCommandSubprocessAdapter,
@@ -396,5 +396,76 @@ describe('attached transports', () => {
         }),
       ),
     ).toBeUndefined();
+  });
+});
+
+describe('a runner port', () => {
+  it('forwards nothing of a request the agent hangs up on halfway, and serves the next', async () => {
+    const frames: RunnerFrame[] = [];
+    let deliver: (frame: unknown) => void = () => undefined;
+    let hangUp: () => void = () => undefined;
+    const served = serveAcpRunner({
+      send: (frame) => {
+        frames.push(RunnerFrameSchema.parse(frame));
+      },
+      onFrame: (listener) => {
+        deliver = listener;
+      },
+      onClose: (listener) => {
+        hangUp = () => listener();
+      },
+      close: async () => undefined,
+    });
+    const frame = async <T extends RunnerFrame['t']>(t: T) => {
+      for (;;) {
+        const found = frames.find(
+          (
+            sent,
+          ): sent is Extract<
+            RunnerFrame,
+            {
+              t: T;
+            }
+          > => sent.t === t,
+        );
+        if (found) {
+          return found;
+        }
+        await Bun.sleep(5);
+      }
+    };
+    deliver({
+      t: 'reach',
+      id: 'h1',
+      path: '/mcp/abc',
+    });
+    const { url } = await frame('reached');
+    const half = net.connect(Number(new URL(url).port), '127.0.0.1');
+    half.write('POST /mcp/abc HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\nhalf');
+    await Bun.sleep(50);
+    half.destroy();
+    await Bun.sleep(50);
+    expect(frames.map(({ t }) => t)).toEqual([
+      'reached',
+    ]);
+
+    const whole = fetch(url, {
+      method: 'POST',
+      body: 'whole',
+    });
+    const { id } = await frame('request');
+    deliver({
+      t: 'response',
+      id,
+      status: 202,
+      headers: [],
+    });
+    deliver({
+      t: 'end',
+      id,
+    });
+    expect((await whole).status).toBe(202);
+    hangUp();
+    await served;
   });
 });

@@ -10,6 +10,8 @@ import assert from 'node:assert';
 import type { ChildProcess } from 'node:child_process';
 import { spawn } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import type { Socket } from 'node:net';
+import { connect, createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -292,6 +294,77 @@ describe.skipIf(process.platform === 'win32').each([
     expect(agents()).toBe(1);
   }, 40e3);
 });
+
+describe.skipIf(process.platform === 'win32')(
+  'a runner link that drops during a call held for approval',
+  () => {
+    it('keeps the question, and the agent gets its answer over the next link', async () => {
+      const { dir, runs, agents } = workspace();
+      const listener = await listenAcpRunner({
+        token: TOKEN,
+      });
+      cleanups.push(() => listener.close());
+      const sockets = new Set<Socket>();
+      const network = createServer((near) => {
+        const far = connect(Number(new URL(listener.url).port), '127.0.0.1');
+        for (const [from, to] of [
+          [
+            near,
+            far,
+          ],
+          [
+            far,
+            near,
+          ],
+        ] as const) {
+          sockets.add(from);
+          from.on('error', () => undefined);
+          from.on('close', () => to.destroy());
+          from.pipe(to);
+        }
+      });
+      await new Promise<void>((resolve) => network.listen(0, '127.0.0.1', resolve));
+      cleanups.push(() => {
+        network.close();
+      });
+      const address = network.address();
+      assert(address && typeof address !== 'string');
+      const url = new URL(listener.url);
+      url.port = String(address.port);
+      const harness = hostHere({
+        dir,
+        kind: 'asks',
+        ends: true,
+        storage: createInMemoryStorage({
+          swap: true,
+        }),
+        subprocess: createWebSocketSubprocessAdapter({
+          url: url.href,
+          token: TOKEN,
+        }),
+      });
+      await harness.execute('go', TURN);
+      const asked = await heldBy(harness);
+      for (const socket of sockets) {
+        socket.destroy();
+      }
+      const text = await finish(harness, async () => {
+        await Bun.sleep(1e3);
+        const held = await heldBy(harness);
+        expect(held.callId).toBe(asked.callId);
+        expect(runs()).toBe(0);
+        await answer(harness, {
+          type: 'noetic:decision',
+          callId: held.callId,
+          action: 'allow',
+        });
+      });
+      expect(text).toBe('done: acted');
+      expect(runs()).toBe(1);
+      expect(agents()).toBe(1);
+    }, 40e3);
+  },
+);
 
 describe.skipIf(process.platform === 'win32')(
   'a host that loses its lease while a tool runs',

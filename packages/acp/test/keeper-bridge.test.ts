@@ -70,12 +70,18 @@ async function callBridge(
   asked: Promise<void>;
   /** The marker each request carried. */
   redelivered: unknown[];
+  /** How many requests were closed before their answer ended. */
+  hungUp: () => number;
 }> {
   const redelivered: unknown[] = [];
+  let hungUp = 0;
   const asked = Promise.withResolvers<void>();
   const server = createServer((req, res) => {
     redelivered.push(req.headers['x-noetic-redelivered']);
     res.on('error', () => undefined);
+    res.on('close', () => {
+      hungUp += res.writableFinished ? 0 : 1;
+    });
     res.writeHead(200, {
       'content-type': 'text/event-stream',
     });
@@ -95,15 +101,14 @@ async function callBridge(
     url: `http://127.0.0.1:${address.port}/mcp/abc`,
     asked: asked.promise,
     redelivered,
+    hungUp: () => hungUp,
   };
 }
 
-function call(url: string, id: number): Promise<Response> {
+function call(url: string, id: number, signal?: AbortSignal): Promise<Response> {
   return fetch(url, {
     method: 'POST',
-    headers: {
-      'mcp-session-id': 's',
-    },
+    signal,
     body: JSON.stringify({
       jsonrpc: '2.0',
       id,
@@ -316,6 +321,9 @@ describe.skipIf(!POSIX)('the keeper bridge port', () => {
     expect(second.redelivered).toEqual([
       '1',
     ]);
+    // Hanging up on the stalled host would tell it that the agent cancelled the call.
+    await Bun.sleep(100);
+    expect(stalled.hungUp()).toBe(0);
     await close(stalled.server);
     await close(second.server);
   }, 20e3);
@@ -344,43 +352,49 @@ describe.skipIf(!POSIX)('the keeper bridge port', () => {
     await close(second.server);
   }, 20e3);
 
+  it('hangs up on the host when the agent cancels a call, and never sends it again', async () => {
+    const { link, reach, next } = await keptAgent();
+    const first = await callBridge([
+      ': keepalive\n\n',
+    ]);
+    const agent = new AbortController();
+    const calling = call(await reach(first.url), 7, agent.signal).then((res) => res.text());
+    calling.catch(() => undefined);
+    await first.asked;
+    agent.abort();
+    await expect(calling).rejects.toThrow();
+    while (first.hungUp() === 0) {
+      await Bun.sleep(10);
+    }
+    link.detach();
+    await close(first.server);
+
+    const second = await callBridge([]);
+    await (await next()).reach('/mcp/abc', second.url);
+    await Bun.sleep(100);
+    expect(second.redelivered).toEqual([]);
+    await close(second.server);
+  }, 20e3);
+
   it('drops a call the agent cancelled while no host was there', async () => {
     const { link, reach, next } = await keptAgent();
     const first = await callBridge([
       ': keepalive\n\n',
     ]);
-    const url = await reach(first.url);
-    const calling = call(url, 7);
+    const agent = new AbortController();
+    const calling = call(await reach(first.url), 7, agent.signal).then((res) => res.text());
+    calling.catch(() => undefined);
     await first.asked;
     link.detach();
     await close(first.server);
     await Bun.sleep(100);
-    const cancelling = fetch(url, {
-      method: 'POST',
-      headers: {
-        'mcp-session-id': 's',
-      },
-      body: JSON.stringify({
-        jsonrpc: '2.0',
-        method: 'notifications/cancelled',
-        params: {
-          requestId: 7,
-        },
-      }),
-    });
-    expect(await (await calling).text()).toBe(': keepalive\n\n');
-    const second = await callBridge(
-      [
-        ANSWER,
-      ],
-      true,
-    );
+    agent.abort();
+    await expect(calling).rejects.toThrow();
+    await Bun.sleep(100);
+    const second = await callBridge([]);
     await (await next()).reach('/mcp/abc', second.url);
-    await cancelling;
-    // Only the notification itself reaches the next host.
-    expect(second.redelivered).toEqual([
-      undefined,
-    ]);
+    await Bun.sleep(100);
+    expect(second.redelivered).toEqual([]);
     await close(second.server);
   }, 20e3);
 
@@ -409,48 +423,15 @@ describe.skipIf(!POSIX)('the keeper bridge port', () => {
     await close(server);
   }, 10e3);
 
-  it('never sends a call again once the agent ended its MCP session', async () => {
-    const { reach, link } = await keptAgent();
-    cleanups.push(() => link.stop());
-    let asked = 0;
-    let ended: (() => void) | undefined;
-    // Ends the session's open streams unanswered on a DELETE, as the MCP transport does.
-    const server = createServer((req, res) => {
-      if (req.method === 'DELETE') {
-        ended?.();
-        res.writeHead(200).end();
-        return;
-      }
-      asked += 1;
-      res.writeHead(200, {
-        'content-type': 'text/event-stream',
-      });
-      res.write(': keepalive\n\n');
-      ended = () => res.end();
-    });
-    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-    const address = server.address();
-    assert(address && typeof address !== 'string');
-    const url = await reach(`http://127.0.0.1:${address.port}/mcp/abc`);
-    const calling = await call(url, 7);
-    await fetch(url, {
-      method: 'DELETE',
-      headers: {
-        'mcp-session-id': 's',
-      },
-    });
-    expect(await calling.text()).toBe(': keepalive\n\n');
-    expect(asked).toBe(1);
-    await close(server);
-  }, 10e3);
-
   it('goes on serving calls after the agent cancels one its new host was slow to take', async () => {
     const { link, reach, next } = await keptAgent();
     const first = await callBridge([
       ': keepalive\n\n',
     ]);
     const url = await reach(first.url);
-    const calling = call(url, 7);
+    const agent = new AbortController();
+    const calling = call(url, 7, agent.signal).then((res) => res.text());
+    calling.catch(() => undefined);
     await first.asked;
     link.detach();
     await close(first.server);
@@ -473,20 +454,8 @@ describe.skipIf(!POSIX)('the keeper bridge port', () => {
     assert(address && typeof address !== 'string');
     await (await next()).reach('/mcp/abc', `http://127.0.0.1:${address.port}/mcp/abc`);
     await taken.promise;
-    await fetch(url, {
-      method: 'POST',
-      headers: {
-        'mcp-session-id': 's',
-      },
-      body: JSON.stringify({
-        jsonrpc: '2.0',
-        method: 'notifications/cancelled',
-        params: {
-          requestId: 7,
-        },
-      }),
-    });
-    expect(await (await calling).text()).toBe(': keepalive\n\n');
+    agent.abort();
+    await expect(calling).rejects.toThrow();
     expect(await (await call(url, 8)).text()).toBe(ANSWER);
     await close(server);
   }, 10e3);
