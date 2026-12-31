@@ -55,15 +55,14 @@ function killAgentAndDeliver(stdout: string, stderr: string, cb?: ExecFileCallba
   void done.then(() => cb?.(null, stdout, stderr));
 }
 
-/** Linux: the agent is this keeper's child that leads its own process group. */
-async function killAgentInProc(names: string[]): Promise<void> {
-  for (const name of names.filter((entry) => /^\d+$/.test(entry))) {
-    const stat = await realReadFile(`/proc/${name}/stat`, 'utf8').catch(() => '');
-    const [, parent, group] = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
-    if (Number(parent) === process.pid && group === name) {
-      await killAndReap(Number(name));
-    }
+/** Linux: list the agent as alive, then let it exit before the keeper sees the list. */
+async function readStatThenKillAgent(path: string): Promise<string> {
+  const stat = await realReadFile(path, 'utf8');
+  const [, parent, group] = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+  if (Number(parent) === process.pid && path === `/proc/${group}/stat`) {
+    await killAndReap(Number(group));
   }
+  return stat;
 }
 
 async function interceptProc(): Promise<string[]> {
@@ -73,11 +72,7 @@ async function interceptProc(): Promise<string[]> {
     throw makeError('EAGAIN', 'proc failed');
   }
   await Bun.sleep(delayFor(call));
-  const names = await realReaddir('/proc');
-  if (mode === 'exit-during-ps' && call === 2) {
-    await killAgentInProc(names);
-  }
-  return names;
+  return realReaddir('/proc');
 }
 
 function interceptPs(params: {
@@ -159,6 +154,10 @@ mock.module('node:child_process', () => ({
 mock.module('node:fs/promises', () => ({
   ...fs,
   readdir: (path: string) => (path === '/proc' ? interceptProc() : realReaddir(path)),
+  readFile: (path: string, encoding: 'utf8') =>
+    mode === 'exit-during-ps' && calls === 2 && /^\/proc\/\d+\/stat$/.test(path)
+      ? readStatThenKillAgent(path)
+      : realReadFile(path, encoding),
 }));
 
 await import('../../src/keeper/main');
