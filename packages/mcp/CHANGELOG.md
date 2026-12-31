@@ -1,3 +1,7 @@
+## @noetic-tools/mcp-v2.0.0-next.5 (2026-12-31)
+
+* test(mcp): reach the ACP tool bridge over MCP 2026-07-28 (#234) ([e71f31d](https://github.com/mattapperson/noetic/commit/e71f31d)), closes [#234](https://github.com/mattapperson/noetic/issues/234) [#233](https://github.com/mattapperson/noetic/issues/233) [#233](https://github.com/mattapperson/noetic/issues/233)
+
 ## @noetic-tools/mcp-v2.0.0-next.4 (2026-12-31)
 
 * feat(mcp)!: support the full Model Context Protocol (#230) ([56fdaf4](https://github.com/mattapperson/noetic/commit/56fdaf4)), closes [#230](https://github.com/mattapperson/noetic/issues/230)
