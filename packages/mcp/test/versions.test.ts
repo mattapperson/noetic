@@ -104,7 +104,9 @@ describe('older servers', () => {
         text: 'hi',
       }),
     ).toMatchObject(said('hi'));
-    expect(await call('folders')).toMatchObject(said('file:///work'));
+    expect(await call('folders')).toMatchObject(said('file:///work (0 changes)'));
+    await connection.announceRootsChanged();
+    expect(await call('folders')).toMatchObject(said('file:///work (1 changes)'));
     const thought = await call('think');
     assert(thought.status === 'ok');
     expect(JSON.stringify(thought.output)).toContain('hi');

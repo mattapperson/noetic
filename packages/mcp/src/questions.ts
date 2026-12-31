@@ -14,6 +14,7 @@ import type {
   ClientCapabilities,
   CreateMessageRequestParams,
   CreateMessageResult,
+  CreateMessageResultWithTools,
   ElicitRequestFormParams,
   ElicitRequestURLParams,
   ElicitResult,
@@ -89,6 +90,15 @@ export interface McpAnswer {
   readonly sampling?: (
     question: McpQuestion<CreateMessageRequestParams>,
   ) => Promise<CreateMessageResult>;
+  /**
+   * Runs a model on the server's messages, with the tools the server gives it
+   * (`params.tools`, `params.toolChoice`). A tool the model picks is returned,
+   * not run: the server runs its own tools and asks again with the results.
+   * Also takes requests with no tools when there is no `sampling`.
+   */
+  readonly samplingWithTools?: (
+    question: McpQuestion<CreateMessageRequestParams>,
+  ) => Promise<CreateMessageResultWithTools>;
   /** Returns the folders the server may work in. */
   readonly roots?: (question: McpQuestion<undefined>) => Promise<ReadonlyArray<Root>>;
 }
@@ -162,6 +172,25 @@ function checked<T>(schema: z.ZodType<T>, params: unknown, what: string): T {
   return parsed.data;
 }
 
+const ToolSamplingSchema = z.union([
+  z.looseObject({
+    tools: z.array(z.unknown()),
+  }),
+  z.looseObject({
+    toolChoice: z.looseObject({}),
+  }),
+]);
+
+/** The hook that runs a model on a request, which must be one for tools when the request has them. */
+function samplingHook(
+  answer: McpAnswer,
+  params: unknown,
+): McpAnswer['samplingWithTools'] | McpAnswer['sampling'] {
+  return ToolSamplingSchema.safeParse(params).success
+    ? answer.samplingWithTools
+    : (answer.sampling ?? answer.samplingWithTools);
+}
+
 function elicit(
   answer: McpAnswer,
   params: unknown,
@@ -194,7 +223,7 @@ export function questionCapabilities(answer: McpAnswer | undefined): ClientCapab
   if (answer === undefined) {
     return {};
   }
-  const { form, url, sampling, roots } = answer;
+  const { form, url, sampling, samplingWithTools, roots } = answer;
   return {
     ...(form === undefined && url === undefined
       ? {}
@@ -212,15 +241,23 @@ export function questionCapabilities(answer: McpAnswer | undefined): ClientCapab
                 }),
           },
         }),
-    ...(sampling === undefined
+    ...(sampling === undefined && samplingWithTools === undefined
       ? {}
       : {
-          sampling: {},
+          sampling: {
+            ...(samplingWithTools === undefined
+              ? {}
+              : {
+                  tools: {},
+                }),
+          },
         }),
     ...(roots === undefined
       ? {}
       : {
-          roots: {},
+          roots: {
+            listChanged: true,
+          },
         }),
   };
 }
@@ -233,7 +270,7 @@ export function canAnswer(answer: McpAnswer | undefined, request: WireInputReque
       : answer?.form !== undefined;
   }
   if (request.method === QuestionMethod.Sample) {
-    return answer?.sampling !== undefined;
+    return answer !== undefined && samplingHook(answer, request.params) !== undefined;
   }
   return request.method === QuestionMethod.Roots && answer?.roots !== undefined;
 }
@@ -280,10 +317,13 @@ async function ask(
     return elicit(answer, request.params, context);
   }
   if (request.method === QuestionMethod.Sample) {
-    if (answer.sampling === undefined) {
-      throw notOffered("a model's reply");
+    const hook = samplingHook(answer, request.params);
+    if (hook === undefined) {
+      throw notOffered(
+        answer.sampling === undefined ? "a model's reply" : "a model's reply with tools",
+      );
     }
-    return answer.sampling({
+    return hook({
       ...context,
       params: checked(SamplingSchema, request.params, 'sampling request'),
     });

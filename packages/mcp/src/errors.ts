@@ -8,6 +8,8 @@
 
 import {
   InsufficientScopeError,
+  OAuthError,
+  OAuthErrorCode,
   ProtocolError,
   ProtocolErrorCode,
   SdkError,
@@ -338,8 +340,18 @@ export function answeredError(error: unknown): unknown {
   }
 }
 
-/** Whether a request failed because a person must sign in. */
-export function isSignInNeeded(error: unknown): boolean {
+/** What an authorization server answers when it may take the same sign-in later. */
+const TEMPORARY_CODES: ReadonlySet<string> = new Set([
+  OAuthErrorCode.ServerError,
+  OAuthErrorCode.TemporarilyUnavailable,
+  OAuthErrorCode.TooManyRequests,
+]);
+
+/** Whether a request failed because a person must sign in, or the client's own sign-in was refused. */
+export function isSignInRefused(error: unknown): boolean {
+  if (error instanceof OAuthError) {
+    return !TEMPORARY_CODES.has(error.code);
+  }
   return (
     error instanceof UnauthorizedError || (error instanceof SdkHttpError && error.status === 401)
   );
@@ -383,6 +395,14 @@ export function requestErrorPayload(error: unknown): ConnectionErrorPayload {
   }
   if (error instanceof UnauthorizedError || error instanceof InsufficientScopeError) {
     return connectionError('permission_denied', error.message, delivered('refused'));
+  }
+  if (error instanceof OAuthError) {
+    // The bridge signs in when a server has turned the request away.
+    return connectionError(
+      isSignInRefused(error) ? 'permission_denied' : 'unavailable',
+      error.message,
+      delivered('refused'),
+    );
   }
   if (error instanceof UnsupportedQuestionError) {
     return connectionError('unsupported', error.message, delivered('answered'));

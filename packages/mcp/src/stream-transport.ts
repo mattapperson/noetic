@@ -6,8 +6,9 @@
  */
 
 import type { JSONRPCMessage, Transport } from '@modelcontextprotocol/client';
-import { ReadBuffer, serializeMessage } from '@modelcontextprotocol/client';
+import { serializeMessage } from '@modelcontextprotocol/client';
 import type { ByteStream, Spawn, SpawnCommand, SubprocessChoice } from '@noetic-tools/types';
+import { BatchReadBuffer } from './batches';
 
 //#region Public API
 
@@ -26,7 +27,7 @@ export class SpawnedTransport implements Transport {
 
   private process?: ByteStream;
   private writer?: WritableStreamDefaultWriter<Uint8Array>;
-  private readonly buffer = new ReadBuffer();
+  private readonly buffer = new BatchReadBuffer();
   private readonly encoder = new TextEncoder();
   private closed = false;
 

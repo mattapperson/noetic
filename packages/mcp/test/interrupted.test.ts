@@ -194,6 +194,95 @@ describe('an answer to a task', () => {
   });
 });
 
+describe('following a task', () => {
+  it('hears of the end from a 2026-07-28 server long before the next poll', async () => {
+    const state = currentState();
+    const target = currentTarget('http', state);
+    assert('url' in target);
+    const listens: unknown[] = [];
+    const streams = new Set<ReadableStreamDefaultController<Uint8Array>>();
+    const send = (message: object): void => {
+      for (const stream of streams) {
+        stream.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(message)}\n\n`));
+      }
+    };
+    let polls = 0;
+    const connection = await connectTo({
+      ...target,
+      fetch: async (url, init) => {
+        const message = JSON.parse(String(init?.body ?? '{}'));
+        const taskIds = message.params?.notifications?.taskIds;
+        if (taskIds !== undefined) {
+          listens.push(taskIds);
+          // An expired token is renewed once: by the first read, before the stream asks.
+          expect(polls).toBe(1);
+          const body = new ReadableStream<Uint8Array>({
+            start: (controller) => {
+              streams.add(controller);
+              send({
+                jsonrpc: '2.0',
+                method: 'notifications/subscriptions/acknowledged',
+                params: {
+                  notifications: {
+                    taskIds,
+                  },
+                  _meta: {
+                    'io.modelcontextprotocol/subscriptionId': message.id,
+                  },
+                },
+              });
+            },
+          });
+          return new Response(body, {
+            headers: {
+              'content-type': 'text/event-stream',
+            },
+          });
+        }
+        if (message.method !== McpMethod.TasksGet) {
+          return fetch(url, init);
+        }
+        polls += 1;
+        return Response.json({
+          jsonrpc: '2.0',
+          id: message.id,
+          result: {
+            resultType: 'complete',
+            taskId: 't',
+            pollIntervalMs: 6e4,
+            ...(polls === 1
+              ? {
+                  status: 'working',
+                }
+              : {
+                  status: 'completed',
+                  result: text('done'),
+                }),
+          },
+        });
+      },
+    });
+    const outcome = connection.tasks.result('t', {
+      signal,
+    });
+    await waitFor(() => streams.size === 1 && polls === 1);
+    send({
+      jsonrpc: '2.0',
+      method: McpNotification.TaskChanged,
+      params: {
+        taskId: 't',
+        status: 'completed',
+      },
+    });
+    expect(await outcome).toMatchObject(said('done'));
+    expect(listens).toEqual([
+      [
+        't',
+      ],
+    ]);
+  });
+});
+
 describe('a question nobody waits for any more', () => {
   const never = new Promise<never>(() => {});
 

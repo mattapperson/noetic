@@ -192,6 +192,9 @@ const OptionsShape = {
       form: z.custom<McpAnswer['form']>((v) => typeof v === 'function').optional(),
       url: z.custom<McpAnswer['url']>((v) => typeof v === 'function').optional(),
       sampling: z.custom<McpAnswer['sampling']>((v) => typeof v === 'function').optional(),
+      samplingWithTools: z
+        .custom<McpAnswer['samplingWithTools']>((v) => typeof v === 'function')
+        .optional(),
       roots: z.custom<McpAnswer['roots']>((v) => typeof v === 'function').optional(),
     })
     .optional(),

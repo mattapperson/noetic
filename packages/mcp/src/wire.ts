@@ -73,6 +73,10 @@ export const McpNotification = {
   /** A 2025-11-25 server saying the page behind a link it asked for is done. */
   ElicitationComplete: 'notifications/elicitation/complete',
   TaskStatus: 'notifications/tasks/status',
+  /** A 2026-07-28 server saying what became of a task, on a stream that asked for it. */
+  TaskChanged: 'notifications/tasks',
+  /** Sent, not heard: the folders of `McpAnswer.roots` are others now. */
+  RootsListChanged: 'notifications/roots/list_changed',
 } as const;
 
 //#endregion

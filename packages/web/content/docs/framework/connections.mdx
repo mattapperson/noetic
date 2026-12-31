@@ -140,6 +140,41 @@ const connections = {
 
 The credential (and any `headers`) goes to the server's origin only — never across a redirect to another origin, and configured headers never to the authorization server. Codes, refresh tokens and client secrets go only to the authorization server they were made at: store the `issuer` field of what the provider is given to save, or name it in `auth.issuer`. When the person comes back from signing in, check `state` and call `finishSignIn(server, new URL(callbackUrl).searchParams)`, then connect again. Passing both `auth` and an `Authorization` header is `CONNECTION_INVALID`. The `Authorization` header and its bearer token, and every OAuth token the provider hands out or saves, is scrubbed from outputs, events, traces and connection status like a resolved secret.
 
+#### With no person
+
+A scheduled job or a server signs in with one of these providers, also from `@noetic-tools/mcp`:
+
+| Provider | Use it when |
+|---|---|
+| `ClientCredentialsProvider` | The service has a client secret. |
+| `PrivateKeyJwtProvider`, `StaticPrivateKeyJwtProvider` | The service has a private key, or a token signed with one. |
+| `WorkloadIdentityProvider` | The platform gives the running job an identity token, such as a Kubernetes service account token. |
+| `CrossAppAccessProvider` | Your company's identity provider decides who may use which server. |
+
+```ts
+import { mcp, WorkloadIdentityProvider } from '@noetic-tools/mcp';
+
+declare function readToken(): Promise<string>;
+
+const drive = mcp({
+  name: 'drive',
+  type: 'http',
+  url: 'https://drive-mcp.example.com/mcp',
+  auth: {
+    kind: 'oauth',
+    provider: new WorkloadIdentityProvider({
+      clientId: 'nightly-report',
+      expectedIssuer: 'https://login.example.com',
+      assertion: () => readToken(),
+    }),
+  },
+});
+```
+
+Always give `expectedIssuer`: the credential then goes to that authorization server and no other.
+
+To bind access tokens to a key, so that a stolen one is of no use, give your provider a `dpop()` method that returns a `DpopSession` (`DpopSession.create()`).
+
 Providers connect when the harness starts: on the first `execute()` or `run()`, or on an explicit `await harness.start()` for a harness that only reacts to triggers. A start that fails, because storage did for a moment, fails the turns waiting for it, and the next turn or `start()` tries again. Construction stays synchronous. A connection that drops is marked unavailable: its tools and steps report it, and every other connection keeps working while it reconnects. `harness.getConnectionStatus(name?)` reports each one's state, identity, and pool usage, and `harness.close()` stops triggers and releases every connection and lease, closing everything even when one part throws and then rethrowing the first failure.
 
 ### Attaching at the harness, a turn, or a step
@@ -873,6 +908,8 @@ const drive = mcp({
 | `'task-update'` | A long-running task is waiting. The answer goes to the task. |
 
 `question.from` is the request that asked. An older server does not say, so it is absent then, and `question.open` lists the requests that were open. While a hook answers an open request, requests do not time out; `connection.pauseTimeouts()` does the same for you.
+
+`samplingWithTools` is the hook for a server that wants the model to have tools. Return the tool the model picks; the server runs it. When your folders change, call `connection.announceRootsChanged()`.
 
 `question.signal` aborts when nobody waits for the answer any more, so close the form then.
 

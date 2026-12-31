@@ -14,7 +14,17 @@ import type {
   OAuthClientProvider,
   OAuthTokens,
 } from '../../src/index';
-import { createMemoryArtifactStore, finishSignIn, mcp } from '../../src/index';
+import {
+  ClientCredentialsProvider,
+  CrossAppAccessProvider,
+  createMemoryArtifactStore,
+  DpopSession,
+  finishSignIn,
+  mcp,
+  PrivateKeyJwtProvider,
+  requestJwtAuthorizationGrant,
+  WorkloadIdentityProvider,
+} from '../../src/index';
 
 const [url] = process.argv.slice(2);
 assert(url !== undefined);
@@ -96,7 +106,68 @@ function preRegistered(): OAuthClientInformationMixed | undefined {
     : undefined;
 }
 
-const provider = new Provider(preRegistered());
+/** Signs in as a person does, with a token bound to a key. */
+class KeyBoundProvider extends Provider {
+  private readonly session = DpopSession.create();
+
+  dpop(): Promise<DpopSession> {
+    return this.session;
+  }
+}
+
+function given(name: string): string {
+  const value = context[name];
+  assert(typeof value === 'string', `the suite gave no ${name}`);
+  return value;
+}
+
+/** The authorization server a signed token is for. */
+function audienceOf(token: string): string {
+  const [, claims = ''] = token.split('.');
+  return JSON.parse(Buffer.from(claims, 'base64url').toString()).aud;
+}
+
+/** The providers that sign in with no person, by scenario. */
+const MACHINES: Readonly<Record<string, () => OAuthClientProvider>> = {
+  'auth/client-credentials-jwt': () =>
+    new PrivateKeyJwtProvider({
+      clientId: given('client_id'),
+      privateKey: given('private_key_pem'),
+      algorithm: given('signing_algorithm'),
+    }),
+  'auth/client-credentials-basic': () =>
+    new ClientCredentialsProvider({
+      clientId: given('client_id'),
+      clientSecret: given('client_secret'),
+    }),
+  'auth/enterprise-managed-authorization': () =>
+    new CrossAppAccessProvider({
+      clientId: given('client_id'),
+      clientSecret: given('client_secret'),
+      assertion: async ({ authorizationServerUrl, resourceUrl, scope, fetchFn }) => {
+        const { jwtAuthGrant } = await requestJwtAuthorizationGrant({
+          tokenEndpoint: given('idp_token_endpoint'),
+          audience: authorizationServerUrl,
+          resource: resourceUrl,
+          idToken: given('idp_id_token'),
+          clientId: given('idp_client_id'),
+          scope,
+          fetchFn,
+        });
+        return jwtAuthGrant;
+      },
+    }),
+  'auth/wif-jwt-bearer': () =>
+    new WorkloadIdentityProvider({
+      clientId: given('client_id'),
+      expectedIssuer: audienceOf(given('valid_jwt')),
+      assertion: () => given('valid_jwt'),
+    }),
+};
+
+const provider = scenario.startsWith('auth/dpop')
+  ? new KeyBoundProvider()
+  : new Provider(preRegistered());
 
 const server: McpHttpServer = {
   type: 'http',
@@ -105,7 +176,7 @@ const server: McpHttpServer = {
     ? {
         auth: {
           kind: 'oauth',
-          provider,
+          provider: MACHINES[scenario]?.() ?? provider,
         },
       }
     : {}),

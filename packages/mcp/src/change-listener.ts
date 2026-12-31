@@ -20,6 +20,8 @@ import { McpNotification } from './wire';
 /** A listen filter with the Events extension's own field. */
 export interface ChangeFilter extends SubscriptionFilter {
   eventsListChanged?: boolean;
+  /** The Tasks extension's: the tasks to hear of. */
+  taskIds?: string[];
 }
 
 /** What the listener needs from its session. */

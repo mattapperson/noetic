@@ -22,6 +22,7 @@ const types: typeof import('@modelcontextprotocol/sdk/types.js') = await import(
 type OldServer = InstanceType<typeof Server>;
 
 const runs: Record<string, number> = {};
+let rootChanges = 0;
 
 const TOOLS = [
   'echo',
@@ -33,6 +34,7 @@ const TOOLS = [
   'progress',
   'grow',
   'touch',
+  'plan',
 ];
 const grown: string[] = [];
 
@@ -143,6 +145,35 @@ function build(): OldServer {
         );
         return text(JSON.stringify(answer.content));
       },
+      plan: async () => {
+        const answer = await ask(
+          {
+            method: 'sampling/createMessage',
+            params: {
+              maxTokens: 10,
+              messages: [
+                {
+                  role: 'user',
+                  content: {
+                    type: 'text',
+                    text: 'What is the weather?',
+                  },
+                },
+              ],
+              tools: [
+                {
+                  name: 'weather',
+                  inputSchema: {
+                    type: 'object',
+                  },
+                },
+              ],
+            },
+          },
+          types.CreateMessageResultWithToolsSchema,
+        );
+        return text(JSON.stringify(answer.content));
+      },
       folders: async () => {
         const answer = await ask(
           {
@@ -150,7 +181,7 @@ function build(): OldServer {
           },
           types.ListRootsResultSchema,
         );
-        return text(answer.roots.map((root) => root.uri).join(','));
+        return text(`${answer.roots.map((root) => root.uri).join(',')} (${rootChanges} changes)`);
       },
       hang: () => new Promise(() => {}),
       progress: async () => {
@@ -185,6 +216,9 @@ function build(): OldServer {
       },
     };
     return (tools[name] ?? (async () => text(name)))();
+  });
+  server.setNotificationHandler(types.RootsListChangedNotificationSchema, () => {
+    rootChanges += 1;
   });
   server.setRequestHandler(types.ListPromptsRequestSchema, async () => ({
     prompts: [

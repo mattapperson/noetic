@@ -29,12 +29,13 @@ import {
 import { Deadlines } from './deadlines';
 import type { ServedParts } from './declaration';
 import { hasDeclaration } from './declaration';
-import { answeredError, isSignInNeeded, UnsupportedQuestionError } from './errors';
+import { answeredError, isSignInRefused, UnsupportedQuestionError } from './errors';
 import type { EventInfo } from './events-wire';
 import { EVENTS_EXTENSION, EventListSchema, EventsMethod } from './events-wire';
 import { hasValidParamHeaders } from './param-headers';
 import type { McpAnswer, McpAnswerRoute, McpRequestRef } from './questions';
 import { askCaller, QuestionMethod, questionCapabilities, relatedTask } from './questions';
+import { signInExtensions } from './sign-in';
 import { isSseTransport } from './sse-transport';
 import { orAborted } from './timing';
 import type { TransportHooks } from './transports';
@@ -46,6 +47,7 @@ import type { PromptInfo, ResourceInfo, ResourceTemplate, ToolInfo } from './wir
 import {
   EmptyResultSchema,
   McpMethod,
+  McpNotification,
   PromptListSchema,
   ResourceListSchema,
   ResourceTemplateListSchema,
@@ -222,6 +224,7 @@ function negotiation(
 }
 
 function buildClient(
+  target: McpServerTarget,
   options: McpOptions,
   negotiated: NonNullable<ConstructorParameters<typeof Client>[1]>,
 ): Client {
@@ -236,6 +239,7 @@ function buildClient(
       extensions: {
         [TASKS_EXTENSION]: {},
         [EVENTS_EXTENSION]: {},
+        ...signInExtensions(target),
         ...(options.enableUiExtension === true
           ? {
               [UI_EXTENSION]: {
@@ -260,7 +264,7 @@ function answeredMethods(answer: McpAnswer): string[] {
       : [
           QuestionMethod.Elicit,
         ]),
-    ...(answer.sampling === undefined
+    ...(answer.sampling === undefined && answer.samplingWithTools === undefined
       ? []
       : [
           QuestionMethod.Sample,
@@ -382,6 +386,7 @@ export class McpSession {
     const timeoutMs = options.timeoutMs ?? DEFAULT_MCP_TIMEOUT_MS;
     const local = isStdioTarget(target) || isTransportTarget(target);
     const client = buildClient(
+      target,
       options,
       negotiation(options.protocolVersions ?? MCP_PROTOCOL_VERSIONS, {
         // HTTP+SSE is the transport of 2024-11-05, and no later version has it.
@@ -464,6 +469,42 @@ export class McpSession {
   /** The tool call a task came from, when this session made it. */
   taskSource(taskId: string): McpRequestRef | undefined {
     return this.tasks.get(taskId);
+  }
+
+  /**
+   * Has a 2026-07-28 server say when a task changes, until the returned function
+   * is called. Best effort: a task is polled for as well.
+   */
+  followTask(taskId: string): () => void {
+    if (!this.isCurrent || !this.supportsTasks) {
+      return () => {};
+    }
+    const following = new AbortController();
+    const filter: ChangeFilter = {
+      taskIds: [
+        taskId,
+      ],
+    };
+    void this.client
+      .listen(filter, {
+        signal: AbortSignal.any([
+          following.signal,
+          this.lifetime.signal,
+        ]),
+        timeout: this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
+      })
+      .catch(() => {});
+    return () => following.abort(new Error('the task is followed no more'));
+  }
+
+  /** Tells the server that the folders are others now. 2026-07-28 has no such message: it asks each time. */
+  async announceRoots(): Promise<void> {
+    if (this.isCurrent || this.options.answer?.roots === undefined) {
+      return;
+    }
+    await this.client.notification({
+      method: McpNotification.RootsListChanged,
+    });
   }
 
   /** Stops every request timeout until the returned function is called. */
@@ -577,8 +618,8 @@ export class McpSession {
    * at once share one renewal. Best effort: a call turned away anyway is not
    * sent again.
    *
-   * @throws UnauthorizedError when a person must sign in again. The call would
-   *   only start a second sign-in.
+   * @throws UnauthorizedError when a person must sign in again, or OAuthError when
+   *   the client's own sign-in is refused. The call would only start a second one.
    */
   async renewSignIn(signal: AbortSignal): Promise<void> {
     const at = this.tokenExpiresAt;
@@ -595,7 +636,7 @@ export class McpSession {
     await this.request(this.isCurrent ? 'server/discover' : 'ping', {}, EmptyResultSchema, {
       signal: this.lifetime.signal,
     }).catch((error: unknown) => {
-      if (isSignInNeeded(error)) {
+      if (isSignInRefused(error)) {
         throw error;
       }
     });

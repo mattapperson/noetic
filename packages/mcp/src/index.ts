@@ -10,6 +10,8 @@
 export type {
   CreateMessageRequestParams,
   CreateMessageResult,
+  CreateMessageResultWithTools,
+  DpopKeyPair,
   ElicitRequestFormParams,
   ElicitRequestURLParams,
   ElicitResult,
@@ -19,6 +21,17 @@ export type {
   OAuthDiscoveryState,
   OAuthTokens,
   Root,
+} from '@modelcontextprotocol/client';
+/** Providers for `auth: { kind: 'oauth', provider }` that sign in with no person, and DPoP's keys. */
+export {
+  ClientCredentialsProvider,
+  CrossAppAccessProvider,
+  DpopSession,
+  discoverAndRequestJwtAuthGrant,
+  generateDpopKeyPair,
+  PrivateKeyJwtProvider,
+  requestJwtAuthorizationGrant,
+  StaticPrivateKeyJwtProvider,
 } from '@modelcontextprotocol/client';
 export type { McpNamedValue } from '@noetic-tools/types';
 export { PROFILES_CAPABILITY } from '@noetic-tools/types';
@@ -76,6 +89,8 @@ export { McpProvider, mcp } from './provider';
 export type { McpAnswer, McpAnswerRoute, McpQuestion, McpRequestRef } from './questions';
 export type { McpInputRequired, McpRequestOptions, McpResume, McpSend } from './rounds';
 export type { McpServerInfo, Progress as McpProgress } from './session';
+export type { WorkloadAssertionRequest, WorkloadIdentityOptions } from './sign-in';
+export { WorkloadIdentityProvider } from './sign-in';
 export { SpawnedTransport } from './stream-transport';
 export type { McpResult, McpTasks, TaskContext, TaskSession } from './tasks';
 export { createTasks, toTaskStatus } from './tasks';

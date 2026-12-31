@@ -1,6 +1,6 @@
 /**
  * Long-running operations over the Tasks extension (SEP-2663): status by
- * `tasks/get` (woken early by `notifications/tasks/status`), answers to
+ * `tasks/get` (woken early by the server's own notifications), answers to
  * `input_required` by `tasks/update`, cancellation by `tasks/cancel`.
  *
  * A question the caller has a hook for (`McpOptions.answer`) goes to the hook.
@@ -43,7 +43,7 @@ import {
 
 /** @public The slice of an MCP session `createTasks` uses. */
 export type TaskSession = Pick<McpSession, 'request' | 'on'> &
-  Partial<Pick<McpSession, 'isCurrent' | 'openRequests' | 'taskSource'>>;
+  Partial<Pick<McpSession, 'isCurrent' | 'openRequests' | 'taskSource' | 'followTask'>>;
 
 /** @public What the task client needs from its connection. */
 export interface TaskContext {
@@ -516,11 +516,16 @@ export function createTasks(ctx: TaskContext): McpTasks {
     },
     async result(taskId, opts): Promise<McpResult<CallOutcome>> {
       const waker = new Waker();
-      const off = ctx.session.on(McpNotification.TaskStatus, (params) => {
+      const heard = (params: Readonly<Record<string, unknown>>): void => {
         if (params.taskId === taskId) {
           waker.fire();
         }
-      });
+      };
+      const offs = [
+        ctx.session.on(McpNotification.TaskStatus, heard),
+        ctx.session.on(McpNotification.TaskChanged, heard),
+      ];
+      let unfollow: (() => void) | undefined;
       const questions = new TaskQuestions(ctx, taskId, opts.signal, () => waker.fire());
       try {
         let last = '';
@@ -541,6 +546,8 @@ export function createTasks(ctx: TaskContext): McpTasks {
               includeRaw: opts.includeRaw,
             });
           }
+          // Only now: beside the first read, both could renew an expired token with one refresh token.
+          unfollow ??= ctx.session.followTask?.(taskId);
           questions.take(status);
           await pause(
             status.pollIntervalMs ?? status.pollInterval ?? ctx.pollIntervalMs,
@@ -550,7 +557,10 @@ export function createTasks(ctx: TaskContext): McpTasks {
         }
       } finally {
         questions.close();
-        off();
+        unfollow?.();
+        for (const off of offs) {
+          off();
+        }
       }
     },
     async cancel(taskId): Promise<void> {

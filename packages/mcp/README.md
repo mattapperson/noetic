@@ -52,9 +52,30 @@ the 401, discovery and refresh. `auth` and an `Authorization` header together
 are `CONNECTION_INVALID`. After the person comes back from signing in, call
 `finishSignIn(server, new URL(callbackUrl).searchParams)`. Credentials and
 headers never leave the server's origin; codes, refresh tokens and client
-secrets go only to the authorization server they were made at. The bridge registers every token — an `Authorization` header's
-included — with the harness (`ConnectOptions.redact`) so it is scrubbed like
+secrets go only to the authorization server they were made at. The bridge registers every token, client secret
+and signed assertion — an `Authorization` header's token included — with the harness (`ConnectOptions.redact`) so it is scrubbed like
 a secret.
+
+To sign in with no person, use one of the providers exported here:
+
+| Provider | For |
+|---|---|
+| `ClientCredentialsProvider`, `PrivateKeyJwtProvider`, `StaticPrivateKeyJwtProvider` | A service with its own secret, key or signed token |
+| `WorkloadIdentityProvider` | A job whose platform gives it an identity token |
+| `CrossAppAccessProvider` | A company's identity provider deciding who may use which server |
+
+```ts
+const provider = new WorkloadIdentityProvider({
+  clientId: 'nightly-report',
+  expectedIssuer: 'https://login.example.com',
+  assertion: () => readFile('/var/run/secrets/tokens/mcp', 'utf8'),
+});
+mcp({ name: 'drive', type: 'http', url: DRIVE_MCP, auth: { kind: 'oauth', provider } });
+```
+
+Always give `expectedIssuer`, so that the credential goes to that authorization
+server and no other. A provider with a `dpop()` method that returns a
+`DpopSession` gets tokens bound to its key.
 
 A JSON document names the same server as `{ "mcp": { "name": "linear",
 "type": "http", "url": "…", "headers": [{ "name": "Authorization", "value":
@@ -91,7 +112,8 @@ What the bridge does:
 ## Answering a server's questions
 
 A server may ask for a form, a link to be opened, a model's reply, or folders.
-It is told only of the kinds you give a hook for:
+It is told only of the kinds you give a hook for (`form`, `url`, `sampling`,
+`samplingWithTools`, `roots`):
 
 ```ts
 const drive = mcp({
@@ -120,7 +142,7 @@ whether it may have run: `'not_sent'`, `'refused'`, `'answered'` or `'unknown'`.
 
 `McpConnection` also has `listResources`, `listResourceTemplates`,
 `readResource`, `subscribeResource`, `listPrompts`, `getPrompt`, `complete`,
-`onNotification`, `pauseTimeouts` and `server` (the version in use, the server's
+`onNotification`, `announceRootsChanged`, `pauseTimeouts` and `server` (the version in use, the server's
 name, instructions and capabilities).
 
 ## A server in your own process

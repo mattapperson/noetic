@@ -343,6 +343,20 @@ export class McpConnection implements Connection {
 
   /**
    * @public
+   * Tells the server that the folders `McpOptions.answer.roots` returns are
+   * others now, so that it asks again. A 2026-07-28 server asks each time it
+   * needs them, and is sent nothing.
+   *
+   * @throws NoeticError `connection_failed` when it cannot be sent.
+   */
+  announceRootsChanged(): Promise<void> {
+    return this.ask(McpNotification.RootsListChanged, this.lifetime.signal, () =>
+      this.init.session.announceRoots(),
+    );
+  }
+
+  /**
+   * @public
    * Hears a notification the server sends: `McpNotification` and
    * `EventsNotification` have the names. Returns what ends it.
    */

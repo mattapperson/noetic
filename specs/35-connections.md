@@ -119,10 +119,28 @@ When that is not on record the sign-in is refused, so a provider whose sign-in
 may finish in another process stores it (`saveDiscoveryState`,
 `discoveryState`). The host checks `state`.
 
+A client with no person signs in with one of the providers the package exports:
+`ClientCredentialsProvider`, `PrivateKeyJwtProvider` or
+`StaticPrivateKeyJwtProvider` (client credentials), `CrossAppAccessProvider`
+(enterprise-managed authorization), or `WorkloadIdentityProvider`, which
+exchanges the token a platform gives a workload (RFC 7523). A token the
+authorization server refuses is not sent again in the same connection or call.
+A call then fails with `permission_denied`, and a connection that cannot open is
+`connection_unavailable`; the next one asks for a token. Each provider takes the
+`expectedIssuer` its credential may go to.
+
+A provider whose `dpop()` returns a `DpopSession` gets access tokens bound to its
+key (RFC 9449), and each request carries a proof made for it, also where a
+redirect leads. A server that asks for a new nonce refuses a tool call with it,
+and the call is not sent again (§ One send for each tool call); the next one has
+the nonce. A server is told of the sign-in extensions
+the provider uses.
+
 The bridge registers every
 credential it may carry with the harness through `ConnectOptions.redact`, so
 each is scrubbed like a resolved secret (§ Secrets): the `auth` token, every
-OAuth access and refresh token the provider hands out or saves, an
+OAuth access and refresh token the provider hands out or saves, the client
+secret or signed assertion a client proves itself with, an
 `Authorization` header's value and its bearer token, every other header value,
 the URL's userinfo and query values, and every stdio `env` value. Values
 shorter than 8 characters and absolute paths or path lists are skipped: they
@@ -1169,7 +1187,8 @@ the MCP session.
 
 `mcp()` speaks MCP 2026-07-28, 2025-11-25, 2025-06-18, 2025-03-26 and
 2024-11-05, over stdio, Streamable HTTP, a caller's own transport, and, for
-2024-11-05, HTTP+SSE. `protocolVersions` narrows the list.
+2024-11-05, HTTP+SSE. `protocolVersions` narrows the list. A 2025-03-26 server
+may answer in JSON-RPC batches. The bridge reads them, and sends none.
 
 2026-07-28 has no handshake, so the bridge asks for the server's versions first
 (`server/discover`). A server that does not know the question is opened with
@@ -1214,8 +1233,13 @@ mcp({
 });
 ```
 
-`answer` takes `form`, `url`, `sampling` and `roots`. A server is told only of
-the kinds that have a hook. The bridge never asks a person or calls a model
+`answer` takes `form`, `url`, `sampling`, `samplingWithTools` and `roots`. A
+server is told only of the kinds that have a hook. `samplingWithTools` gets the
+tools the server wants the model to have, and returns the model's pick without
+running it. It takes requests with no tools too when there is no `sampling`. A
+request with tools never goes to `sampling`. When the folders change,
+`announceRootsChanged()` tells an older server; a 2026-07-28 server asks each
+time it needs them. The bridge never asks a person or calls a model
 itself. A question for a kind with no hook fails the call as `unsupported`. A
 hook that throws refuses the question: a 2026-07-28 call fails as `cancelled`,
 an older server is sent an error without the hook's own words, and a task is
@@ -1226,6 +1250,10 @@ answer. If it then ends with no result (a hook throws, the rounds run out, the
 request fails), it fails as `outcome_unknown`, with the code it would have had in
 `details.originalCode`. So does one whose reply to an answer cannot be read. A
 tool error the server returns keeps its own code: the server knows what it did.
+
+A task is polled, and on 2026-07-28 the bridge also listens for
+`notifications/tasks` while it waits for the result, so it hears of a change
+before the next poll.
 
 An answer to a task goes again for as long as the task still lists the question,
 unless the server refuses it three times, which cancels the task. The hook is

@@ -340,6 +340,70 @@ describe('an older server', () => {
   });
 });
 
+describe('sampling with tools', () => {
+  const picked = {
+    type: 'tool_use' as const,
+    id: 'use-1',
+    name: 'weather',
+    input: {},
+  };
+
+  it.each([
+    [
+      'new',
+      () => Promise.resolve(currentTarget('memory', currentState())),
+    ],
+    [
+      'older',
+      () => olderTarget('2025-11-25', 'stdio'),
+    ],
+  ] as const)('gives the hook the tools, and the %s server the pick', async (_, target) => {
+    const tools: unknown[] = [];
+    const connection = await connectTo(await target(), {
+      answer: {
+        samplingWithTools: async ({ params }) => {
+          tools.push(params.tools?.map(({ name }) => name));
+          return {
+            model: 'test',
+            role: 'assistant',
+            stopReason: 'toolUse',
+            content: [
+              picked,
+            ],
+          };
+        },
+      },
+    });
+    const result = await connection.call('plan', {}, options());
+    assert(result.status === 'ok');
+    expect(JSON.stringify(result.output)).toContain('use-1');
+    expect(tools).toEqual([
+      [
+        'weather',
+      ],
+    ]);
+  });
+
+  it('is not put to a hook that takes no tools', async () => {
+    let asked = 0;
+    const connection = await connectTo(currentTarget('memory', currentState()), {
+      answer: {
+        sampling: async () => {
+          asked += 1;
+          throw new Error('unexpected');
+        },
+      },
+    });
+    expect(await connection.call('plan', {}, options())).toMatchObject({
+      status: 'error',
+      error: {
+        code: 'unsupported',
+      },
+    });
+    expect(asked).toBe(0);
+  });
+});
+
 describe('pauseTimeouts', () => {
   it('holds every request until it is let go', async () => {
     const connection = await connectTo(await olderTarget('2025-11-25', 'stdio'), {

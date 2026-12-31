@@ -26,6 +26,7 @@ import {
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import type { SubprocessChoice } from '@noetic-tools/types';
 import { z } from 'zod';
+import { BatchReadBuffer, withoutBatches } from './batches';
 import type { McpAuth, McpFetch, McpHttpServer, McpServerTarget, McpStdioServer } from './config';
 import { isStdioTarget, isTransportTarget, namedRecord } from './config';
 import { ToolCallRefusedError } from './errors';
@@ -187,6 +188,8 @@ export function originAwareFetch(
   const credentialNames = [
     ...new Set([
       'authorization',
+      // A proof of the token's key, which is made for one address.
+      'dpop',
       ...configuredNames,
     ]),
   ];
@@ -211,7 +214,7 @@ export function originAwareFetch(
       if (url !== undefined && message !== undefined) {
         moved.set(asked.href, url);
       }
-      return response;
+      return withoutBatches(response);
     }
     calls.send(message.id);
     const url = moved.get(asked.href) ?? asked;
@@ -224,7 +227,7 @@ export function originAwareFetch(
     if (isRedirect(response)) {
       throw new ToolCallRefusedError(response.status);
     }
-    return response;
+    return withoutBatches(response);
   };
 }
 
@@ -253,6 +256,25 @@ function redactTokens(tokens: Tokens, redact: ((value: string) => void) | undefi
   redact?.(tokens.access_token);
   if (tokens.refresh_token !== undefined) {
     redact?.(tokens.refresh_token);
+  }
+}
+
+/** The parameters of a token request that prove who the client is. */
+const SECRET_PARAMS = [
+  'assertion',
+  'client_assertion',
+  'client_secret',
+] as const;
+
+function redactParams(
+  params: URLSearchParams | undefined,
+  redact: ((value: string) => void) | undefined,
+): void {
+  for (const name of SECRET_PARAMS) {
+    const value = params?.get(name);
+    if (value) {
+      redact?.(value);
+    }
   }
 }
 
@@ -342,8 +364,34 @@ function guardedProvider(
       note(tokens);
       return signIn.provider.saveTokens(tokens, ctx);
     },
-    clientInformation: async (ctx) =>
-      forIssuer(await signIn.provider.clientInformation(ctx), ctx?.issuer, signIn),
+    ...(signIn.provider.prepareTokenRequest === undefined
+      ? {}
+      : {
+          prepareTokenRequest: async (scope) => {
+            const request = await signIn.provider.prepareTokenRequest?.(scope);
+            redactParams(request, hooks.redact);
+            return request;
+          },
+        }),
+    ...(signIn.provider.addClientAuthentication === undefined
+      ? {}
+      : {
+          addClientAuthentication: async (...args) => {
+            await signIn.provider.addClientAuthentication?.(...args);
+            redactParams(args[1], hooks.redact);
+          },
+        }),
+    clientInformation: async (ctx) => {
+      const client = await signIn.provider.clientInformation(ctx);
+      if (client && 'client_secret' in client && client.client_secret) {
+        hooks.redact?.(client.client_secret);
+      }
+      if (client?.issuer && ctx?.issuer && !sameIssuer(client.issuer, ctx.issuer)) {
+        // The SDK uses none of it, and says which two issuers differ.
+        return client;
+      }
+      return forIssuer(client, ctx?.issuer, signIn);
+    },
   };
   return new Proxy(signIn.provider, {
     get(target, property): unknown {
@@ -354,6 +402,36 @@ function guardedProvider(
       return typeof value === 'function' ? value.bind(target) : value;
     },
   });
+}
+
+/**
+ * A `fetch` that makes the proof of a key-bound token (DPoP) for the address each
+ * request really goes to. The SDK makes it for the address asked for, before a
+ * redirect is followed.
+ */
+function withOwnProof(base: McpFetch, provider: OAuthClientProvider): McpFetch {
+  return async (url, init) => {
+    const headers = new Headers(init?.headers);
+    const accessToken = /^DPoP (.+)$/i.exec(headers.get('authorization') ?? '')?.[1];
+    const session = accessToken === undefined ? undefined : await provider.dpop?.();
+    if (session === undefined || accessToken === undefined) {
+      return base(url, init);
+    }
+    headers.set(
+      'dpop',
+      await session.buildProof({
+        htm: init?.method ?? 'GET',
+        htu: url,
+        accessToken,
+      }),
+    );
+    const response = await base(url, {
+      ...init,
+      headers,
+    });
+    session.observeNonce(response, url);
+    return response;
+  };
 }
 
 /** The `Authorization` header for a bearer token, and the SDK auth provider for OAuth. */
@@ -465,7 +543,13 @@ function decoded(text: string): string {
  * second, short-lived copy of the server which version it speaks, and a server
  * must run once.
  */
-class LocalTransport extends StdioClientTransport {}
+class LocalTransport extends StdioClientTransport {
+  constructor(server: ConstructorParameters<typeof StdioClientTransport>[0]) {
+    super(server);
+    // The SDK has no option for how output is read. `batches.test.ts` fails if this stops working.
+    Reflect.set(this, '_readBuffer', new BatchReadBuffer());
+  }
+}
 
 /**
  * A `fetch` that fails with the status of a refused message, as Streamable HTTP
@@ -501,8 +585,13 @@ function createHttpTransport(
     ...namedRecord(target.headers),
     ...signIn.headers,
   };
+  const base = target.fetch ?? fetch;
   const options: HttpTransportOptions = {
-    fetch: originAwareFetch(headers, target.fetch, url),
+    fetch: originAwareFetch(
+      headers,
+      signIn.authProvider?.dpop === undefined ? base : withOwnProof(base, signIn.authProvider),
+      url,
+    ),
     ...(Object.keys(headers).length === 0
       ? {}
       : {

@@ -171,6 +171,36 @@ export function currentServer(state: CurrentState): McpServer {
     }
     return text(`Hello ${answer.name} (run ${run}, ${ctx.mcpReq.requestState()})`);
   });
+  server.registerTool('plan', {}, async (ctx) => {
+    const reply = ctx.mcpReq.inputResponses?.reply;
+    if (reply === undefined) {
+      return inputRequired({
+        inputRequests: {
+          reply: inputRequired.createMessage({
+            maxTokens: 10,
+            messages: [
+              {
+                role: 'user',
+                content: {
+                  type: 'text',
+                  text: 'What is the weather?',
+                },
+              },
+            ],
+            tools: [
+              {
+                name: 'weather',
+                inputSchema: {
+                  type: 'object',
+                },
+              },
+            ],
+          }),
+        },
+      });
+    }
+    return text(JSON.stringify(reply));
+  });
   server.registerTool('progress', {}, async (ctx) => {
     const token = ctx.mcpReq._meta?.progressToken;
     if (token !== undefined) {
