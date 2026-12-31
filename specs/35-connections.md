@@ -77,7 +77,8 @@ accepted too), with each header and environment variable as `{ name, value }`;
 or `{ transport }` for a caller-built transport. The bridge options sit beside
 those fields: `auth`, `fetch`, `cwd`, `spawn`, `webhooks` (when the server
 delivers events by webhook), `profiles`, `extensions`, `timeoutMs`,
-`requestTimeoutMs`, `pollIntervalMs`, `enableUiExtension` (§ MCP Apps) and
+`requestTimeoutMs`, `pollIntervalMs`, `enableUiExtension` (§ MCP Apps),
+`answer` (§ What a server asks), `protocolVersions`, `logLevel` and
 `clientInfo`. A header or environment
 variable given twice is `CONNECTION_INVALID`. The options of an entry —
 `policy`, `expose`, `look`, `pool` — live on the entry, never on `mcp()`. A stdio server that must run
@@ -104,10 +105,42 @@ refresh or authorization through it. `auth` and an `Authorization` header are
 refused together (`CONNECTION_INVALID`). Configured headers and the credential
 go to the server's origin only: they are dropped from a redirect to another
 origin, and configured headers from any request the SDK sends straight to
-another origin (the authorization server). The bridge registers every
+another origin (the authorization server). A request that carries a code, a
+refresh token or a client secret follows no redirect to another origin. Those
+three go only to the authorization server they were made at. The SDK puts its
+`issuer` on the tokens and client information it saves, so a provider stores
+that field with the rest; `auth.issuer` names it for a provider that cannot. A
+server that later names another authorization server is given none of them.
+
+A provider that sends a person away to sign in finishes with
+`finishSignIn(server, callback)`, where `callback` is the parameters of the URL
+the person came back to. The code is redeemed at the server they were sent to.
+When that is not on record the sign-in is refused, so a provider whose sign-in
+may finish in another process stores it (`saveDiscoveryState`,
+`discoveryState`). The host checks `state`.
+
+A client with no person signs in with one of the providers the package exports:
+`ClientCredentialsProvider`, `PrivateKeyJwtProvider` or
+`StaticPrivateKeyJwtProvider` (client credentials), `CrossAppAccessProvider`
+(enterprise-managed authorization), or `WorkloadIdentityProvider`, which
+exchanges the token a platform gives a workload (RFC 7523). A token the
+authorization server refuses is not sent again in the same connection or call.
+A call then fails with `permission_denied`, and a connection that cannot open is
+`connection_unavailable`; the next one asks for a token. Each provider takes the
+`expectedIssuer` its credential may go to.
+
+A provider whose `dpop()` returns a `DpopSession` gets access tokens bound to its
+key (RFC 9449), and each request carries a proof made for it, also where a
+redirect leads. A server that asks for a new nonce refuses a tool call with it,
+and the call is not sent again (§ One send for each tool call); the next one has
+the nonce. A server is told of the sign-in extensions
+the provider uses.
+
+The bridge registers every
 credential it may carry with the harness through `ConnectOptions.redact`, so
 each is scrubbed like a resolved secret (§ Secrets): the `auth` token, every
-OAuth access and refresh token the provider hands out or saves, an
+OAuth access and refresh token the provider hands out or saves, the client
+secret or signed assertion a client proves itself with, an
 `Authorization` header's value and its bearer token, every other header value,
 the URL's userinfo and query values, and every stdio `env` value. Values
 shorter than 8 characters and absolute paths or path lists are skipped: they
@@ -1150,6 +1183,172 @@ which is the bridge's own. When such a server's event list cannot be read it
 connects with no events, and one that listed its events before keeps those. It has no reads or verification, and its identity is
 the MCP session.
 
+#### Protocol versions and transports
+
+`mcp()` speaks MCP 2026-07-28, 2025-11-25, 2025-06-18, 2025-03-26 and
+2024-11-05, over stdio, Streamable HTTP, a caller's own transport, and, for
+2024-11-05, HTTP+SSE. `protocolVersions` narrows the list. A 2025-03-26 server
+may answer in JSON-RPC batches. The bridge reads them, and sends none.
+
+2026-07-28 has no handshake, so the bridge asks for the server's versions first
+(`server/discover`). A server that does not know the question is opened with
+`initialize` on the same connection. One that closes the connection over it is
+opened once more, with `initialize` alone. A local server that ignores the
+question holds up its first connect by at most four seconds, and later ones not
+at all. The bridge never changes transport by itself.
+
+Before 2026-07-28, a remote server that no longer has the session answers 404. The
+connection then ends, and the harness opens another. The request that found out
+is not sent again. A connection that ends otherwise tells the server its session
+is over.
+
+`McpConnection.server` says which server answered: `protocolVersion`, `name`,
+`version`, `instructions`, `capabilities`, and `answers` (§ What a server asks).
+
+An older server sends its change notifications unasked. A 2026-07-28 server
+sends them on a `subscriptions/listen` stream, which the bridge keeps open for
+the lists the server announces changes to and for every subscribed resource. A
+stream that drops is opened again, later each time if it drops at once, and
+everything it covered then counts as changed. `subscribeResource` resolves once
+the server confirms the resource, and fails if it does not.
+
+On 2026-07-28 Streamable HTTP, an argument a tool or event type marks
+`x-mcp-header` is sent as an `Mcp-Param-*` header too. One that marks it wrongly
+is left out of the connection.
+
+#### What a server asks
+
+A server may ask for a form, a link to be opened, a model's reply, or folders to
+work in. The caller answers through hooks:
+
+```ts
+mcp({
+  name: 'drive',
+  type: 'http',
+  url: DRIVE_MCP,
+  answer: {
+    form: async ({ params, from, signal }) => ({ action: 'accept', content: await ask(params, from, signal) }),
+    url: async ({ params }) => ({ action: (await openLink(params.url)) ? 'accept' : 'decline' }),
+  },
+});
+```
+
+`answer` takes `form`, `url`, `sampling`, `samplingWithTools` and `roots`. A
+server is told only of the kinds that have a hook. `samplingWithTools` gets the
+tools the server wants the model to have, and returns the model's pick without
+running it. It takes requests with no tools too when there is no `sampling`. A
+request with tools never goes to `sampling`. When the folders change,
+`announceRootsChanged()` tells an older server; a 2026-07-28 server asks each
+time it needs them. The bridge never asks a person or calls a model
+itself. A question for a kind with no hook fails the call as `unsupported`. A
+hook that throws refuses the question: a 2026-07-28 call fails as `cancelled`,
+an older server is sent an error without the hook's own words, and a task is
+cancelled.
+
+A 2026-07-28 tool call that took an answer and asked again may have acted on the
+answer. If it then ends with no result (a hook throws, the rounds run out, the
+request fails), it fails as `outcome_unknown`, with the code it would have had in
+`details.originalCode`. So does one whose reply to an answer cannot be read. A
+tool error the server returns keeps its own code: the server knows what it did.
+
+A task is polled, and on 2026-07-28 the bridge also listens for
+`notifications/tasks` while it waits for the result, so it hears of a change
+before the next poll.
+
+An answer to a task goes again for as long as the task still lists the question,
+unless the server refuses it three times, which cancels the task. The hook is
+asked once.
+
+`signal` aborts when nobody waits for the answer any more: the server withdrew
+the question, or the caller gave up every request the question may interrupt.
+The bridge then stops waiting for the hook, whether or not it heeds the signal.
+
+How the answer goes back depends on the server, and `route` tells the hook:
+
+| `route` | When | The answer |
+|---------|------|------------|
+| `'new-request'` | A 2026-07-28 server ended the call to ask | A new `tools/call` with `inputResponses` and the server's `requestState`. The tool is called again. |
+| `'open-request'` | An older server asks while the call is open | Goes back to the open call. The tool is not called again. |
+| `'task-update'` | A task is waiting | A `tasks/update`. |
+
+`from` is the request that asked: its kind, name, round, idempotency key and
+tool call id. An older server does not say which request it asks for, unless it
+names a task. Then `from` is absent, and `open` lists the requests open at the
+time. The bridge does not guess, even when one is open.
+
+A caller that must record each send passes `beforeSend` to `call()`,
+`getPrompt()` or `readResource()`. It is awaited before every send, the first
+included, with the method, the round and the parameters. A throw stops that
+send, and the call rejects with it. The idempotency key of round *n* is the
+call's own key with `#n` after it, so a server that honors keys tells the rounds
+apart and still knows a repeated one. `returnInputRequired: true` runs no hook:
+the call answers `{ status: 'input_required', round, inputRequests,
+requestState }`, and a later call, on any connection to the server, goes on from
+it with `resume`. A server gets ten answers.
+
+While a hook answers an open request, no request of that session times out,
+until the requests that were open when the question came have all ended.
+`pauseTimeouts()` does the same for a caller, until the function it returns is
+called.
+
+#### One send for each tool call
+
+The bridge sends a `tools/call` once. A sign-in renewed after a 401, a wider
+scope asked for by a 403, a redirect, a timeout and a dropped connection all end
+the call with an error; the caller decides whether to call again. So that a 401
+is rare, an access token known to have ended is renewed by a harmless request
+before the call, one for all the calls that need it. A server that redirects its other messages is sent tool calls
+at the new address directly.
+
+`error.details.delivery` says whether a failed request may have run:
+
+| `delivery` | Meaning |
+|------------|---------|
+| `'not_sent'` | It never left. |
+| `'refused'` | The server turned it away before running it: a 307 or 308, or a 4xx other than 408. |
+| `'answered'` | The server answered it with an error, or with something unreadable. |
+| `'unknown'` | It was sent, and nothing says whether it ran: no answer, a 408, a 5xx, or a 301, 302 or 303. |
+
+A server that wants a link visited before a call (`-32042`) is
+`permission_denied`, with the links under `details.elicitations`.
+
+#### Resources, prompts and completion
+
+A profile's reads stay the only `read()`s, and only they reach the model. The
+rest of what a server offers is on the `McpConnection`, for the host:
+
+- `listResources`, `listResourceTemplates`, `readResource(uri)` and
+  `subscribeResource(uri, listener)`, for any server and any URI;
+- `listPrompts`, `getPrompt(name, args)` and `complete(request)`;
+- `onNotification(method, handler)`, for any notification, among them the
+  prompt list's changes and the log lines `logLevel` asks for;
+- `onProgress` on a call.
+
+Contents and prompts come as the server sent them, neither admitted nor
+scrubbed.
+
+#### A server in the host's process
+
+`@noetic-tools/mcp/server` serves an MCP server in memory:
+
+```ts
+import { inMemoryServer, McpServer } from '@noetic-tools/mcp/server';
+
+const notes = inMemoryServer(() => {
+  const server = new McpServer({ name: 'notes', version: '1.0.0' });
+  server.registerTool('add', { inputSchema: z.object({ text: z.string() }) }, addNote);
+  return server;
+});
+mcp({ name: 'notes', transport: notes.transport });
+```
+
+Each connection is a session with a server of its own from the factory, so what
+sessions share is closed over. It speaks every version `mcp()` does, and has
+tools, structured results, images, tasks (`TasksExtension`), progress,
+cancellation and change notifications as any MCP server has. Every message goes
+through JSON. `servers` holds the open sessions' servers, to announce changes
+on, and `close()` ends them.
+
 #### MCP Apps
 
 `mcp()` reads the [MCP Apps extension](https://github.com/modelcontextprotocol/ext-apps)
@@ -1251,7 +1450,9 @@ screen.
 
 ### Events
 
-`mcp()` receives events over the Events extension (SEP-3415). Each event type
+`mcp()` receives events over the Events extension (SEP-3415), which is in beta.
+Its names and shapes are in one file, `packages/mcp/src/events-wire.ts`, checked
+against the commit `EVENTS_SPECIFICATION_COMMIT` names. Each event type
 in `events/list` names the delivery modes it offers; the bridge uses the first
 of webhook (`events/subscribe`, when given a webhook receiver), push
 (`events/stream`) and poll (`events/poll`) among them, and callers never see
@@ -1286,7 +1487,8 @@ webhook delivery is answered 503 first), and the listener listens again from
 its cursor, as a trigger does when any source's event is not stored.
 
 A server that started later than the cursor asked (`truncated`, or a webhook
-`gap`) shows as a `gap` on the stream. A subscription the server ended — a
+`gap`) shows as a `gap` on the stream, `from` the last cursor read `to` the
+server's, each null when it is not known. A subscription the server ended — a
 JSON-RPC error on poll, `notifications/events/terminated` on push, a
 `terminated` webhook body — shows as `terminated` with the server's reason,
 which is how a revoked grant arrives.
@@ -1489,6 +1691,5 @@ supporting those hosts.
 - Starting work and waiting for it in separate steps.
 - JSON `triggers`, so a document can carry its own standing triggers.
 - Proposing the profile format and catalog upstream as an MCP extension.
-- The `Mcp-Name` and `Mcp-Param-*` HTTP headers the Events extension asks of a
-  Streamable HTTP client, once the MCP SDK speaks the protocol revision that
-  carries them.
+- MCP sampling with tools, and telling a server that the caller's folders
+  changed (`notifications/roots/list_changed`).

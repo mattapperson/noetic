@@ -557,7 +557,8 @@ reason = "@noetic-tools/context is the foundational layer package; it must not r
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Connections (specs 35, 36, 37). @noetic-tools/mcp is the MCP bridge and the
-# only package that imports the MCP SDK; @noetic-tools/agent-plugins registers
+# only package that connects MCP servers through the MCP SDK;
+# @noetic-tools/agent-plugins registers
 # its plugin servers through it. @noetic-tools/verify implements the Verifier
 # contract with open-verification. The @noetic-tools/profile-* packages are
 # profile data (schemas, types, conformance scenarios) on @noetic-tools/types

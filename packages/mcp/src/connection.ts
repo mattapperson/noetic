@@ -28,27 +28,48 @@ import {
   NoeticErrorImpl,
 } from '@noetic-tools/types';
 import type { Anomaly, BlindSpot } from '@noetic-tools/types/verify';
+import type { z } from 'zod';
 import type { McpOptions } from './config';
 import { DEFAULT_POLL_INTERVAL_MS } from './config';
 import { resourceValue } from './content';
 import type { Catalog, Discovery, ServedParts } from './declaration';
 import { discover } from './declaration';
-import { connectionError, requestErrorPayload, toolErrorPayload } from './errors';
+import {
+  connectionError,
+  isHeaderMismatch,
+  readFailure,
+  requestErrorPayload,
+  toolErrorPayload,
+} from './errors';
 import { openEventStream, terminatedEventStream } from './events';
+import { EventsNotification } from './events-wire';
 import { coverageUri, parseAnomalies, parseCoverage } from './evidence';
-import type { McpSession } from './session';
+import { paramHeaders } from './param-headers';
+import type { McpInputRequired, McpRequestOptions, RoundOutcome, RoundRequest } from './rounds';
+import { StoppedSendError, sendRounds } from './rounds';
+import type { McpServerInfo, McpSession } from './session';
 import type { McpResult, McpTasks } from './tasks';
 import { createTasks, okResult } from './tasks';
 import { isUiUri } from './ui';
-import type { ResourceContent, ResourceInfo, ToolResult } from './wire';
+import type {
+  Completion,
+  PromptInfo,
+  PromptResult,
+  ResourceContent,
+  ResourceInfo,
+  ResourceTemplate,
+  ToolResult,
+} from './wire';
 import {
   CallResponseSchema,
   COVERAGE_URI,
+  CompletionResultSchema,
   IDENTITY_CHANGED_EVENT,
   IDENTITY_URI,
   IdentitySchema,
   McpMethod,
   McpNotification,
+  PromptResultSchema,
   ReadResourceResultSchema,
   ToolResultSchema,
   UniversalTool,
@@ -74,9 +95,47 @@ export interface McpConnectionInit {
 }
 
 /** @public Options for one `McpConnection` call. */
-export interface McpCallOptions extends CallOptions {
+export interface McpCallOptions extends CallOptions, McpRequestOptions {
   /** Return the MCP result beside the output (`raw`), as an MCP App's host needs it. */
   readonly includeRaw?: boolean;
+  /**
+   * Hand a 2026-07-28 server's questions back as an `input_required` result, for
+   * the caller to answer in a later call (`resume`), instead of putting them to
+   * `McpOptions.answer`. The server is still told only of the kinds that have a
+   * hook there. An older server never answers with one.
+   */
+  readonly returnInputRequired?: boolean;
+}
+
+/** @public A call the server ended to ask for input (`McpCallOptions.returnInputRequired`). */
+export interface McpInputRequiredResult extends McpInputRequired {
+  readonly status: 'input_required';
+}
+
+/** @public What an argument to complete belongs to. */
+export type McpCompletionRef =
+  | {
+      readonly type: 'ref/prompt';
+      readonly name: string;
+    }
+  | {
+      readonly type: 'ref/resource';
+      /** The resource template. */
+      readonly uri: string;
+    };
+
+/** @public An argument to suggest values for. */
+export interface McpCompletionRequest {
+  readonly ref: McpCompletionRef;
+  readonly argument: {
+    readonly name: string;
+    /** What has been typed so far. */
+    readonly value: string;
+  };
+  /** The arguments already chosen. */
+  readonly context?: {
+    readonly arguments: Readonly<Record<string, string>>;
+  };
 }
 
 type ChangeListener = (change: 'manifest' | 'identity') => void;
@@ -102,6 +161,14 @@ function taskTools(served: ServedParts): ReadonlySet<string> {
       )
       .map((tool) => tool.name),
   );
+}
+
+/** The result of a request that hands no question back. */
+function settled<T>(outcome: RoundOutcome<T>): T {
+  if (outcome.kind === 'input') {
+    throw new Error('The server asked for input, and the request did not say to return it.');
+  }
+  return outcome.value;
 }
 
 function failed(connection: string, op: string, error: ConnectionErrorPayload): NoeticErrorImpl {
@@ -198,7 +265,7 @@ export class McpConnection implements Connection {
   private appliedRefresh = 0;
   private readonly listeners = new Set<ChangeListener>();
   private readonly lifetime = new AbortController();
-  private readonly offs: Array<() => void> = [];
+  private readonly offs = new Set<() => void>();
   private released = false;
   private settleClosed: (value: { reason: string }) => void = () => {};
 
@@ -217,6 +284,11 @@ export class McpConnection implements Connection {
       artifacts: init.artifacts,
       meta: this.meta(),
       pollIntervalMs: init.options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS,
+      ...(init.options.answer === undefined
+        ? {}
+        : {
+            answer: init.options.answer,
+          }),
     });
     if (init.discovery.universal.has(UniversalTool.Reset)) {
       this.reset = (opts) => this.runReset(opts.signal);
@@ -254,8 +326,73 @@ export class McpConnection implements Connection {
     return this.unavailableReason ?? this.init.session.closeReasonText;
   }
 
+  /** @public Which server this is, the protocol version in use, and how it takes answers. */
+  get server(): McpServerInfo {
+    return this.init.session.server;
+  }
+
+  /**
+   * @public
+   * Stops every request timeout of this connection's session until the
+   * returned function is called: for while a person is answering. The bridge
+   * does it itself while a hook answers an older server's question.
+   */
+  pauseTimeouts(): () => void {
+    return this.init.session.pauseTimeouts();
+  }
+
+  /**
+   * @public
+   * Tells the server that the folders `McpOptions.answer.roots` returns are
+   * others now, so that it asks again. A 2026-07-28 server asks each time it
+   * needs them, and is sent nothing.
+   *
+   * @throws NoeticError `connection_failed` when it cannot be sent.
+   */
+  announceRootsChanged(): Promise<void> {
+    return this.ask(McpNotification.RootsListChanged, this.lifetime.signal, () =>
+      this.init.session.announceRoots(),
+    );
+  }
+
+  /**
+   * @public
+   * Hears a notification the server sends: `McpNotification` and
+   * `EventsNotification` have the names. Returns what ends it.
+   */
+  onNotification(
+    method: string,
+    handler: (params: Readonly<Record<string, unknown>>) => void,
+  ): () => void {
+    const unsubscribe = this.init.session.on(method, handler);
+    const off = (): void => {
+      this.offs.delete(off);
+      unsubscribe();
+    };
+    this.offs.add(off);
+    return off;
+  }
+
   /** @public Runs one operation. */
-  async call(op: string, args: unknown, opts: McpCallOptions): Promise<McpResult<CallResult>> {
+  call(
+    op: string,
+    args: unknown,
+    opts: McpCallOptions & {
+      readonly returnInputRequired: true;
+    },
+  ): Promise<McpResult<CallResult> | McpInputRequiredResult>;
+  call(
+    op: string,
+    args: unknown,
+    opts: McpCallOptions & {
+      readonly returnInputRequired?: false;
+    },
+  ): Promise<McpResult<CallResult>>;
+  async call(
+    op: string,
+    args: unknown,
+    opts: McpCallOptions,
+  ): Promise<McpResult<CallResult> | McpInputRequiredResult> {
     const down = this.unavailable;
     if (down !== undefined) {
       return {
@@ -291,15 +428,194 @@ export class McpConnection implements Connection {
    * conformance suite, which must see how a server answers names it does not
    * declare.
    */
+  callTool(
+    tool: string,
+    args: Readonly<Record<string, unknown>>,
+    opts: McpCallOptions & {
+      readonly returnInputRequired: true;
+    },
+  ): Promise<McpResult<CallResult> | McpInputRequiredResult>;
+  callTool(
+    tool: string,
+    args: Readonly<Record<string, unknown>>,
+    opts: McpCallOptions & {
+      readonly returnInputRequired?: false;
+    },
+  ): Promise<McpResult<CallResult>>;
   async callTool(
     tool: string,
     args: Readonly<Record<string, unknown>>,
-    opts: CallOptions,
-  ): Promise<CallResult> {
+    opts: McpCallOptions,
+  ): Promise<McpResult<CallResult> | McpInputRequiredResult> {
     return this.send(tool, {
       args,
       opts,
     });
+  }
+
+  /** @public Lists every resource the server has, whether or not a profile declares it. */
+  listResources(opts: { signal: AbortSignal }): Promise<ReadonlyArray<ResourceInfo>> {
+    return this.ask(McpMethod.ResourcesList, opts.signal, () =>
+      this.init.session.listResources(opts.signal),
+    );
+  }
+
+  /** @public Lists the server's resource templates. */
+  listResourceTemplates(opts: { signal: AbortSignal }): Promise<ReadonlyArray<ResourceTemplate>> {
+    return this.ask(McpMethod.ResourceTemplatesList, opts.signal, () =>
+      this.init.session.listResourceTemplates(opts.signal),
+    );
+  }
+
+  /**
+   * @public
+   * Reads any resource by URI: one listed, or one a template makes. The
+   * contents are as the server sent them, not scrubbed of secrets.
+   *
+   * @throws NoeticError `connection_failed` when the read fails.
+   */
+  readResource(uri: string, opts: McpRequestOptions): Promise<ReadonlyArray<ResourceContent>> {
+    return this.readContents(uri, uri, {
+      ...opts,
+      as: async (contents) => contents,
+    });
+  }
+
+  /**
+   * @public
+   * Calls `listener` each time the server says a resource changed. Returns what
+   * ends it. After a time out of touch with a 2026-07-28 server it is called
+   * once, as the resource may have changed meanwhile.
+   *
+   * @throws NoeticError `connection_failed` when the server takes no
+   *   subscriptions, or not this one.
+   */
+  async subscribeResource(
+    uri: string,
+    listener: () => void,
+    opts: {
+      signal: AbortSignal;
+    },
+  ): Promise<() => Promise<void>> {
+    const { session } = this.init;
+    const { resources } = session.capabilities;
+    if (!isRecord(resources) || resources.subscribe !== true) {
+      throw failed(
+        this.init.name,
+        McpMethod.ResourcesSubscribe,
+        connectionError('undeclared', 'The server takes no resource subscriptions.'),
+      );
+    }
+    const off = this.onNotification(McpNotification.ResourceUpdated, (params) => {
+      if (params.uri === uri) {
+        listener();
+      }
+    });
+    try {
+      const stop = await this.ask(McpMethod.ResourcesSubscribe, opts.signal, () =>
+        session.watchResource(uri, opts.signal),
+      );
+      const end = (): void => void stop();
+      this.offs.add(end);
+      return async () => {
+        this.offs.delete(end);
+        off();
+        await stop();
+      };
+    } catch (error) {
+      off();
+      throw error;
+    }
+  }
+
+  /** @public Lists the server's prompts. */
+  listPrompts(opts: { signal: AbortSignal }): Promise<ReadonlyArray<PromptInfo>> {
+    return this.ask(McpMethod.PromptsList, opts.signal, () =>
+      this.init.session.listPrompts(opts.signal),
+    );
+  }
+
+  /**
+   * @public
+   * Fills in a prompt. Its messages are the server's: untrusted text.
+   *
+   * @throws NoeticError `connection_failed` when the server refuses it.
+   */
+  getPrompt(
+    name: string,
+    args: Readonly<Record<string, string>>,
+    opts: McpRequestOptions,
+  ): Promise<PromptResult> {
+    return this.ask(McpMethod.PromptsGet, opts.signal, async () =>
+      settled(
+        await sendRounds(
+          this.init.session,
+          {
+            method: McpMethod.PromptsGet,
+            params: {
+              name,
+              arguments: args,
+            },
+            meta: () => this.meta(),
+            schema: PromptResultSchema,
+            ref: {
+              kind: 'prompt',
+              name,
+            },
+          },
+          opts,
+        ),
+      ),
+    );
+  }
+
+  /**
+   * @public
+   * Suggests values for a prompt's argument or a resource template's variable.
+   *
+   * @throws NoeticError `connection_failed` when the server offers none.
+   */
+  complete(
+    request: McpCompletionRequest,
+    opts: {
+      signal: AbortSignal;
+    },
+  ): Promise<Completion> {
+    return this.ask(McpMethod.Complete, opts.signal, async () => {
+      const result = await this.init.session.request(
+        McpMethod.Complete,
+        {
+          ...request,
+          _meta: this.meta(),
+        },
+        CompletionResultSchema,
+        {
+          signal: opts.signal,
+        },
+      );
+      return result.completion;
+    });
+  }
+
+  /** Runs a request whose failure is a `connection_failed`. */
+  private async ask<T>(name: string, signal: AbortSignal, work: () => Promise<T>): Promise<T> {
+    const down = this.unavailable;
+    if (down !== undefined) {
+      throw failed(
+        this.init.name,
+        name,
+        connectionError('unavailable', `The connection is unavailable: ${down}`),
+      );
+    }
+    try {
+      return await work();
+    } catch (error) {
+      signal.throwIfAborted();
+      if (error instanceof StoppedSendError) {
+        throw error.cause;
+      }
+      throw failed(this.init.name, name, requestErrorPayload(error));
+    }
   }
 
   /** @public Reads a resource by read name (or by URI). */
@@ -361,28 +677,34 @@ export class McpConnection implements Connection {
   private async readContents<T>(
     name: string,
     uri: string,
-    opts: {
-      readonly signal: AbortSignal;
+    opts: McpRequestOptions & {
       readonly as: (contents: ReadonlyArray<ResourceContent>) => Promise<T>;
     },
   ): Promise<T> {
-    try {
-      const result = await this.init.session.request(
-        McpMethod.ResourcesRead,
-        {
-          uri,
-          _meta: this.meta(),
-        },
-        ReadResourceResultSchema,
-        {
-          signal: opts.signal,
-        },
+    const { as, ...request } = opts;
+    return this.ask(name, opts.signal, async () => {
+      const result = settled(
+        await sendRounds(
+          this.init.session,
+          {
+            method: McpMethod.ResourcesRead,
+            params: {
+              uri,
+            },
+            meta: () => this.meta(),
+            schema: ReadResourceResultSchema,
+            ref: {
+              kind: 'resource',
+              name: uri,
+            },
+          },
+          request,
+        ).catch((error: unknown) => {
+          throw readFailure(error);
+        }),
       );
-      return await opts.as(result.contents);
-    } catch (error) {
-      opts.signal.throwIfAborted();
-      throw failed(this.init.name, name, requestErrorPayload(error));
-    }
+      return as(result.contents);
+    });
   }
 
   /** @public Listens for one event type. */
@@ -408,9 +730,12 @@ export class McpConnection implements Connection {
     }
     this.released = true;
     this.lifetime.abort();
-    for (const off of this.offs.splice(0)) {
+    for (const off of [
+      ...this.offs,
+    ]) {
       off();
     }
+    this.offs.clear();
     await this.init.onRelease();
     this.finish('released');
   }
@@ -434,12 +759,18 @@ export class McpConnection implements Connection {
   }
 
   private openStream(req: ListenRequest): EventStream {
+    const event = this.served.events.find(({ name }) => name === req.event);
     return openEventStream(
       {
         session: this.init.session,
         artifacts: this.init.artifacts,
         meta: this.meta(),
-        delivery: this.served.events.find((event) => event.name === req.event)?.delivery ?? [],
+        delivery: event?.delivery ?? [],
+        ...(event?.inputSchema === undefined
+          ? {}
+          : {
+              inputSchema: event.inputSchema,
+            }),
         pollIntervalMs: this.init.options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS,
         ...(this.init.options.webhooks === undefined
           ? {}
@@ -455,47 +786,58 @@ export class McpConnection implements Connection {
     tool: string,
     call: {
       args: Readonly<Record<string, unknown>>;
+      opts: McpCallOptions & {
+        readonly returnInputRequired?: false;
+      };
+    },
+  ): Promise<McpResult<CallResult>>;
+  private async send(
+    tool: string,
+    call: {
+      args: Readonly<Record<string, unknown>>;
       opts: McpCallOptions;
     },
-  ): Promise<McpResult<CallResult>> {
-    const { args, opts } = call;
-    const params = {
-      name: tool,
-      arguments: args,
-      _meta: this.meta({
-        [IDEMPOTENCY_KEY_META]: opts.idempotencyKey,
-        ...(opts.confirmed === true
-          ? {
-              [CONFIRMED_META]: true,
-            }
-          : {}),
-      }),
-      ...(taskTools(this.served).has(tool)
-        ? {
-            task: {},
-          }
-        : {}),
-    };
-    let response: ToolResult & {
-      task?: {
-        taskId: string;
-      };
-    };
+  ): Promise<McpResult<CallResult> | McpInputRequiredResult>;
+  private async send(
+    tool: string,
+    call: {
+      args: Readonly<Record<string, unknown>>;
+      opts: McpCallOptions;
+    },
+  ): Promise<McpResult<CallResult> | McpInputRequiredResult> {
+    const { opts } = call;
+    const { session } = this.init;
+    let outcome: RoundOutcome<z.output<typeof CallResponseSchema>>;
     try {
-      response = await this.init.session.request(McpMethod.ToolsCall, params, CallResponseSchema, {
-        signal: opts.signal,
-      });
+      outcome = await sendRounds(session, this.toolRequest(tool, call), opts);
     } catch (error) {
       opts.signal.throwIfAborted();
+      if (error instanceof StoppedSendError) {
+        throw error.cause;
+      }
+      if (isHeaderMismatch(error)) {
+        // The tool is not what it was when it was listed.
+        void this.refreshManifest();
+      }
       return {
         status: 'error',
         error: requestErrorPayload(error),
       };
     }
-    if (response.task !== undefined) {
+    if (outcome.kind === 'input') {
+      return {
+        status: 'input_required',
+        ...outcome.input,
+      };
+    }
+    const response = outcome.value;
+    const taskId =
+      response.task?.taskId ?? (response.resultType === 'task' ? response.taskId : undefined);
+    if (taskId !== undefined) {
+      session.tookTask(taskId, outcome.ref);
       return {
         status: 'task',
-        taskId: response.task.taskId,
+        taskId,
       };
     }
     if (response.isError === true) {
@@ -505,6 +847,60 @@ export class McpConnection implements Connection {
       };
     }
     return okResult(response, this.init.artifacts, opts.includeRaw);
+  }
+
+  private toolRequest(
+    tool: string,
+    call: {
+      readonly args: Readonly<Record<string, unknown>>;
+      readonly opts: McpCallOptions;
+    },
+  ): RoundRequest<typeof CallResponseSchema> {
+    const { args, opts } = call;
+    const { session } = this.init;
+    return {
+      method: McpMethod.ToolsCall,
+      params: {
+        name: tool,
+        arguments: args,
+        // A 2026-07-28 server decides itself; an older one runs a task only when asked to.
+        ...(!session.isCurrent && taskTools(this.served).has(tool)
+          ? {
+              task: {},
+            }
+          : {}),
+      },
+      // Each round is a call of its own, and one repeated later is that same round.
+      meta: (round) =>
+        this.meta({
+          [IDEMPOTENCY_KEY_META]:
+            round === 0 ? opts.idempotencyKey : `${opts.idempotencyKey}#${round}`,
+          ...(opts.confirmed === true
+            ? {
+                [CONFIRMED_META]: true,
+              }
+            : {}),
+        }),
+      schema: CallResponseSchema,
+      ref: {
+        kind: 'tool',
+        name: tool,
+        idempotencyKey: opts.idempotencyKey,
+        ...(opts.toolCallId === undefined
+          ? {}
+          : {
+              toolCallId: opts.toolCallId,
+            }),
+      },
+      ...(session.mirrorsArguments
+        ? {
+            headers: paramHeaders(
+              this.served.tools.find(({ name }) => name === tool)?.inputSchema,
+              args,
+            ),
+          }
+        : {}),
+    };
   }
 
   /**
@@ -652,23 +1048,46 @@ export class McpConnection implements Connection {
   }
 
   private watch(): void {
-    const { session } = this.init;
     const relist = (): void => {
       void this.refreshManifest();
     };
-    this.offs.push(
-      session.on(McpNotification.ToolsListChanged, relist),
-      session.on(McpNotification.ResourcesListChanged, relist),
-      session.on(McpNotification.EventsListChanged, relist),
-      session.on(McpNotification.ResourceUpdated, (params) => {
-        if (params.uri === IDENTITY_URI) {
-          void this.refreshIdentity();
-        }
-      }),
-    );
+    this.onNotification(McpNotification.ToolsListChanged, relist);
+    this.onNotification(McpNotification.ResourcesListChanged, relist);
+    this.onNotification(EventsNotification.ListChanged, relist);
+    this.onNotification(McpNotification.ResourceUpdated, (params) => {
+      if (params.uri === IDENTITY_URI) {
+        void this.refreshIdentity();
+      }
+    });
     if (this.served.events.some((event) => event.name === IDENTITY_CHANGED_EVENT)) {
       void this.followIdentityEvents();
     }
+    void this.followIdentityResource();
+  }
+
+  /** Has the server say when its identity changes, where it takes subscriptions. */
+  private async followIdentityResource(): Promise<void> {
+    const { session } = this.init;
+    const { resources } = session.capabilities;
+    const offered =
+      this.discovery.declaration !== undefined &&
+      isRecord(resources) &&
+      resources.subscribe === true;
+    if (!offered) {
+      return;
+    }
+    // One that refuses still says so by `identity.changed` or not at all, as before.
+    const stop = await session
+      .watchResource(IDENTITY_URI, this.lifetime.signal)
+      .catch(() => undefined);
+    if (stop === undefined) {
+      return;
+    }
+    if (this.released) {
+      await stop();
+      return;
+    }
+    this.offs.add(() => void stop());
   }
 
   private async followIdentityEvents(): Promise<void> {

@@ -32,6 +32,26 @@ export function pause(ms: number, signal: AbortSignal, wake?: Promise<void>): Pr
   });
 }
 
+/** The result of `work`, or a rejection with the signal's reason once it aborts. */
+export async function orAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  const aborted = Promise.withResolvers<never>();
+  const onAbort = (): void => aborted.reject(signal.reason);
+  signal.addEventListener('abort', onAbort, {
+    once: true,
+  });
+  if (signal.aborted) {
+    onAbort();
+  }
+  try {
+    return await Promise.race([
+      aborted.promise,
+      work,
+    ]);
+  } finally {
+    signal.removeEventListener('abort', onAbort);
+  }
+}
+
 /** @public A wake-up signal: `next` resolves on the following `fire()`. */
 export class Waker {
   private resolver: () => void = () => {};

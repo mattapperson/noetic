@@ -22,6 +22,7 @@
       "@noetic-tools/agent-plugins": ["../agent-plugins/src/index.ts"],
       "@noetic-tools/mcp": ["../mcp/src/index.ts"],
       "@noetic-tools/mcp/conformance": ["../mcp/src/conformance.ts"],
+      "@noetic-tools/mcp/server": ["../mcp/src/server.ts"],
       "@noetic-tools/verify": ["../verify/src/index.ts"],
       "@noetic-tools/profile-ui": ["../profile-ui/src/index.ts"],
       "@noetic-tools/profile-screen": ["../profile-screen/src/index.ts"],

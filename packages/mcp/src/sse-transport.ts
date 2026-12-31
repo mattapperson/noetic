@@ -1,15 +1,7 @@
-/**
- * The deprecated HTTP+SSE client transport (MCP 2024-11-05), isolated and
- * loaded through a dynamic `import()` so a host that never connects an SSE
- * server does not load it.
- *
- * The file is deliberately not named `sse.ts`: suffix-matching import
- * resolvers (sentrux) would otherwise resolve
- * `@modelcontextprotocol/sdk/client/sse.js` to it.
- */
+/** The deprecated HTTP+SSE client transport (MCP 2024-11-05). */
 
-import type { OAuthClientProvider } from '@modelcontextprotocol/sdk/client/auth.js';
-import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
+import type { OAuthClientProvider, Transport } from '@modelcontextprotocol/client';
+import { SSEClientTransport } from '@modelcontextprotocol/client';
 import type { McpFetch } from './config';
 
 /** @public What both HTTP transports are built with. */
@@ -21,11 +13,12 @@ export interface HttpTransportOptions {
   readonly authProvider?: OAuthClientProvider;
 }
 
+/** Whether a session runs over HTTP+SSE, whose session id the SDK keeps to itself. */
+export function isSseTransport(transport: Transport): boolean {
+  return transport instanceof SSEClientTransport;
+}
+
 /** @public Builds an HTTP+SSE client transport for a remote MCP endpoint. */
-export async function createSseTransport(
-  url: URL,
-  options: HttpTransportOptions,
-): Promise<Transport> {
-  const { SSEClientTransport } = await import('@modelcontextprotocol/sdk/client/sse.js');
+export function createSseTransport(url: URL, options: HttpTransportOptions): SSEClientTransport {
   return new SSEClientTransport(url, options);
 }

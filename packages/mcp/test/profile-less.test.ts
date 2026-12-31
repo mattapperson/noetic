@@ -2,8 +2,8 @@ import { afterEach, describe, expect, it } from 'bun:test';
 import assert from 'node:assert';
 import type { Connection } from '@noetic-tools/types';
 import { isNoeticError } from '@noetic-tools/types';
+import { EVENTS_EXTENSION } from '../src/events-wire';
 import { mcp } from '../src/provider';
-import { EVENTS_EXTENSION } from '../src/wire';
 import { connectOptions, structured, TestServer, textResult, waitFor } from './_helpers';
 
 const PNG_BASE64 = btoa('not really a png');

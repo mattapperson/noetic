@@ -1,32 +1,18 @@
 /**
- * The wire vocabulary `mcp()` speaks beyond core MCP: the method and
- * notification names of the Tasks extension (SEP-2663) and the Events
- * extension (SEP-3415), the universal Noetic parts every profiled server
+ * The wire vocabulary `mcp()` speaks: core MCP methods and notifications, the
+ * Tasks extension (SEP-2663), the universal Noetic parts every profiled server
  * provides (spec 36 § Parts every server provides), and permissive zod schemas
- * for every result the bridge reads. The SDK has no client API for either
- * extension, so the bridge sends these over its raw request/notification API.
+ * for every result the bridge reads. The Events extension is in
+ * `events-wire.ts`.
  *
- * Tasks (SEP-2663): a `tools/call` may answer `{ task: { taskId, status } }`
- * instead of a result. `tasks/get { taskId }` reports `status`
- * (`working` · `input_required` · `completed` · `failed` · `cancelled`), an
- * optional `statusMessage`, `progress`, `inputRequests` (request id →
- * `{ message, requestedSchema? }`) while input is required, and the final
- * `result` (a `CallToolResult`) once completed. `tasks/update { taskId,
- * inputResponses }` answers input requests, `tasks/cancel { taskId }` cancels,
- * and `notifications/tasks/status` pushes a status change.
- *
- * Events (SEP-3415): `events/list` lists event types, each naming the delivery
- * modes it offers. Poll: `events/poll { name, arguments?, cursor }` →
- * `{ events, cursor, truncated?, hasMore?, nextPollMs? }`; a subscription that
- * ended answers with a JSON-RPC error. Push: `events/stream` stays open, and
- * `notifications/events/{active,event,heartbeat,error,terminated}` name their
- * stream by the request's id under `_meta[SUBSCRIPTION_META]`. Webhook:
- * `events/subscribe` with `delivery: { mode, url, secret }` →
- * `{ id, refreshBefore, cursor, truncated? }`, then Standard Webhooks POSTs
- * whose body is an event, or a control envelope with a `type` (`gap`,
- * `terminated`, `verification`); `events/unsubscribe { name, arguments?,
- * delivery: { url } }` ends it. A wire event is `{ eventId, name, timestamp,
- * data, cursor? }`; `actionId` is Noetic's addition.
+ * Tasks (SEP-2663): a `tools/call` may answer with a task instead of a
+ * result: `{ resultType: 'task', taskId, status, … }`, or
+ * `{ task: { taskId, … } }` from a 2025-11-25 server. `tasks/get { taskId }`
+ * reports `status` (`working` · `input_required` · `completed` · `failed` ·
+ * `cancelled`), `inputRequests` while input is required, and the final `result`
+ * (a `CallToolResult`) once completed; a 2025-11-25 server answers that by
+ * `tasks/result`. `tasks/update { taskId, inputResponses }` answers input
+ * requests and `tasks/cancel { taskId }` cancels.
  */
 
 import { z } from 'zod';
@@ -36,9 +22,6 @@ import { ResourceMetaSchema, ToolMetaSchema } from './ui';
 
 /** @public The MCP `extensions` capability key of the Tasks extension (SEP-2663). */
 export const TASKS_EXTENSION = 'io.modelcontextprotocol/tasks';
-
-/** @public The MCP `extensions` capability key of the Events extension (SEP-3415). */
-export const EVENTS_EXTENSION = 'io.modelcontextprotocol/events';
 
 /** @public The resource every profiled server serves its OVP subject at. */
 export const IDENTITY_URI = 'noetic://identity';
@@ -67,15 +50,16 @@ export const McpMethod = {
   ResourcesList: 'resources/list',
   ResourcesRead: 'resources/read',
   ResourcesSubscribe: 'resources/subscribe',
+  ResourcesUnsubscribe: 'resources/unsubscribe',
+  ResourceTemplatesList: 'resources/templates/list',
+  PromptsList: 'prompts/list',
+  PromptsGet: 'prompts/get',
+  Complete: 'completion/complete',
+  SetLogLevel: 'logging/setLevel',
   TasksGet: 'tasks/get',
   TasksResult: 'tasks/result',
   TasksUpdate: 'tasks/update',
   TasksCancel: 'tasks/cancel',
-  EventsList: 'events/list',
-  EventsStream: 'events/stream',
-  EventsSubscribe: 'events/subscribe',
-  EventsPoll: 'events/poll',
-  EventsUnsubscribe: 'events/unsubscribe',
 } as const;
 
 /** @public The notifications the bridge listens for. */
@@ -83,23 +67,17 @@ export const McpNotification = {
   ToolsListChanged: 'notifications/tools/list_changed',
   ResourcesListChanged: 'notifications/resources/list_changed',
   ResourceUpdated: 'notifications/resources/updated',
-  EventsListChanged: 'notifications/events/list_changed',
+  PromptsListChanged: 'notifications/prompts/list_changed',
+  /** A log line, sent when `McpOptions.logLevel` asks for them. */
+  Message: 'notifications/message',
+  /** A 2025-11-25 server saying the page behind a link it asked for is done. */
+  ElicitationComplete: 'notifications/elicitation/complete',
   TaskStatus: 'notifications/tasks/status',
-  EventsActive: 'notifications/events/active',
-  EventsEvent: 'notifications/events/event',
-  EventsHeartbeat: 'notifications/events/heartbeat',
-  EventsError: 'notifications/events/error',
-  EventsTerminated: 'notifications/events/terminated',
+  /** A 2026-07-28 server saying what became of a task, on a stream that asked for it. */
+  TaskChanged: 'notifications/tasks',
+  /** Sent, not heard: the folders of `McpAnswer.roots` are others now. */
+  RootsListChanged: 'notifications/roots/list_changed',
 } as const;
-
-/** @public How a server delivers events. */
-export type EventDelivery = 'push' | 'webhook' | 'poll';
-
-/** @public The `_meta` key a push notification names its `events/stream` request under. */
-export const SUBSCRIPTION_META = 'io.modelcontextprotocol/subscriptionId';
-
-/** @public The header a webhook delivery names its subscription in. */
-export const SUBSCRIPTION_HEADER = 'x-mcp-subscription-id';
 
 //#endregion
 
@@ -113,13 +91,32 @@ export const ContentBlockSchema = z.looseObject({
 /** @public A `CallToolResult`, loosely. */
 export const ToolResultSchema = z.looseObject({
   content: z.array(ContentBlockSchema).optional(),
-  structuredContent: z.record(z.string(), z.unknown()).optional(),
+  structuredContent: z.unknown().optional(),
   isError: z.boolean().optional(),
   _meta: z.record(z.string(), z.unknown()).optional().catch(undefined),
 });
 
 /** @public A `CallToolResult`, loosely. */
 export type ToolResult = z.infer<typeof ToolResultSchema>;
+
+/**
+ * A request a server makes of its client from inside a result: a form, a link,
+ * a model's reply, the client's folders.
+ */
+export const InputRequestSchema = z.looseObject({
+  method: z.string(),
+  params: z.record(z.string(), z.unknown()).optional(),
+});
+
+/** @public A request a server makes of its client from inside a result. */
+export type WireInputRequest = z.infer<typeof InputRequestSchema>;
+
+/** A result that asks for input before the request can finish (2026-07-28). */
+export const InputRequiredSchema = z.looseObject({
+  resultType: z.literal('input_required'),
+  inputRequests: z.record(z.string(), InputRequestSchema).optional(),
+  requestState: z.string().optional(),
+});
 
 /** @public The task states of SEP-2663. */
 export const TaskStateSchema = z.enum([
@@ -131,16 +128,14 @@ export const TaskStateSchema = z.enum([
 ]);
 
 /** @public What `tools/call` answers: a result, or a task to wait on. */
-export const CallResponseSchema = z.looseObject({
-  content: z.array(ContentBlockSchema).optional(),
-  structuredContent: z.record(z.string(), z.unknown()).optional(),
-  isError: z.boolean().optional(),
-  _meta: z.record(z.string(), z.unknown()).optional().catch(undefined),
+export const CallResponseSchema = ToolResultSchema.extend({
+  resultType: z.string().optional(),
+  /** The task, from a 2026-07-28 server (`resultType: 'task'`). */
+  taskId: z.string().min(1).optional(),
+  /** The task, from a 2025-11-25 server. */
   task: z
     .looseObject({
       taskId: z.string().min(1),
-      status: TaskStateSchema.optional(),
-      pollInterval: z.number().positive().optional(),
     })
     .optional(),
 });
@@ -201,6 +196,78 @@ export const ResourceListSchema = z.looseObject({
   nextCursor: z.string().optional(),
 });
 
+/** @public One resource template, as `resources/templates/list` describes it. */
+export const ResourceTemplateSchema = z.looseObject({
+  uriTemplate: z.string().min(1),
+  name: z.string(),
+  description: z.string().optional(),
+  mimeType: z.string().optional(),
+});
+
+/** @public One resource template, as `resources/templates/list` describes it. */
+export type ResourceTemplate = z.infer<typeof ResourceTemplateSchema>;
+
+/** @public A page of `resources/templates/list`. */
+export const ResourceTemplateListSchema = z.looseObject({
+  resourceTemplates: z.array(ResourceTemplateSchema),
+  nextCursor: z.string().optional(),
+});
+
+/** @public One prompt, as `prompts/list` describes it. */
+export const PromptInfoSchema = z.looseObject({
+  name: z.string().min(1),
+  title: z.string().optional(),
+  description: z.string().optional(),
+  arguments: z
+    .array(
+      z.looseObject({
+        name: z.string(),
+        title: z.string().optional(),
+        description: z.string().optional(),
+        required: z.boolean().optional(),
+      }),
+    )
+    .optional(),
+});
+
+/** @public One prompt, as `prompts/list` describes it. */
+export type PromptInfo = z.infer<typeof PromptInfoSchema>;
+
+/** @public A page of `prompts/list`. */
+export const PromptListSchema = z.looseObject({
+  prompts: z.array(PromptInfoSchema),
+  nextCursor: z.string().optional(),
+});
+
+/** @public A `prompts/get` result. */
+export const PromptResultSchema = z.looseObject({
+  description: z.string().optional(),
+  messages: z.array(
+    z.looseObject({
+      role: z.enum([
+        'user',
+        'assistant',
+      ]),
+      content: ContentBlockSchema,
+    }),
+  ),
+});
+
+/** @public A `prompts/get` result. */
+export type PromptResult = z.infer<typeof PromptResultSchema>;
+
+/** @public A `completion/complete` result. */
+export const CompletionResultSchema = z.looseObject({
+  completion: z.looseObject({
+    values: z.array(z.string()),
+    total: z.number().optional(),
+    hasMore: z.boolean().optional(),
+  }),
+});
+
+/** @public Suggested values for an argument. */
+export type Completion = z.infer<typeof CompletionResultSchema>['completion'];
+
 /** @public The contents of one resource. */
 export const ResourceContentSchema = z.looseObject({
   uri: z.string(),
@@ -232,10 +299,14 @@ export const TaskStatusSchema = z.looseObject({
   inputRequests: z
     .record(
       z.string(),
-      z.looseObject({
-        message: z.string(),
-        requestedSchema: z.record(z.string(), z.unknown()).optional(),
-      }),
+      z.union([
+        InputRequestSchema,
+        // A server that puts the form straight in the map.
+        z.looseObject({
+          message: z.string(),
+          requestedSchema: z.record(z.string(), z.unknown()).optional(),
+        }),
+      ]),
     )
     .optional(),
   result: ToolResultSchema.optional(),
@@ -246,6 +317,8 @@ export const TaskStatusSchema = z.looseObject({
       details: z.unknown().optional(),
     })
     .optional(),
+  pollIntervalMs: z.number().positive().optional(),
+  /** The same, from a 2025-11-25 server. */
   pollInterval: z.number().positive().optional(),
 });
 
@@ -254,131 +327,6 @@ export type WireTaskStatus = z.infer<typeof TaskStatusSchema>;
 
 /** @public An empty result. */
 export const EmptyResultSchema = z.looseObject({});
-
-const DeliverySchema = z.enum([
-  'push',
-  'webhook',
-  'poll',
-]);
-
-/**
- * @public One event type, as `events/list` describes it. `replay`, `sense` and
- * `thread` are Noetic's additions.
- */
-export const EventInfoSchema = z.looseObject({
-  name: z.string().min(1),
-  description: z.string().optional(),
-  delivery: z.array(DeliverySchema).optional(),
-  inputSchema: z.record(z.string(), z.unknown()).optional(),
-  payloadSchema: z.record(z.string(), z.unknown()).optional(),
-  replay: z
-    .enum([
-      'durable',
-      'live',
-      'none',
-    ])
-    .optional(),
-  sense: z.string().optional(),
-  thread: z.string().optional(),
-});
-
-/** @public One event type, as `events/list` describes it. */
-export type EventInfo = z.infer<typeof EventInfoSchema>;
-
-/** @public A page of `events/list`. */
-export const EventListSchema = z.looseObject({
-  events: z.array(EventInfoSchema),
-  nextCursor: z.string().optional(),
-});
-
-/** @public One event on the wire. */
-export const WireEventSchema = z.looseObject({
-  eventId: z.string().min(1),
-  name: z.string().min(1),
-  timestamp: z.string(),
-  data: z.unknown(),
-  cursor: z.string().nullish(),
-  actionId: z.string().optional(),
-});
-
-/** @public One event on the wire. */
-export type WireEvent = z.infer<typeof WireEventSchema>;
-
-/** @public Why a subscription ended, or what went wrong on it. */
-export const WireErrorSchema = z.looseObject({
-  code: z.number().optional(),
-  message: z.string(),
-  data: z.unknown().optional(),
-});
-
-/** @public An `events/poll` result. */
-export const PollResultSchema = z.looseObject({
-  events: z.array(WireEventSchema),
-  cursor: z.string().nullish(),
-  /** The server started later than the cursor asked: events may be missing. */
-  truncated: z.boolean().optional(),
-  /** More is ready: poll again at once. */
-  hasMore: z.boolean().optional(),
-  nextPollMs: z.number().nonnegative().optional(),
-});
-
-/** Names the `events/stream` request a push notification belongs to. */
-const StreamMetaSchema = z.looseObject({
-  [SUBSCRIPTION_META]: z.union([
-    z.string(),
-    z.number(),
-  ]),
-});
-
-/** @public `notifications/events/active`: the stream is confirmed, or has skipped ahead. */
-export const StreamActiveParamsSchema = z.looseObject({
-  cursor: z.string().nullish(),
-  truncated: z.boolean().optional(),
-  heartbeatMs: z.number().positive().optional(),
-  _meta: StreamMetaSchema,
-});
-
-/** @public `notifications/events/event`: one event on a stream. */
-export const StreamEventParamsSchema = WireEventSchema.extend({
-  _meta: StreamMetaSchema,
-});
-
-/** @public `notifications/events/heartbeat`: the stream is alive, and how far it has read. */
-export const StreamHeartbeatParamsSchema = z.looseObject({
-  cursor: z.string().nullish(),
-  _meta: StreamMetaSchema,
-});
-
-/** @public `notifications/events/error` and `notifications/events/terminated`. */
-export const StreamErrorParamsSchema = z.looseObject({
-  error: WireErrorSchema,
-  _meta: StreamMetaSchema,
-});
-
-/** @public An `events/subscribe` result. */
-export const SubscribeResultSchema = z.looseObject({
-  id: z.string().min(1),
-  /** When to subscribe again by; `null` for a subscription that does not expire. */
-  refreshBefore: z.string().nullish(),
-  cursor: z.string().nullish(),
-  truncated: z.boolean().optional(),
-});
-
-/** @public A webhook body that is not an event: it has a `type`. */
-export const WebhookControlSchema = z.discriminatedUnion('type', [
-  z.looseObject({
-    type: z.literal('gap'),
-    cursor: z.string().nullish(),
-  }),
-  z.looseObject({
-    type: z.literal('terminated'),
-    error: WireErrorSchema,
-  }),
-  z.looseObject({
-    type: z.literal('verification'),
-    challenge: z.string().min(1),
-  }),
-]);
 
 /** @public `noetic://identity`'s content. */
 export const IdentitySchema = z.object({

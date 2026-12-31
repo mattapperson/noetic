@@ -6,11 +6,13 @@
  * profile catalog, and timeouts. Validated with zod at the boundary.
  */
 
-import type { OAuthClientProvider } from '@modelcontextprotocol/sdk/client/auth.js';
-import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
+import type { LoggingLevel, OAuthClientProvider, Transport } from '@modelcontextprotocol/client';
 import type { AnyExtension, AnyProfile, McpNamedValue, Spawn } from '@noetic-tools/types';
 import { NoeticConfigError } from '@noetic-tools/types';
 import { z } from 'zod';
+import type { McpAnswer } from './questions';
+import type { McpProtocolVersion } from './versions';
+import { MCP_PROTOCOL_VERSIONS } from './versions';
 import type { McpWebhooks } from './webhooks';
 
 //#region Types
@@ -55,7 +57,10 @@ export interface McpStdioServer {
  *
  * Either way the credential goes to the server's origin only (never across a
  * redirect to another origin) and is registered with the harness so it is
- * scrubbed from outputs, events and traces like a resolved secret.
+ * scrubbed from outputs, events and traces like a resolved secret. Codes,
+ * refresh tokens and client secrets go only to the authorization server they
+ * were made at: the `issuer` the SDK puts on what it saves (store it with the
+ * rest), or `issuer` here.
  */
 export type McpAuth =
   | {
@@ -65,6 +70,8 @@ export type McpAuth =
   | {
       readonly kind: 'oauth';
       readonly provider: OAuthClientProvider;
+      /** The authorization server recorded at sign-in. One the server names instead gets no stored credential. */
+      readonly issuer?: string;
     };
 
 /**
@@ -124,7 +131,16 @@ export interface McpOptions {
    * (`McpConnection.uiResources`). Default false.
    */
   readonly enableUiExtension?: boolean;
-  /** Sent in `initialize`. */
+  /**
+   * Answers what the server asks: a form, a link, a model's reply, folders. The
+   * server is told only of the kinds given here.
+   */
+  readonly answer?: McpAnswer;
+  /** The protocol versions to offer. Default every one (`MCP_PROTOCOL_VERSIONS`). */
+  readonly protocolVersions?: ReadonlyArray<McpProtocolVersion>;
+  /** Asks the server for its log lines from this level up (`notifications/message`). */
+  readonly logLevel?: LoggingLevel;
+  /** What the server is told this client is. */
   readonly clientInfo?: {
     readonly name: string;
     readonly version: string;
@@ -171,6 +187,30 @@ const OptionsShape = {
   requestTimeoutMs: z.number().positive().optional(),
   pollIntervalMs: z.number().positive().optional(),
   enableUiExtension: z.boolean().optional(),
+  answer: z
+    .strictObject({
+      form: z.custom<McpAnswer['form']>((v) => typeof v === 'function').optional(),
+      url: z.custom<McpAnswer['url']>((v) => typeof v === 'function').optional(),
+      sampling: z.custom<McpAnswer['sampling']>((v) => typeof v === 'function').optional(),
+      samplingWithTools: z
+        .custom<McpAnswer['samplingWithTools']>((v) => typeof v === 'function')
+        .optional(),
+      roots: z.custom<McpAnswer['roots']>((v) => typeof v === 'function').optional(),
+    })
+    .optional(),
+  protocolVersions: z.array(z.enum(MCP_PROTOCOL_VERSIONS)).min(1).optional(),
+  logLevel: z
+    .enum([
+      'debug',
+      'info',
+      'notice',
+      'warning',
+      'error',
+      'critical',
+      'alert',
+      'emergency',
+    ])
+    .optional(),
   clientInfo: z
     .object({
       name: z.string().min(1),
@@ -226,6 +266,7 @@ const HttpSchema = z
             message:
               'expected an OAuthClientProvider (tokens(), clientInformation(), saveTokens(), …)',
           }),
+          issuer: z.string().url().optional(),
         }),
       ])
       .optional(),
@@ -330,6 +371,9 @@ function split<
     requestTimeoutMs,
     pollIntervalMs,
     enableUiExtension,
+    answer,
+    protocolVersions,
+    logLevel,
     clientInfo,
     _meta,
     ...target
@@ -343,6 +387,9 @@ function split<
     requestTimeoutMs,
     pollIntervalMs,
     enableUiExtension,
+    answer,
+    protocolVersions,
+    logLevel,
     clientInfo,
   };
   return {

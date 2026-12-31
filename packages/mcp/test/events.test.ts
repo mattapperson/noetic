@@ -158,6 +158,8 @@ describe('push delivery (events/stream)', () => {
       {
         type: 'gap',
         reason: 'the server skipped ahead of the cursor: events may be missing',
+        from: 'c1',
+        to: 'c5',
       },
       {
         type: 'event',
@@ -647,6 +649,8 @@ describe('poll delivery (events/poll)', () => {
     expect(messages[1]).toEqual({
       type: 'gap',
       reason: 'the server skipped ahead of the cursor: events may be missing',
+      from: 'p1',
+      to: 'p1',
     });
     // A subscription the server ended answers the next poll with an error.
     fixture.pollError = 'Access revoked';

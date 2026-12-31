@@ -2,14 +2,11 @@ import { afterEach, describe, expect, it } from 'bun:test';
 import assert from 'node:assert';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
-import type {
-  OAuthClientInformationMixed,
-  OAuthTokens,
-} from '@modelcontextprotocol/sdk/shared/auth.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import type { Connection, ConnectOptions } from '@noetic-tools/types';
 import { isNoeticConfigError } from '@noetic-tools/types';
 import type { McpFetch } from '../src/config';
+import type { OAuthClientInformationMixed, OAuthTokens } from '../src/index';
 import { mcp } from '../src/provider';
 import { originAwareFetch } from '../src/transports';
 import { ToolInfoSchema } from '../src/wire';
@@ -339,9 +336,9 @@ describe('auth: oauth', () => {
     expect(Object.keys(connection.manifest.operations)).toEqual([
       'echo',
     ]);
-    expect(saved.map((t) => t.access_token)).toEqual([
-      'new-token',
-    ]);
+    // The stored token is saved once more first, with the `issuer` it was found to belong to.
+    expect(saved.at(-1)?.access_token).toBe('new-token');
+    expect(saved.every((t) => t.issuer === 'https://auth.test')).toBe(true);
     const mcpPosts = net.seen.filter((r) => r.url === 'https://a.test/mcp' && r.method === 'POST');
     expect(mcpPosts[0]?.authorization).toBe('Bearer old-token');
     expect(mcpPosts.at(-1)?.authorization).toBe('Bearer new-token');
