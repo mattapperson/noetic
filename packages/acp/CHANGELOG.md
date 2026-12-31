@@ -1,3 +1,7 @@
+## @noetic-tools/acp-v2.0.0-next.25 (2026-12-31)
+
+* fix(acp): confirm that an agent stopped on a busy computer (#231) ([009c483](https://github.com/mattapperson/noetic/commit/009c483)), closes [#231](https://github.com/mattapperson/noetic/issues/231)
+
 ## @noetic-tools/acp-v2.0.0-next.24 (2026-12-29)
 
 * feat: fix 7 upstream types, mcp, acp, and core gaps for noetic-spec (#228) ([6031694](https://github.com/mattapperson/noetic/commit/6031694)), closes [#228](https://github.com/mattapperson/noetic/issues/228)
