@@ -49,13 +49,13 @@ const harness = new AgentHarness({
     fetch: async (input, init) => {
       const request = new Request(input, init);
       request.headers.set('X-Request-Source', 'my-app');
-      return fetch(request);
+      return init?.signal ? fetch(request, { signal: init.signal }) : fetch(request);
     },
   },
 });
 ```
 
-`input` is usually a `Request` that already has its method, headers and body. Pass its abort signal on, so that a cancelled turn stops the request: it is `init.signal` when there is one, else `input.signal`. `new Request(input, init)` keeps it either way. `createOpenRouterEmbed` does not belong to a harness, so it does not use this function.
+`input` is usually a `Request` that already has its method, headers and body. Pass its abort signal on, so that a cancelled turn stops the request: it is `init.signal` when there is one, else `input.signal`. Give `init.signal` to the final call too, as above: on Node, a `Request` made from another can lose its signal once memory is collected. `createOpenRouterEmbed` does not belong to a harness, so it does not use this function. Neither does a step that runs in its own process, which has a harness of its own.
 
 ## OpenRouter Adapter
 
